@@ -83,6 +83,15 @@ enum DnsCommand {
     },
 }
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(target_os = "linux")]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static JEMALLOC_CONF: Option<&'static u8> =
+    Some(&b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0\0"[0]);
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()

@@ -14,6 +14,7 @@ RUN apt-get update \
     && install -d -m 0755 /etc/raddy \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/target/release/raddy /usr/local/bin/raddy
+COPY LICENSE NOTICE /usr/share/doc/raddy/
 RUN setcap cap_net_bind_service=+ep /usr/local/bin/raddy
 LABEL org.opencontainers.image.description="Raddy HTTP(S) and TCP reverse proxy"
 EXPOSE 80/tcp 443/tcp

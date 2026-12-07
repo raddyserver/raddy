@@ -2,5 +2,7 @@
 !Dockerfile
 !Cargo.toml
 !Cargo.lock
+!LICENSE
+!NOTICE
 !src/
 !src/**

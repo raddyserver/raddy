@@ -59,6 +59,8 @@ docker run --rm --name raddy -p 80:80 -p 443:443 \
 
 После `101 Switching Protocols` Raddy не ограничивает время простоя туннеля. Когда Raddy прочитает EOF от клиента или backend, обратное направление может дослать данные в течение 10 секунд. Если за это время туннель не закроется, Raddy освободит оба сокета. Настройки `stream_idle_timeout`, TCP и TLS passthrough от этого не меняются.
 
+В Linux-сборках jemalloc освобождает неиспользуемые страницы после всплесков подключений. Параметры по умолчанию — `background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0`. Их можно переопределить переменной окружения процесса или контейнера `_RJEM_MALLOC_CONF`. Значение `confirm_conf:true` выводит настройки при запуске.
+
 ### Docker Compose (Linux, сеть хоста)
 
 Сохраните `compose.yaml` рядом с вашим `Raddyfile`:

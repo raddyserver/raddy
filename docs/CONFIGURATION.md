@@ -142,6 +142,8 @@ On HTTPS termination listeners, connections closed before TLS completes, invalid
 - Static files support conditional requests and single byte ranges. On Unix, file cache entries can hold file bodies up to 16 KiB; the default cache stores up to 1,024 entries, with a 30-second TTL. Small files can stay cached after replacement or deletion until that TTL expires. Large files are streamed. To reopen paths for every request, set `static_cache_ttl 0s` in the global block.
 - Keep production configuration, tokens, certificates, and ACME storage outside your static file root. Without a trusted PROXY protocol listener, Raddy uses the immediate peer address for `X-Forwarded-For`, not a chain supplied by the client.
 
+Linux builds use jemalloc with `background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0` to release unused pages after bursts of connections. Set `_RJEM_MALLOC_CONF` in the process or container environment to override these settings at startup. For example, `_RJEM_MALLOC_CONF=confirm_conf:true` logs the effective startup options.
+
 ## Validation and tests
 
 ```sh
