@@ -138,6 +138,7 @@ pub struct SiteConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProxySettings {
+    pub http1_pool: bool,
     pub lb_policy: ProxyPolicy,
     pub lb_retries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]

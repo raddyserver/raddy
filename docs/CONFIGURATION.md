@@ -160,3 +160,5 @@ python3 tests/caddy_parity.py target/release/raddy
 ## Compatibility
 
 Raddy supports common Caddyfile directives including `respond`, `reverse_proxy`, `root`, `file_server`, `handle`, `handle_path`, `route`, `rewrite`, `try_files`, `header`, and `import`, but their full Caddy semantics are not guaranteed. Unsupported directives are rejected at configuration time. There is no Caddy admin API, plugin loading, HTTP/3, UDP proxying, `file_server browse`, internal or on-demand TLS, or ACME HTTP-01/TLS-ALPN-01. WebSocket upgrades use HTTP/1.1; extended CONNECT over HTTP/2 is not supported. See the [detailed compatibility notes](CONFIGURATION.ru.md#границы-совместимости).
+
+Since v0.5.3-rc.1, add `http1_pool on` inside a `reverse_proxy` block to reuse plain HTTP/1.1 backend connections through a dedicated pool for each configured upstream. The default is `off` (the existing Hyper client pool). The new pool keeps up to 128 idle senders per upstream for 90 seconds. HTTPS and h2c upstreams, WebSocket upgrades, and connections carrying PROXY protocol use their existing transports. In JSON set `proxy.http1_pool` to `true`.

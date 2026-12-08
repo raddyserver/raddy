@@ -831,6 +831,17 @@ impl Builder {
                                 site.upstreams.push(http_upstream(upstream, &child.name)?);
                             }
                         }
+                        "http1_pool" => {
+                            no_children(child)?;
+                            one_arg(child)?;
+                            site.proxy.http1_pool = match child_args[0] {
+                                "on" => true,
+                                "off" => false,
+                                _ => {
+                                    return Err(at(&child.args[0], "http1_pool expects on or off"));
+                                }
+                            };
+                        }
                         "lb_policy" => {
                             no_children(child)?;
                             one_arg(child)?;

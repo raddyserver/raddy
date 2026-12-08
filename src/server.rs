@@ -1138,6 +1138,7 @@ struct Upstream {
     host_header: HeaderValue,
     h2c: bool,
     healthy: AtomicBool,
+    http1_pool: std::sync::OnceLock<Arc<crate::http1_pool::Pool>>,
 }
 
 impl Upstream {
@@ -1151,6 +1152,7 @@ impl Upstream {
             host_header: HeaderValue::from_str(authority)?,
             h2c,
             healthy: AtomicBool::new(true),
+            http1_pool: Default::default(),
         })
     }
 
@@ -2264,18 +2266,32 @@ impl Server {
                 set_websocket_upgrade(&mut attempt.headers);
             }
             let request = Request::from_parts(attempt, body.take().unwrap_or_else(empty_body));
+            let clients = proxy.clients.as_deref().unwrap_or(&self.clients);
             let result = response_deadline(
-                proxy
-                    .clients
-                    .as_deref()
-                    .unwrap_or(&self.clients)
-                    .request_upstream(
-                        upstream,
-                        websocket.is_some(),
-                        proxy.settings.proxy_protocol,
-                        connections.addresses,
-                        request,
-                    ),
+                async {
+                    if proxy.settings.http1_pool
+                        && upstream.scheme == http::uri::Scheme::HTTP
+                        && !upstream.h2c
+                        && websocket.is_none()
+                        && proxy.settings.proxy_protocol.is_none()
+                        && request.method() != Method::CONNECT
+                        && request.uri().path() != "*"
+                    {
+                        let pool = upstream.http1_pool.get_or_init(Default::default);
+                        let (response, lease) = pool.request(&clients.connector, request).await?;
+                        return Ok((response, Some(lease)));
+                    }
+                    let response = clients
+                        .request_upstream(
+                            upstream,
+                            websocket.is_some(),
+                            proxy.settings.proxy_protocol,
+                            connections.addresses,
+                            request,
+                        )
+                        .await?;
+                    Ok((response, None))
+                },
                 proxy
                     .settings
                     .response_header_timeout_secs
@@ -2300,7 +2316,7 @@ impl Server {
                 }
             }
         }
-        let mut response = match (response, last_error) {
+        let (mut response, lease) = match (response, last_error) {
             (Some(response), _) => response,
             (_, Some((upstream, error))) => {
                 let error = anyhow::Error::from_boxed(error);
@@ -2384,6 +2400,7 @@ impl Server {
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| self.config.request_timeout()),
                 progress.filter(|_| proxy.settings.stream_idle_timeout_secs.is_some()),
+                lease,
             ),
         ))
     }
@@ -2731,23 +2748,42 @@ fn upstream_body(
     body: Incoming,
     idle: Duration,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
+    mut lease: Option<crate::http1_pool::Lease>,
 ) -> Body {
-    let stream = futures_util::stream::unfold(Some((body, progress)), move |state| async move {
-        let (mut body, progress) = state?;
-        match with_idle_timeout(body.frame(), idle, Instant::now(), progress.as_ref()).await {
-            Ok(Some(Ok(frame))) => Some((Ok(frame), Some((body, progress)))),
-            Ok(Some(Err(error))) => Some((Err(BoxError::from(error)), None)),
-            Ok(None) => None,
-            Err(_) => Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "upstream response body timed out",
-                )
-                .into()),
-                None,
-            )),
-        }
-    });
+    if body.is_end_stream()
+        && let Some(lease) = lease.take()
+    {
+        lease.recycle();
+    }
+    let stream =
+        futures_util::stream::unfold(Some((body, progress, lease)), move |state| async move {
+            let (mut body, progress, mut lease) = state?;
+            match with_idle_timeout(body.frame(), idle, Instant::now(), progress.as_ref()).await {
+                Ok(Some(Ok(frame))) => {
+                    if body.is_end_stream()
+                        && let Some(lease) = lease.take()
+                    {
+                        lease.recycle();
+                    }
+                    Some((Ok(frame), Some((body, progress, lease))))
+                }
+                Ok(Some(Err(error))) => Some((Err(BoxError::from(error)), None)),
+                Ok(None) => {
+                    if let Some(lease) = lease {
+                        lease.recycle();
+                    }
+                    None
+                }
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream response body timed out",
+                    )
+                    .into()),
+                    None,
+                )),
+            }
+        });
     BodyExt::boxed(StreamBody::new(stream))
 }
 

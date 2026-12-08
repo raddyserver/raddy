@@ -368,3 +368,5 @@ http://localhost:8080 {
 `reverse_proxy` поддерживает WebSocket Upgrade по HTTP/1.1 без дополнительных директив. Например, для `wss://` с завершением TLS на Raddy укажите `reverse_proxy http://127.0.0.1:10000` и настройте на этом порту WebSocket-бэкенд без TLS. Raddy сохраняет путь запроса. WebSocket поверх HTTP/2 (`CONNECT` по RFC 8441) не поддерживается.
 
 Для gRPC с завершением TLS на Raddy используйте `reverse_proxy h2c://127.0.0.1:10000`. Клиент подключается к Raddy по HTTP/2 поверх TLS, а Raddy направляет запрос на HTTP/2-бэкенд без TLS, сразу начиная HTTP/2-соединение (prior knowledge). gRPC-сервис, путь и трейлеры ответа сохраняются. Обычный `http://` upstream по-прежнему использует HTTP/1.1; для WebSocket Upgrade указывайте его, а не `h2c://`.
+
+С v0.5.3-rc.1 директива `http1_pool on` внутри `reverse_proxy` включает отдельный пул соединений с каждым HTTP/1.1-бэкендом по обычному HTTP. По умолчанию `off` выбирает существующий пул клиента Hyper. Новый пул хранит до 128 свободных соединений на upstream до 90 секунд. Для HTTPS- и h2c-бэкендов, WebSocket Upgrade и PROXY protocol используются прежние транспорты. В JSON укажите `proxy.http1_pool: true`.
