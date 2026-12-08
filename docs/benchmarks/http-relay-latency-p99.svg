@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 632" width="960" height="632" role="img" aria-labelledby="title description">
 <title id="title">Tail latency (p99)</title>
-<desc id="description">Raddy v0.5.1 · Median of run p99 values · milliseconds · lower is better Numeric results are also available in the benchmark table.</desc>
+<desc id="description">Raddy v0.5.2 · Median of run p99 values · milliseconds · lower is better Numeric results are also available in the benchmark table.</desc>
 <rect width="960" height="632" rx="20" fill="#0f172a"/>
 <g font-family="system-ui, -apple-system, sans-serif">
 <text x="28" y="47" fill="#f8fafc" font-size="28" font-weight="700" text-anchor="start">Tail latency (p99)</text>
-<text x="28" y="75" fill="#b0bfd8" font-size="14" font-weight="400" text-anchor="start">Raddy v0.5.1 · Median of run p99 values · milliseconds · lower is better</text>
+<text x="28" y="75" fill="#b0bfd8" font-size="14" font-weight="400" text-anchor="start">Raddy v0.5.2 · Median of run p99 values · milliseconds · lower is better</text>
 <circle cx="470" cy="38" r="5" fill="#34d399"/>
 <text x="483" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">Raddy</text>
 <circle cx="566" cy="38" r="5" fill="#7dd3fc"/>
@@ -19,90 +19,90 @@
 <text x="42" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTP proxy · keep-alive GET</text>
 <text x="42" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="158" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="158" width="25.59" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.68 ms</text>
+<rect x="120" y="158" width="24.74" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.64 ms</text>
 <text x="42" y="202" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="189" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="189" width="196.66" height="15" rx="4" fill="#7dd3fc"/>
-<text x="451" y="202" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.22 ms</text>
+<rect x="120" y="189" width="198.87" height="15" rx="4" fill="#7dd3fc"/>
+<text x="451" y="202" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.16 ms</text>
 <text x="42" y="233" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">nginx</text>
 <rect x="120" y="220" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="220" width="19.78" height="15" rx="4" fill="#fbbf24"/>
-<text x="451" y="233" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.53 ms</text>
+<rect x="120" y="220" width="17.42" height="15" rx="4" fill="#fbbf24"/>
+<text x="451" y="233" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.45 ms</text>
 <text x="42" y="264" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Traefik</text>
 <rect x="120" y="251" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="251" width="251.00" height="15" rx="4" fill="#c4b5fd"/>
-<text x="451" y="264" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.66 ms</text>
+<text x="451" y="264" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.51 ms</text>
 <text x="42" y="295" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">HAProxy</text>
 <rect x="120" y="282" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="282" width="18.58" height="15" rx="4" fill="#fda4af"/>
-<text x="451" y="295" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.49 ms</text>
+<rect x="120" y="282" width="16.92" height="15" rx="4" fill="#fda4af"/>
+<text x="451" y="295" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.44 ms</text>
 <rect x="488" y="99" width="448" height="232" rx="12" fill="#1c2941"/>
 <text x="506" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS proxy · keep-alive GET</text>
 <text x="506" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="158" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="158" width="39.91" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">1.10 ms</text>
+<rect x="584" y="158" width="39.64" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">1.08 ms</text>
 <text x="506" y="202" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="189" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="189" width="206.86" height="15" rx="4" fill="#7dd3fc"/>
-<text x="915" y="202" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.72 ms</text>
+<rect x="584" y="189" width="209.50" height="15" rx="4" fill="#7dd3fc"/>
+<text x="915" y="202" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.73 ms</text>
 <text x="506" y="233" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">nginx</text>
 <rect x="584" y="220" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="220" width="27.48" height="15" rx="4" fill="#fbbf24"/>
-<text x="915" y="233" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.76 ms</text>
+<rect x="584" y="220" width="27.02" height="15" rx="4" fill="#fbbf24"/>
+<text x="915" y="233" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.74 ms</text>
 <text x="506" y="264" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Traefik</text>
 <rect x="584" y="251" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="251" width="251.00" height="15" rx="4" fill="#c4b5fd"/>
-<text x="915" y="264" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.94 ms</text>
+<text x="915" y="264" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.86 ms</text>
 <text x="506" y="295" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">HAProxy</text>
 <rect x="584" y="282" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="282" width="26.82" height="15" rx="4" fill="#fda4af"/>
-<text x="915" y="295" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.74 ms</text>
+<rect x="584" y="282" width="24.72" height="15" rx="4" fill="#fda4af"/>
+<text x="915" y="295" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.68 ms</text>
 <rect x="24" y="351" width="448" height="232" rx="12" fill="#1c2941"/>
 <text x="42" y="386" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS proxy · new connections</text>
 <text x="42" y="423" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="410" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="410" width="81.88" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="423" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.08 ms</text>
+<rect x="120" y="410" width="79.07" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="423" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">4.57 ms</text>
 <text x="42" y="454" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="441" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="441" width="243.21" height="15" rx="4" fill="#7dd3fc"/>
-<text x="451" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">15.08 ms</text>
+<rect x="120" y="441" width="248.49" height="15" rx="4" fill="#7dd3fc"/>
+<text x="451" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">14.35 ms</text>
 <text x="42" y="485" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">nginx</text>
 <rect x="120" y="472" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="472" width="109.55" height="15" rx="4" fill="#fbbf24"/>
-<text x="451" y="485" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.79 ms</text>
+<rect x="120" y="472" width="141.56" height="15" rx="4" fill="#fbbf24"/>
+<text x="451" y="485" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">8.17 ms</text>
 <text x="42" y="516" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Traefik</text>
 <rect x="120" y="503" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="503" width="251.00" height="15" rx="4" fill="#c4b5fd"/>
-<text x="451" y="516" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">15.56 ms</text>
+<text x="451" y="516" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">14.49 ms</text>
 <text x="42" y="547" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">HAProxy</text>
 <rect x="120" y="534" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="534" width="149.34" height="15" rx="4" fill="#fda4af"/>
-<text x="451" y="547" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">9.26 ms</text>
+<rect x="120" y="534" width="151.88" height="15" rx="4" fill="#fda4af"/>
+<text x="451" y="547" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">8.77 ms</text>
 <rect x="488" y="351" width="448" height="232" rx="12" fill="#1c2941"/>
 <text x="506" y="386" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS proxy · keep-alive POST</text>
 <text x="506" y="423" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="410" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="410" width="101.98" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="423" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.61 ms</text>
+<rect x="584" y="410" width="107.23" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="423" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.65 ms</text>
 <text x="506" y="454" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="441" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="441" width="241.62" height="15" rx="4" fill="#7dd3fc"/>
-<text x="915" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.18 ms</text>
+<rect x="584" y="441" width="242.92" height="15" rx="4" fill="#7dd3fc"/>
+<text x="915" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.01 ms</text>
 <text x="506" y="485" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">nginx</text>
 <rect x="584" y="472" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="472" width="109.87" height="15" rx="4" fill="#fbbf24"/>
-<text x="915" y="485" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.81 ms</text>
+<rect x="584" y="472" width="120.39" height="15" rx="4" fill="#fbbf24"/>
+<text x="915" y="485" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.98 ms</text>
 <text x="506" y="516" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Traefik</text>
 <rect x="584" y="503" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="503" width="251.00" height="15" rx="4" fill="#c4b5fd"/>
-<text x="915" y="516" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.42 ms</text>
+<text x="915" y="516" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.21 ms</text>
 <text x="506" y="547" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">HAProxy</text>
 <rect x="584" y="534" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="534" width="94.09" height="15" rx="4" fill="#fda4af"/>
-<text x="915" y="547" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.41 ms</text>
+<rect x="584" y="534" width="94.30" height="15" rx="4" fill="#fda4af"/>
+<text x="915" y="547" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.33 ms</text>
 <text x="28" y="614" fill="#b0bfd8" font-size="13" font-weight="400" text-anchor="start">Independent scales by workload · see the benchmark notes for versions and methodology</text>
 </g>
 </svg>
