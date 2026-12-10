@@ -1,0 +1,6 @@
+{"backend": "127.0.0.1", "samples": 1000, "rate": 100.0, "p50_ms": 1.485, "p99_ms": 2.356, "A": 0, "AAAA": 0}
+{"backend": "origin.raddy.test.", "samples": 1000, "rate": 100.0, "p50_ms": 1.803, "p99_ms": 2.914, "A": 1000, "AAAA": 1000}
+{"backend": "origin.raddy.test.", "samples": 1000, "rate": 100.0, "p50_ms": 1.609, "p99_ms": 2.292, "A": 1000, "AAAA": 1000}
+{"backend": "127.0.0.1", "samples": 1000, "rate": 100.0, "p50_ms": 1.451, "p99_ms": 2.12, "A": 0, "AAAA": 0}
+{"backend": "127.0.0.1", "samples": 1000, "rate": 100.0, "p50_ms": 1.453, "p99_ms": 2.013, "A": 0, "AAAA": 0}
+{"backend": "origin.raddy.test.", "samples": 1000, "rate": 100.0, "p50_ms": 1.613, "p99_ms": 2.31, "A": 1000, "AAAA": 1000}

@@ -97,6 +97,29 @@ fn file_imports_resolve_relative_paths_and_ignore_hidden_glob_entries() {
 }
 
 #[test]
+fn http1_pool_defaults_and_overrides() {
+    for (options, expected) in [
+        ("", true),
+        (" { http1_pool on }", true),
+        (" { http1_pool off }", false),
+    ] {
+        let cfg = parse(&format!(
+            ":8080 {{\nreverse_proxy localhost:9001{options}\n}}"
+        ))
+        .unwrap();
+        assert_eq!(cfg.sites[0].proxy.http1_pool, expected);
+    }
+    for (json, expected) in [
+        (r#"{"hosts":[]}"#, true),
+        (r#"{"hosts":[],"proxy":{"lb_retries":1}}"#, true),
+        (r#"{"hosts":[],"proxy":{"http1_pool":false}}"#, false),
+    ] {
+        let site: crate::config::SiteConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(site.proxy.http1_pool, expected);
+    }
+}
+
+#[test]
 fn proxy_accept_modes_validate_and_round_trip() {
     let parse_rules = |rules: &str| {
         parse(&format!(
@@ -448,6 +471,40 @@ fn rejects_unsupported_or_ambiguous_http_routes() {
             " }".repeat(64)
         ))
         .is_err()
+    );
+}
+
+#[test]
+fn parses_global_tls_cipher_preference_and_defaults_to_auto() {
+    let default = parse(":8080 { reverse_proxy localhost:9000 }").unwrap();
+    assert_eq!(
+        default.tls_cipher_preference,
+        crate::config::TlsCipherPreference::Auto
+    );
+    let client = parse("{ tls_cipher_preference client }\n:8080 { respond ok }").unwrap();
+    assert_eq!(
+        client.tls_cipher_preference,
+        crate::config::TlsCipherPreference::Client
+    );
+    let chacha = parse("{ tls_cipher_preference chacha20 }\n:8080 { respond ok }").unwrap();
+    assert_eq!(
+        chacha.tls_cipher_preference,
+        crate::config::TlsCipherPreference::Chacha20
+    );
+    let config =
+        parse("{ tls_cipher_preference aes128 }\n:8080 { reverse_proxy localhost:9000 }").unwrap();
+    assert_eq!(
+        config.tls_cipher_preference,
+        crate::config::TlsCipherPreference::Aes128
+    );
+    let round_trip: crate::config::Config =
+        serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+    assert_eq!(
+        round_trip.tls_cipher_preference,
+        config.tls_cipher_preference
+    );
+    assert!(
+        parse("{ tls_cipher_preference legacy }\n:8080 { reverse_proxy localhost:9000 }").is_err()
     );
 }
 

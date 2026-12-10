@@ -1,15 +1,20 @@
+import argparse
 import json
 import os
 import re
 import select
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+
+sys.path.insert(0, str(ROOT.parent))
+from pingap_bench import command as pingap_command
 
 VERSIONS = ('v0.5.1', 'v0.5.2')
 SIZES = (1000, 5000, 10000, 20000)
@@ -111,6 +116,10 @@ def run_wss(proxy, root, cores, https, version):
                 raise TimeoutError(f'{version}: timeout opening {target} tunnels')
             raw = client.stdout.readline().strip()
             if not raw:
+                if version.startswith('pingap '):
+                    emit(suite='wss', version=version, target=target, status='failed_during_setup',
+                         error='load generator exited before reaching target; see stderr')
+                    break
                 raise RuntimeError(f'{version}: load generator exited without connection count')
             opened_count = int(raw)
             elapsed = time.monotonic() - start
@@ -130,6 +139,18 @@ def run_wss(proxy, root, cores, https, version):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--pingap', type=Path, help='Include a Pingap binary')
+    parser.add_argument('--only-pingap', action='store_true', help='Collect supplemental results')
+    parser.add_argument('--suite', choices=('http', 'wss'), help='Run a single suite')
+    args = parser.parse_args()
+    if args.only_pingap and not args.pingap:
+        parser.error('--only-pingap requires --pingap')
+    versions = list(VERSIONS) if not args.only_pingap else []
+    if args.pingap:
+        args.pingap = args.pingap.resolve()
+        pingap_version = subprocess.check_output([args.pingap, '--version'], text=True).strip()
+        versions.append(pingap_version)
     cpu0, cpu1, cpu2, cpu3, *_ = sorted(os.sched_getaffinity(0))
     proxy_cores = f'{cpu0},{cpu1}'
     load_cores = f'{cpu2},{cpu3}'
@@ -157,16 +178,18 @@ http://localhost, https://localhost {{
         proxy_env = dict(os.environ, RUST_LOG='error', TOKIO_WORKER_THREADS='2')
         for key in ('_RJEM_MALLOC_CONF', 'MALLOC_CONF', 'MALLOC_ARENA_MAX', 'GLIBC_TUNABLES', 'LD_PRELOAD'):
             proxy_env.pop(key, None)
-        for suite in ('http', 'wss'):
+        for suite in ((args.suite,) if args.suite else ('http', 'wss')):
             backend_cores = str(cpu3) if suite == 'http' else load_cores
             with process(*command(backend_cores, ROOT / 'bin/stable_load', 'origin', origin),
                          env=dict(os.environ, GOMAXPROCS='2')) as backend:
                 await_listener(origin, backend)
                 for round_no in range(1, 4 if suite == 'http' else 2):
-                    versions = VERSIONS if round_no % 2 else VERSIONS[::-1]
-                    for version in versions:
-                        with process(*command(proxy_cores, ROOT / 'bin' / version, '--config', config,
-                                              'run', '--grace-period-secs', 0), cwd=root, env=proxy_env) as proxy:
+                    for version in (versions if round_no % 2 else reversed(versions)):
+                        if args.pingap and version == pingap_version:
+                            cmd = pingap_command(args.pingap, root, http, https, origin, origin, threads=2)
+                        else:
+                            cmd = [ROOT / 'bin' / version, '--config', config, 'run', '--grace-period-secs', 0]
+                        with process(*command(proxy_cores, *cmd), cwd=root, env=proxy_env) as proxy:
                             await_listener(http, proxy)
                             await_listener(https, proxy)
                             if suite == 'http':

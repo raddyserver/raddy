@@ -1,17 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 508" width="960" height="508" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 570" width="960" height="570" role="img" aria-labelledby="title description">
 <title id="title">Tail latency (p99)</title>
 <desc id="description">Median of run p99 values · milliseconds · lower is better Numeric results are also available in the benchmark table.</desc>
-<rect width="960" height="508" rx="20" fill="#0f172a"/>
+<rect width="960" height="570" rx="20" fill="#0f172a"/>
 <g font-family="system-ui, -apple-system, sans-serif">
 <text x="28" y="47" fill="#f8fafc" font-size="28" font-weight="700" text-anchor="start">Tail latency (p99)</text>
 <text x="28" y="75" fill="#b0bfd8" font-size="14" font-weight="400" text-anchor="start">Median of run p99 values · milliseconds · lower is better</text>
-<circle cx="662" cy="38" r="5" fill="#34d399"/>
-<text x="675" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">Raddy</text>
-<circle cx="758" cy="38" r="5" fill="#7dd3fc"/>
-<text x="771" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">Caddy</text>
-<circle cx="854" cy="38" r="5" fill="#fbbf24"/>
-<text x="867" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">nginx</text>
-<rect x="24" y="99" width="448" height="170" rx="12" fill="#1c2941"/>
+<circle cx="566" cy="38" r="5" fill="#34d399"/>
+<text x="579" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">Raddy</text>
+<circle cx="662" cy="38" r="5" fill="#7dd3fc"/>
+<text x="675" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">Caddy</text>
+<circle cx="758" cy="38" r="5" fill="#fbbf24"/>
+<text x="771" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">nginx</text>
+<circle cx="854" cy="38" r="5" fill="#fb923c"/>
+<text x="867" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">Pingap</text>
+<rect x="24" y="99" width="448" height="201" rx="12" fill="#1c2941"/>
 <text x="42" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTP static file</text>
 <text x="42" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="158" width="251" height="15" rx="4" fill="#32405a"/>
@@ -25,7 +27,11 @@
 <rect x="120" y="220" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="220" width="18.96" height="15" rx="4" fill="#fbbf24"/>
 <text x="451" y="233" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.30 ms</text>
-<rect x="488" y="99" width="448" height="170" rx="12" fill="#1c2941"/>
+<text x="42" y="264" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Pingap</text>
+<rect x="120" y="251" width="251" height="15" rx="4" fill="#32405a"/>
+<rect x="120" y="251" width="129.53" height="15" rx="4" fill="#fb923c"/>
+<text x="451" y="264" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.06 ms</text>
+<rect x="488" y="99" width="448" height="201" rx="12" fill="#1c2941"/>
 <text x="506" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS static · keep-alive</text>
 <text x="506" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="158" width="251" height="15" rx="4" fill="#32405a"/>
@@ -39,34 +45,46 @@
 <rect x="584" y="220" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="220" width="25.76" height="15" rx="4" fill="#fbbf24"/>
 <text x="915" y="233" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.47 ms</text>
-<rect x="24" y="289" width="448" height="170" rx="12" fill="#1c2941"/>
-<text x="42" y="324" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS static · new connections</text>
-<text x="42" y="361" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
-<rect x="120" y="348" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="348" width="106.52" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="361" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.26 ms</text>
-<text x="42" y="392" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
+<text x="506" y="264" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Pingap</text>
+<rect x="584" y="251" width="251" height="15" rx="4" fill="#32405a"/>
+<rect x="584" y="251" width="142.51" height="15" rx="4" fill="#fb923c"/>
+<text x="915" y="264" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.62 ms</text>
+<rect x="24" y="320" width="448" height="201" rx="12" fill="#1c2941"/>
+<text x="42" y="355" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS static · new connections</text>
+<text x="42" y="392" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="379" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="379" width="251.00" height="15" rx="4" fill="#7dd3fc"/>
-<text x="451" y="392" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">12.40 ms</text>
-<text x="42" y="423" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">nginx</text>
+<rect x="120" y="379" width="106.52" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="392" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.26 ms</text>
+<text x="42" y="423" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="410" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="410" width="117.61" height="15" rx="4" fill="#fbbf24"/>
-<text x="451" y="423" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.81 ms</text>
-<rect x="488" y="289" width="448" height="170" rx="12" fill="#1c2941"/>
-<text x="506" y="324" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS reverse proxy · POST</text>
-<text x="506" y="361" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
-<rect x="584" y="348" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="348" width="102.31" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="361" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.54 ms</text>
-<text x="506" y="392" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
+<rect x="120" y="410" width="251.00" height="15" rx="4" fill="#7dd3fc"/>
+<text x="451" y="423" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">12.40 ms</text>
+<text x="42" y="454" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">nginx</text>
+<rect x="120" y="441" width="251" height="15" rx="4" fill="#32405a"/>
+<rect x="120" y="441" width="117.61" height="15" rx="4" fill="#fbbf24"/>
+<text x="451" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.81 ms</text>
+<text x="42" y="485" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Pingap</text>
+<rect x="120" y="472" width="251" height="15" rx="4" fill="#32405a"/>
+<rect x="120" y="472" width="212.65" height="15" rx="4" fill="#fb923c"/>
+<text x="451" y="485" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">10.51 ms</text>
+<rect x="488" y="320" width="448" height="201" rx="12" fill="#1c2941"/>
+<text x="506" y="355" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS reverse proxy · POST</text>
+<text x="506" y="392" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="379" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="379" width="251.00" height="15" rx="4" fill="#7dd3fc"/>
-<text x="915" y="392" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.22 ms</text>
-<text x="506" y="423" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">nginx</text>
+<rect x="584" y="379" width="102.31" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="392" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.54 ms</text>
+<text x="506" y="423" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="410" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="410" width="125.72" height="15" rx="4" fill="#fbbf24"/>
-<text x="915" y="423" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">3.12 ms</text>
-<text x="28" y="490" fill="#b0bfd8" font-size="13" font-weight="400" text-anchor="start">Independent scales by workload · see the benchmark notes for versions and methodology</text>
+<rect x="584" y="410" width="251.00" height="15" rx="4" fill="#7dd3fc"/>
+<text x="915" y="423" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">6.22 ms</text>
+<text x="506" y="454" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">nginx</text>
+<rect x="584" y="441" width="251" height="15" rx="4" fill="#32405a"/>
+<rect x="584" y="441" width="125.72" height="15" rx="4" fill="#fbbf24"/>
+<text x="915" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">3.12 ms</text>
+<text x="506" y="485" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Pingap</text>
+<rect x="584" y="472" width="251" height="15" rx="4" fill="#32405a"/>
+<rect x="584" y="472" width="76.44" height="15" rx="4" fill="#fb923c"/>
+<text x="915" y="485" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">1.89 ms</text>
+<text x="28" y="552" fill="#b0bfd8" font-size="13" font-weight="400" text-anchor="start">Independent scales by workload · see the benchmark notes for versions and methodology</text>
 </g>
 </svg>

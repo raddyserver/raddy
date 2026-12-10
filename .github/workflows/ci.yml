@@ -42,6 +42,8 @@ jobs:
           python3 tests/caddy_parity.py target/debug/raddy
           python3 tests/network.py target/debug/raddy
           python3 -B tests/http_proxy.py target/debug/raddy
+          python3 -B tests/http1_pool.py target/debug/raddy
           python3 -B tests/tls_logging.py target/debug/raddy
+          python3 -B tests/tls_cipher_preference.py target/debug/raddy
           python3 -B tests/https_listeners.py target/debug/raddy
           python3 -B tests/ws_half_close.py target/debug/raddy

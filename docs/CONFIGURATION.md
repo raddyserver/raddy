@@ -57,6 +57,14 @@ The image is available for `linux/amd64` and `linux/arm64`. Images can also be l
 
 With host networking, omit `ports:`. Raddy binds directly on the host: make sure the ports are free and restrict access to internal listeners with `bind` or a firewall. An upstream such as `127.0.0.1:10001` can reach Xray running on the same Linux host. The mounted configuration and any mounted certificates must be readable by UID `10001`.
 
+### Automatic HTTPS without a Cloudflare token
+
+In this checkout, a named HTTPS site without PEM files or a Cloudflare token uses ACME HTTP-01. Point its A/AAAA records at the server, make TCP port 80 reachable from the Internet, and persist `data_dir`. On first start, HTTPS for a new name becomes available after the CA validates the challenge. A restart loads valid cached certificates before serving HTTPS. Wildcard certificates require DNS-01 or existing PEM files. The published v0.5.2 image supports DNS-01 only for automatic issuance.
+
+### Inbound HTTPS cipher preference
+
+The global `tls_cipher_preference` setting defaults to `auto`. On x86-64, it prefers ChaCha20 when AES and PCLMULQDQ CPU features are not both available; otherwise it honors the client's cipher order. On other architectures it honors client order. Set `client`, `chacha20` or `aes128` to override the choice. An explicit server preference puts that TLS 1.3 suite first while retaining other supported suites as fallback. The setting applies to new HTTPS connections after reload.
+
 ### Cloudflare DNS-01
 
 For automatic HTTPS, put `.env` next to `compose.yaml` and run Docker Compose from that directory:
@@ -127,7 +135,9 @@ reverse_proxy http://127.0.0.1:10001 {
 }
 ```
 
-These Raddy-specific options take positive whole-second durations. `connect_timeout` sets the TCP dial timeout (default 10s, not a TLS handshake timeout). `response_header_timeout` bounds the wait for upstream headers across attempts; upload progress extends it. `stream_idle_timeout` limits idle time waiting for response frames after the headers; request-body activity on **the same HTTP exchange** also extends it. It does not combine activity from separate XHTTP requests or change WebSocket tunnels after Upgrade. Without a route override the global `request_timeout` still applies as before. In JSON use `connect_timeout_secs`, `response_header_timeout_secs`, `stream_idle_timeout_secs` in `proxy`. Available since v0.4.1.
+On the `dev` branch, `reverse_proxy` automatically reuses plain HTTP/1.1 backend connections through a dedicated pool for each configured upstream. The pool keeps up to 128 idle connections per upstream for 90 seconds. HTTPS and h2c upstreams, WebSocket upgrades, CONNECT, requests to `*`, and outgoing PROXY protocol use their respective transports. To select the Hyper client pool for this route, use `http1_pool off` inside `reverse_proxy` or `"http1_pool": false` in the JSON `proxy` object.
+
+These Raddy-specific timeout options take positive whole-second durations. `connect_timeout` sets the TCP dial timeout (default 10s, not a TLS handshake timeout). `response_header_timeout` bounds the wait for upstream headers across attempts; upload progress extends it. `stream_idle_timeout` limits idle time waiting for response frames after the headers; request-body activity on **the same HTTP exchange** also extends it. It does not combine activity from separate XHTTP requests or change WebSocket tunnels after Upgrade. Without a route override the global `request_timeout` still applies as before. In JSON use `connect_timeout_secs`, `response_header_timeout_secs`, `stream_idle_timeout_secs` in `proxy`. Available since v0.4.1.
 
 ## Operating Raddy
 
@@ -159,4 +169,4 @@ python3 tests/caddy_parity.py target/release/raddy
 
 ## Compatibility
 
-Raddy supports common Caddyfile directives including `respond`, `reverse_proxy`, `root`, `file_server`, `handle`, `handle_path`, `route`, `rewrite`, `try_files`, `header`, and `import`, but their full Caddy semantics are not guaranteed. Unsupported directives are rejected at configuration time. There is no Caddy admin API, plugin loading, HTTP/3, UDP proxying, `file_server browse`, internal or on-demand TLS, or ACME HTTP-01/TLS-ALPN-01. WebSocket upgrades use HTTP/1.1; extended CONNECT over HTTP/2 is not supported. See the [detailed compatibility notes](CONFIGURATION.ru.md#границы-совместимости).
+Raddy supports common Caddyfile directives including `respond`, `reverse_proxy`, `root`, `file_server`, `handle`, `handle_path`, `route`, `rewrite`, `try_files`, `header`, and `import`, but their full Caddy semantics are not guaranteed. Unsupported directives are rejected at configuration time. There is no Caddy admin API, plugin loading, HTTP/3, UDP proxying, `file_server browse`, internal or on-demand TLS, or ACME TLS-ALPN-01. WebSocket upgrades use HTTP/1.1; extended CONNECT over HTTP/2 is not supported. See the [detailed compatibility notes](CONFIGURATION.ru.md#границы-совместимости).

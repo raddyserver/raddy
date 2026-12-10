@@ -57,6 +57,26 @@ pub type Body = BoxBody<Bytes, BoxError>;
 type ProxyClient = Client<HttpsConnector<HttpConnector>, Body>;
 
 #[derive(Clone)]
+struct FixedOrigin<C> {
+    connector: C,
+    target: Uri,
+}
+
+impl<C: Service<Uri>> Service<Uri> for FixedOrigin<C> {
+    type Response = C::Response;
+    type Error = C::Error;
+    type Future = C::Future;
+
+    fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        self.connector.poll_ready(cx)
+    }
+
+    fn call(&mut self, _: Uri) -> Self::Future {
+        self.connector.call(self.target.clone())
+    }
+}
+
+#[derive(Clone)]
 struct ProxyConnector {
     inner: HttpConnector,
     version: ProxyVersion,
@@ -94,12 +114,12 @@ pub struct Server {
     https_routes: Arc<HostRoutes>,
     clients: Arc<ProxyClients>,
     handshake_log: Arc<crate::tls_log::HandshakeLog>,
+    http_challenges: Arc<crate::acme::HttpChallenges>,
 }
 
 struct ProxyClients {
     client: ProxyClient,
     websocket_client: ProxyClient,
-    h2c_client: Client<HttpConnector, Body>,
     connector: HttpConnector,
 }
 
@@ -109,14 +129,6 @@ impl ProxyClients {
         connector.enforce_http(false);
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(connect_timeout));
-        let mut h2c_connector = connector.clone();
-        h2c_connector.enforce_http(true);
-        let h2c_client = Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(128)
-            .http2_only(true)
-            .build(h2c_connector);
         let websocket_connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()
@@ -137,7 +149,6 @@ impl ProxyClients {
         Self {
             client,
             websocket_client: Client::builder(TokioExecutor::new()).build(websocket_connector),
-            h2c_client,
             connector: proxy_connector,
         }
     }
@@ -148,8 +159,45 @@ impl ProxyClients {
         websocket: bool,
         proxy_protocol: Option<ProxyVersion>,
         addresses: Option<Addresses>,
-        request: Request<Body>,
+        mut request: Request<Body>,
     ) -> Result<Response<Incoming>, BoxError> {
+        if upstream.h2c {
+            let target = upstream.uri(http::uri::PathAndQuery::from_static("/"))?;
+            if let Some(host) = request.headers_mut().remove(HOST) {
+                let authority = http::uri::Authority::try_from(host.as_bytes())?;
+                if authority.as_str().contains('@') {
+                    return Err("invalid upstream Host".into());
+                }
+                let mut parts = std::mem::take(request.uri_mut()).into_parts();
+                parts.authority = Some(authority);
+                *request.uri_mut() = Uri::from_parts(parts)?;
+            }
+            if let Some(version) = proxy_protocol {
+                let connector = ProxyConnector {
+                    inner: self.connector.clone(),
+                    version,
+                    addresses,
+                };
+                return Ok(Client::builder(TokioExecutor::new())
+                    .http2_only(true)
+                    .pool_max_idle_per_host(0)
+                    .build(FixedOrigin { connector, target })
+                    .request(request)
+                    .await?);
+            }
+            let client = upstream.h2c_client.get_or_init(|| {
+                Client::builder(TokioExecutor::new())
+                    .http2_only(true)
+                    .pool_timer(TokioTimer::new())
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .pool_max_idle_per_host(1)
+                    .build(FixedOrigin {
+                        connector: self.connector.clone(),
+                        target,
+                    })
+            });
+            return Ok(client.request(request).await?);
+        }
         if let Some(version) = proxy_protocol {
             let connector = ProxyConnector {
                 inner: self.connector.clone(),
@@ -176,9 +224,7 @@ impl ProxyClients {
             };
             return Ok(builder.build(connector).request(request).await?);
         }
-        Ok(if upstream.h2c {
-            self.h2c_client.request(request).await?
-        } else if websocket {
+        Ok(if websocket {
             self.websocket_client.request(request).await?
         } else {
             self.client.request(request).await?
@@ -1138,6 +1184,8 @@ struct Upstream {
     host_header: HeaderValue,
     h2c: bool,
     healthy: AtomicBool,
+    h2c_client: std::sync::OnceLock<Client<FixedOrigin<HttpConnector>, Body>>,
+    http1_pool: std::sync::OnceLock<Arc<crate::http1_pool::Pool>>,
 }
 
 impl Upstream {
@@ -1151,6 +1199,8 @@ impl Upstream {
             host_header: HeaderValue::from_str(authority)?,
             h2c,
             healthy: AtomicBool::new(true),
+            h2c_client: Default::default(),
+            http1_pool: Default::default(),
         })
     }
 
@@ -1627,6 +1677,7 @@ impl Server {
             https_routes: Arc::new(https_routes),
             clients: Arc::new(ProxyClients::new(Duration::from_secs(10))),
             handshake_log: Arc::default(),
+            http_challenges: Arc::default(),
         })
     }
 
@@ -1726,7 +1777,11 @@ impl Server {
         if addresses.is_empty() {
             return Ok(Vec::new());
         }
-        let store = CertificateStore::new(self.config.clone(), cloudflare);
+        let store = CertificateStore::with_challenges(
+            self.config.clone(),
+            cloudflare,
+            self.http_challenges.clone(),
+        );
         store.provision().await?;
         let mut endpoints = Vec::with_capacity(addresses.len());
         for address in addresses {
@@ -1749,11 +1804,25 @@ impl Server {
                     https_routes: Arc::new(routes),
                     clients: self.clients.clone(),
                     handshake_log: Arc::default(),
+                    http_challenges: self.http_challenges.clone(),
                 })
             };
-            let mut tls = rustls::ServerConfig::builder()
+            let preferred_suite = self.config.tls_cipher_preference.suite();
+            let builder = if let Some(suite) = preferred_suite {
+                let mut provider = rustls::crypto::CryptoProvider::get_default()
+                    .context("TLS provider is not installed")?
+                    .as_ref()
+                    .clone();
+                provider.cipher_suites.sort_by_key(|s| s.suite() != suite);
+                rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                    .with_safe_default_protocol_versions()?
+            } else {
+                rustls::ServerConfig::builder()
+            };
+            let mut tls = builder
                 .with_no_client_auth()
                 .with_cert_resolver(store.resolver_for(address));
+            tls.ignore_client_order = preferred_suite.is_some();
             tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             view.handshake_log.start(address, stop.clone());
             endpoints.push((address, view, TlsAcceptor::from(Arc::new(tls))));
@@ -1795,6 +1864,9 @@ impl Server {
         host: &str,
         path: &str,
     ) -> Option<&Arc<crate::static_files::StaticFiles>> {
+        if path.starts_with(crate::acme::HTTP01_PREFIX) {
+            return None;
+        }
         let site = self.site(host, false)?;
         if site.config.tls && self.config.redirect_http || !site.error_routes.is_empty() {
             return None;
@@ -1815,6 +1887,16 @@ impl Server {
         connections: &crate::runtime::Connections,
     ) -> Result<Response<Body>, Infallible> {
         let host = request_host(&request).unwrap_or_default();
+        if !secure
+            && request.method() == Method::GET
+            && let Some(token) = request
+                .uri()
+                .path()
+                .strip_prefix(crate::acme::HTTP01_PREFIX)
+            && let Some(value) = self.http_challenges.get(&host, token)
+        {
+            return Ok(text_response(StatusCode::OK, &value));
+        }
         let Some(site) = self.site(&host, secure) else {
             return Ok(text_response(
                 StatusCode::NOT_FOUND,
@@ -2258,24 +2340,50 @@ impl Server {
             } else {
                 attempt.version = http::Version::HTTP_11;
             }
+            if upstream.scheme == http::uri::Scheme::HTTP
+                && !upstream.h2c
+                && body
+                    .as_ref()
+                    .is_some_and(|b| b.size_hint().exact().is_none())
+                && !attempt.headers.contains_key(header::CONTENT_LENGTH)
+                && websocket.is_none()
+            {
+                attempt
+                    .headers
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
             upstream.apply_host(&mut attempt.headers);
             HeaderOperation::apply_all(&proxy.header_up, &mut attempt.headers);
             if websocket.is_some() {
                 set_websocket_upgrade(&mut attempt.headers);
             }
             let request = Request::from_parts(attempt, body.take().unwrap_or_else(empty_body));
+            let clients = proxy.clients.as_deref().unwrap_or(&self.clients);
             let result = response_deadline(
-                proxy
-                    .clients
-                    .as_deref()
-                    .unwrap_or(&self.clients)
-                    .request_upstream(
-                        upstream,
-                        websocket.is_some(),
-                        proxy.settings.proxy_protocol,
-                        connections.addresses,
-                        request,
-                    ),
+                async {
+                    if proxy.settings.http1_pool
+                        && upstream.scheme == http::uri::Scheme::HTTP
+                        && !upstream.h2c
+                        && websocket.is_none()
+                        && proxy.settings.proxy_protocol.is_none()
+                        && request.method() != Method::CONNECT
+                        && request.uri().path() != "*"
+                    {
+                        let pool = upstream.http1_pool.get_or_init(Default::default);
+                        let (response, lease) = pool.request(&clients.connector, request).await?;
+                        return Ok((response, Some(lease)));
+                    }
+                    let response = clients
+                        .request_upstream(
+                            upstream,
+                            websocket.is_some(),
+                            proxy.settings.proxy_protocol,
+                            connections.addresses,
+                            request,
+                        )
+                        .await?;
+                    Ok((response, None))
+                },
                 proxy
                     .settings
                     .response_header_timeout_secs
@@ -2300,7 +2408,7 @@ impl Server {
                 }
             }
         }
-        let mut response = match (response, last_error) {
+        let (mut response, lease) = match (response, last_error) {
             (Some(response), _) => response,
             (_, Some((upstream, error))) => {
                 let error = anyhow::Error::from_boxed(error);
@@ -2384,6 +2492,7 @@ impl Server {
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| self.config.request_timeout()),
                 progress.filter(|_| proxy.settings.stream_idle_timeout_secs.is_some()),
+                lease,
             ),
         ))
     }
@@ -2618,18 +2727,39 @@ async fn relay_websocket(
     downstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     upstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
-    use tokio_util::io::InspectReader;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn forward(
+        mut reader: impl tokio::io::AsyncRead + Unpin,
+        mut writer: impl tokio::io::AsyncWrite + Unpin,
+        eof: &tokio::sync::Notify,
+    ) -> std::io::Result<()> {
+        let mut buf = bytes::BytesMut::with_capacity(512);
+        loop {
+            let size = reader.read_buf(&mut buf).await?;
+            if size == 0 {
+                eof.notify_one();
+                return writer.shutdown().await;
+            }
+            writer.write_all(&buf).await?;
+            writer.flush().await?;
+            if size == buf.capacity() && size < 16 * 1024 {
+                buf.reserve(size);
+            }
+            buf.clear();
+        }
+    }
 
     const HALF_CLOSE_GRACE: Duration = Duration::from_secs(10);
     let eof = tokio::sync::Notify::new();
-    let on_read = |bytes: &[u8]| {
-        if bytes.is_empty() {
-            eof.notify_one();
-        }
+    let (client_read, client_write) = tokio::io::split(downstream);
+    let (origin_read, origin_write) = tokio::io::split(upstream);
+    let copy = async {
+        tokio::try_join!(
+            forward(client_read, origin_write, &eof),
+            forward(origin_read, client_write, &eof)
+        )
     };
-    let mut downstream = InspectReader::new(downstream, on_read);
-    let mut upstream = InspectReader::new(upstream, on_read);
-    let copy = tokio::io::copy_bidirectional(&mut downstream, &mut upstream);
     tokio::pin!(copy);
     tokio::select! {
         result = &mut copy => result?,
@@ -2731,23 +2861,42 @@ fn upstream_body(
     body: Incoming,
     idle: Duration,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
+    mut lease: Option<crate::http1_pool::Lease>,
 ) -> Body {
-    let stream = futures_util::stream::unfold(Some((body, progress)), move |state| async move {
-        let (mut body, progress) = state?;
-        match with_idle_timeout(body.frame(), idle, Instant::now(), progress.as_ref()).await {
-            Ok(Some(Ok(frame))) => Some((Ok(frame), Some((body, progress)))),
-            Ok(Some(Err(error))) => Some((Err(BoxError::from(error)), None)),
-            Ok(None) => None,
-            Err(_) => Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "upstream response body timed out",
-                )
-                .into()),
-                None,
-            )),
-        }
-    });
+    if body.is_end_stream()
+        && let Some(lease) = lease.take()
+    {
+        lease.recycle();
+    }
+    let stream =
+        futures_util::stream::unfold(Some((body, progress, lease)), move |state| async move {
+            let (mut body, progress, mut lease) = state?;
+            match with_idle_timeout(body.frame(), idle, Instant::now(), progress.as_ref()).await {
+                Ok(Some(Ok(frame))) => {
+                    if body.is_end_stream()
+                        && let Some(lease) = lease.take()
+                    {
+                        lease.recycle();
+                    }
+                    Some((Ok(frame), Some((body, progress, lease))))
+                }
+                Ok(Some(Err(error))) => Some((Err(BoxError::from(error)), None)),
+                Ok(None) => {
+                    if let Some(lease) = lease {
+                        lease.recycle();
+                    }
+                    None
+                }
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream response body timed out",
+                    )
+                    .into()),
+                    None,
+                )),
+            }
+        });
     BodyExt::boxed(StreamBody::new(stream))
 }
 
@@ -3186,7 +3335,7 @@ mod tests {
                         "/test.Service/Tunnel?q=1"
                     );
                     assert_eq!(request.headers()[header::TE], "trailers");
-                    assert_eq!(request.headers()[HOST], "grpc.test");
+                    assert_eq!(request.uri().authority().unwrap().as_str(), "grpc.test");
                     let frames =
                         stream::unfold((request.into_body(), 0), move |(mut body, step)| {
                             let (a, b) = (upstream_a.clone(), upstream_b.clone());

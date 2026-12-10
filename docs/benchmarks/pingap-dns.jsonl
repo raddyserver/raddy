@@ -1,0 +1,6 @@
+{"implementation": "pingap", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.437, "p99_ms": 2.159, "A": 0, "AAAA": 0}
+{"implementation": "pingap", "backend": "origin.raddy.test.", "warmup_queries": {"1": 1, "28": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.482, "p99_ms": 2.081, "A": 0, "AAAA": 0}
+{"implementation": "pingap", "backend": "origin.raddy.test.", "warmup_queries": {"1": 1, "28": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.456, "p99_ms": 2.14, "A": 0, "AAAA": 0}
+{"implementation": "pingap", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.441, "p99_ms": 2.266, "A": 0, "AAAA": 0}
+{"implementation": "pingap", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.47, "p99_ms": 2.295, "A": 0, "AAAA": 0}
+{"implementation": "pingap", "backend": "origin.raddy.test.", "warmup_queries": {"1": 1, "28": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.452, "p99_ms": 2.089, "A": 0, "AAAA": 0}

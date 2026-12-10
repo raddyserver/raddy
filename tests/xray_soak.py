@@ -289,14 +289,8 @@ https://{WEB}:{https} {{
                 }
                 key, value = opts[mode]
                 if mode == "xhttp" and args.xhttp_mode == "stream-up-h2c":
-                    outbound[key] = {**value, "mode": "stream-up"}
-                    inbound[key] = {
-                        "path": "/xhttp",
-                        "mode": "stream-up",
-                        "scStreamUpServerSecs": "1-2",
-                    }
-                else:
-                    inbound[key] = outbound[key] = value
+                    value = {**value, "mode": "stream-up"}
+                inbound[key] = outbound[key] = value
             user = {"id": id_}
             server_user = {"id": id_}
             if mode == "reality":

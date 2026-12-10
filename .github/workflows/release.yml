@@ -80,6 +80,8 @@ jobs:
           docker cp raddy-smoke:/usr/local/bin/raddy "$tmp/raddy"
           python3 tests/network.py "$tmp/raddy"
           python3 -B tests/http_proxy.py "$tmp/raddy"
+          python3 -B tests/http1_pool.py "$tmp/raddy"
+          python3 -B tests/tls_cipher_preference.py "$tmp/raddy"
           python3 -B tests/tls_logging.py "$tmp/raddy"
           python3 -B tests/https_listeners.py "$tmp/raddy"
           python3 -B tests/ws_half_close.py "$tmp/raddy"

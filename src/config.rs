@@ -11,6 +11,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::cloudflare::CloudflareConfig;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsCipherPreference {
+    #[default]
+    Auto,
+    Client,
+    Aes128,
+    Chacha20,
+}
+
+fn automatic_tls_cipher_suite() -> Option<rustls::CipherSuite> {
+    #[cfg(target_arch = "x86_64")]
+    if !std::is_x86_feature_detected!("aes") || !std::is_x86_feature_detected!("pclmulqdq") {
+        return Some(rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+    }
+    None
+}
+
+impl TlsCipherPreference {
+    pub(crate) fn suite(self) -> Option<rustls::CipherSuite> {
+        match self {
+            Self::Auto => automatic_tls_cipher_suite(),
+            Self::Client => None,
+            Self::Aes128 => Some(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256),
+            Self::Chacha20 => Some(rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Config {
     #[serde(skip)]
@@ -27,6 +56,8 @@ pub struct Config {
     pub acme_ca: String,
     #[serde(default)]
     pub cloudflare: CloudflareSettings,
+    #[serde(default)]
+    pub tls_cipher_preference: TlsCipherPreference,
     #[serde(default = "default_true")]
     pub redirect_http: bool,
     #[serde(default = "default_request_timeout")]
@@ -135,9 +166,29 @@ pub struct SiteConfig {
     pub error_routes: Vec<crate::routes::ErrorRoute>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            http1_pool: true,
+            lb_policy: ProxyPolicy::default(),
+            lb_retries: 0,
+            connect_timeout_secs: None,
+            response_header_timeout_secs: None,
+            stream_idle_timeout_secs: None,
+            health_uri: None,
+            health_interval_secs: None,
+            health_timeout_secs: None,
+            header_up: Vec::new(),
+            header_down: Vec::new(),
+            proxy_protocol: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProxySettings {
+    pub http1_pool: bool,
     pub lb_policy: ProxyPolicy,
     pub lb_retries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,6 +327,7 @@ impl Default for Config {
                 retries: default_cloudflare_retries(),
                 ..CloudflareSettings::default()
             },
+            tls_cipher_preference: TlsCipherPreference::default(),
             redirect_http: true,
             request_timeout_secs: default_request_timeout(),
             max_header_size: default_max_header_size(),
@@ -353,7 +405,25 @@ impl Config {
                 bail!("sites[{index}] must set both certificate_file and private_key_file");
             }
             if site.tls && site.certificate_file.is_none() {
-                self.cloudflare_config()?.validate()?;
+                if self.cloudflare.api_token.is_empty() && self.cloudflare.zone_token.is_none() {
+                    for host in &site.hosts {
+                        if host.contains('*') {
+                            bail!(
+                                "automatic wildcard certificate for {host} requires DNS-01: configure a Cloudflare token or provide a PEM certificate"
+                            );
+                        }
+                        validate_sni_pattern(host)?;
+                        if host
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok()
+                        {
+                            bail!("automatic HTTP-01 issuance requires a DNS name, not {host}");
+                        }
+                    }
+                } else {
+                    self.cloudflare_config()?.validate()?;
+                }
             }
             for host in &site.hosts {
                 if host.is_empty()

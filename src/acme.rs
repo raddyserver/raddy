@@ -34,16 +34,66 @@ use crate::{
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const RENEW_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
+pub(crate) const HTTP01_PREFIX: &str = "/.well-known/acme-challenge/";
+
+#[derive(Default)]
+pub(crate) struct HttpChallenges(RwLock<HashMap<String, (String, String)>>);
+
+impl HttpChallenges {
+    pub(crate) fn get(&self, host: &str, token: &str) -> Option<String> {
+        let entries = self.0.read().expect("HTTP challenge lock poisoned");
+        let (name, value) = entries.get(token)?;
+        (name == host).then(|| value.clone())
+    }
+
+    fn present(&self, host: &str, token: &str, value: &str) -> Result<HttpChallengeGuard<'_>> {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            bail!("invalid ACME HTTP-01 token");
+        }
+        let mut entries = self.0.write().expect("HTTP challenge lock poisoned");
+        if entries.contains_key(token) {
+            bail!("duplicate active ACME HTTP-01 token");
+        }
+        entries.insert(token.to_owned(), (normalize_host(host), value.to_owned()));
+        Ok(HttpChallengeGuard(self, token.to_owned()))
+    }
+}
+
+struct HttpChallengeGuard<'a>(&'a HttpChallenges, String);
+impl Drop for HttpChallengeGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .write()
+            .expect("HTTP challenge lock poisoned")
+            .remove(&self.1);
+    }
+}
+
 pub struct CertificateStore {
     certificates: RwLock<HashMap<usize, Arc<CertifiedKey>>>,
     config: Arc<Config>,
     cloudflare: Option<Arc<Cloudflare>>,
     account: OnceCell<Account>,
+    http_challenges: Arc<HttpChallenges>,
 }
 
 impl CertificateStore {
     pub fn new(config: Arc<Config>, cloudflare: Option<Arc<Cloudflare>>) -> Arc<Self> {
+        Self::with_challenges(config, cloudflare, Arc::default())
+    }
+
+    pub(crate) fn with_challenges(
+        config: Arc<Config>,
+        cloudflare: Option<Arc<Cloudflare>>,
+        http_challenges: Arc<HttpChallenges>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            http_challenges,
             certificates: RwLock::new(HashMap::new()),
             config,
             cloudflare,
@@ -71,10 +121,20 @@ impl CertificateStore {
 
     pub async fn provision(&self) -> Result<()> {
         self.retry_cleanup().await;
-        self.refresh(false).await
+        self.refresh(false).await.map(|_| ())
     }
 
-    async fn refresh(&self, renewal: bool) -> Result<()> {
+    pub(crate) fn needs_http01(&self) -> bool {
+        self.cloudflare.is_none()
+            && self
+                .config
+                .sites
+                .iter()
+                .any(|site| site.tls && site.certificate_file.is_none())
+    }
+
+    async fn refresh(&self, renewal: bool) -> Result<bool> {
+        let mut complete = true;
         let mut groups = std::collections::BTreeMap::new();
         for (index, site) in self
             .config
@@ -91,13 +151,20 @@ impl CertificateStore {
         for ((hosts, cert, key), sites) in groups {
             let result = if let Some((cert, key)) = cert.as_ref().zip(key.as_ref()) {
                 load_pem_pair(cert, key, hosts).await
+            } else if !renewal && self.cloudflare.is_none() {
+                // Load existing keys before publishing this listener generation; new HTTP-01 orders need a live HTTP endpoint.
+                let Some(cached) = self.load_existing(hosts).await else {
+                    continue;
+                };
+                Ok(cached)
             } else {
                 self.load_or_issue(hosts).await
             };
             let certificate = match result {
                 Ok(cert) => cert,
                 Err(error) if renewal => {
-                    warn!(?hosts, %error, "scheduled certificate renewal failed");
+                    complete = false;
+                    warn!(?hosts, error = %format_args!("{error:#}"), "automatic certificate issuance or renewal failed");
                     continue;
                 }
                 Err(error) => {
@@ -121,21 +188,36 @@ impl CertificateStore {
                 certificates.insert(index, certificate.clone());
             }
         }
-        Ok(())
+        Ok(complete)
     }
 
     pub fn spawn_renewals(self: &Arc<Self>, stop: tokio_util::sync::CancellationToken) {
+        let bootstrap = self.needs_http01();
         let store = Arc::downgrade(self);
         tokio::spawn(async move {
             let renew = async {
+                let mut delay = if bootstrap {
+                    Duration::ZERO
+                } else {
+                    RENEW_INTERVAL
+                };
+                let mut backoff = Duration::from_secs(60);
                 loop {
-                    tokio::time::sleep(RENEW_INTERVAL).await;
+                    tokio::time::sleep(delay).await;
                     let Some(store) = store.upgrade() else {
                         break;
                     };
                     store.retry_cleanup().await;
-                    if let Err(error) = store.refresh(true).await {
-                        warn!(%error, "certificate renewal failed");
+                    match store.refresh(true).await {
+                        Ok(true) => {
+                            delay = RENEW_INTERVAL;
+                            backoff = Duration::from_secs(60);
+                        }
+                        _ if bootstrap => {
+                            delay = backoff;
+                            backoff = (backoff * 2).min(Duration::from_secs(3600));
+                        }
+                        _ => delay = RENEW_INTERVAL,
                     }
                 }
             };
@@ -152,7 +234,7 @@ impl CertificateStore {
             info!(hosts = ?hosts, "using a cached certificate");
             return Ok(certificate);
         }
-        info!(hosts = ?hosts, "issuing a certificate with ACME DNS-01");
+        info!(hosts = ?hosts, challenge = if self.cloudflare.is_some() { "dns-01" } else { "http-01" }, "issuing a certificate with ACME");
         let (certificate_pem, private_key_pem) = self.issue(hosts).await?;
         let directory = self.certificate_directory(hosts);
         tokio::fs::create_dir_all(&directory).await?;
@@ -263,10 +345,7 @@ impl CertificateStore {
     }
 
     async fn issue(&self, hosts: &[String]) -> Result<(String, String)> {
-        let cloudflare = self
-            .cloudflare
-            .as_ref()
-            .context("Cloudflare is required for automatic ACME certificates")?;
+        let mut presented = Vec::new();
         let account = self.account().await?;
         let identifiers = hosts
             .iter()
@@ -288,6 +367,25 @@ impl CertificateStore {
                             authorization.status
                         );
                     }
+                    let Some(cloudflare) = &self.cloudflare else {
+                        let mut challenge = authorization
+                            .challenge(ChallengeType::Http01)
+                            .context("CA offered no HTTP-01 challenge")?;
+                        let host = challenge.identifier().to_string();
+                        if !hosts
+                            .iter()
+                            .any(|h| normalize_host(h) == normalize_host(&host))
+                        {
+                            bail!("unexpected ACME identifier {host}");
+                        }
+                        presented.push(self.http_challenges.present(
+                            &host,
+                            &challenge.token,
+                            challenge.key_authorization().as_str(),
+                        )?);
+                        challenge.set_ready().await?;
+                        continue;
+                    };
                     let mut challenge = authorization
                         .challenge(ChallengeType::Dns01)
                         .ok_or_else(|| anyhow!("CA offered no DNS-01 challenge"))?;
@@ -325,9 +423,12 @@ impl CertificateStore {
             Ok((certificate, private_key))
         }
         .await;
-        for (path, pending) in cleanup {
-            if let Err(error) = remove_challenge(cloudflare, &path, pending).await {
-                warn!(%error, "ACME DNS cleanup deferred");
+        drop(presented);
+        if let Some(cloudflare) = &self.cloudflare {
+            for (path, pending) in cleanup {
+                if let Err(error) = remove_challenge(cloudflare, &path, pending).await {
+                    warn!(%error, "ACME DNS cleanup deferred");
+                }
             }
         }
         operation

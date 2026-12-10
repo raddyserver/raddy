@@ -12,6 +12,7 @@ SERVERS = {
     "nginx": ("nginx", "#fbbf24"),
     "traefik": ("Traefik", "#c4b5fd"),
     "haproxy": ("HAProxy", "#fda4af"),
+    "pingap": ("Pingap", "#fb923c"),
 }
 HTTP_CASES = {
     "http-static": "HTTP static file",
@@ -33,20 +34,34 @@ LAYER4_CASES = {
 }
 
 
-def collect(path, cases):
+def collect(path, cases, supplement=None):
     with path.open() as source:
         meta = json.loads(next(source))
-        servers = {name: info for name, info in SERVERS.items() if name in meta}
-        if len(servers) < 2:
-            raise ValueError("At least two servers are required")
-        results = defaultdict(list)
-        for line in source:
-            run = json.loads(line)
-            pair = run["case"], run["server"]
-            if pair[0] in cases and pair[1] in servers:
-                if any(run["errors"].values()):
-                    raise ValueError(f"Failed benchmark run: {pair}, run {run['run']}")
-                results[pair].append(run)
+        runs = list(map(json.loads, source))
+    if supplement:
+        with supplement.open() as source:
+            extra = json.loads(next(source))
+            for key in ('seconds', 'connections', 'runs', 'server_cpus', 'generator_cpus', 'backend_cpu', 'machine'):
+                if extra[key] != meta[key]:
+                    raise ValueError(f'Mismatched benchmark setting: {key}')
+            if extra.get('mode', 'http') != meta.get('mode', 'http') or 'pingap' in meta:
+                raise ValueError('Incompatible supplemental dataset')
+            meta['pingap'] = extra['pingap']
+            for line in source:
+                run = json.loads(line)
+                if run['server'] != 'pingap':
+                    raise ValueError('Expected supplemental Pingap run')
+                runs.append(run)
+    servers = {name: info for name, info in SERVERS.items() if name in meta}
+    if len(servers) < 2:
+        raise ValueError("At least two servers are required")
+    results = defaultdict(list)
+    for run in runs:
+        pair = run["case"], run["server"]
+        if pair[0] in cases and pair[1] in servers:
+            if any(run["errors"].values()):
+                raise ValueError(f"Failed benchmark run: {pair}, run {run['run']}")
+            results[pair].append(run)
     for case in cases:
         for server in servers:
             rows = results[case, server]
@@ -96,13 +111,14 @@ def main():
     parser.add_argument("results", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--layer4", action="store_true")
+    parser.add_argument("--supplement", type=Path, help="Include an independently measured Pingap dataset")
     args = parser.parse_args()
     with args.results.open() as source:
         metadata = json.loads(next(source))
     cases = LAYER4_CASES if args.layer4 else HTTP_CASES
     if not args.layer4 and metadata.get("mode") == "http-relay":
         cases = HTTP_RELAY_CASES
-    results, servers = collect(args.results, cases)
+    results, servers = collect(args.results, cases, args.supplement)
     args.output.mkdir(parents=True, exist_ok=True)
     charts = [
         ("throughput.svg", "rps", "Throughput", "Median requests per second · higher is better", lambda value: f"{value:,.0f}"),

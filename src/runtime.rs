@@ -290,14 +290,13 @@ impl Runtime {
         let drain = CancellationToken::new();
         let mut health = None;
         if let Some(http) = http {
-            let cloudflare = config
-                .sites
-                .iter()
-                .any(|site| site.tls && site.certificate_file.is_none())
-                .then(|| -> Result<_> {
-                    Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?))
-                })
-                .transpose()?;
+            let cloudflare = (!config.cloudflare.api_token.is_empty()
+                && config
+                    .sites
+                    .iter()
+                    .any(|site| site.tls && site.certificate_file.is_none()))
+            .then(|| -> Result<_> { Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?)) })
+            .transpose()?;
             let server = Arc::new(tokio::task::spawn_blocking(move || Server::new(config)).await??);
             for (https, view, acceptor) in server.tls_endpoints(cloudflare, &drain).await? {
                 stream_ports.entry(https).or_default().https = Some(HttpsEndpoint {

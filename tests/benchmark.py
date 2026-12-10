@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from pingap_bench import command as pingap_command
 import re
 import socket
 import ssl
@@ -406,6 +407,8 @@ end
             wait_ready(process, tls_backend, log, root / "cert.pem")
         versions = {"raddy": subprocess.check_output([args.raddy, "--version"], text=True).strip(),
                     "nginx": subprocess.run([args.nginx, "-v"], capture_output=True, text=True, check=True).stderr.strip()}
+        if args.pingap:
+            versions["pingap"] = subprocess.check_output([args.pingap, "--version"], text=True).strip()
         if args.caddy:
             versions["caddy"] = subprocess.check_output([args.caddy, "version"], text=True).strip()
         if args.traefik:
@@ -414,6 +417,8 @@ end
             versions["haproxy"] = subprocess.check_output([args.haproxy, "-v"], text=True).splitlines()[0]
         if args.baseline:
             versions["raddy-baseline"] = subprocess.check_output([args.baseline, "--version"], text=True).strip()
+        if args.only_server:
+            versions = {k: v for k, v in versions.items() if k == args.only_server}
         print(json.dumps({**versions,
                           "kernel": os.uname().release, "machine": os.uname().machine,
                           "available_cpus": len(cpus), "server_cpus": 1, "generator_cpus": 1,
@@ -427,11 +432,19 @@ end
                 implementations.insert(-1, (name, binary))
         if args.baseline:
             implementations.insert(-1, ("raddy-baseline", args.baseline))
+        if args.pingap:
+            implementations.append(("pingap", args.pingap))
+        if args.only_server:
+            implementations = [pair for pair in implementations if pair[0] == args.only_server]
         occupied = backends + ([tcp_backend, tls_backend] if args.layer4 or args.http_relay else [])
         origin = tcp_backend if args.http_relay else None
         for implementation, binary in implementations:
             plain, secure = distinct_ports(*occupied)
-            if implementation in ("traefik", "haproxy"):
+            if implementation == "pingap":
+                cmd = pingap_command(binary, root, plain, secure, backends[0],
+                                     tcp_backend if args.layer4 or args.http_relay else None,
+                                     tls_backend if args.layer4 else None)
+            elif implementation in ("traefik", "haproxy"):
                 factory = traefik_command if implementation == "traefik" else haproxy_command
                 cmd = factory(binary, root, plain, secure, backends[0], tcp_backend,
                               tls_backend if args.layer4 else None)
@@ -541,6 +554,8 @@ if __name__ == "__main__":
     def binary(path):
         return str(Path(path).resolve()) if "/" in path else path
 
+    parser.add_argument("--pingap", type=binary, help="Include Pingap (standard OpenSSL build)")
+    parser.add_argument("--only-server", choices=("raddy", "pingap"), help="Measure one implementation for a supplemental dataset")
     parser.add_argument("--caddy", type=binary, help="Include Caddy using this binary")
     parser.add_argument("--traefik", type=binary, help="Include Traefik using this binary")
     parser.add_argument("--haproxy", type=binary, help="Include HAProxy using this binary")
@@ -561,8 +576,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if min(args.seconds, args.connections, args.runs) < 1:
         parser.error("seconds, connections and runs must be positive")
-    if args.layer4 and not args.nginx_stream_module:
-        parser.error("--layer4 requires --nginx-stream-module")
+    if args.only_server == "pingap" and not args.pingap:
+        parser.error("--only-server pingap requires --pingap")
+    if args.layer4 and not args.nginx_stream_module and args.only_server != "pingap":
+        parser.error("--layer4 requires --nginx-stream-module unless collecting Pingap alone")
     if (args.traefik or args.haproxy) and not (args.layer4 or args.http_relay):
         parser.error("Traefik and HAProxy require --http-relay or --layer4")
     layer4_cases = {"tcp-keepalive", "tcp-reconnect", "tls-passthrough-keepalive", "tls-passthrough-reconnect"}

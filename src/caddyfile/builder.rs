@@ -131,6 +131,24 @@ impl Builder {
                 };
                 *bind = Some(address.ip());
             }
+            "tls_cipher_preference" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.tls_cipher_preference = match args[0] {
+                    "auto" => crate::config::TlsCipherPreference::Auto,
+                    "client" => crate::config::TlsCipherPreference::Client,
+                    "aes128" => crate::config::TlsCipherPreference::Aes128,
+                    "chacha20" => crate::config::TlsCipherPreference::Chacha20,
+                    value => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported TLS cipher preference {value:?}; expected auto, client, aes128 or chacha20"
+                            ),
+                        ));
+                    }
+                };
+            }
             "auto_https" => {
                 no_children(directive)?;
                 one_arg(directive)?;
@@ -830,6 +848,17 @@ impl Builder {
                             for upstream in child_args {
                                 site.upstreams.push(http_upstream(upstream, &child.name)?);
                             }
+                        }
+                        "http1_pool" => {
+                            no_children(child)?;
+                            one_arg(child)?;
+                            site.proxy.http1_pool = match child_args[0] {
+                                "on" => true,
+                                "off" => false,
+                                _ => {
+                                    return Err(at(&child.args[0], "http1_pool expects on or off"));
+                                }
+                            };
                         }
                         "lb_policy" => {
                             no_children(child)?;
