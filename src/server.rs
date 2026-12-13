@@ -595,14 +595,7 @@ impl PathMatcher {
     pub(crate) fn matches(&self, path: &str, raw: &str) -> bool {
         if let PathMode::Escaped(patterns) = &self.mode {
             let path = clean_path(raw, !self.preserve_slashes);
-            let mut output = Vec::with_capacity(path.len());
-            return escaped_match_rec(
-                self.pattern.as_bytes(),
-                path.as_bytes(),
-                &mut output,
-                patterns,
-                0,
-            );
+            return escaped_match(self.pattern.as_bytes(), path.as_bytes(), patterns);
         }
         let preserved;
         let path = if self.preserve_slashes {
@@ -648,108 +641,268 @@ fn match_glob(patterns: &[glob::Pattern], path: &str, case_sensitive: bool) -> b
     }) && segments.next().is_none()
 }
 
+const MAX_ESCAPED_MATCH_STEPS: usize = 8192;
+
 fn hex_byte(a: u8, b: u8) -> Option<u8> {
     let hi = char::from(a).to_digit(16)?;
     let lo = char::from(b).to_digit(16)?;
     Some((hi * 16 + lo) as u8)
 }
 
-fn escaped_match_rec(
-    pattern: &[u8],
-    remaining: &[u8],
-    output: &mut Vec<u8>,
-    glob_patterns: &[glob::Pattern],
-    depth: usize,
-) -> bool {
-    if depth > 32 {
-        return false;
+fn escaped_match(pattern: &[u8], path: &[u8], glob_patterns: &[glob::Pattern]) -> bool {
+    let mut matcher = EscapedMatcher {
+        pattern,
+        path,
+        glob_patterns,
+        memoize: !pattern.contains(&b'['),
+        steps: 0,
+        failed: HashSet::new(),
+        output: Vec::with_capacity(path.len()),
+    };
+    matcher.matches(0, 0, 0)
+}
+
+struct EscapedMatcher<'a> {
+    pattern: &'a [u8],
+    path: &'a [u8],
+    glob_patterns: &'a [glob::Pattern],
+    memoize: bool,
+    steps: usize,
+    failed: HashSet<(usize, usize)>,
+    output: Vec<u8>,
+}
+
+fn pattern_class_end(pattern: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if matches!(pattern.get(i), Some(b'!' | b'^')) {
+        i += 1;
     }
-    if pattern.is_empty() {
-        if !remaining.is_empty() {
+    if pattern.get(i) == Some(&b']') {
+        i += 1;
+    }
+    while i < pattern.len() {
+        if pattern[i] == b']' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn decode_one_path_byte(path: &[u8], pos: usize) -> Option<(u8, usize)> {
+    let &first = path.get(pos)?;
+    if first == b'%' {
+        let esc = path.get(pos + 1..pos + 3)?;
+        let byte = hex_byte(esc[0], esc[1])?;
+        Some((byte, pos + 3))
+    } else {
+        Some((first, pos + 1))
+    }
+}
+
+fn decode_one_path_char(path: &[u8], pos: usize, out: &mut Vec<u8>) -> Option<(u8, usize)> {
+    let (first, mut next) = decode_one_path_byte(path, pos)?;
+    out.push(first);
+    if first < 0x80 {
+        return Some((first, next));
+    }
+    let width = (first.leading_ones() as usize).clamp(1, 4);
+    for _ in 1..width {
+        let (cont, after) = decode_one_path_byte(path, next)?;
+        if (cont & 0xc0) != 0x80 {
+            break;
+        }
+        out.push(cont);
+        next = after;
+    }
+    Some((first, next))
+}
+
+fn literal_matches_at(path: &[u8], pos: usize, expected: u8) -> bool {
+    decode_one_path_byte(path, pos).is_some_and(|(byte, _)| byte.eq_ignore_ascii_case(&expected))
+}
+
+impl EscapedMatcher<'_> {
+    fn matches(&mut self, pat_idx: usize, rem_idx: usize, depth: usize) -> bool {
+        if depth > 32 || self.steps >= MAX_ESCAPED_MATCH_STEPS {
             return false;
         }
-        return std::str::from_utf8(output)
-            .ok()
-            .is_some_and(|text| match_glob(glob_patterns, text, false));
-    }
-    let next = pattern[0];
-    if next == b'*' || (next == b'%' && pattern.get(1) == Some(&b'*')) {
-        let preserve = next == b'%';
-        let rest_pattern = if preserve {
-            &pattern[2..]
-        } else {
-            &pattern[1..]
-        };
-        let saved_len = output.len();
-        if let Some(&delimiter) = rest_pattern.first() {
-            for pos in 0..remaining.len() {
-                let can_match = if delimiter == b'%' {
-                    remaining[pos] == b'%'
-                } else if remaining[pos] == b'%' {
-                    remaining
-                        .get(pos..pos + 3)
-                        .and_then(|esc| hex_byte(esc[1], esc[2]))
-                        .is_some_and(|byte| byte.eq_ignore_ascii_case(&delimiter))
-                } else {
-                    remaining[pos].eq_ignore_ascii_case(&delimiter)
-                };
-                if !can_match {
-                    continue;
-                }
-                let (span, tail) = remaining.split_at(pos);
-                output.truncate(saved_len);
-                if preserve {
-                    output.extend_from_slice(span);
-                } else {
-                    output.extend(percent_encoding::percent_decode(span));
-                }
-                if escaped_match_rec(rest_pattern, tail, output, glob_patterns, depth + 1) {
-                    return true;
+        self.steps += 1;
+        if self.memoize && self.failed.contains(&(pat_idx, rem_idx)) {
+            return false;
+        }
+        if pat_idx == self.pattern.len() {
+            if rem_idx != self.path.len() {
+                return false;
+            }
+            return std::str::from_utf8(&self.output)
+                .ok()
+                .is_some_and(|text| match_glob(self.glob_patterns, text, false));
+        }
+
+        let next = self.pattern[pat_idx];
+        if next == b'*' || (next == b'%' && self.pattern.get(pat_idx + 1) == Some(&b'*')) {
+            let preserve = next == b'%';
+            let mut rest_idx = if preserve { pat_idx + 2 } else { pat_idx + 1 };
+            if !preserve {
+                while self.pattern.get(rest_idx) == Some(&b'*') {
+                    rest_idx += 1;
                 }
             }
-            output.truncate(saved_len);
+            let saved_len = self.output.len();
+            if rest_idx == self.pattern.len() {
+                let tail = &self.path[rem_idx..];
+                let ok = if preserve {
+                    if tail.contains(&b'/') {
+                        false
+                    } else {
+                        self.output.extend_from_slice(tail);
+                        self.matches(rest_idx, self.path.len(), depth + 1)
+                    }
+                } else {
+                    self.output.extend(percent_encoding::percent_decode(tail));
+                    if self.output[saved_len..].contains(&b'/') {
+                        false
+                    } else {
+                        self.matches(rest_idx, self.path.len(), depth + 1)
+                    }
+                };
+                self.output.truncate(saved_len);
+                if !ok && self.memoize {
+                    self.failed.insert((pat_idx, rem_idx));
+                }
+                return ok;
+            }
+
+            let delim = self.pattern[rest_idx];
+            let delim_is_meta = matches!(delim, b'*' | b'?' | b'[')
+                || (delim == b'%' && self.pattern.get(rest_idx + 1) == Some(&b'*'));
+            let delim_escape = (delim == b'%' && rest_idx + 3 <= self.pattern.len())
+                .then(|| &self.pattern[rest_idx + 1..rest_idx + 3]);
+            let delim_escaped_literal = (delim == b'\\' && rest_idx + 1 < self.pattern.len())
+                .then(|| self.pattern[rest_idx + 1]);
+
+            let mut pos = rem_idx;
+            loop {
+                let can_match = if delim_is_meta {
+                    true
+                } else if pos == self.path.len() {
+                    false
+                } else if let Some(hex) = delim_escape {
+                    self.path
+                        .get(pos..pos + 3)
+                        .and_then(|s| s.strip_prefix(b"%"))
+                        .is_some_and(|s| s.eq_ignore_ascii_case(hex))
+                } else if let Some(lit) = delim_escaped_literal {
+                    literal_matches_at(self.path, pos, lit)
+                } else {
+                    literal_matches_at(self.path, pos, delim)
+                };
+
+                if can_match {
+                    let span = &self.path[rem_idx..pos];
+                    self.output.truncate(saved_len);
+                    if preserve {
+                        self.output.extend_from_slice(span);
+                    } else {
+                        self.output.extend(percent_encoding::percent_decode(span));
+                    }
+                    if self.matches(rest_idx, pos, depth + 1) {
+                        self.output.truncate(saved_len);
+                        return true;
+                    }
+                }
+
+                if pos >= self.path.len() || self.path[pos] == b'/' {
+                    break;
+                }
+                if !preserve
+                    && self.path[pos] == b'%'
+                    && let Some(esc) = self.path.get(pos + 1..pos + 3)
+                    && let Some(byte) = hex_byte(esc[0], esc[1])
+                {
+                    if byte == b'/' {
+                        break;
+                    }
+                    pos += 3;
+                    continue;
+                }
+                pos += 1;
+            }
+            self.output.truncate(saved_len);
+            if self.memoize {
+                self.failed.insert((pat_idx, rem_idx));
+            }
             return false;
         }
-        if preserve {
-            output.extend_from_slice(remaining);
-        } else {
-            output.extend(percent_encoding::percent_decode(remaining));
+
+        if rem_idx >= self.path.len() {
+            if self.memoize {
+                self.failed.insert((pat_idx, rem_idx));
+            }
+            return false;
         }
-        let matched = escaped_match_rec(&[], &[], output, glob_patterns, depth + 1);
-        output.truncate(saved_len);
-        return matched;
-    }
-    if remaining.is_empty() {
-        return false;
-    }
-    let saved_len = output.len();
-    let matched = if next == b'%' {
-        if pattern.len() < 3 {
-            false
-        } else if let Some(escape) = remaining.get(..3).and_then(|s| s.strip_prefix(b"%"))
-            && escape.iter().all(u8::is_ascii_hexdigit)
+
+        let saved_len = self.output.len();
+        let matched = if next == b'%' {
+            if pat_idx + 3 <= self.pattern.len()
+                && let Some(escape) = self
+                    .path
+                    .get(rem_idx..rem_idx + 3)
+                    .and_then(|s| s.strip_prefix(b"%"))
+                && escape.iter().all(u8::is_ascii_hexdigit)
+                && escape.eq_ignore_ascii_case(&self.pattern[pat_idx + 1..pat_idx + 3])
+            {
+                self.output.push(b'%');
+                self.output
+                    .extend(escape.iter().map(u8::to_ascii_lowercase));
+                self.matches(pat_idx + 3, rem_idx + 3, depth)
+            } else {
+                false
+            }
+        } else if next == b'\\' {
+            if let Some(&lit) = self.pattern.get(pat_idx + 1)
+                && let Some((byte, next_rem)) = decode_one_path_byte(self.path, rem_idx)
+                && byte.eq_ignore_ascii_case(&lit)
+            {
+                self.output.push(byte);
+                self.matches(pat_idx + 2, next_rem, depth)
+            } else {
+                false
+            }
+        } else if next == b'?' {
+            if let Some((first, next_rem)) =
+                decode_one_path_char(self.path, rem_idx, &mut self.output)
+                && first != b'/'
+            {
+                self.matches(pat_idx + 1, next_rem, depth)
+            } else {
+                false
+            }
+        } else if next == b'[' {
+            if let Some(close_idx) = pattern_class_end(self.pattern, pat_idx)
+                && let Some((first, next_rem)) =
+                    decode_one_path_char(self.path, rem_idx, &mut self.output)
+                && first != b'/'
+            {
+                self.matches(close_idx + 1, next_rem, depth)
+            } else {
+                false
+            }
+        } else if let Some((byte, next_rem)) = decode_one_path_byte(self.path, rem_idx)
+            && byte.eq_ignore_ascii_case(&next)
         {
-            output.push(b'%');
-            output.extend(escape.iter().map(u8::to_ascii_lowercase));
-            escaped_match_rec(&pattern[3..], &remaining[3..], output, glob_patterns, depth)
+            self.output.push(byte);
+            self.matches(pat_idx + 1, next_rem, depth)
         } else {
             false
+        };
+        self.output.truncate(saved_len);
+        if !matched && self.memoize {
+            self.failed.insert((pat_idx, rem_idx));
         }
-    } else if remaining[0] == b'%' {
-        if let Some(escape) = remaining.get(..3)
-            && escape[1..].iter().all(u8::is_ascii_hexdigit)
-        {
-            output.extend(percent_encoding::percent_decode(escape));
-            escaped_match_rec(&pattern[1..], &remaining[3..], output, glob_patterns, depth)
-        } else {
-            false
-        }
-    } else {
-        output.push(remaining[0]);
-        escaped_match_rec(&pattern[1..], &remaining[1..], output, glob_patterns, depth)
-    };
-    output.truncate(saved_len);
-    matched
+        matched
+    }
 }
 
 impl Match {
@@ -1056,6 +1209,7 @@ struct RouteRequest<'a> {
     captures: RouteCaptures,
     immediate_headers: HeaderMap,
     immediate_replacements: HashSet<HeaderName>,
+    stripped_prefix: String,
 }
 
 struct RouteError {
@@ -1344,22 +1498,53 @@ fn strip_prefix_from_path<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     path.get(offset..)
 }
 
+const HANDLE_PATH_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'|');
+
+fn trim_leading_slashes(mut s: &str) -> &str {
+    loop {
+        if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else if s.len() >= 3
+            && s.as_bytes()[0] == b'%'
+            && s.as_bytes()[1..3].eq_ignore_ascii_case(b"2f")
+        {
+            s = &s[3..];
+        } else {
+            return s;
+        }
+    }
+}
+
 fn strip_route_prefix(uri: &mut Uri, prefix: &str) -> Result<()> {
     if prefix.is_empty() {
         return Ok(());
     }
-    let cleaned;
-    let suffix = if let Some(suffix) = strip_prefix_from_path(uri.path(), prefix) {
-        suffix
+    let target = if let Some(suffix) = strip_prefix_from_path(uri.path(), prefix) {
+        let trimmed = trim_leading_slashes(suffix);
+        format!("/{trimmed}")
     } else {
-        cleaned = clean_path(uri.path(), true);
+        let decoded = percent_encoding::percent_decode_str(uri.path()).decode_utf8_lossy();
+        let cleaned = clean_path(&decoded, true);
         let Some(suffix) = strip_prefix_from_path(&cleaned, prefix) else {
-            return Ok(());
+            anyhow::bail!("path did not match handle_path prefix");
         };
-        suffix
+        let trimmed = trim_leading_slashes(suffix);
+        let encoded = percent_encoding::utf8_percent_encode(trimmed, HANDLE_PATH_ENCODE);
+        format!("/{encoded}")
     };
-    let trimmed = suffix.trim_start_matches('/');
-    let target = format!("/{trimmed}");
     replace_uri(uri, &target)
 }
 
@@ -1580,11 +1765,18 @@ impl ResponseHeaders {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        // Fast path when all ops are distinct static Set or Add operations.
+        // Fast path when all ops are distinct static Set or Add operations with no
+        // header appearing in both Set and Add (since slow path applies Adds before Sets).
         let mut seen_sets = HashSet::new();
+        let mut seen_adds = HashSet::new();
         let fast_static = ops.iter().all(|op| match op {
-            ResponseHeaderOp::Set(name, HeaderTemplate::Static(_), false) => seen_sets.insert(name),
-            ResponseHeaderOp::Add(_, HeaderTemplate::Static(_)) => true,
+            ResponseHeaderOp::Set(name, HeaderTemplate::Static(_), false) => {
+                seen_sets.insert(name) && !seen_adds.contains(name)
+            }
+            ResponseHeaderOp::Add(name, HeaderTemplate::Static(_)) => {
+                seen_adds.insert(name);
+                !seen_sets.contains(name)
+            }
             _ => false,
         });
         let mut compiled = Self {
@@ -2079,9 +2271,10 @@ impl Server {
         let server = Arc::new(self);
         let stop = tokio_util::sync::CancellationToken::new();
         let _stop = stop.clone().drop_guard();
-        let listeners = server.tls_endpoints(cloudflare, &stop).await?;
         let mut tasks = tokio::task::JoinSet::new();
         let http = TcpListener::bind(server.config.http_addr).await?;
+        tasks.spawn(accept_loop(http, server.clone(), None));
+        let (listeners, cert_store) = server.prepare_tls_endpoints(cloudflare, &stop).await?;
         for (address, view, acceptor) in listeners {
             let socket = TcpListener::bind(address)
                 .await
@@ -2089,23 +2282,13 @@ impl Server {
             tasks.spawn(accept_loop(socket, view, Some(acceptor)));
         }
         server.spawn_health_checks(&stop);
-        tasks.spawn(accept_loop(http, server, None));
+        if let Some(store) = cert_store {
+            store.spawn_renewals(stop.clone());
+        }
         while let Some(result) = tasks.join_next().await {
             result??;
         }
         Ok(())
-    }
-
-    pub(crate) async fn tls_endpoints(
-        self: &Arc<Self>,
-        cloudflare: Option<Arc<crate::cloudflare::Cloudflare>>,
-        stop: &tokio_util::sync::CancellationToken,
-    ) -> Result<Vec<(SocketAddr, Arc<Self>, TlsAcceptor)>> {
-        let (endpoints, store) = self.prepare_tls_endpoints(cloudflare, stop).await?;
-        if let Some(store) = store {
-            store.spawn_renewals(stop.clone());
-        }
-        Ok(endpoints)
     }
 
     pub(crate) async fn prepare_tls_endpoints(
@@ -2350,6 +2533,7 @@ impl Server {
             captures: RouteCaptures::default(),
             immediate_headers: HeaderMap::new(),
             immediate_replacements: HashSet::new(),
+            stripped_prefix: String::new(),
         };
         let original_uri = (!site.error_routes.is_empty()).then(|| context.request.uri().clone());
         let result = self.run_routes(&site.routes, &mut context, None).await;
@@ -2361,6 +2545,7 @@ impl Server {
                 }
                 context.immediate_headers.clear();
                 context.immediate_replacements.clear();
+                context.stripped_prefix.clear();
                 context.captures = RouteCaptures::default();
                 if context.request.body().is_none() {
                     context.request.headers_mut().remove(header::CONTENT_LENGTH);
@@ -2403,10 +2588,10 @@ impl Server {
                 continue;
             }
             let rewrite = matches!(route.action, Action::Rewrite(_));
-            if !rewrite || scope.rewrite_matcher != Some(&route.matcher) {
+            if scope.ordered || !rewrite || scope.rewrite_matcher != Some(&route.matcher) {
                 scope.rewrite_chain_matched = false;
             }
-            scope.rewrite_matcher = rewrite.then_some(&route.matcher);
+            scope.rewrite_matcher = (!scope.ordered && rewrite).then_some(&route.matcher);
             if !scope.ordered && rewrite && scope.rewritten && !scope.rewrite_chain_matched {
                 continue;
             }
@@ -2465,6 +2650,10 @@ impl Server {
                                 "invalid path after handle_path\n",
                             ));
                         }
+                        let trimmed_prefix = prefix.trim_end_matches('/');
+                        if !trimmed_prefix.is_empty() {
+                            context.stripped_prefix.push_str(trimmed_prefix);
+                        }
                         cached_path = None;
                     }
                     stack.push(RouteCursor::new(routes, false));
@@ -2496,7 +2685,9 @@ impl Server {
                 }
                 Action::Rewrite(to) => {
                     scope.rewritten = true;
-                    scope.rewrite_chain_matched = true;
+                    if !scope.ordered {
+                        scope.rewrite_chain_matched = true;
+                    }
                     let to = expand_values(to, request.uri(), error, Some(&context.captures))
                         .into_owned();
                     if replace_uri(request.uri_mut(), &to).is_err() {
@@ -2593,7 +2784,11 @@ impl Server {
                         )
                         .await?;
                 }
-                Action::Files(files) => break Self::try_static_response(request, files).await?,
+                Action::Files(files) => {
+                    let stripped = (!context.stripped_prefix.is_empty())
+                        .then_some(context.stripped_prefix.as_str());
+                    break Self::try_static_response(request, files, stripped).await?;
+                }
             }
         };
         for name in context.immediate_headers.keys() {
@@ -2935,7 +3130,7 @@ impl Server {
         request: Request<Option<Incoming>>,
         files: &Arc<StaticFiles>,
     ) -> Response<Body> {
-        Self::try_static_response(&request, files)
+        Self::try_static_response(&request, files, None)
             .await
             .unwrap_or_else(|error| error.response())
     }
@@ -2943,6 +3138,7 @@ impl Server {
     async fn try_static_response(
         request: &Request<Option<Incoming>>,
         files: &Arc<StaticFiles>,
+        stripped_prefix: Option<&str>,
     ) -> Result<Response<Body>, RouteError> {
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             return Err(RouteError::new(
@@ -2954,7 +3150,7 @@ impl Server {
             .resolve(request.uri().path())
             .await
             .map_err(|error| RouteError::new(error.status(), error.message()))?;
-        Ok(file_response(request, files.clone(), file).await)
+        file_response(request, files.clone(), file, stripped_prefix).await
     }
 }
 
@@ -3347,13 +3543,43 @@ async fn relay_websocket(
             };
             if size == 0 {
                 eof.notify_one();
-                return writer.shutdown().await;
+                return match writer.shutdown().await {
+                    Ok(()) => Ok(()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotConnected
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                };
             }
             if idle_timeout.is_some() {
                 last_activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
-            writer.write_all(&buf).await?;
-            writer.flush().await?;
+            match idle_timeout {
+                Some(idle) => {
+                    timeout(idle, async {
+                        writer.write_all(&buf).await?;
+                        writer.flush().await
+                    })
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "WebSocket tunnel write timed out",
+                        )
+                    })??;
+                }
+                None => {
+                    writer.write_all(&buf).await?;
+                    writer.flush().await?;
+                }
+            }
             let cap = buf.capacity();
             buf.clear();
             if size == cap && cap < 16 * 1024 {
@@ -3492,6 +3718,7 @@ pub struct UpstreamBody {
     lease: Option<crate::http1_pool::Lease>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     last_activity: Option<Instant>,
+    done: bool,
 }
 
 impl hyper::body::Body for UpstreamBody {
@@ -3503,21 +3730,30 @@ impl hyper::body::Body for UpstreamBody {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.as_mut().get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
         match Pin::new(&mut this.body).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 this.last_activity = None;
-                if this.body.is_end_stream()
-                    && let Some(lease) = this.lease.take()
-                {
-                    lease.recycle();
+                if this.body.is_end_stream() {
+                    this.done = true;
+                    this.sleep = None;
+                    if let Some(lease) = this.lease.take() {
+                        lease.recycle();
+                    }
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(error))) => {
+                this.done = true;
+                this.sleep = None;
                 this.lease = None;
                 Poll::Ready(Some(Err(BoxError::from(error))))
             }
             Poll::Ready(None) => {
+                this.done = true;
+                this.sleep = None;
                 if let Some(lease) = this.lease.take() {
                     lease.recycle();
                 }
@@ -3560,6 +3796,8 @@ impl hyper::body::Body for UpstreamBody {
                                 }
                             }
                             _ => {
+                                this.done = true;
+                                this.sleep = None;
                                 this.lease = None;
                                 return Poll::Ready(Some(Err(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
@@ -3575,7 +3813,7 @@ impl hyper::body::Body for UpstreamBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.done || self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -3602,6 +3840,7 @@ fn upstream_body(
         lease,
         sleep: None,
         last_activity: None,
+        done: false,
     })
 }
 
@@ -3609,18 +3848,19 @@ async fn file_response(
     request: &Request<Option<Incoming>>,
     files: Arc<crate::static_files::StaticFiles>,
     file: Arc<crate::static_files::CachedFile>,
-) -> Response<Body> {
+    stripped_prefix: Option<&str>,
+) -> Result<Response<Body>, RouteError> {
     use crate::static_files::FileReply;
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     let head = request.method() == Method::HEAD;
     let reply;
     let mut selected = file;
-    let body = if head || selected.body.is_some() {
+    let body = if selected.body.is_some() {
         reply = selected.evaluate(request.headers(), head);
         let bytes = match (&reply, &selected.body) {
             (FileReply::Full, Some(bytes)) if !head => bytes.clone(),
-            (FileReply::Partial(range), Some(bytes)) => {
+            (FileReply::Partial(range), Some(bytes)) if !head => {
                 bytes.slice(range.start as usize..range.end as usize)
             }
             _ => Bytes::new(),
@@ -3630,43 +3870,60 @@ async fn file_response(
         let opened = {
             let files = files.clone();
             let file = selected.clone();
-            tokio::task::spawn_blocking(move || files.open_for_streaming(&file)).await
+            tokio::task::spawn_blocking(move || files.open_for_streaming_checked(&file)).await
         };
-        let Ok(Ok((opened, current))) = opened else {
-            return text_response(StatusCode::NOT_FOUND, "not found\n");
+        let (opened, current) = match opened {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(error)) => return Err(RouteError::new(error.status(), error.message())),
+            Err(_) => {
+                return Err(RouteError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not open file\n",
+                ));
+            }
         };
         selected = current;
-        reply = selected.evaluate(request.headers(), false);
-        match &reply {
-            FileReply::Status(_) => Body::Empty,
-            FileReply::Full | FileReply::Partial(_) => {
-                let mut opened = tokio::fs::File::from_std(opened);
-                let len = if let FileReply::Partial(range) = &reply {
-                    if opened
-                        .seek(std::io::SeekFrom::Start(range.start))
-                        .await
-                        .is_err()
-                    {
-                        return text_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "could not seek file\n",
-                        );
-                    }
-                    range.end - range.start
-                } else {
-                    selected.length
-                };
-                let stream = ReaderStream::with_capacity(opened.take(len), 128 * 1024);
-                Body::Boxed(BodyExt::boxed(StreamBody::new(
-                    stream.map(|chunk| chunk.map(Frame::data).map_err(BoxError::from)),
-                )))
+        reply = selected.evaluate(request.headers(), head);
+        if head {
+            drop(opened);
+            Body::Empty
+        } else {
+            match &reply {
+                FileReply::Status(_) => Body::Empty,
+                FileReply::Full | FileReply::Partial(_) => {
+                    let mut opened = tokio::fs::File::from_std(opened);
+                    let len = if let FileReply::Partial(range) = &reply {
+                        if opened
+                            .seek(std::io::SeekFrom::Start(range.start))
+                            .await
+                            .is_err()
+                        {
+                            return Err(RouteError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "could not seek file\n",
+                            ));
+                        }
+                        range.end - range.start
+                    } else {
+                        selected.length
+                    };
+                    let stream = ReaderStream::with_capacity(opened.take(len), 128 * 1024);
+                    Body::Boxed(BodyExt::boxed(StreamBody::new(
+                        stream.map(|chunk| chunk.map(Frame::data).map_err(BoxError::from)),
+                    )))
+                }
             }
         }
     };
     let mut response = Response::new(body);
     *response.status_mut() = reply.status();
-    *response.headers_mut() = selected.response_headers(&files.response_headers, &reply);
-    response
+    *response.headers_mut() = selected.response_headers_for_request(
+        &files.response_headers,
+        &reply,
+        stripped_prefix,
+        request.uri().query(),
+    );
+    Ok(response)
 }
 
 fn parse_authority_host(authority: &str) -> Option<Cow<'_, str>> {
@@ -3804,7 +4061,13 @@ fn validate_request_host<B>(request: &Request<B>) -> Result<Cow<'_, str>, &'stat
     }
     match uri_authority.or(host_header) {
         Some(authority) => parse_authority_host(authority).ok_or("invalid Host header\n"),
-        None if request.version() == http::Version::HTTP_11 => Err("missing Host header\n"),
+        None if matches!(
+            request.version(),
+            http::Version::HTTP_11 | http::Version::HTTP_2
+        ) =>
+        {
+            Err("missing Host header\n")
+        }
         None => Ok(Cow::Borrowed("")),
     }
 }
@@ -4827,5 +5090,196 @@ mod tests {
             resp2.into_body().collect().await.unwrap().to_bytes(),
             "err:502"
         );
+    }
+
+    #[test]
+    fn escaped_path_matcher_resists_redos_and_supports_glob_metachars_after_star() {
+        // ReDoS pattern with 5 wildcards against 100-byte non-matching path must finish immediately.
+        let matcher = PathMatcher::new("/%2f*a*a*a*a*a*b").unwrap();
+        let evil = format!("/%2f{}c", "a".repeat(100));
+        let start = Instant::now();
+        assert!(!matcher.matches(&evil, &evil));
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "PathMode::Escaped took {:?}",
+            start.elapsed()
+        );
+
+        // Glob metacharacters (?, *, [...]) immediately after * / %*
+        let m_q = PathMatcher::new("/api%2f*v?").unwrap();
+        assert!(m_q.matches("/api%2ftestv1", "/api%2ftestv1"));
+        assert!(!m_q.matches("/api%2ftestv12", "/api%2ftestv12"));
+
+        let m_star_q = PathMatcher::new("/api%2f*?").unwrap();
+        assert!(m_star_q.matches("/api%2fabc", "/api%2fabc"));
+        assert!(!m_star_q.matches("/api%2f", "/api%2f"));
+
+        let m_double = PathMatcher::new("/a%2f**").unwrap();
+        assert!(m_double.matches("/a%2fxyz", "/a%2fxyz"));
+
+        let m_class = PathMatcher::new("/a%2f*[0-9]").unwrap();
+        assert!(m_class.matches("/a%2ftest5", "/a%2ftest5"));
+        assert!(!m_class.matches("/a%2ftestx", "/a%2ftestx"));
+    }
+
+    #[tokio::test]
+    async fn handle_path_strips_encoded_dot_segments_encoded_slash_and_preserves_redirect_prefix_query()
+     {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir =
+            std::env::temp_dir().join(format!("raddy-handle-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/index.html"), "hi").unwrap();
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+            http://hp.test {{
+                handle_path /api/* {{
+                    respond "{{path}}"
+                }}
+                handle_path /app/* {{
+                    root * {}
+                    file_server
+                }}
+            }}
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+
+        for uri in [
+            "/%2e/api/secret",
+            "/x/%2e%2e/api/secret",
+            "/api%2fsecret",
+            "/api/secret",
+        ] {
+            let req = Request::builder()
+                .uri(uri)
+                .header(HOST, "hp.test")
+                .body(None)
+                .unwrap();
+            let resp = server
+                .handle(req, None, false, &crate::runtime::Connections::default())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "/secret", "uri={uri}");
+        }
+
+        // Directory redirect under handle_path /app/* must keep /app prefix AND ?foo=1 query!
+        let req_redir = Request::builder()
+            .uri("/app/sub?foo=1")
+            .header(HOST, "hp.test")
+            .body(None)
+            .unwrap();
+        let resp_redir = server
+            .handle(
+                req_redir,
+                None,
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_redir.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            resp_redir.headers().get(LOCATION).unwrap(),
+            "/app/sub/?foo=1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn response_headers_set_then_add_ordered_rewrites_and_http2_host_validation() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = crate::caddyfile::parse(
+            r#"
+            http://edge.test {
+                handle /hdr-static {
+                    header {
+                        X-Foo two
+                        +X-Foo one
+                    }
+                    respond "ok"
+                }
+                handle /hdr-slow {
+                    header {
+                        X-Foo two
+                        +X-Foo one
+                        -X-Unused
+                    }
+                    respond "ok"
+                }
+                route /ordered/* {
+                    rewrite /ordered/a /ordered/b
+                    rewrite /ordered/a /ordered/c
+                    respond "{path}"
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+
+        // Set + Add on same header must produce identical output in static and slow paths.
+        let r_static = server
+            .handle(
+                Request::builder()
+                    .uri("/hdr-static")
+                    .header(HOST, "edge.test")
+                    .body(None)
+                    .unwrap(),
+                None,
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        let r_slow = server
+            .handle(
+                Request::builder()
+                    .uri("/hdr-slow")
+                    .header(HOST, "edge.test")
+                    .body(None)
+                    .unwrap(),
+                None,
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        let vals_static: Vec<_> = r_static.headers().get_all("x-foo").iter().collect();
+        let vals_slow: Vec<_> = r_slow.headers().get_all("x-foo").iter().collect();
+        assert_eq!(vals_static, vals_slow);
+
+        // Ordered route must re-evaluate matcher on consecutive rewrites with identical matchers.
+        let r_ord = server
+            .handle(
+                Request::builder()
+                    .uri("/ordered/a")
+                    .header(HOST, "edge.test")
+                    .body(None)
+                    .unwrap(),
+                None,
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_ord.into_body().collect().await.unwrap().to_bytes(),
+            "/ordered/b"
+        );
+
+        // HTTP/2 request missing both :authority and Host must be rejected with 400.
+        let h2_missing_host = Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri("/hdr-static")
+            .body(())
+            .unwrap();
+        assert!(validate_request_host(&h2_missing_host).is_err());
     }
 }

@@ -315,6 +315,37 @@ impl Cloudflare {
         Ok(records)
     }
 
+    async fn create_record_idempotent(
+        &self,
+        zone_info: &Zone,
+        zone: &str,
+        path: &str,
+        record: DnsRecord,
+    ) -> Result<DnsRecord> {
+        let payload = api_record(record.clone(), zone);
+        match self
+            .send_request::<DnsRecord, _>(Method::POST, path, None, Some(payload), false)
+            .await
+        {
+            Ok(created) => Ok(relative_record(created.result, zone)),
+            Err(RequestError::Api {
+                codes,
+                attempt,
+                status,
+                messages,
+            }) => {
+                if attempt > 0 && codes.contains(&CF_ERR_RECORD_ALREADY_EXISTS) {
+                    let existing = self.find_records(zone_info, &record, true).await?;
+                    if let Some(found) = existing.into_iter().next() {
+                        return Ok(relative_record(found, zone));
+                    }
+                }
+                Err(CloudflareError::Api { status, messages })
+            }
+            Err(RequestError::Other(error)) => Err(error),
+        }
+    }
+
     pub async fn append_records(
         &self,
         zone: &str,
@@ -328,28 +359,8 @@ impl Cloudflare {
             let zone = &zone;
             let zone_info = &zone_info;
             async move {
-                let payload = api_record(record.clone(), zone);
-                match self
-                    .send_request::<DnsRecord, _>(Method::POST, path, None, Some(payload), false)
+                self.create_record_idempotent(zone_info, zone, path, record)
                     .await
-                {
-                    Ok(created) => Ok(relative_record(created.result, zone)),
-                    Err(RequestError::Api {
-                        codes,
-                        attempt,
-                        status,
-                        messages,
-                    }) => {
-                        if attempt > 0 && codes.contains(&CF_ERR_RECORD_ALREADY_EXISTS) {
-                            let existing = self.find_records(zone_info, &record, true).await?;
-                            if let Some(found) = existing.into_iter().next() {
-                                return Ok(relative_record(found, zone));
-                            }
-                        }
-                        Err(CloudflareError::Api { status, messages })
-                    }
-                    Err(RequestError::Other(error)) => Err(error),
-                }
             }
         }))
         .buffer_unordered(CONCURRENT_RECORD_REQUESTS)
@@ -373,16 +384,17 @@ impl Cloudflare {
                         name: record.name,
                     });
                 }
-                let payload = api_record(record, zone);
-                let result = if let Some(existing) = matches.first() {
+                if let Some(existing) = matches.first() {
+                    let payload = api_record(record, zone);
                     let update_path = format!("{path}/{}", existing.id);
-                    self.request(Method::PATCH, &update_path, None, Some(payload), false)
-                        .await?
+                    let result: ApiResult<DnsRecord> = self
+                        .request(Method::PATCH, &update_path, None, Some(payload), false)
+                        .await?;
+                    Ok(relative_record(result.result, zone))
                 } else {
-                    self.request(Method::POST, path, None, Some(payload), false)
-                        .await?
-                };
-                Ok(relative_record(result.result, zone))
+                    self.create_record_idempotent(zone_info, zone, path, record)
+                        .await
+                }
             }
         }))
         .buffer_unordered(CONCURRENT_RECORD_REQUESTS)
@@ -410,32 +422,56 @@ impl Cloudflare {
         let to_delete: Vec<DnsRecord> = matched
             .into_iter()
             .flatten()
-            .filter(|existing| existing.id.is_empty() || seen.insert(existing.id.clone()))
+            .filter(|existing| !existing.id.is_empty() && seen.insert(existing.id.clone()))
             .collect();
 
-        stream::iter(to_delete.into_iter().map(|existing| {
-            let zone = &zone;
-            let base_path = &base_path;
-            async move {
-                let path = format!("{base_path}/{}", existing.id);
-                match self
-                    .send_request::<serde_json::Value, ()>(Method::DELETE, &path, None, None, false)
-                    .await
-                {
-                    Ok(_) => Ok(relative_record(existing, zone)),
-                    Err(RequestError::Api { status, codes, .. })
-                        if status == StatusCode::NOT_FOUND
-                            || codes.contains(&CF_ERR_RECORD_NOT_FOUND) =>
+        let outcomes: Vec<Result<DnsRecord>> =
+            stream::iter(to_delete.into_iter().map(|existing| {
+                let zone = &zone;
+                let base_path = &base_path;
+                async move {
+                    let path = format!("{base_path}/{}", existing.id);
+                    match self
+                        .send_request::<serde_json::Value, ()>(
+                            Method::DELETE,
+                            &path,
+                            None,
+                            None,
+                            false,
+                        )
+                        .await
                     {
-                        Ok(relative_record(existing, zone))
+                        Ok(_) => Ok(relative_record(existing, zone)),
+                        Err(RequestError::Api { status, codes, .. })
+                            if status == StatusCode::NOT_FOUND
+                                || codes.contains(&CF_ERR_RECORD_NOT_FOUND) =>
+                        {
+                            Ok(relative_record(existing, zone))
+                        }
+                        Err(error) => Err(error.into()),
                     }
-                    Err(error) => Err(error.into()),
+                }
+            }))
+            .buffer_unordered(CONCURRENT_RECORD_REQUESTS)
+            .collect()
+            .await;
+
+        let mut deleted = Vec::with_capacity(outcomes.len());
+        let mut first_error = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(record) => deleted.push(record),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
-        }))
-        .buffer_unordered(CONCURRENT_RECORD_REQUESTS)
-        .try_collect()
-        .await
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(deleted)
     }
 
     pub async fn find_zone_for_name(&self, name: &str) -> Result<Zone> {
@@ -497,25 +533,34 @@ impl Cloudflare {
             })
             .await
             .cloned();
-        if let Err(ref error) = result {
-            let mut zones = self.zones.lock().await;
-            if zones
-                .get(&zone)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &cell) && existing.get().is_none())
-            {
-                zones.remove(&zone);
+        match &result {
+            Ok(_) => {
+                self.missing_zones.lock().await.remove(&zone);
             }
-            drop(zones);
-            if matches!(error, CloudflareError::ZoneNotUnique { count: 0, .. }) {
-                let now = Instant::now();
-                let mut missing = self.missing_zones.lock().await;
-                if missing.len() >= MAX_NEGATIVE_ZONES {
-                    missing.retain(|_, &mut expires| now < expires);
+            Err(error) => {
+                let mut zones = self.zones.lock().await;
+                let evicted = if zones.get(&zone).is_some_and(|existing| {
+                    Arc::ptr_eq(existing, &cell)
+                        && existing.get().is_none()
+                        && Arc::strong_count(&cell) == 2
+                }) {
+                    zones.remove(&zone);
+                    true
+                } else {
+                    false
+                };
+                drop(zones);
+                if evicted && matches!(error, CloudflareError::ZoneNotUnique { count: 0, .. }) {
+                    let now = Instant::now();
+                    let mut missing = self.missing_zones.lock().await;
                     if missing.len() >= MAX_NEGATIVE_ZONES {
-                        missing.clear();
+                        missing.retain(|_, &mut expires| now < expires);
+                        if missing.len() >= MAX_NEGATIVE_ZONES {
+                            missing.clear();
+                        }
                     }
+                    missing.insert(zone, now + NEGATIVE_ZONE_TTL);
                 }
-                missing.insert(zone, now + NEGATIVE_ZONE_TTL);
             }
         }
         result
@@ -656,6 +701,7 @@ impl Cloudflare {
                             .get(reqwest::header::RETRY_AFTER)
                             .and_then(|value| value.to_str().ok())
                             .and_then(parse_retry_after)
+                            .filter(|d| !d.is_zero())
                             .map(|d| d.min(MAX_RETRY_AFTER))
                             .unwrap_or_else(|| jittered_backoff(attempt));
                         drop(response);
@@ -740,14 +786,13 @@ fn is_idempotent_method(method: &Method) -> bool {
 fn parse_retry_after(value: &str) -> Option<Duration> {
     let trimmed = value.trim();
     if let Ok(seconds) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
+        return (seconds > 0).then(|| Duration::from_secs(seconds));
     }
     let timestamp = httpdate::parse_http_date(trimmed).ok()?;
-    Some(
-        timestamp
-            .duration_since(SystemTime::now())
-            .unwrap_or(Duration::ZERO),
-    )
+    timestamp
+        .duration_since(SystemTime::now())
+        .ok()
+        .filter(|d| !d.is_zero())
 }
 
 fn jittered_backoff(attempt: usize) -> Duration {
@@ -1264,11 +1309,14 @@ mod tests {
     #[test]
     fn parse_retry_after_supports_delta_and_http_date() {
         assert_eq!(parse_retry_after("42"), Some(Duration::from_secs(42)));
+        assert_eq!(parse_retry_after("0"), None);
         let future = SystemTime::now() + Duration::from_secs(30);
         let date = httpdate::fmt_http_date(future);
         let parsed = parse_retry_after(&date).expect("HTTP-date should parse");
         assert!(parsed <= Duration::from_secs(31));
         assert!(parsed >= Duration::from_secs(25));
+        let past = SystemTime::now() - Duration::from_secs(10);
+        assert_eq!(parse_retry_after(&httpdate::fmt_http_date(past)), None);
         assert_eq!(parse_retry_after("not-a-date"), None);
     }
 
@@ -1454,6 +1502,123 @@ mod tests {
         assert_eq!(created[0].id, "created-1");
         assert_eq!(created[0].content, "tok123");
         assert_eq!(post_attempts.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn set_records_recovers_from_81058_and_delete_skips_empty_id_and_drains_all() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let deleted_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let task_posts = post_attempts.clone();
+        let task_deleted = deleted_paths.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let post_attempts = task_posts.clone();
+                let deleted_paths = task_deleted.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: hyper::Request<Incoming>| {
+                        let post_attempts = post_attempts.clone();
+                        let deleted_paths = deleted_paths.clone();
+                        async move {
+                            let path = request.uri().path().to_owned();
+                            let query = request.uri().query().unwrap_or_default().to_owned();
+                            let method = request.method().as_str().to_owned();
+                            match (method.as_str(), path.as_str()) {
+                                ("GET", "/zones") => Ok::<_, Infallible>(json_response(
+                                    StatusCode::OK,
+                                    json!({"success": true, "errors": [], "result": [{"id": "zone-2", "name": "example.com", "status": "active"}]}),
+                                )),
+                                ("GET", "/zones/zone-2/dns_records")
+                                    if query.contains("type=A") =>
+                                {
+                                    if post_attempts.load(Ordering::Relaxed) == 0 {
+                                        Ok::<_, Infallible>(json_response(
+                                            StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": []}),
+                                        ))
+                                    } else {
+                                        Ok::<_, Infallible>(json_response(
+                                            StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": [{"id": "set-created", "type": "A", "name": "new.example.com", "content": "192.0.2.9", "ttl": 60}]}),
+                                        ))
+                                    }
+                                }
+                                ("POST", "/zones/zone-2/dns_records") => {
+                                    let attempt = post_attempts.fetch_add(1, Ordering::Relaxed);
+                                    if attempt == 0 {
+                                        Ok::<_, Infallible>(json_response(
+                                            StatusCode::BAD_GATEWAY,
+                                            json!({"success": false, "errors": [{"code": 502, "message": "gateway"}]}),
+                                        ))
+                                    } else {
+                                        Ok::<_, Infallible>(json_response(
+                                            StatusCode::BAD_REQUEST,
+                                            json!({"success": false, "errors": [{"code": 81058, "message": "An identical record already exists."}]}),
+                                        ))
+                                    }
+                                }
+                                ("GET", "/zones/zone-2/dns_records")
+                                    if query.contains("type=TXT") =>
+                                {
+                                    Ok::<_, Infallible>(json_response(
+                                        StatusCode::OK,
+                                        json!({"success": true, "errors": [], "result": [
+                                            {"id": "", "type": "TXT", "name": "_acme-challenge.example.com", "content": "\"v\""},
+                                            {"id": "fail-id", "type": "TXT", "name": "_acme-challenge.example.com", "content": "\"v\""},
+                                            {"id": "ok-id", "type": "TXT", "name": "_acme-challenge.example.com", "content": "\"v\""}
+                                        ]}),
+                                    ))
+                                }
+                                ("DELETE", p) => {
+                                    deleted_paths.lock().await.push(p.to_owned());
+                                    if p.ends_with("/fail-id") {
+                                        Ok::<_, Infallible>(json_response(
+                                            StatusCode::FORBIDDEN,
+                                            json!({"success": false, "errors": [{"code": 10000, "message": "denied"}]}),
+                                        ))
+                                    } else {
+                                        Ok::<_, Infallible>(json_response(
+                                            StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": {"id": "ok-id"}}),
+                                        ))
+                                    }
+                                }
+                                _ => Ok::<_, Infallible>(json_response(
+                                    StatusCode::NOT_FOUND,
+                                    json!({"success": false, "errors": []}),
+                                )),
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let mut config = CloudflareConfig::new("abcdefghijklmnopqrstuvwxyzABCDEFGHI");
+        config.api_base = format!("http://{address}");
+        config.retries = 2;
+        let client = Cloudflare::new(config).unwrap();
+
+        let created = client
+            .set_records("example.com", vec![DnsRecord::new("A", "new", "192.0.2.9")])
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].id, "set-created");
+
+        let delete_err = client
+            .delete_records("example.com", vec![DnsRecord::txt("_acme-challenge", "v")])
+            .await;
+        assert!(delete_err.is_err());
+        let paths = deleted_paths.lock().await;
+        assert!(paths.iter().any(|p| p.ends_with("/fail-id")));
+        assert!(paths.iter().any(|p| p.ends_with("/ok-id")));
+        assert!(!paths.iter().any(|p| p.ends_with("/dns_records/")));
         server.abort();
     }
 }

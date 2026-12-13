@@ -44,8 +44,11 @@ const DNS_CLEANUP_GRACE: Duration = Duration::from_secs(10);
 const DNS_INITIAL_PROPAGATION_DELAY: Duration = Duration::from_secs(2);
 const DNS_PROPAGATION_TIMEOUT: Duration = Duration::from_secs(120);
 const DNS_AUTH_NS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_AUTH_NS_IPS: usize = 6;
 const DNS_CHALLENGE_TTL: u32 = 60;
 const CONCURRENT_ISSUANCES: usize = 4;
+const CONCURRENT_CLEANUPS: usize = 8;
 
 pub(crate) const HTTP01_PREFIX: &str = "/.well-known/acme-challenge/";
 
@@ -102,6 +105,8 @@ impl DnsResolvers {
     fn new() -> Result<Self> {
         let mut options = ResolverOpts::default();
         options.cache_size = 0;
+        options.timeout = DNS_QUERY_TIMEOUT;
+        options.attempts = 1;
         let cloudflare = Resolver::builder_with_config(
             ResolverConfig::udp_and_tcp(&CLOUDFLARE),
             TokioRuntimeProvider::default(),
@@ -125,6 +130,9 @@ impl DnsResolvers {
             }?;
             let mut ips = Vec::new();
             for record in ns.answers().iter().take(4) {
+                if ips.len() >= MAX_AUTH_NS_IPS {
+                    break;
+                }
                 let hickory_resolver::proto::rr::RData::NS(ns_name) = &record.data else {
                     continue;
                 };
@@ -137,7 +145,14 @@ impl DnsResolvers {
                     },
                 };
                 if let Some(ip_lookup) = resolved {
-                    ips.extend(ip_lookup.iter());
+                    for ip in ip_lookup.iter() {
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                            if ips.len() >= MAX_AUTH_NS_IPS {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if ips.is_empty() {
@@ -149,6 +164,8 @@ impl DnsResolvers {
                 .collect();
             let mut options = ResolverOpts::default();
             options.cache_size = 0;
+            options.timeout = DNS_QUERY_TIMEOUT;
+            options.attempts = 1;
             Resolver::builder_with_config(
                 ResolverConfig::from_parts(None, Vec::new(), servers),
                 TokioRuntimeProvider::default(),
@@ -282,7 +299,7 @@ impl CertificateStore {
 
     async fn refresh(&self, renewal: bool, stop: Option<&CancellationToken>) -> Result<bool> {
         type CertGroupKey = (Vec<String>, Option<PathBuf>, Option<PathBuf>);
-        let mut groups: BTreeMap<CertGroupKey, Vec<usize>> = BTreeMap::new();
+        let mut groups: BTreeMap<CertGroupKey, (Vec<usize>, Vec<Vec<String>>)> = BTreeMap::new();
         for (index, site) in self
             .config
             .sites
@@ -290,14 +307,17 @@ impl CertificateStore {
             .enumerate()
             .filter(|(_, s)| s.tls && (!renewal || s.certificate_file.is_none()))
         {
-            groups
+            let entry = groups
                 .entry((
                     canonical_hosts(&site.hosts),
                     site.certificate_file.clone(),
                     site.private_key_file.clone(),
                 ))
-                .or_default()
-                .push(index);
+                .or_default();
+            entry.0.push(index);
+            if !entry.1.contains(&site.hosts) {
+                entry.1.push(site.hosts.clone());
+            }
         }
 
         let concurrency = if self.cloudflare.is_some() {
@@ -306,27 +326,34 @@ impl CertificateStore {
             1
         };
 
+        let sibling_stop = stop.map_or_else(CancellationToken::new, CancellationToken::child_token);
+        let group_stop = &sibling_stop;
         let mut complete = true;
+        let mut first_error: Option<anyhow::Error> = None;
         let mut results = stream::iter(groups.into_iter().map(
-            |((hosts, cert, key), sites)| async move {
-                if stop.is_some_and(CancellationToken::is_cancelled) {
+            |((hosts, cert, key), (sites, raw_host_lists))| async move {
+                if group_stop.is_cancelled() {
                     return Ok::<_, anyhow::Error>((false, None));
                 }
                 let result = if let Some((cert_path, key_path)) = cert.as_ref().zip(key.as_ref()) {
                     load_pem_pair(cert_path, key_path, &hosts).await
                 } else if !renewal && self.cloudflare.is_none() {
                     // Load existing keys before publishing this listener generation; new HTTP-01 orders need a live HTTP endpoint.
-                    let Some((cached, _)) = self.load_existing(&hosts).await else {
+                    let Some((cached, _)) = self
+                        .load_existing_with_legacy(&hosts, &raw_host_lists)
+                        .await
+                    else {
                         return Ok((true, None));
                     };
                     Ok(cached)
                 } else {
-                    self.load_or_issue(&hosts, stop).await
+                    self.load_or_issue_with_legacy(&hosts, &raw_host_lists, Some(group_stop))
+                        .await
                 };
                 let certificate = match result {
                     Ok(certificate) => certificate,
                     Err(error) if renewal => {
-                        if !stop.is_some_and(CancellationToken::is_cancelled) {
+                        if !group_stop.is_cancelled() {
                             warn!(
                                 ?hosts,
                                 error = %format_args!("{error:#}"),
@@ -337,7 +364,9 @@ impl CertificateStore {
                     }
                     Err(error) => {
                         if cert.is_none()
-                            && let Some((old, _)) = self.load_existing(&hosts).await
+                            && let Some((old, _)) = self
+                                .load_existing_with_legacy(&hosts, &raw_host_lists)
+                                .await
                         {
                             warn!(
                                 ?hosts,
@@ -357,20 +386,52 @@ impl CertificateStore {
         ))
         .buffer_unordered(concurrency);
 
+        // Drain all in-flight futures on error after cancelling siblings so DNS-01 cleanup runs.
         while let Some(item) = results.next().await {
-            let (group_ok, loaded) = item?;
-            if !group_ok {
-                complete = false;
-            }
-            if let Some((sites, certificate)) = loaded {
-                for index in sites {
-                    if let Some(slot) = self.certificates.get(index) {
-                        *write_lock(slot) = Some(certificate.clone());
+            match item {
+                Ok((group_ok, loaded)) => {
+                    if !group_ok {
+                        complete = false;
+                    }
+                    if let Some((sites, certificate)) = loaded {
+                        for index in sites {
+                            if let Some(slot) = self.certificates.get(index) {
+                                *write_lock(slot) = Some(certificate.clone());
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                        sibling_stop.cancel();
                     }
                 }
             }
         }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         Ok(complete)
+    }
+
+    fn any_automatic_cert_needs_renewal(&self) -> bool {
+        for (index, site) in self.config.sites.iter().enumerate() {
+            if !site.tls || site.certificate_file.is_some() {
+                continue;
+            }
+            let Some(certificate) = self
+                .certificates
+                .get(index)
+                .and_then(|slot| read_lock(slot).clone())
+            else {
+                return true;
+            };
+            if inspect_certificate_validity(&certificate).is_ok_and(|v| v.needs_renewal()) {
+                return true;
+            }
+        }
+        false
     }
 
     fn next_renewal_delay(&self) -> Duration {
@@ -426,7 +487,7 @@ impl CertificateStore {
                     break;
                 }
                 match store.refresh(true, Some(&stop)).await {
-                    Ok(true) => {
+                    Ok(true) if !store.any_automatic_cert_needs_renewal() => {
                         delay = store.next_renewal_delay();
                         backoff = INITIAL_RETRY_BACKOFF;
                     }
@@ -442,9 +503,10 @@ impl CertificateStore {
         });
     }
 
-    async fn load_or_issue(
+    async fn load_or_issue_with_legacy(
         &self,
         hosts: &[String],
+        legacy_host_lists: &[Vec<String>],
         stop: Option<&CancellationToken>,
     ) -> Result<Arc<CertifiedKey>> {
         let canonical = canonical_hosts(hosts);
@@ -463,7 +525,9 @@ impl CertificateStore {
             stop,
         )
         .await?;
-        if let Some((certificate, validity)) = self.load_existing(&canonical).await
+        if let Some((certificate, validity)) = self
+            .load_existing_with_legacy(&canonical, legacy_host_lists)
+            .await
             && !validity.needs_renewal()
         {
             info!(hosts = ?canonical, "using a cached certificate");
@@ -485,39 +549,72 @@ impl CertificateStore {
         Ok(certificate)
     }
 
+    #[cfg(test)]
     async fn load_existing(
         &self,
         hosts: &[String],
     ) -> Option<(Arc<CertifiedKey>, CertificateValidity)> {
+        self.load_existing_with_legacy(hosts, std::slice::from_ref(&hosts.to_vec()))
+            .await
+    }
+
+    async fn load_existing_with_legacy(
+        &self,
+        hosts: &[String],
+        legacy_host_lists: &[Vec<String>],
+    ) -> Option<(Arc<CertifiedKey>, CertificateValidity)> {
         let canonical = canonical_hosts(hosts);
-        let directory = self.certificate_directory(&canonical);
-        let result = match tokio::fs::read(directory.join("bundle.pem")).await {
-            Ok(bundle) => parse_certified_key(&bundle, &bundle).and_then(|certificate| {
-                let validity = validate_and_inspect_certificate(&certificate, &canonical)?;
-                Ok((certificate, validity))
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                load_pem_pair_with_validity(
-                    &directory.join("certificate.pem"),
-                    &directory.join("private_key.pem"),
-                    &canonical,
-                )
-                .await
-            }
-            Err(error) => Err(error.into()),
-        };
-        match result {
-            Ok(loaded) => Some(loaded),
-            Err(error) => {
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_none_or(|error| error.kind() != std::io::ErrorKind::NotFound)
-                {
-                    warn!(hosts = ?canonical, %error, "ignoring an invalid cached certificate");
-                }
-                None
+        let canonical_dir = self.certificate_directory(&canonical);
+        let mut candidates = vec![canonical_dir.clone()];
+        for raw_hosts in legacy_host_lists {
+            let legacy_dir = self.legacy_certificate_directory(raw_hosts);
+            if legacy_dir != canonical_dir && !candidates.contains(&legacy_dir) {
+                candidates.push(legacy_dir);
             }
         }
+        for directory in candidates {
+            let result = match tokio::fs::read(directory.join("bundle.pem")).await {
+                Ok(bundle) => parse_certified_key(&bundle, &bundle).and_then(|certificate| {
+                    let validity = validate_and_inspect_certificate(&certificate, &canonical)?;
+                    Ok((certificate, validity))
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    load_pem_pair_with_validity(
+                        &directory.join("certificate.pem"),
+                        &directory.join("private_key.pem"),
+                        &canonical,
+                    )
+                    .await
+                }
+                Err(error) => Err(error.into()),
+            };
+            match result {
+                Ok(loaded) => return Some(loaded),
+                Err(error) => {
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_none_or(|error| error.kind() != std::io::ErrorKind::NotFound)
+                    {
+                        warn!(hosts = ?canonical, %error, "ignoring an invalid cached certificate");
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn legacy_certificate_directory(&self, hosts: &[String]) -> PathBuf {
+        let name = hosts
+            .first()
+            .map(|host| host.replace('*', "_wildcard_"))
+            .unwrap_or_else(|| "default".to_owned());
+        let digest = ring::digest::digest(&ring::digest::SHA256, hosts.join("\0").as_bytes());
+        let ca = ring::digest::digest(&ring::digest::SHA256, self.config.acme_ca.as_bytes());
+        self.config
+            .data_dir
+            .join("certificates")
+            .join(hex_digest(ca.as_ref()))
+            .join(format!("{}-{}", name, &hex_digest(digest.as_ref())[..16]))
     }
 
     fn certificate_directory(&self, hosts: &[String]) -> PathBuf {
@@ -683,7 +780,7 @@ impl CertificateStore {
                         if !identifier_allowed(&canonical, &identifier) {
                             bail!("unexpected ACME DNS-01 identifier {identifier}");
                         }
-                        let domain = identifier.trim_start_matches("*.");
+                        let domain = identifier.strip_prefix("*.").unwrap_or(&identifier);
                         let challenge_name = format!("_acme-challenge.{domain}");
                         let value = challenge.key_authorization().dns_value();
                         let zone = cloudflare.find_zone_for_name(domain).await?;
@@ -729,6 +826,10 @@ impl CertificateStore {
                         let mut challenge = authorization
                             .challenge(ChallengeType::Dns01)
                             .ok_or_else(|| anyhow!("CA offered no DNS-01 challenge"))?;
+                        let identifier = normalize_host(&challenge.identifier().to_string());
+                        if !identifier_allowed(&canonical, &identifier) {
+                            bail!("unexpected ACME DNS-01 identifier {identifier}");
+                        }
                         with_timeout(
                             ACME_RPC_TIMEOUT,
                             "ACME challenge set_ready",
@@ -811,13 +912,14 @@ impl CertificateStore {
         if let Some(cloudflare) = &self.cloudflare
             && !cleanup.is_empty()
         {
-            let cleanup_all = async {
-                for (path, pending) in cleanup {
+            let cleanup_all = stream::iter(cleanup).for_each_concurrent(
+                CONCURRENT_CLEANUPS,
+                |(path, pending)| async move {
                     if let Err(error) = remove_challenge(cloudflare, &path, pending).await {
                         warn!(%error, "ACME DNS cleanup deferred");
                     }
-                }
-            };
+                },
+            );
             if tokio::time::timeout(DNS_CLEANUP_GRACE, cleanup_all)
                 .await
                 .is_err()
@@ -864,25 +966,42 @@ impl CertificateStore {
             let mut remaining = Vec::new();
             for (zone, name, value) in pending {
                 let mut found = false;
+                let mut fallback_to_recursive = true;
                 if let Some(Some(auth)) = zone_resolvers.get(zone) {
                     match lookup_txt_contains(auth, name, value).await {
-                        Ok(true) => found = true,
-                        Ok(false) => {}
-                        Err(err) => last_error = Some(err),
+                        TxtLookup::Found => {
+                            found = true;
+                            fallback_to_recursive = false;
+                        }
+                        TxtLookup::NotFound => {
+                            // Authoritative NS answered cleanly that TXT is not published yet;
+                            // avoid poisoning recursive resolvers with NXDOMAIN.
+                            fallback_to_recursive = false;
+                        }
+                        TxtLookup::CnameReferral => {
+                            fallback_to_recursive = true;
+                        }
+                        TxtLookup::Error(err) => {
+                            last_error = Some(err);
+                            fallback_to_recursive = true;
+                        }
                     }
                 }
-                if !found {
+                if !found && fallback_to_recursive {
                     match lookup_txt_contains(&resolvers.cloudflare, name, value).await {
-                        Ok(true) => found = true,
-                        Ok(false) => {}
-                        Err(err) => last_error = Some(err),
+                        TxtLookup::Found => found = true,
+                        TxtLookup::NotFound | TxtLookup::CnameReferral => {}
+                        TxtLookup::Error(err) => last_error = Some(err),
                     }
                 }
-                if !found && let Some(system) = &resolvers.system {
+                if !found
+                    && fallback_to_recursive
+                    && let Some(system) = &resolvers.system
+                {
                     match lookup_txt_contains(system, name, value).await {
-                        Ok(true) => found = true,
-                        Ok(false) => {}
-                        Err(err) => last_error = Some(err),
+                        TxtLookup::Found => found = true,
+                        TxtLookup::NotFound | TxtLookup::CnameReferral => {}
+                        TxtLookup::Error(err) => last_error = Some(err),
                     }
                 }
                 if !found {
@@ -979,25 +1098,41 @@ impl CertificateStore {
     }
 }
 
-async fn lookup_txt_contains(
-    resolver: &TokioResolver,
-    name: &str,
-    expected: &str,
-) -> Result<bool, String> {
+enum TxtLookup {
+    Found,
+    NotFound,
+    CnameReferral,
+    Error(String),
+}
+
+async fn lookup_txt_contains(resolver: &TokioResolver, name: &str, expected: &str) -> TxtLookup {
     match tokio::time::timeout(Duration::from_secs(5), resolver.txt_lookup(name)).await {
-        Ok(Ok(records)) => Ok(records.answers().iter().any(|record| {
-            matches!(
-                &record.data,
-                hickory_resolver::proto::rr::RData::TXT(text)
-                    if text
-                        .txt_data
-                        .iter()
-                        .flat_map(|part| part.iter().copied())
-                        .eq(expected.bytes())
-            )
-        })),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err("DNS lookup timed out".to_owned()),
+        Ok(Ok(records)) => {
+            if records.answers().iter().any(|record| {
+                matches!(
+                    &record.data,
+                    hickory_resolver::proto::rr::RData::TXT(text)
+                        if text
+                            .txt_data
+                            .iter()
+                            .flat_map(|part| part.iter().copied())
+                            .eq(expected.bytes())
+                )
+            }) {
+                TxtLookup::Found
+            } else if records
+                .answers()
+                .iter()
+                .any(|record| matches!(&record.data, hickory_resolver::proto::rr::RData::CNAME(_)))
+            {
+                TxtLookup::CnameReferral
+            } else {
+                TxtLookup::NotFound
+            }
+        }
+        Ok(Err(error)) if error.is_no_records_found() => TxtLookup::NotFound,
+        Ok(Err(error)) => TxtLookup::Error(error.to_string()),
+        Err(_) => TxtLookup::Error("DNS lookup timed out".to_owned()),
     }
 }
 
@@ -1284,13 +1419,15 @@ fn parsed_certificate_covers_hosts(
             .ok();
         let covered = certificate.extensions().iter().any(|extension| {
             matches!(extension.parsed_extension(), ParsedExtension::SubjectAlternativeName(san)
-            if san.general_names.iter().any(|name| match name {
-                GeneralName::DNSName(pattern) => dns_pattern_matches(pattern, &host),
-                GeneralName::IPAddress(address) => ip_candidate.is_some_and(|ip| match ip {
-                    std::net::IpAddr::V4(ip) => ip.octets().as_slice() == *address,
-                    std::net::IpAddr::V6(ip) => ip.octets().as_slice() == *address,
-                }),
-                _ => false,
+            if san.general_names.iter().any(|name| {
+                if let Some(ip) = ip_candidate {
+                    matches!(name, GeneralName::IPAddress(address) if match ip {
+                        std::net::IpAddr::V4(v4) => v4.octets().as_slice() == *address,
+                        std::net::IpAddr::V6(v6) => v6.octets().as_slice() == *address,
+                    })
+                } else {
+                    matches!(name, GeneralName::DNSName(pattern) if dns_pattern_matches(pattern, &host))
+                }
             }))
         });
         if !covered {
@@ -1313,10 +1450,9 @@ fn dns_pattern_matches(pattern: &str, host: &str) -> bool {
 
 fn identifier_allowed(hosts: &[String], identifier: &str) -> bool {
     let target = normalize_host(identifier);
-    let target_base = target.trim_start_matches("*.");
     hosts.iter().any(|host| {
         let normalized = normalize_host(host);
-        normalized == target || normalized.trim_start_matches("*.") == target_base
+        normalized == target || normalized.strip_prefix("*.") == Some(target.as_str())
     })
 }
 
@@ -1332,10 +1468,14 @@ fn canonical_hosts(hosts: &[String]) -> Vec<String> {
 }
 
 async fn create_secret_dir_all(base: &Path, path: &Path) -> Result<()> {
-    tokio::fs::create_dir_all(path).await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+
+        tokio::fs::create_dir_all(base).await?;
+        let mut builder = tokio::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path).await?;
         let mode = std::fs::Permissions::from_mode(0o700);
         let mut current = path;
         loop {
@@ -1350,7 +1490,10 @@ async fn create_secret_dir_all(base: &Path, path: &Path) -> Result<()> {
         }
     }
     #[cfg(not(unix))]
-    let _ = base;
+    {
+        let _ = base;
+        tokio::fs::create_dir_all(path).await?;
+    }
     Ok(())
 }
 
@@ -1495,8 +1638,60 @@ mod tests {
         assert!(identifier_allowed(&hosts, "example.com"));
         assert!(identifier_allowed(&hosts, "*.example.com"));
         assert!(identifier_allowed(&hosts, "API.EXAMPLE.NET."));
+        assert!(!identifier_allowed(&hosts, "*.*.example.com"));
         assert!(!identifier_allowed(&hosts, "evil.org"));
         assert!(!identifier_allowed(&hosts, "other.example.com"));
+
+        // Apex-only host must NOT accept wildcard identifier.
+        let apex_only = canonical_hosts(&["example.com".to_owned()]);
+        assert!(identifier_allowed(&apex_only, "example.com"));
+        assert!(!identifier_allowed(&apex_only, "*.example.com"));
+    }
+
+    #[test]
+    fn ip_hosts_only_match_ip_san_not_wildcard_dns_san() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let generated = rcgen::generate_simple_self_signed(vec!["*.0.0.1".to_owned()]).unwrap();
+        let cert = parse_certified_key(
+            generated.cert.pem().as_bytes(),
+            generated.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        assert!(validate_and_inspect_certificate(&cert, &["127.0.0.1".to_owned()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn load_existing_falls_back_to_legacy_v052_certificate_directory() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("raddy-acme-legacy-{}", std::process::id()));
+        let raw_hosts = vec!["www.example.test".to_owned(), "example.test".to_owned()];
+        let config = Config {
+            data_dir: root.clone(),
+            sites: vec![SiteConfig {
+                hosts: raw_hosts.clone(),
+                tls: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = CertificateStore::new(Arc::new(config), None);
+        let legacy_dir = store.legacy_certificate_directory(&raw_hosts);
+        assert_ne!(legacy_dir, store.certificate_directory(&raw_hosts));
+        create_secret_dir_all(&root, &legacy_dir).await.unwrap();
+        let generated = rcgen::generate_simple_self_signed(raw_hosts.clone()).unwrap();
+        let bundle = format!(
+            "{}\n{}",
+            generated.cert.pem(),
+            generated.signing_key.serialize_pem()
+        );
+        write_atomic(&legacy_dir.join("bundle.pem"), bundle.as_bytes(), true)
+            .await
+            .unwrap();
+
+        assert!(store.load_existing(&raw_hosts).await.is_some());
+        store.provision().await.unwrap();
+        assert!(!store.has_pending_http01());
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[test]

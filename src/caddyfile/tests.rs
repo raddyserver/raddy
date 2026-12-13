@@ -1166,6 +1166,83 @@ example.com {{
     assert_eq!(merged.cloudflare.timeout_secs, 45);
     assert_eq!(merged.cloudflare.retries, 5);
     assert_eq!(merged.cloudflare.zone_token.as_deref(), Some(TOKEN));
+
+    // Matching explicit timeout/retries across sites succeeds; conflicting values are rejected
+    assert!(
+        parse(&format!(
+            r#"
+{{
+    cloudflare {{
+        api_token {TOKEN}
+        timeout 45s
+        retries 5
+    }}
+}}
+example.com {{
+    tls {{
+        dns cloudflare {{
+            api_token {TOKEN}
+            timeout 45s
+            retries 5
+        }}
+    }}
+    respond ok
+}}
+"#
+        ))
+        .is_ok()
+    );
+    assert!(
+        parse(&format!(
+            r#"
+{{
+    cloudflare {{
+        api_token {TOKEN}
+        timeout 45s
+    }}
+}}
+example.com {{
+    tls {{
+        dns cloudflare {{
+            api_token {TOKEN}
+            timeout 15s
+        }}
+    }}
+    respond ok
+}}
+"#
+        ))
+        .unwrap_err()
+        .to_string()
+        .contains("same Cloudflare timeout")
+    );
+    assert!(
+        parse(&format!(
+            r#"
+a.example.com {{
+    tls {{
+        dns cloudflare {{
+            api_token {TOKEN}
+            retries 5
+        }}
+    }}
+    respond ok
+}}
+b.example.com {{
+    tls {{
+        dns cloudflare {{
+            api_token {TOKEN}
+            retries 2
+        }}
+    }}
+    respond ok
+}}
+"#
+        ))
+        .unwrap_err()
+        .to_string()
+        .contains("same Cloudflare retries")
+    );
 }
 
 #[test]

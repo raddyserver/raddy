@@ -98,6 +98,7 @@ pub async fn serve_connection_with_drain(
 ) -> Result<(), BoxError> {
     let mut stream = stream;
     let mut buffer = BytesMut::with_capacity(INITIAL_BUFFER_CAPACITY);
+    let mut sync_iters: u32 = 0;
     loop {
         if buffer.is_empty() {
             if buffer.capacity() > SHRINK_BUFFER_THRESHOLD {
@@ -108,15 +109,23 @@ pub async fn serve_connection_with_drain(
             }
         }
         let read = if !buffer.is_empty() {
+            sync_iters += 1;
             read_request_buffered(&mut stream, &mut buffer, server.max_header_size()).await?
         } else {
             match stream.try_read_buf(&mut buffer) {
                 Ok(0) => ReadRequest::Closed,
                 Ok(_) => {
+                    sync_iters += 1;
                     read_request_buffered(&mut stream, &mut buffer, server.max_header_size())
                         .await?
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    sync_iters = 0;
                     tokio::select! {
                         biased;
                         _ = connections.drain.cancelled() => return Ok(()),
@@ -188,6 +197,7 @@ pub async fn serve_connection_with_drain(
         let resolved = if let Some(cached) = files.resolve_cached(path) {
             Ok(cached)
         } else {
+            sync_iters = 0;
             files.resolve(path).await
         };
         let query = if let Ok(ref file) = resolved
@@ -199,6 +209,7 @@ pub async fn serve_connection_with_drain(
         };
         buffer.advance(request.consumed);
 
+        let mut force_close = close;
         match resolved {
             Ok(file) => {
                 if let Some(location) = file.redirect_location() {
@@ -210,16 +221,17 @@ pub async fn serve_connection_with_drain(
                         close,
                     )
                     .await?;
-                } else {
-                    send_file(
-                        &mut stream,
-                        files,
-                        &file,
-                        request.conditions.as_ref(),
-                        head,
-                        close,
-                    )
-                    .await?;
+                } else if send_file(
+                    &mut stream,
+                    files,
+                    &file,
+                    request.conditions.as_ref(),
+                    head,
+                    close,
+                )
+                .await?
+                {
+                    force_close = true;
                 }
             }
             Err(error) => {
@@ -239,8 +251,12 @@ pub async fn serve_connection_with_drain(
                 }
             }
         }
-        if close {
+        if force_close {
             return Ok(());
+        }
+        if sync_iters >= 32 {
+            sync_iters = 0;
+            tokio::task::consume_budget().await;
         }
     }
 }
@@ -464,6 +480,12 @@ fn parse_request(buffer: &[u8]) -> Result<Option<RequestHead>, BoxError> {
                     has_body |= length != 0;
                 } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
                     has_body = true;
+                } else if header.name.eq_ignore_ascii_case("expect") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Expect header delegates to Hyper",
+                    )
+                    .into());
                 } else if matches!(
                     header.name.as_bytes().first(),
                     Some(b'i' | b'I' | b'r' | b'R')
@@ -686,10 +708,12 @@ async fn write_inline_buffered(
         return Ok(());
     }
     if total > INLINE_SCRATCH_LIMIT {
-        let mut slices = [b"".as_slice(); 4];
-        let count = parts.len().min(slices.len());
-        slices[..count].copy_from_slice(&parts[..count]);
-        return write_all_vectored(stream, &mut slices[..count], transfer_budget).await;
+        for chunk in parts.chunks(4) {
+            let mut slices = [b"".as_slice(); 4];
+            slices[..chunk.len()].copy_from_slice(chunk);
+            write_all_vectored(stream, &mut slices[..chunk.len()], transfer_budget).await?;
+        }
+        return Ok(());
     }
     // Single-syscall write(2) fast path using thread-local L1-hot scratch buffer.
     let remainder = INLINE_SCRATCH.with(|cell| {
@@ -706,7 +730,14 @@ async fn write_inline_buffered(
             )),
             Ok(n) if n == total => Ok(None),
             Ok(n) => Ok(Some(buf[n..].to_vec())),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(Some(buf.clone())),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(Some(buf.clone()))
+            }
             Err(error) => Err(error),
         }
     })?;
@@ -759,7 +790,11 @@ async fn write_all_vectored(
                 return Ok(());
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) => {}
         Err(error) => return Err(error),
     }
 
@@ -891,38 +926,39 @@ async fn send_file(
     conditions: Option<&HeaderMap>,
     head: bool,
     close: bool,
-) -> Result<(), BoxError> {
-    // Ultra-fast unconditional inline path: zero Arc::clone, single contiguous write(2) syscall.
-    if conditions.is_none() {
+) -> Result<bool, BoxError> {
+    // Ultra-fast unconditional inline path for in-memory cached bodies:
+    // zero Arc::clone, single contiguous write(2) syscall.
+    if conditions.is_none()
+        && let Some(body) = &file.body
+    {
         let date = current_http_date();
         let suffix: &[u8] = if close {
             b"Connection: close\r\n\r\n"
         } else {
             b"\r\n"
         };
-        if head || file.length == 0 {
+        if head || body.is_empty() {
             write_inline_buffered(
                 stream,
                 &[&file.response_header_prefix[..], &date[..], suffix],
                 WRITE_TIMEOUT,
             )
             .await?;
-            return Ok(());
+            return Ok(false);
         }
-        if let Some(body) = &file.body {
-            write_inline_buffered(
-                stream,
-                &[
-                    &file.response_header_prefix[..],
-                    &date[..],
-                    suffix,
-                    &body[..],
-                ],
-                transfer_timeout(body.len() as u64),
-            )
-            .await?;
-            return Ok(());
-        }
+        write_inline_buffered(
+            stream,
+            &[
+                &file.response_header_prefix[..],
+                &date[..],
+                suffix,
+                &body[..],
+            ],
+            transfer_timeout(body.len() as u64),
+        )
+        .await?;
+        return Ok(false);
     }
 
     let mut active_file = file.clone();
@@ -931,15 +967,15 @@ async fn send_file(
     });
     let mut active_fd: Option<Arc<File>> = None;
 
-    // For uncached-body files being streamed (not HEAD, not 304/412/416, non-empty),
-    // verify FileIdentity before writing headers so in-place edits never mismatch ETag/Content-Length.
+    // For uncached-body files (both GET and HEAD), verify FileIdentity before writing headers
+    // so in-place edits/deletes/symlinks refresh the cache and preserve 403/404/500 accurately.
     let needs_fd = active_file.body.is_none()
-        && !head
-        && match &reply {
-            FileReply::Full => active_file.length > 0,
-            FileReply::Partial(range) => range.end > range.start,
-            FileReply::Status(_) => false,
-        };
+        && (head
+            || match &reply {
+                FileReply::Full => active_file.length > 0,
+                FileReply::Partial(range) => range.end > range.start,
+                FileReply::Status(_) => false,
+            });
     if needs_fd {
         let valid_cached = active_file.file.as_ref().and_then(|f| {
             let meta = f.metadata().ok()?;
@@ -948,7 +984,7 @@ async fn send_file(
         if let Some(f) = valid_cached {
             active_fd = Some(f);
         } else {
-            match files.open_for_streaming_async(&active_file).await {
+            match files.open_for_streaming_static(&active_file).await {
                 Ok((fresh_fd, fresh_cached)) => {
                     if !Arc::ptr_eq(&fresh_cached, &active_file) {
                         active_file = fresh_cached;
@@ -958,17 +994,19 @@ async fn send_file(
                     }
                     active_fd = Some(Arc::new(fresh_fd));
                 }
-                Err(_) => {
+                Err(error) => {
+                    let keep_open =
+                        !close && matches!(error, StaticError::NotFound | StaticError::Forbidden);
                     write_error(
                         stream,
-                        StatusCode::NOT_FOUND,
-                        "not found\n",
+                        error.status(),
+                        error.message(),
                         head,
-                        close,
+                        !keep_open,
                         None,
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(!keep_open);
                 }
             }
         }
@@ -989,7 +1027,7 @@ async fn send_file(
                 WRITE_TIMEOUT,
             )
             .await?;
-            return Ok(());
+            return Ok(false);
         }
         if let Some(body) = &active_file.body {
             write_inline_buffered(
@@ -1003,17 +1041,18 @@ async fn send_file(
                 transfer_timeout(body.len() as u64),
             )
             .await?;
-            return Ok(());
+            return Ok(false);
         }
         let fd = active_fd.ok_or_else(|| io::Error::other("missing file descriptor"))?;
-        return sendfile(
+        sendfile(
             stream,
             &fd,
             [&active_file.response_header_prefix[..], &date[..], suffix],
             0,
             active_file.length,
         )
-        .await;
+        .await?;
+        return Ok(false);
     }
 
     let headers = active_file.response_headers(&files.response_headers, &reply);
@@ -1044,14 +1083,15 @@ async fn send_file(
                 let slice = &body[range.start as usize..range.end as usize];
                 write_inline_buffered(stream, &[header.as_bytes(), slice], transfer_timeout(len))
                     .await?;
-                return Ok(());
+                return Ok(false);
             }
             let fd = active_fd.ok_or_else(|| io::Error::other("missing file descriptor"))?;
-            sendfile(stream, &fd, [header.as_bytes(), &[], &[]], range.start, len).await
+            sendfile(stream, &fd, [header.as_bytes(), &[], &[]], range.start, len).await?;
+            Ok(false)
         }
         FileReply::Status(_) => {
             write_inline_buffered(stream, &[header.as_bytes()], WRITE_TIMEOUT).await?;
-            Ok(())
+            Ok(false)
         }
         FileReply::Full => unreachable!(),
     }
@@ -1098,6 +1138,11 @@ fn response_header(
     }
     output.push_str("\r\n");
     output
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sendfile_made_progress(error_kind: io::ErrorKind, sent: usize) -> bool {
+    error_kind == io::ErrorKind::WouldBlock && sent > 0
 }
 
 #[cfg(target_os = "macos")]
@@ -1202,10 +1247,7 @@ async fn sendfile(
                         if error.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
-                        if error.kind() == io::ErrorKind::WouldBlock
-                            && header_sent == header_total
-                            && offset == end
-                        {
+                        if macos_sendfile_made_progress(error.kind(), sent) {
                             return Ok(());
                         }
                         return Err(error);
@@ -1243,7 +1285,7 @@ async fn sendfile(
                         if error.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
-                        if error.kind() == io::ErrorKind::WouldBlock && offset == end {
+                        if macos_sendfile_made_progress(error.kind(), nbytes as usize) {
                             return Ok(());
                         }
                         return Err(error);
@@ -1739,6 +1781,98 @@ mod tests {
         })
         .await
         .expect("backpressure / HEAD 431 test timed out");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn expect_header_delegates_and_macos_sendfile_progress_resets_deadline() {
+        assert!(
+            parse_request(
+                b"GET /small.txt HTTP/1.1\r\nHost: static.local\r\nExpect: unknown\r\n\r\n"
+            )
+            .is_err()
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(macos_sendfile_made_progress(io::ErrorKind::WouldBlock, 1));
+            assert!(macos_sendfile_made_progress(
+                io::ErrorKind::WouldBlock,
+                65536
+            ));
+            assert!(!macos_sendfile_made_progress(io::ErrorKind::WouldBlock, 0));
+            assert!(!macos_sendfile_made_progress(
+                io::ErrorKind::BrokenPipe,
+                100
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn head_large_file_detects_in_place_edit_and_symlink_403() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("raddy-static-h403-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("big.bin"), vec![b'A'; 32 * 1024]).unwrap();
+        std::fs::write(root.join("secret.bin"), vec![b'S'; 32 * 1024]).unwrap();
+
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "http_addr": "127.0.0.1:0",
+            "static_cache_ttl_secs": 30,
+            "sites": [{"hosts": ["static.local"], "tls": false, "root": root}]
+        }))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            let srv = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                serve_connection(stream, server, peer).await.unwrap();
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+
+            // Prime cache with HEAD /big.bin (32768 bytes)
+            client
+                .write_all(b"HEAD /big.bin HTTP/1.1\r\nHost: static.local\r\n\r\n")
+                .await
+                .unwrap();
+            let n = client.read(&mut buf).await.unwrap();
+            let r1 = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(r1.contains("Content-Length: 32768\r\n"), "{r1}");
+
+            // Edit in-place to 24576 bytes -> HEAD must see updated Content-Length!
+            std::fs::write(root.join("big.bin"), vec![b'B'; 24 * 1024]).unwrap();
+            client
+                .write_all(b"HEAD /big.bin HTTP/1.1\r\nHost: static.local\r\n\r\n")
+                .await
+                .unwrap();
+            let n = client.read(&mut buf).await.unwrap();
+            let r2 = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(r2.contains("Content-Length: 24576\r\n"), "{r2}");
+
+            // Replace with symlink -> HEAD must return 403 Forbidden (not 404)!
+            std::fs::remove_file(root.join("big.bin")).unwrap();
+            std::os::unix::fs::symlink("secret.bin", root.join("big.bin")).unwrap();
+            client
+                .write_all(
+                    b"HEAD /big.bin HTTP/1.1\r\nHost: static.local\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut resp3 = Vec::new();
+            client.read_to_end(&mut resp3).await.unwrap();
+            let r3 = std::str::from_utf8(&resp3).unwrap();
+            assert!(r3.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{r3}");
+
+            srv.await.unwrap();
+        })
+        .await
+        .expect("HEAD edit/403 test timed out");
 
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -146,13 +146,16 @@ impl Pool {
                         continue;
                     }
                     None => {
-                        if let Some(parts) = replay_parts.take() {
+                        let err = error.into_error();
+                        if is_stale_connection_error(&err)
+                            && let Some(parts) = replay_parts.take()
+                        {
                             // Stale keep-alive socket closed concurrently with sending an
                             // idempotent bodyless request; fall through to a fresh connection.
                             request = Request::from_parts(parts, empty_body());
                             break;
                         }
-                        return Err(error.into_error().into());
+                        return Err(err.into());
                     }
                 },
             }
@@ -185,6 +188,26 @@ impl Lease {
     pub(crate) fn recycle(self) {
         self.pool.put(self.tx);
     }
+}
+
+fn is_stale_connection_error(err: &hyper::Error) -> bool {
+    if err.is_closed() || err.is_incomplete_message() || err.is_canceled() {
+        return true;
+    }
+    let mut source = std::error::Error::source(err);
+    while let Some(inner) = source {
+        if let Some(io_err) = inner.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionAborted
+            );
+        }
+        source = inner.source();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -305,6 +328,50 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn never_replays_get_on_malformed_upstream_http_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin: Uri = format!("http://{addr}/").parse().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepts_bg.fetch_add(1, Ordering::Relaxed);
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(b"NOT_VALID_HTTP\r\n\r\n").await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let pool = Arc::new(Pool::default());
+
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("/warm")
+            .body(empty_body())
+            .unwrap();
+        let (resp1, lease1) = pool.request(&connector, &origin, req1, true).await.unwrap();
+        let _ = resp1.into_body().collect().await.unwrap();
+        lease1.recycle();
+        tokio::task::yield_now().await;
+
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/bad")
+            .body(empty_body())
+            .unwrap();
+        assert!(pool.request(&connector, &origin, req2, true).await.is_err());
         assert_eq!(accepts.load(Ordering::Relaxed), 1);
         server.abort();
     }

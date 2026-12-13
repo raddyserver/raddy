@@ -31,6 +31,7 @@ use crate::{
 };
 
 const INITIAL_PREFIX_CAP: usize = 2048;
+const MAX_HANDSHAKE_RECORDS: usize = 64;
 const SCRATCH_BUF_SIZE: usize = 16 * 1024;
 const MAX_ITERS_PER_POLL: usize = 8;
 const DNS_CACHE_DEFAULT_TTL: Duration = Duration::from_secs(30);
@@ -111,21 +112,26 @@ impl DnsCache {
     fn get_cached(&self, host: &str) -> Option<(Arc<[IpAddr]>, std::time::Instant)> {
         let now = std::time::Instant::now();
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get(host)?;
+        let entry = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            guard.get(&host.to_ascii_lowercase())?
+        } else {
+            guard.get(host)?
+        };
         (entry.expires_at > now).then(|| (entry.ips.clone(), entry.inserted_at))
     }
 
     fn insert(&self, host: &str, ips: Arc<[IpAddr]>, ttl: Duration) {
+        let key = host.to_ascii_lowercase();
         let now = std::time::Instant::now();
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= DNS_CACHE_MAX_ENTRIES && !guard.contains_key(host) {
+        if guard.len() >= DNS_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
             guard.retain(|_, entry| entry.expires_at > now);
             if guard.len() >= DNS_CACHE_MAX_ENTRIES {
                 guard.clear();
             }
         }
         guard.insert(
-            host.to_owned(),
+            key,
             CachedIps {
                 ips,
                 expires_at: now + ttl,
@@ -135,16 +141,23 @@ impl DnsCache {
     }
 
     fn invalidate(&self, host: &str) {
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(host);
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            guard.remove(&host.to_ascii_lowercase());
+        } else {
+            guard.remove(host);
+        }
     }
 
     async fn resolve_fresh(&self, host: &str, port: u16) -> io::Result<Arc<[IpAddr]>> {
-        let dns = self
-            .resolver
-            .get_or_init(|| Resolver::builder_tokio().ok().and_then(|b| b.build().ok()));
+        let dns = self.resolver.get_or_init(|| {
+            let mut options = hickory_resolver::config::ResolverOpts::default();
+            // Disable Hickory's internal LRU cache so DnsCache::invalidate always fetches fresh DNS.
+            options.cache_size = 0;
+            Resolver::builder_tokio()
+                .ok()
+                .and_then(|b| b.with_options(options).build().ok())
+        });
         if let Some(dns) = dns
             && let Ok(lookup) = dns.lookup_ip(host).await
         {
@@ -174,28 +187,77 @@ impl DnsCache {
         Ok(ips)
     }
 
-    async fn connect(&self, host: &str, port: u16) -> io::Result<TcpStream> {
+    async fn connect(&self, host: &str, port: u16, budget: Duration) -> io::Result<TcpStream> {
+        let deadline = Instant::now() + budget;
         if let Some((ips, inserted_at)) = self.get_cached(host) {
-            match connect_any_ip(&ips, port).await {
+            let can_refresh = inserted_at.elapsed() >= DNS_CACHE_MIN_TTL;
+            let attempt_budget = if can_refresh {
+                (budget / 2).max(Duration::from_millis(250).min(budget))
+            } else {
+                budget
+            };
+            match connect_any_ip(&ips, port, attempt_budget).await {
                 Ok(stream) => return Ok(stream),
-                Err(err) if inserted_at.elapsed() < DNS_CACHE_MIN_TTL => return Err(err),
+                Err(err) if !can_refresh => return Err(err),
                 Err(_) => {
-                    // Cached IP failed after at least 1s; refresh once before failing over.
+                    // Cached IP failed (refused or timed out) after >= 1s; invalidate and refresh once.
                     self.invalidate(host);
                 }
             }
         }
-        let ips = self.resolve_fresh(host, port).await?;
-        connect_any_ip(&ips, port).await
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out connecting to {host}:{port}"),
+            ));
+        }
+        let ips = timeout(remaining, self.resolve_fresh(host, port))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("DNS lookup timed out for {host}"),
+                )
+            })??;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out connecting to {host}:{port}"),
+            ));
+        }
+        connect_any_ip(&ips, port, remaining).await
     }
 }
 
-async fn connect_any_ip(ips: &[IpAddr], port: u16) -> io::Result<TcpStream> {
+async fn connect_any_ip(ips: &[IpAddr], port: u16, budget: Duration) -> io::Result<TcpStream> {
+    let count = ips.len();
+    if count == 0 {
+        return Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
+    }
+    if count == 1 {
+        return timeout(budget, TcpStream::connect(SocketAddr::new(ips[0], port)))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?;
+    }
+    let deadline = Instant::now() + budget;
     let mut last_err = None;
-    for &ip in ips {
-        match TcpStream::connect(SocketAddr::new(ip, port)).await {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
+    for (idx, &ip) in ips.iter().enumerate() {
+        let remaining = if idx == 0 {
+            budget
+        } else {
+            deadline.saturating_duration_since(Instant::now())
+        };
+        if remaining.is_zero() {
+            return Err(last_err
+                .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect timed out")));
+        }
+        let per_ip = remaining / (count - idx) as u32;
+        match timeout(per_ip, TcpStream::connect(SocketAddr::new(ip, port))).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last_err = Some(err),
+            Err(_) => last_err = Some(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")),
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
@@ -224,16 +286,20 @@ impl UpstreamTarget {
             && !host.is_empty()
         {
             let host = host.trim_matches(['[', ']']);
-            return Self::Host(host.to_owned(), port);
+            return Self::Host(host.to_ascii_lowercase(), port);
         }
         Self::Raw(raw.to_owned())
     }
 
-    async fn connect(&self, dns_cache: &DnsCache) -> io::Result<TcpStream> {
+    async fn connect(&self, dns_cache: &DnsCache, budget: Duration) -> io::Result<TcpStream> {
         match self {
-            Self::Addr(addr) => TcpStream::connect(*addr).await,
-            Self::Host(host, port) => dns_cache.connect(host, *port).await,
-            Self::Raw(raw) => TcpStream::connect(raw.as_str()).await,
+            Self::Addr(addr) => timeout(budget, TcpStream::connect(*addr))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?,
+            Self::Host(host, port) => dns_cache.connect(host, *port, budget).await,
+            Self::Raw(raw) => timeout(budget, TcpStream::connect(raw.as_str()))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?,
         }
     }
 }
@@ -480,11 +546,13 @@ impl StreamProxy {
         let total_budget = Duration::from_secs(self.listener.connect_timeout_secs);
         if count == 1 {
             let target = &route.upstreams[0];
-            return match timeout(total_budget, target.connect(&self.dns_cache)).await {
-                Ok(Ok(stream)) => Ok((stream, target)),
-                Ok(Err(error)) => Err(anyhow::Error::new(error)
+            return match target.connect(&self.dns_cache, total_budget).await {
+                Ok(stream) => Ok((stream, target)),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    Err(anyhow!("timed out connecting to upstream {target}"))
+                }
+                Err(error) => Err(anyhow::Error::new(error)
                     .context(format!("failed to connect to upstream {target}"))),
-                Err(_) => Err(anyhow!("timed out connecting to upstream {target}")),
             };
         }
         let start = route.next_upstream.fetch_add(1, Ordering::Relaxed) % count;
@@ -503,18 +571,18 @@ impl StreamProxy {
             }
             let left = (count - attempt) as u32;
             let per_attempt = remaining / left;
-            match timeout(per_attempt, target.connect(&self.dns_cache)).await {
-                Ok(Ok(stream)) => return Ok((stream, target)),
-                Ok(Err(error)) => {
+            match target.connect(&self.dns_cache, per_attempt).await {
+                Ok(stream) => return Ok((stream, target)),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    debug!(upstream = %target, attempt = attempt + 1, count, "stream upstream connect timed out");
+                    last_error = Some(anyhow!("timed out connecting to upstream {target}"));
+                }
+                Err(error) => {
                     debug!(upstream = %target, %error, attempt = attempt + 1, count, "stream upstream connect failed");
                     last_error = Some(
                         anyhow::Error::new(error)
                             .context(format!("failed to connect to upstream {target}")),
                     );
-                }
-                Err(_) => {
-                    debug!(upstream = %target, attempt = attempt + 1, count, "stream upstream connect timed out");
-                    last_error = Some(anyhow!("timed out connecting to upstream {target}"));
                 }
             }
         }
@@ -606,15 +674,24 @@ pub(crate) async fn read_sni(
     buffer: &mut BytesMut,
     limit: usize,
 ) -> Result<Option<String>> {
-    // Allow 5-byte TLS record header overhead above the handshake payload limit so a
-    // spec-maximum 16,384-byte TLSPlaintext record fits within the default 16,384 limit.
-    let wire_limit = limit.saturating_add(5);
-    let mut record_offset = 0;
+    // Bound reassembled handshake payload bytes separately from 5-byte TLS record headers
+    // (capped at MAX_HANDSHAKE_RECORDS) so multi-record ClientHellos up to `limit` succeed.
+    let mut record_offset = 0usize;
+    let mut records = 0usize;
+    let mut handshake_bytes = 0usize;
     let mut fragmented = Vec::new();
     let mut hello_length = None;
     loop {
-        while buffer.len() < record_offset + 5 {
-            read_chunk(stream, buffer, wire_limit).await?;
+        records += 1;
+        if records > MAX_HANDSHAKE_RECORDS {
+            bail!("too many TLS handshake records");
+        }
+        let header_end = record_offset
+            .checked_add(5)
+            .ok_or_else(|| anyhow!("TLS record length overflow"))?;
+        let read_cap = header_end.saturating_add(limit.saturating_sub(handshake_bytes));
+        while buffer.len() < header_end {
+            read_chunk(stream, buffer, read_cap).await?;
         }
         if buffer[record_offset] != 22 {
             bail!("TLS connection does not start with a handshake record");
@@ -629,20 +706,21 @@ pub(crate) async fn read_sni(
         if record_length == 0 {
             bail!("empty TLS handshake record");
         }
-        let record_end = record_offset
-            .checked_add(
-                5_usize
-                    .checked_add(record_length)
-                    .ok_or_else(|| anyhow!("TLS record length overflow"))?,
-            )
+        let next_handshake_bytes = handshake_bytes
+            .checked_add(record_length)
             .ok_or_else(|| anyhow!("TLS record length overflow"))?;
-        if record_end > wire_limit {
+        if next_handshake_bytes > limit {
             bail!("TLS record exceeds handshake limit");
         }
+        handshake_bytes = next_handshake_bytes;
+        let record_end = header_end
+            .checked_add(record_length)
+            .ok_or_else(|| anyhow!("TLS record length overflow"))?;
+        let read_cap = record_end.saturating_add(limit.saturating_sub(handshake_bytes));
         while buffer.len() < record_end {
-            read_chunk(stream, buffer, wire_limit).await?;
+            read_chunk(stream, buffer, read_cap).await?;
         }
-        let handshake = &buffer[record_offset + 5..record_end];
+        let handshake = &buffer[header_end..record_end];
         if record_offset == 0 && handshake.len() >= 4 {
             let length = client_hello_length(handshake, limit)?;
             if let Some(hello) = handshake.get(..length) {
@@ -771,7 +849,7 @@ fn parse_client_hello(data: &[u8]) -> Result<Option<String>> {
                     bail!("ClientHello contains multiple host_name entries");
                 }
                 let name = std::str::from_utf8(&data[names..name_end])?;
-                let normalized = name.trim_end_matches('.');
+                let normalized = name.strip_suffix('.').unwrap_or(name);
                 if normalized.is_empty()
                     || normalized.split('.').any(|label| {
                         label.is_empty()
@@ -1004,7 +1082,9 @@ impl Future for BiCopy<'_> {
                 this.c2u.release_if_empty();
                 this.u2c.release_if_empty();
             }
-            this.sleep.as_mut().reset(Instant::now() + this.tick);
+            if let Some(next_deadline) = Instant::now().checked_add(this.tick) {
+                this.sleep.as_mut().reset(next_deadline);
+            }
         }
 
         Poll::Pending
@@ -1419,23 +1499,26 @@ mod tests {
         let cache = DnsCache::default();
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
         cache.insert(
-            "origin.raddy.test.",
+            "Origin.Raddy.Test.",
             Arc::from([loopback]),
             Duration::from_secs(30),
         );
+        // Case-insensitive lookup hits the cached entry.
         let (ips, _) = cache.get_cached("origin.raddy.test.").unwrap();
         assert_eq!(ips.as_ref(), &[loopback]);
 
         // Connect through cached entry directly to a local listener without any DNS query.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (conn, accepted) =
-            tokio::join!(cache.connect("origin.raddy.test.", port), listener.accept());
+        let (conn, accepted) = tokio::join!(
+            cache.connect("origin.raddy.test.", port, Duration::from_secs(2)),
+            listener.accept()
+        );
         assert!(conn.is_ok());
         assert!(accepted.is_ok());
 
-        // Invalidation clears entry.
-        cache.invalidate("origin.raddy.test.");
+        // Invalidation clears entry (case-insensitively).
+        cache.invalidate("ORIGIN.RADDY.TEST.");
         assert!(cache.get_cached("origin.raddy.test.").is_none());
 
         // Expired entry is not returned.
@@ -1446,6 +1529,106 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(cache.get_cached("expired.raddy.test.").is_none());
+    }
+
+    #[tokio::test]
+    async fn dns_cache_invalidates_stale_refused_ip_and_connect_any_ip_fails_over() {
+        // Multi-IP failover: TEST-NET-1 blackhole or closed IPv6 + live IPv4 loopback.
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = live.local_addr().unwrap().port();
+        let dead_v6: IpAddr = "::1".parse().unwrap();
+        let live_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let ips = [dead_v6, live_v4];
+        let (conn, accepted) = tokio::join!(
+            connect_any_ip(&ips, port, Duration::from_secs(2)),
+            live.accept()
+        );
+        assert!(conn.is_ok());
+        assert!(accepted.is_ok());
+
+        // Stale cached entry (> DNS_CACHE_MIN_TTL old) that fails with ECONNREFUSED gets invalidated.
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+
+        let cache = DnsCache::default();
+        let past = std::time::Instant::now() - Duration::from_secs(5);
+        cache.entries.write().unwrap().insert(
+            "stale.invalid.".to_owned(),
+            CachedIps {
+                ips: Arc::from([live_v4]),
+                expires_at: std::time::Instant::now() + Duration::from_secs(60),
+                inserted_at: past,
+            },
+        );
+        assert!(
+            cache
+                .connect("stale.invalid.", dead_port, Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        assert!(
+            cache.get_cached("stale.invalid.").is_none(),
+            "stale cached IP must be invalidated after failed connect"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_record_16k_client_hello_succeeds_and_multi_dot_sni_is_rejected() {
+        // Single trailing dot is valid; multiple trailing dots must be rejected.
+        let single_dot =
+            build_client_hello_with_extensions(&sni_extension_bytes(b"a.example.com."));
+        assert_eq!(
+            parse_client_hello(&single_dot).unwrap().as_deref(),
+            Some("a.example.com")
+        );
+        let multi_dot =
+            build_client_hello_with_extensions(&sni_extension_bytes(b"a.example.com.."));
+        assert!(parse_client_hello(&multi_dot).is_err());
+
+        // Build a 16,384-byte ClientHello split across 2 TLS records (8192 + 8192 -> 16,394 wire bytes).
+        let sni_ext = sni_extension_bytes(b"multi.example.com");
+        let base_overhead = 4 + 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + sni_ext.len() + 4;
+        let pad_len = 16384 - base_overhead;
+        let mut exts = sni_ext;
+        exts.extend_from_slice(&21_u16.to_be_bytes());
+        exts.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        exts.extend(std::iter::repeat_n(0_u8, pad_len));
+        let hello = build_client_hello_with_extensions(&exts);
+        assert_eq!(hello.len(), 16384);
+
+        let mut wire = Vec::new();
+        for chunk in hello.chunks(8192) {
+            wire.extend_from_slice(&[22, 3, 1]);
+            wire.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            wire.extend_from_slice(chunk);
+        }
+        assert_eq!(wire.len(), 16394);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut client, (mut server, _)) = (client.unwrap(), accepted.unwrap());
+        let expected = wire.clone();
+        let writer = tokio::spawn(async move {
+            client.write_all(&wire).await.unwrap();
+        });
+        let mut buf = BytesMut::with_capacity(INITIAL_PREFIX_CAP);
+        let sni = read_sni(&mut server, &mut buf, 16384).await.unwrap();
+        assert_eq!(sni.as_deref(), Some("multi.example.com"));
+        assert_eq!(buf.as_ref(), expected.as_slice());
+        writer.await.unwrap();
+
+        // Exceeding MAX_HANDSHAKE_RECORDS (65 1-byte records) must fail.
+        let mut too_many = Vec::new();
+        for &b in hello.iter().take(MAX_HANDSHAKE_RECORDS + 1) {
+            too_many.extend_from_slice(&[22, 3, 3, 0, 1, b]);
+        }
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut client, (mut server, _)) = (client.unwrap(), accepted.unwrap());
+        client.write_all(&too_many).await.unwrap();
+        let mut buf = BytesMut::new();
+        assert!(read_sni(&mut server, &mut buf, 16384).await.is_err());
     }
 
     #[tokio::test]

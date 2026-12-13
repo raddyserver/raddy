@@ -47,19 +47,17 @@ struct ConnectionLimit {
     active: AtomicUsize,
 }
 
-pub(crate) struct Admission(Arc<ConnectionLimit>);
+struct AdmissionGuard(Arc<ConnectionLimit>);
 
-impl Clone for Admission {
-    fn clone(&self) -> Self {
-        self.0.active.fetch_add(1, Ordering::Relaxed);
-        Self(self.0.clone())
-    }
-}
-
-impl Drop for Admission {
+impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct Admission {
+    _guard: Arc<AdmissionGuard>,
 }
 
 impl ConnectionLimit {
@@ -69,7 +67,9 @@ impl ConnectionLimit {
                 (active < max).then(|| active + 1)
             })
             .ok()?;
-        Some(Admission(self.clone()))
+        Some(Admission {
+            _guard: Arc::new(AdmissionGuard(self.clone())),
+        })
     }
 }
 
@@ -127,7 +127,7 @@ impl TlsEndpoint {
             });
         let mut prefix = BytesMut::new();
         let mut started_tls = false;
-        let sni = match timeout(handshake_timeout, async {
+        let inspect = async {
             let mut first = [0];
             let count = socket.peek(&mut first).await?;
             if count == 0 {
@@ -151,9 +151,12 @@ impl TlsEndpoint {
             Ok(Inspection::Tls(
                 read_sni(&mut socket, &mut prefix, limit).await?,
             ))
-        })
-        .await
-        {
+        };
+        let sni = match tokio::select! {
+            biased;
+            _ = connections.drain.cancelled() => return Ok(()),
+            result = timeout(handshake_timeout, inspect) => result,
+        } {
             Ok(Ok(Inspection::Closed)) => return Ok(()),
             Ok(Ok(Inspection::Tcp)) => {
                 return Self::tcp_fallback(tcp, socket, prefix, connections.addresses).await;
@@ -362,7 +365,15 @@ impl Runtime {
         let mut bound_non_conflicting = Vec::new();
         let mut conflicting_to_bind = Vec::new();
         for (&address, &stream) in &addresses {
-            if self.listeners.contains_key(&address) {
+            if let Some(group) = self.listeners.get(&address) {
+                if group.stream != stream && crate::stream::listener_workers_for(address) > 1 {
+                    tracing::warn!(
+                        %address,
+                        active_stream_workers = group.stream,
+                        requested_stream_workers = stream,
+                        "listener worker mode unchanged across reload; restart to change SO_REUSEPORT worker count"
+                    );
+                }
                 continue;
             }
             if removed_ports.contains_key(&address.port()) {
@@ -396,8 +407,13 @@ impl Runtime {
                     drop(bound_conflicting);
                     drop(bound_non_conflicting);
                     for (old_addr, old_stream) in stopped_conflicting {
-                        if let Ok(sockets) = bind_sockets(old_addr, old_stream).await {
-                            self.spawn_listener(old_addr, old_stream, sockets);
+                        match bind_sockets(old_addr, old_stream).await {
+                            Ok(sockets) => self.spawn_listener(old_addr, old_stream, sockets),
+                            Err(rebind_error) => tracing::error!(
+                                address = %old_addr,
+                                error = %format_args!("{rebind_error:#}"),
+                                "failed to restore previous listener after reload bind error"
+                            ),
                         }
                     }
                     self.reap_finished_workers();
@@ -601,6 +617,13 @@ async fn accept(
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
+            changed = endpoints.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                cached_endpoint = endpoints.borrow_and_update().get(&address).cloned();
+                continue;
+            }
             result = listener.accept() => result,
         };
         let (socket, peer) = match result {
@@ -622,9 +645,6 @@ async fn accept(
                 return Err(error).with_context(|| format!("failed to accept on {address}"));
             }
         };
-        if endpoints.has_changed().unwrap_or(false) {
-            cached_endpoint = endpoints.borrow_and_update().get(&address).cloned();
-        }
         if let Some(endpoint) = &cached_endpoint {
             let admission = if endpoint.max_connections == 0 {
                 None
@@ -826,21 +846,71 @@ mod tests {
     }
 
     #[test]
-    fn connection_limit_admission_counts_clones_and_drops() {
+    fn connection_limit_admission_counts_clones_as_single_slot() {
         let limit = Arc::new(ConnectionLimit::default());
         let a = limit.admit(2).unwrap();
         let b = limit.admit(2).unwrap();
         assert!(limit.admit(2).is_none());
+        // Cloning an Admission (e.g. WebSocket upgrade handoff) must NOT double-count the slot.
         let b_clone = b.clone();
-        assert_eq!(limit.active.load(Ordering::Relaxed), 3);
+        assert_eq!(limit.active.load(Ordering::Relaxed), 2);
         drop(b);
         assert_eq!(limit.active.load(Ordering::Relaxed), 2);
         drop(a);
         assert_eq!(limit.active.load(Ordering::Relaxed), 1);
         let c = limit.admit(2).unwrap();
+        assert_eq!(limit.active.load(Ordering::Relaxed), 2);
         drop(b_clone);
+        assert_eq!(limit.active.load(Ordering::Relaxed), 1);
         drop(c);
         assert_eq!(limit.active.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_accept_worker_releases_previous_generation_on_reload() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let port = free_port().await;
+        let listen = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                streams: vec![tcp_stream_config(listen, backend_addr, 2)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let weak_old = {
+            let map = runtime.endpoints.borrow();
+            match &map.get(&listen).unwrap().handler {
+                Endpoint::Stream(proxy) => Arc::downgrade(proxy),
+                _ => panic!("expected stream endpoint"),
+            }
+        };
+        assert!(weak_old.upgrade().is_some());
+
+        // Reload without sending any new TCP connection to the idle listener.
+        runtime
+            .apply(Config {
+                streams: vec![tcp_stream_config(listen, backend_addr, 3)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Idle accept() worker must wake via endpoints.changed() and drop the old Arc.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak_old.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "idle accept worker still pinning previous generation Arc"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        runtime.shutdown(Duration::from_secs(1)).await;
     }
 
     #[tokio::test]

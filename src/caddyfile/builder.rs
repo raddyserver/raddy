@@ -25,6 +25,7 @@ use super::{
 
 struct Builder {
     config: Config,
+    cloudflare_explicit: CloudflareExplicit,
     stream_settings: BTreeMap<SocketAddr, StreamSettings>,
     automatic_https: bool,
     default_bind: IpAddr,
@@ -46,6 +47,7 @@ impl Builder {
     fn new() -> Self {
         Self {
             config: Config::default(),
+            cloudflare_explicit: CloudflareExplicit::default(),
             stream_settings: BTreeMap::new(),
             automatic_https: true,
             default_bind: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -247,7 +249,12 @@ impl Builder {
             }
             "dns" | "cloudflare" => {
                 let settings = cloudflare(directive)?;
-                merge_cloudflare(&mut self.config.cloudflare, settings, &directive.name)?;
+                merge_cloudflare(
+                    &mut self.config.cloudflare,
+                    &mut self.cloudflare_explicit,
+                    settings,
+                    &directive.name,
+                )?;
             }
             "layer4" => {
                 if !args.is_empty() || !directive.has_block {
@@ -1019,7 +1026,12 @@ impl Builder {
                     match child.name.text.as_str() {
                         "dns" => {
                             let settings = cloudflare(child)?;
-                            merge_cloudflare(&mut self.config.cloudflare, settings, &child.name)?;
+                            merge_cloudflare(
+                                &mut self.config.cloudflare,
+                                &mut self.cloudflare_explicit,
+                                settings,
+                                &child.name,
+                            )?;
                         }
                         "email" => {
                             no_children(child)?;
@@ -1343,6 +1355,12 @@ fn set_proxy_protocol(
     Ok(())
 }
 
+#[derive(Default)]
+struct CloudflareExplicit {
+    timeout: bool,
+    retries: bool,
+}
+
 struct ParsedCloudflare {
     api_token: String,
     zone_token: Option<String>,
@@ -1417,6 +1435,7 @@ fn cloudflare(directive: &Directive) -> Result<ParsedCloudflare> {
 
 fn merge_cloudflare(
     target: &mut CloudflareSettings,
+    explicit: &mut CloudflareExplicit,
     source: ParsedCloudflare,
     token: &Token,
 ) -> Result<()> {
@@ -1451,10 +1470,18 @@ fn merge_cloudflare(
         target.api_base = Some(api_base);
     }
     if let Some(timeout_secs) = source.timeout_secs {
+        if explicit.timeout && target.timeout_secs != timeout_secs {
+            return Err(at(token, "all sites must use the same Cloudflare timeout"));
+        }
         target.timeout_secs = timeout_secs;
+        explicit.timeout = true;
     }
     if let Some(retries) = source.retries {
+        if explicit.retries && target.retries != retries {
+            return Err(at(token, "all sites must use the same Cloudflare retries"));
+        }
         target.retries = retries;
+        explicit.retries = true;
     }
     Ok(())
 }

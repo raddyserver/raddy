@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -66,7 +66,8 @@ pub struct CachedFile {
     last_modified: Option<HeaderValue>,
     identity: FileIdentity,
     modified: Option<SystemTime>,
-    redirect: Option<HeaderValue>,
+    pub(crate) redirect: Option<HeaderValue>,
+    cache_key: Option<CacheKey>,
     pub(crate) response_header_prefix: Bytes,
     opened_at: Instant,
 }
@@ -120,7 +121,41 @@ impl CachedFile {
         self.redirect.as_ref().and_then(|value| value.to_str().ok())
     }
 
+    pub(crate) fn redirect_location_with(
+        &self,
+        stripped_prefix: Option<&str>,
+        query: Option<&str>,
+    ) -> Option<String> {
+        let base = self.redirect_location()?;
+        let mut location = String::with_capacity(
+            stripped_prefix.map_or(0, str::len) + base.len() + query.map_or(0, |q| q.len() + 1),
+        );
+        if let Some(prefix) = stripped_prefix {
+            let trimmed = prefix.trim_matches('/');
+            if !trimmed.is_empty() && !trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+                location.push('/');
+                location.push_str(trimmed);
+            }
+        }
+        location.push_str(base);
+        if let Some(q) = query
+            && !q.is_empty()
+            && !q.bytes().any(|b| matches!(b, b'\r' | b'\n'))
+        {
+            location.push('?');
+            location.push_str(q);
+        }
+        Some(location)
+    }
+
     pub(crate) fn matches_metadata(&self, metadata: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() == 0 {
+                return false;
+            }
+        }
         FileIdentity::from(metadata) == self.identity
     }
 
@@ -184,6 +219,16 @@ impl CachedFile {
     }
 
     pub(crate) fn response_headers(&self, extra: &HeaderMap, reply: &FileReply) -> HeaderMap {
+        self.response_headers_for_request(extra, reply, None, None)
+    }
+
+    pub(crate) fn response_headers_for_request(
+        &self,
+        extra: &HeaderMap,
+        reply: &FileReply,
+        stripped_prefix: Option<&str>,
+        query: Option<&str>,
+    ) -> HeaderMap {
         let mut headers = extra.clone();
         headers.remove(header::TRANSFER_ENCODING);
         headers.remove(header::CONNECTION);
@@ -194,7 +239,14 @@ impl CachedFile {
             headers.remove(header::ETAG);
             headers.remove(header::ACCEPT_RANGES);
             headers.remove(header::CONTENT_TYPE);
-            headers.insert(header::LOCATION, location.clone());
+            let value = if stripped_prefix.is_some() || query.is_some() {
+                self.redirect_location_with(stripped_prefix, query)
+                    .and_then(|s| HeaderValue::from_str(&s).ok())
+                    .unwrap_or_else(|| location.clone())
+            } else {
+                location.clone()
+            };
+            headers.insert(header::LOCATION, value);
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
             return headers;
         }
@@ -443,16 +495,50 @@ struct Cache {
     free: Vec<usize>,
     hand: usize,
     open_fds: usize,
+    global_fds: Arc<AtomicUsize>,
+    global_fd_limit: usize,
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if self.open_fds > 0 {
+            self.global_fds.fetch_sub(self.open_fds, Ordering::AcqRel);
+            self.open_fds = 0;
+        }
+    }
+}
+
+fn global_cached_fds() -> Arc<AtomicUsize> {
+    static GLOBAL_FDS: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+    GLOBAL_FDS
+        .get_or_init(|| Arc::new(AtomicUsize::new(0)))
+        .clone()
+}
+
+fn try_acquire_global_fd(counter: &AtomicUsize, limit: usize) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    while cur < limit {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
 }
 
 impl Cache {
-    fn new() -> Self {
+    fn new(global_fds: Arc<AtomicUsize>, global_fd_limit: usize) -> Self {
         Self {
             entries: HashMap::new(),
             slots: Vec::new(),
             free: Vec::new(),
             hand: 0,
             open_fds: 0,
+            global_fds,
+            global_fd_limit,
         }
     }
 
@@ -476,9 +562,16 @@ impl Cache {
         if let Some(old) = self.slots[slot_index].take() {
             if old.value.file.is_some() {
                 self.open_fds = self.open_fds.saturating_sub(1);
+                self.global_fds.fetch_sub(1, Ordering::AcqRel);
             }
             self.entries.remove(&old.key);
             self.free.push(slot_index);
+        }
+    }
+
+    fn remove_key(&mut self, key: &CacheKey) {
+        if let Some(&slot_index) = self.entries.get(key) {
+            self.remove_slot(slot_index);
         }
     }
 
@@ -505,6 +598,29 @@ impl Cache {
         false
     }
 
+    fn acquire_fd_slot(&mut self, ttl: Duration, fd_capacity: usize) -> bool {
+        if fd_capacity == 0 || self.global_fd_limit == 0 {
+            return false;
+        }
+        while self.open_fds >= fd_capacity {
+            if !self.evict_one(ttl, true) {
+                return false;
+            }
+        }
+        if try_acquire_global_fd(&self.global_fds, self.global_fd_limit) {
+            self.open_fds += 1;
+            return true;
+        }
+        // Global FD budget reached across instances; try freeing one local FD and re-acquiring.
+        if self.evict_one(ttl, true)
+            && try_acquire_global_fd(&self.global_fds, self.global_fd_limit)
+        {
+            self.open_fds += 1;
+            return true;
+        }
+        false
+    }
+
     fn insert(
         &mut self,
         key: CacheKey,
@@ -517,29 +633,40 @@ impl Cache {
             return;
         }
         let mut stored = file;
-        if stored.file.is_some() && fd_capacity == 0 {
-            stored = Arc::new(stored.without_fd());
-        }
         if let Some(&slot_index) = self.entries.get(&key) {
-            if let Some(slot) = self.slots[slot_index].as_mut() {
-                if slot.value.file.is_some() {
-                    self.open_fds = self.open_fds.saturating_sub(1);
+            let had_fd = self.slots[slot_index]
+                .as_ref()
+                .is_some_and(|slot| slot.value.file.is_some());
+            if had_fd {
+                self.open_fds = self.open_fds.saturating_sub(1);
+                self.global_fds.fetch_sub(1, Ordering::AcqRel);
+                if let Some(slot) = self.slots[slot_index].as_mut() {
+                    // Temporarily clear FD ownership before potential eviction scan.
+                    slot.value = Arc::new(slot.value.without_fd());
                 }
-                if stored.file.is_some() {
-                    self.open_fds += 1;
-                }
+            }
+            if stored.file.is_some() && !self.acquire_fd_slot(ttl, fd_capacity) {
+                stored = Arc::new(stored.without_fd());
+            }
+            if let Some(&idx) = self.entries.get(&key)
+                && let Some(slot) = self.slots[idx].as_mut()
+            {
                 slot.value = stored;
                 slot.visited.store(true, Ordering::Relaxed);
+                return;
             }
-            while self.open_fds > fd_capacity && self.evict_one(ttl, true) {}
-            return;
+            // Key's slot was evicted during acquire_fd_slot; fall through to fresh insert.
+            if stored.file.is_some() {
+                self.open_fds = self.open_fds.saturating_sub(1);
+                self.global_fds.fetch_sub(1, Ordering::AcqRel);
+            }
         }
+        let mut acquired_fd = false;
         if stored.file.is_some() {
-            while self.open_fds >= fd_capacity {
-                if !self.evict_one(ttl, true) {
-                    stored = Arc::new(stored.without_fd());
-                    break;
-                }
+            if self.acquire_fd_slot(ttl, fd_capacity) {
+                acquired_fd = true;
+            } else {
+                stored = Arc::new(stored.without_fd());
             }
         }
         while self.entries.len() >= capacity {
@@ -547,7 +674,6 @@ impl Cache {
                 break;
             }
         }
-        let has_fd = stored.file.is_some();
         let slot = CacheSlot {
             key: key.clone(),
             value: stored,
@@ -561,9 +687,7 @@ impl Cache {
             self.slots.push(Some(slot));
             idx
         };
-        if has_fd {
-            self.open_fds += 1;
-        }
+        let _ = acquired_fd;
         self.entries.insert(key, slot_index);
     }
 }
@@ -586,6 +710,7 @@ impl CachedFile {
             },
             modified: self.modified,
             redirect: self.redirect.clone(),
+            cache_key: self.cache_key.clone(),
             response_header_prefix: self.response_header_prefix.clone(),
             opened_at: self.opened_at,
         }
@@ -652,11 +777,11 @@ pub struct StaticFiles {
     inflight: Mutex<HashMap<CacheKey, watch::Receiver<Option<InflightOutcome>>>>,
 }
 
-fn max_cached_fds(capacity: usize) -> usize {
+fn process_fd_budget() -> usize {
     #[cfg(unix)]
     {
         static PROCESS_FD_BUDGET: OnceLock<usize> = OnceLock::new();
-        let budget = *PROCESS_FD_BUDGET.get_or_init(|| {
+        *PROCESS_FD_BUDGET.get_or_init(|| {
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -671,14 +796,16 @@ fn max_cached_fds(capacity: usize) -> usize {
             } else {
                 (soft / 4).clamp(16, 256)
             }
-        });
-        capacity.min(budget)
+        })
     }
     #[cfg(not(unix))]
     {
-        let _ = capacity;
         0
     }
+}
+
+fn max_cached_fds(capacity: usize) -> usize {
+    capacity.min(process_fd_budget())
 }
 
 impl StaticFiles {
@@ -719,7 +846,7 @@ impl StaticFiles {
             ttl: Duration::from_secs(global.static_cache_ttl_secs),
             capacity,
             fd_capacity: max_cached_fds(capacity),
-            cache: RwLock::new(Cache::new()),
+            cache: RwLock::new(Cache::new(global_cached_fds(), process_fd_budget())),
             inflight: Mutex::new(HashMap::new()),
         }))
     }
@@ -831,39 +958,65 @@ impl StaticFiles {
         }
     }
 
-    pub(crate) fn open_for_streaming(
+    pub(crate) fn open_for_streaming_checked(
         &self,
         cached: &Arc<CachedFile>,
-    ) -> io::Result<(File, Arc<CachedFile>)> {
+    ) -> Result<(File, Arc<CachedFile>), StaticError> {
+        let evict_stale = || {
+            if let Some(key) = &cached.cache_key {
+                self.evict(key);
+            }
+        };
         if self.protected.contains(&cached.relative) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "not a file"));
+            evict_stale();
+            return Err(StaticError::NotFound);
         }
-        let file = open_at(&self.root, &cached.relative, false, &self.protected)?;
-        let metadata = file.metadata()?;
-        if self.protected.contains_metadata(&metadata) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "not a file"));
-        }
-        if !metadata.is_file() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "not a file"));
+        let file = match open_at(&self.root, &cached.relative, false, &self.protected) {
+            Ok(file) => file,
+            Err(error) => {
+                evict_stale();
+                return Err(map_open_error(error));
+            }
+        };
+        let metadata = match file.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                evict_stale();
+                return Err(error.into());
+            }
+        };
+        if self.protected.contains_metadata(&metadata) || !metadata.is_file() {
+            evict_stale();
+            return Err(StaticError::NotFound);
         }
         let current = if FileIdentity::from(&metadata) == cached.identity {
             cached.clone()
         } else {
-            self.entry(None, cached.relative.clone(), metadata, false)
-                .map_err(io::Error::other)?
+            let cached_fd = file.try_clone().ok();
+            let refreshed = self.entry(
+                cached_fd,
+                cached.relative.clone(),
+                metadata,
+                true,
+                cached.cache_key.clone(),
+            )?;
+            if let Some(key) = &cached.cache_key {
+                self.insert(key.clone(), refreshed.clone());
+            }
+            refreshed
         };
         Ok((file, current))
     }
 
-    pub(crate) async fn open_for_streaming_async(
+    pub(crate) async fn open_for_streaming_static(
         self: &Arc<Self>,
         cached: &Arc<CachedFile>,
-    ) -> io::Result<(File, Arc<CachedFile>)> {
+    ) -> Result<(File, Arc<CachedFile>), StaticError> {
         let files = self.clone();
         let cached = cached.clone();
-        tokio::task::spawn_blocking(move || files.open_for_streaming(&cached))
+        tokio::task::spawn_blocking(move || files.open_for_streaming_checked(&cached))
             .await
-            .map_err(|error| io::Error::other(error.to_string()))?
+            .map_err(|error| StaticError::Io(io::Error::other(error.to_string())))?
     }
 
     fn cached(
@@ -879,6 +1032,10 @@ impl StaticFiles {
     }
 
     fn open(&self, relative: &Path, trailing_slash: bool) -> Result<Arc<CachedFile>, StaticError> {
+        let cache_key = Some(CacheKey {
+            path: relative.to_path_buf(),
+            trailing_slash,
+        });
         let require_dir = trailing_slash && !relative.as_os_str().is_empty();
         let file =
             open_at(&self.root, relative, require_dir, &self.protected).map_err(map_open_error)?;
@@ -897,9 +1054,9 @@ impl StaticFiles {
                         }
                         if metadata.is_file() {
                             if !trailing_slash && !relative.as_os_str().is_empty() {
-                                return Ok(self.redirect_entry(relative));
+                                return Ok(self.redirect_entry(relative, cache_key));
                             }
-                            return self.entry(Some(file), idx_relative, metadata, true);
+                            return self.entry(Some(file), idx_relative, metadata, true, cache_key);
                         }
                     }
                     Err(error) => match map_open_error(error) {
@@ -913,10 +1070,16 @@ impl StaticFiles {
         if !metadata.is_file() {
             return Err(StaticError::NotFound);
         }
-        self.entry(Some(file), relative.to_path_buf(), metadata, true)
+        self.entry(
+            Some(file),
+            relative.to_path_buf(),
+            metadata,
+            true,
+            cache_key,
+        )
     }
 
-    fn redirect_entry(&self, relative: &Path) -> Arc<CachedFile> {
+    fn redirect_entry(&self, relative: &Path, cache_key: Option<CacheKey>) -> Arc<CachedFile> {
         let mut location = String::with_capacity(relative.as_os_str().len() + 2);
         location.push('/');
         for component in relative.components() {
@@ -940,6 +1103,7 @@ impl StaticFiles {
             identity: FileIdentity::default(),
             modified: None,
             redirect: Some(location_header),
+            cache_key,
             response_header_prefix: Bytes::new(),
             opened_at: Instant::now(),
         })
@@ -951,6 +1115,7 @@ impl StaticFiles {
         relative: PathBuf,
         metadata: Metadata,
         cacheable: bool,
+        cache_key: Option<CacheKey>,
     ) -> Result<Arc<CachedFile>, StaticError> {
         if self.protected.contains_metadata(&metadata) {
             return Err(StaticError::NotFound);
@@ -1041,6 +1206,7 @@ impl StaticFiles {
             last_modified,
             modified,
             redirect: None,
+            cache_key,
             response_header_prefix: Bytes::from(response_prefix),
             opened_at: Instant::now(),
         }))
@@ -1055,6 +1221,14 @@ impl StaticFiles {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.insert(key, file, self.ttl, self.capacity, self.fd_capacity);
+    }
+
+    fn evict(&self, key: &CacheKey) {
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.remove_key(key);
     }
 }
 
@@ -1129,19 +1303,7 @@ impl ProtectedPaths {
     }
 
     fn has_dir_protection(&self) -> bool {
-        self.data_dir.is_some() || {
-            #[cfg(unix)]
-            {
-                self.data_dir_identity
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_some()
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        }
+        self.data_dir.is_some() || self.data_dir_abs.is_some()
     }
 
     fn contains_metadata(&self, _metadata: &Metadata) -> bool {
@@ -1416,7 +1578,8 @@ const LOOKUP_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
     .add(b'"')
     .add(b'<')
     .add(b'>')
-    .add(b'`');
+    .add(b'`')
+    .add(b'\\');
 
 fn file_kind_matches(metadata: &Metadata, strict: bool, directory: bool) -> bool {
     if directory {
@@ -2043,5 +2206,140 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn redirect_encodes_backslash_and_preserves_prefix_and_query() {
+        let root = std::env::temp_dir().join(format!("raddy-static-bs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bs_dir = root.join(format!("{}evil.com", '\\'));
+        std::fs::create_dir_all(&bs_dir).unwrap();
+        std::fs::write(bs_dir.join("index.html"), "ok").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/index.html"), "sub").unwrap();
+        let cfg = config(root.clone(), 30);
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+
+        let bs = files.resolve(r"/\evil.com").await.unwrap();
+        assert_eq!(bs.redirect_location(), Some("/%5Cevil.com/"));
+
+        let sub = files.resolve("/sub").await.unwrap();
+        let reply = sub.evaluate(&HeaderMap::new(), false);
+        let headers = sub.response_headers_for_request(
+            &files.response_headers,
+            &reply,
+            Some("/app"),
+            Some("a=1&b=2"),
+        );
+        assert_eq!(headers[header::LOCATION], "/app/sub/?a=1&b=2");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_wide_fd_budget_shared_across_static_instances() {
+        let base = std::env::temp_dir().join(format!("raddy-static-gfd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        for i in 0..5 {
+            std::fs::write(
+                root_a.join(format!("a-{i}.bin")),
+                vec![b'a'; MAX_CACHED_BODY + 1],
+            )
+            .unwrap();
+            std::fs::write(
+                root_b.join(format!("b-{i}.bin")),
+                vec![b'b'; MAX_CACHED_BODY + 1],
+            )
+            .unwrap();
+        }
+        let shared = Arc::new(AtomicUsize::new(0));
+        let cfg_a = config(root_a.clone(), 30);
+        let cfg_b = config(root_b.clone(), 30);
+        let files_a = StaticFiles::new(&cfg_a.sites[0], &cfg_a).unwrap().unwrap();
+        let files_b = StaticFiles::new(&cfg_b.sites[0], &cfg_b).unwrap().unwrap();
+        {
+            let mut ca = files_a.cache.write().unwrap();
+            ca.global_fds = shared.clone();
+            ca.global_fd_limit = 3;
+            let mut cb = files_b.cache.write().unwrap();
+            cb.global_fds = shared.clone();
+            cb.global_fd_limit = 3;
+        }
+        for i in 0..5 {
+            let _ = files_a.resolve(&format!("/a-{i}.bin")).await.unwrap();
+            let _ = files_b.resolve(&format!("/b-{i}.bin")).await.unwrap();
+        }
+        let total = shared.load(Ordering::Acquire);
+        assert!(total <= 3, "global cached FDs {total} exceeded cap 3");
+        assert_eq!(
+            files_a.cache.read().unwrap().open_fds + files_b.cache.read().unwrap().open_fds,
+            total
+        );
+        drop(files_a);
+        drop(files_b);
+        assert_eq!(
+            shared.load(Ordering::Acquire),
+            0,
+            "dropping StaticFiles must release all global FD slots"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_for_streaming_refreshes_cache_and_preserves_403_on_symlink() {
+        let root = std::env::temp_dir().join(format!("raddy-static-st-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("big.bin"), vec![b'1'; MAX_CACHED_BODY + 10]).unwrap();
+        std::fs::write(root.join("secret.txt"), "secret").unwrap();
+        let cfg = config(root.clone(), 30);
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+
+        let first = files.resolve("/big.bin").await.unwrap();
+        assert_eq!(first.length as usize, MAX_CACHED_BODY + 10);
+
+        // Modify in-place: open_for_streaming_checked must update the cache!
+        std::fs::write(root.join("big.bin"), vec![b'2'; MAX_CACHED_BODY + 20]).unwrap();
+        let (_, refreshed) = files.open_for_streaming_checked(&first).unwrap();
+        assert_eq!(refreshed.length as usize, MAX_CACHED_BODY + 20);
+        let cached_now = files.resolve("/big.bin").await.unwrap();
+        assert_eq!(cached_now.length as usize, MAX_CACHED_BODY + 20);
+
+        // Replace with symlink: open_for_streaming_checked must evict and return 403 Forbidden!
+        std::fs::remove_file(root.join("big.bin")).unwrap();
+        std::os::unix::fs::symlink("secret.txt", root.join("big.bin")).unwrap();
+        let err = files
+            .open_for_streaming_checked(&cached_now)
+            .err()
+            .expect("symlink must fail");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(files.resolve_cached("/big.bin").is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lazy_external_data_dir_enables_dir_protection_from_first_request() {
+        let base = std::env::temp_dir().join(format!("raddy-static-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let external_data = base.join("nonexistent-data");
+        let mut cfg = config(root.clone(), 30);
+        cfg.data_dir = external_data.clone();
+        let protected = ProtectedPaths::new(&root.canonicalize().unwrap(), &cfg).unwrap();
+        // Even though data_dir doesn't exist yet and is outside lexical root,
+        // has_dir_protection must be true so open_at checks directory inodes on request #1.
+        assert!(protected.has_dir_protection());
+        std::fs::create_dir_all(&external_data).unwrap();
+        let meta = std::fs::metadata(&external_data).unwrap();
+        assert!(protected.contains_metadata(&meta));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -207,7 +207,7 @@ async fn dns_command(client: Cloudflare, command: DnsCommand) -> Result<()> {
             let zone = client.find_zone_for_name(&domain).await?;
             let name = format!("_acme-challenge.{}", domain.trim_end_matches('.'));
             let record = DnsRecord {
-                ttl: 120,
+                ttl: 60,
                 ..DnsRecord::txt(name, value)
             };
             print_json(&client.append_records(&zone.name, vec![record]).await?)

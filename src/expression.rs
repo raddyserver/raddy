@@ -134,6 +134,15 @@ fn expand_placeholders(source: &str) -> (String, Vec<(String, String)>) {
     let bytes = source.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            expanded.push_str(&source[start..i]);
+            continue;
+        }
         if let Some((prefix_len, raw, quote, triple)) = detect_cel_string(bytes, i) {
             let start = i;
             i += prefix_len + if triple { 3 } else { 1 };
@@ -148,6 +157,9 @@ fn expand_placeholders(source: &str) -> (String, Vec<(String, String)>) {
                 }
                 if triple {
                     if bytes.get(i..i + 3) == Some(&[quote, quote, quote]) {
+                        while bytes.get(i + 3) == Some(&quote) {
+                            i += 1;
+                        }
                         i += 3;
                         break;
                     }
@@ -416,6 +428,38 @@ mod tests {
             !expr
                 .matches(|name| match name {
                     "path" => Value::from("/other"),
+                    _ => Value::from(""),
+                })
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn placeholder_scanner_skips_comments_and_four_quote_triple_strings() {
+        let with_comment =
+            Expression::new("// don't expand {header.X-Unused}\n{path} == \"/ok\"").unwrap();
+        assert_eq!(with_comment.placeholders.len(), 1);
+        assert_eq!(with_comment.placeholders[0].1, "path");
+        assert!(
+            with_comment
+                .matches(|name| match name {
+                    "path" => Value::from("/ok"),
+                    _ => Value::from(""),
+                })
+                .unwrap()
+        );
+
+        let (expanded, placeholders) = expand_placeholders(r#""""say "hi"""" == {path}"#);
+        assert_eq!(expanded, r#""""say "hi"""" == __raddy_placeholder_0"#);
+        assert_eq!(placeholders.len(), 1);
+        assert_eq!(placeholders[0].1, "path");
+
+        let escaped_triple = Expression::new(r#""""say "hi\"""" == {path}"#).unwrap();
+        assert_eq!(escaped_triple.placeholders.len(), 1);
+        assert!(
+            escaped_triple
+                .matches(|name| match name {
+                    "path" => Value::from(r#"say "hi""#),
                     _ => Value::from(""),
                 })
                 .unwrap()

@@ -45,8 +45,8 @@ pub(crate) struct HandshakeLog {
     invalid_content_type: AtomicU64,
     timed_out: AtomicU64,
     started_at: Instant,
-    warn_window: AtomicU64,
-    warn_count: AtomicU64,
+    /// Packed `(window_index << 16) | count_in_window` for race-free rate limiting.
+    warn_state: AtomicU64,
     suppressed_warnings: AtomicU64,
 }
 
@@ -57,8 +57,7 @@ impl Default for HandshakeLog {
             invalid_content_type: AtomicU64::new(0),
             timed_out: AtomicU64::new(0),
             started_at: Instant::now(),
-            warn_window: AtomicU64::new(0),
-            warn_count: AtomicU64::new(0),
+            warn_state: AtomicU64::new(0),
             suppressed_warnings: AtomicU64::new(0),
         }
     }
@@ -67,14 +66,25 @@ impl Default for HandshakeLog {
 impl HandshakeLog {
     fn allow_warning(&self) -> bool {
         let window = self.started_at.elapsed().as_secs() / SUMMARY_INTERVAL_SECS;
-        if self.warn_window.swap(window, Ordering::Relaxed) != window {
-            self.warn_count.store(0, Ordering::Relaxed);
-        }
-        if self.warn_count.fetch_add(1, Ordering::Relaxed) < WARN_LIMIT_PER_WINDOW {
-            true
-        } else {
-            self.suppressed_warnings.fetch_add(1, Ordering::Relaxed);
-            false
+        let mut current = self.warn_state.load(Ordering::Relaxed);
+        loop {
+            let cur_window = current >> 16;
+            let cur_count = current & 0xffff;
+            let next_count = if cur_window == window { cur_count } else { 0 };
+            if next_count >= WARN_LIMIT_PER_WINDOW {
+                self.suppressed_warnings.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let next = (window << 16) | (next_count + 1);
+            match self.warn_state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
         }
     }
 

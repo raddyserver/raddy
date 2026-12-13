@@ -42,14 +42,35 @@ impl RegexpMatcher {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassStart {
+    None,
+    Open,
+    Negated,
+}
+
 fn normalize_regexp(pattern: &str) -> String {
     let mut normalized = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
     let mut class_depth: usize = 0;
+    let mut class_start = ClassStart::None;
+    let mut extended = false;
+    let mut flag_stack: Vec<bool> = Vec::new();
     while let Some(ch) = chars.next() {
         let in_class = class_depth > 0;
+        if !in_class && extended && ch == '#' {
+            normalized.push(ch);
+            for comment_ch in chars.by_ref() {
+                normalized.push(comment_ch);
+                if comment_ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
         match ch {
             '\\' => {
+                class_start = ClassStart::None;
                 let replacement = match chars.next() {
                     Some('d') => (false, "0-9"),
                     Some('w') => (false, "0-9A-Za-z_"),
@@ -81,19 +102,96 @@ fn normalize_regexp(pattern: &str) -> String {
                     }
                 }
             }
+            '(' if !in_class => {
+                normalized.push('(');
+                if chars.peek() == Some(&'?') {
+                    let mut lookahead = chars.clone();
+                    lookahead.next(); // '?'
+                    let mut flag_buf = String::new();
+                    let mut neg = false;
+                    let mut new_ext = extended;
+                    let mut valid_flags = true;
+                    let mut terminator = None;
+                    for next in lookahead {
+                        match next {
+                            'i' | 'm' | 's' | 'U' | 'u' | 'R' => flag_buf.push(next),
+                            'x' => {
+                                new_ext = !neg;
+                                flag_buf.push(next);
+                            }
+                            '-' if !neg => {
+                                neg = true;
+                                flag_buf.push(next);
+                            }
+                            ')' | ':' => {
+                                terminator = Some(next);
+                                break;
+                            }
+                            _ => {
+                                valid_flags = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_flags
+                        && !flag_buf.is_empty()
+                        && let Some(term) = terminator
+                    {
+                        chars.next(); // consume '?'
+                        normalized.push('?');
+                        for _ in 0..flag_buf.len() {
+                            if let Some(c) = chars.next() {
+                                normalized.push(c);
+                            }
+                        }
+                        if let Some(c) = chars.next() {
+                            normalized.push(c);
+                        }
+                        if term == ':' {
+                            flag_stack.push(extended);
+                        }
+                        extended = new_ext;
+                    } else {
+                        flag_stack.push(extended);
+                    }
+                } else {
+                    flag_stack.push(extended);
+                }
+            }
+            ')' if !in_class => {
+                if let Some(previous) = flag_stack.pop() {
+                    extended = previous;
+                }
+                normalized.push(')');
+            }
             '[' if !in_class => {
                 class_depth = 1;
+                class_start = ClassStart::Open;
+                normalized.push(ch);
+            }
+            '^' if in_class && class_start == ClassStart::Open => {
+                class_start = ClassStart::Negated;
                 normalized.push(ch);
             }
             '[' if in_class && matches!(chars.peek(), Some(':' | '[')) => {
                 class_depth += 1;
+                class_start = ClassStart::None;
+                normalized.push(ch);
+            }
+            ']' if in_class && class_start != ClassStart::None => {
+                class_start = ClassStart::None;
                 normalized.push(ch);
             }
             ']' if in_class => {
                 class_depth -= 1;
                 normalized.push(ch);
             }
-            _ => normalized.push(ch),
+            _ => {
+                if in_class {
+                    class_start = ClassStart::None;
+                }
+                normalized.push(ch);
+            }
         }
     }
     normalized
@@ -578,6 +676,34 @@ mod tests {
         assert!(non_digit.is_match("abc"));
         assert!(!non_digit.is_match("5"));
         assert!(non_digit.is_match("٠١٢"));
+
+        // Leading literal ']' right after '[' or '[^' stays inside the class
+        assert_eq!(normalize_regexp(r"[]\d]"), "[]0-9]");
+        assert_eq!(normalize_regexp(r"[^]\d]"), "[^]0-9]");
+        let bracket_re = RegexpMatcher {
+            name: String::new(),
+            pattern: r"^[]\d]+$".to_owned(),
+        }
+        .compile()
+        .unwrap();
+        assert!(bracket_re.is_match("]7"));
+
+        // (?x) comments containing '[' must not corrupt class_depth, and scoped (?x:...) restores
+        let commented = RegexpMatcher {
+            name: String::new(),
+            pattern: "(?x) # comment [with bracket and \\d\n ^/a \\s+ \\d+$".to_owned(),
+        }
+        .compile()
+        .unwrap();
+        assert!(commented.is_match("/a  42"));
+
+        let scoped = RegexpMatcher {
+            name: String::new(),
+            pattern: "(?x: # [ignore\n \\d+)#\\d+".to_owned(),
+        }
+        .compile()
+        .unwrap();
+        assert!(scoped.is_match("12#34"));
     }
 
     #[test]
