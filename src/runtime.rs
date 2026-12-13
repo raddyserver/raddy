@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -122,11 +122,20 @@ impl TlsEndpoint {
     async fn inspect(
         self: Arc<Self>,
         socket: &mut TcpStream,
+        client_ip: IpAddr,
         drain: &CancellationToken,
         allow_tcp_fallback: bool,
     ) -> Result<TlsDispatch> {
-        let tcp = self.tcp.as_ref().filter(|_| allow_tcp_fallback);
-        if self.passthrough.is_none()
+        let client_ip = client_ip.to_canonical();
+        let passthrough = self
+            .passthrough
+            .as_ref()
+            .filter(|proxy| proxy.may_match_ip(client_ip));
+        let tcp = self
+            .tcp
+            .as_ref()
+            .filter(|proxy| allow_tcp_fallback && proxy.may_match_ip(client_ip));
+        if passthrough.is_none()
             && tcp.is_none()
             && let Some(https) = &self.https
         {
@@ -135,10 +144,8 @@ impl TlsEndpoint {
                 acceptor: https.acceptor.clone(),
             });
         }
-        let (handshake_timeout, limit) = self
-            .passthrough
-            .as_ref()
-            .or(self.tcp.as_ref())
+        let (handshake_timeout, limit) = passthrough
+            .or(tcp)
             .map_or((Duration::from_secs(10), 16384), |proxy| {
                 proxy.handshake_settings()
             });
@@ -174,19 +181,19 @@ impl TlsEndpoint {
         } {
             Ok(Ok(Inspection::Closed)) => return Ok(TlsDispatch::Closed),
             Ok(Ok(Inspection::Tcp)) => {
-                return Ok(Self::tcp_fallback_dispatch(tcp, prefix));
+                return Ok(Self::tcp_fallback_dispatch(tcp, prefix, client_ip));
             }
             Ok(Ok(Inspection::Tls(sni))) => sni,
             Err(_) if !started_tls => {
-                return Ok(Self::tcp_fallback_dispatch(tcp, prefix));
+                return Ok(Self::tcp_fallback_dispatch(tcp, prefix, client_ip));
             }
             Err(error) => return Err(error).context("timed out reading TLS ClientHello"),
             Ok(Err(error)) => return Err(error),
         };
         let name = sni.as_deref();
-        let passthrough = self.passthrough.as_ref().and_then(|proxy| {
+        let passthrough = passthrough.and_then(|proxy| {
             proxy
-                .route_index(name)
+                .route_index(name, Some(client_ip))
                 .map(|route_index| (proxy, route_index, proxy.route_specificity(route_index)))
         });
         let https = self.https.as_ref().and_then(|https| match name {
@@ -214,13 +221,17 @@ impl TlsEndpoint {
                 prefix,
                 sni,
             }),
-            _ => Ok(Self::tcp_fallback_dispatch(tcp, prefix)),
+            _ => Ok(Self::tcp_fallback_dispatch(tcp, prefix, client_ip)),
         }
     }
 
-    fn tcp_fallback_dispatch(tcp: Option<&Arc<StreamProxy>>, prefix: BytesMut) -> TlsDispatch {
+    fn tcp_fallback_dispatch(
+        tcp: Option<&Arc<StreamProxy>>,
+        prefix: BytesMut,
+        client_ip: IpAddr,
+    ) -> TlsDispatch {
         if let Some(proxy) = tcp
-            && let Some(route_index) = proxy.route_index(None)
+            && let Some(route_index) = proxy.route_index(None, Some(client_ip))
         {
             return TlsDispatch::Stream {
                 proxy: proxy.clone(),
@@ -274,32 +285,69 @@ impl Runtime {
     }
 
     pub async fn apply(&mut self, config: Config) -> Result<()> {
-        config.validate()?;
-        let max_connections = config.max_connections;
-        let http = (!config.sites.is_empty()).then_some(config.http_addr);
-        let https_listeners = config.https_listeners();
-        let mut addresses = BTreeMap::new();
-        for address in config.streams.iter().map(|stream| stream.listen) {
-            addresses.insert(address, true);
-        }
-        for address in http.into_iter().chain(https_listeners.iter().copied()) {
-            addresses.entry(address).or_insert(false);
-        }
-
-        let trusted: HashMap<_, _> = config
-            .proxy_protocol_networks()?
-            .into_iter()
-            .map(|(port, policy)| (port, Arc::new(policy)))
-            .collect();
-        let mut stream_ports: HashMap<SocketAddr, TlsEndpoint> = HashMap::new();
-        for stream in &config.streams {
-            let endpoint = stream_ports.entry(stream.listen).or_default();
-            let proxy = Arc::new(StreamProxy::new(stream.clone()));
-            match stream.mode {
-                StreamMode::Tcp => endpoint.tcp = Some(proxy),
-                StreamMode::TlsPassthrough => endpoint.passthrough = Some(proxy),
+        let (
+            max_connections,
+            http,
+            https_listeners,
+            addresses,
+            trusted,
+            mut stream_ports,
+            http_build,
+        ) = tokio::task::spawn_blocking(move || -> Result<_> {
+            config.validate()?;
+            let max_connections = config.max_connections;
+            let http = (!config.sites.is_empty()).then_some(config.http_addr);
+            let https_listeners = config.https_listeners();
+            let mut addresses = BTreeMap::new();
+            for address in config.streams.iter().map(|stream| stream.listen) {
+                addresses.insert(address, true);
             }
-        }
+            for address in http.into_iter().chain(https_listeners.iter().copied()) {
+                addresses.entry(address).or_insert(false);
+            }
+
+            let trusted: HashMap<_, _> = config
+                .proxy_protocol_networks()?
+                .into_iter()
+                .map(|(port, policy)| (port, Arc::new(policy)))
+                .collect();
+            let mut stream_ports: HashMap<SocketAddr, TlsEndpoint> = HashMap::new();
+            for stream in &config.streams {
+                let endpoint = stream_ports.entry(stream.listen).or_default();
+                let proxy = Arc::new(StreamProxy::try_new(stream.clone())?);
+                match stream.mode {
+                    StreamMode::Tcp => endpoint.tcp = Some(proxy),
+                    StreamMode::TlsPassthrough => endpoint.passthrough = Some(proxy),
+                }
+            }
+
+            let http_build = if http.is_some() {
+                let cloudflare = (!config.cloudflare.api_token.is_empty()
+                    && config
+                        .sites
+                        .iter()
+                        .any(|site| site.tls && site.certificate_file.is_none()))
+                .then(|| -> Result<_> {
+                    Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?))
+                })
+                .transpose()?;
+                let server = Arc::new(Server::new(config)?);
+                Some((server, cloudflare))
+            } else {
+                None
+            };
+
+            Ok((
+                max_connections,
+                http,
+                https_listeners,
+                addresses,
+                trusted,
+                stream_ports,
+                http_build,
+            ))
+        })
+        .await??;
 
         // Guard the new generation token so any error or cancellation during provisioning
         // automatically cancels background tasks (such as HandshakeLog) started on it.
@@ -311,15 +359,7 @@ impl Runtime {
         let mut new_cert_store = None;
         let mut renewals_paused = false;
 
-        if let Some(http) = http {
-            let cloudflare = (!config.cloudflare.api_token.is_empty()
-                && config
-                    .sites
-                    .iter()
-                    .any(|site| site.tls && site.certificate_file.is_none()))
-            .then(|| -> Result<_> { Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?)) })
-            .transpose()?;
-            let server = Arc::new(tokio::task::spawn_blocking(move || Server::new(config)).await??);
+        if let (Some(http), Some((server, cloudflare))) = (http, http_build) {
             if !https_listeners.is_empty() && self.cert_store.is_some() {
                 // Stop previous generation's ACME renewal loop before provisioning so we do
                 // not block on its `acme.lock` or race DNS-01 cleanup.
@@ -698,7 +738,7 @@ async fn accept(
                             tokio::select! {
                                 biased;
                                 _ = force.cancelled() => {},
-                                result = proxy.serve_socket_with_drain(socket, addresses, &drain) => {
+                                result = proxy.serve_socket_with_drain(socket, Some(peer.ip()), addresses, &drain) => {
                                     if let Err(error) = result {
                                         tracing::debug!(%peer, %error, "stream connection closed");
                                     }
@@ -810,7 +850,12 @@ async fn serve(
         }
         Endpoint::Tls(endpoint) => {
             let dispatch = match endpoint
-                .inspect(&mut socket, &connections.drain, allow_tcp_fallback)
+                .inspect(
+                    &mut socket,
+                    peer.ip(),
+                    &connections.drain,
+                    allow_tcp_fallback,
+                )
                 .await
             {
                 Ok(dispatch) => dispatch,
@@ -860,7 +905,12 @@ async fn serve(
         }
         Endpoint::Stream(proxy) => {
             if let Err(error) = proxy
-                .serve_socket_with_drain(socket, connections.addresses, &connections.drain)
+                .serve_socket_with_drain(
+                    socket,
+                    Some(peer.ip()),
+                    connections.addresses,
+                    &connections.drain,
+                )
                 .await
             {
                 tracing::debug!(%peer, %error, "stream connection closed");
@@ -888,6 +938,7 @@ mod tests {
                 sni: None,
                 upstreams: vec![upstream.to_string()],
                 proxy_protocol: None,
+                ..Default::default()
             }],
             connect_timeout_secs: 2,
             idle_timeout_secs: 5,
@@ -1054,11 +1105,11 @@ mod tests {
         let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let front_addr = frontend.local_addr().unwrap();
         let (client, accepted) = tokio::join!(TcpStream::connect(front_addr), frontend.accept());
-        let (mut client, (mut downstream, _peer)) = (client.unwrap(), accepted.unwrap());
+        let (mut client, (mut downstream, peer)) = (client.unwrap(), accepted.unwrap());
         let ep = endpoint.clone();
         let task = tokio::spawn(async move {
             match ep
-                .inspect(&mut downstream, &CancellationToken::new(), true)
+                .inspect(&mut downstream, peer.ip(), &CancellationToken::new(), true)
                 .await?
             {
                 TlsDispatch::Stream {
@@ -1083,11 +1134,11 @@ mod tests {
 
         // Case 2: client sends 1 byte 0x16 and waits -> tcp handshake_timeout (1s) triggers fallback!
         let (client, accepted) = tokio::join!(TcpStream::connect(front_addr), frontend.accept());
-        let (mut client, (mut downstream, _peer)) = (client.unwrap(), accepted.unwrap());
+        let (mut client, (mut downstream, peer)) = (client.unwrap(), accepted.unwrap());
         let ep = endpoint.clone();
         let task = tokio::spawn(async move {
             match ep
-                .inspect(&mut downstream, &CancellationToken::new(), true)
+                .inspect(&mut downstream, peer.ip(), &CancellationToken::new(), true)
                 .await?
             {
                 TlsDispatch::Stream {
@@ -1218,6 +1269,7 @@ mod tests {
                     sni: Some("reality.example.com".to_owned()),
                     upstreams: vec![backend_addr.to_string()],
                     proxy_protocol: None,
+                    ..Default::default()
                 }],
                 connect_timeout_secs: 2,
                 idle_timeout_secs,
@@ -1314,5 +1366,265 @@ mod tests {
             fut_size < 2048,
             "serve() future size ({fut_size} bytes) is unexpectedly large; HTTPS tail calls should stay boxed"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_tls_port_ip_filtered_passthrough_falls_back_to_https_for_non_matching_ip() {
+        let cert = rcgen::generate_simple_self_signed(vec!["web.example.com".to_owned()]).unwrap();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "raddy-shared-ip-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cert_path = temp_dir.join("cert.pem");
+        let key_path = temp_dir.join("key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let passthrough_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let passthrough_addr = passthrough_backend.local_addr().unwrap();
+        let http_port = free_port().await;
+        let shared_port = free_port().await;
+        let http_addr = SocketAddr::from(([127, 0, 0, 1], http_port));
+        let shared_addr = SocketAddr::from(([127, 0, 0, 1], shared_port));
+
+        let mut proxy_protocol_accept = BTreeMap::new();
+        proxy_protocol_accept.insert(
+            shared_port,
+            crate::config::ProxyAccept::Required(vec!["127.0.0.1/32".to_owned()]),
+        );
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                http_addr,
+                https_addr: shared_addr,
+                data_dir: temp_dir.clone(),
+                proxy_protocol_accept,
+                sites: vec![crate::config::SiteConfig {
+                    hosts: vec!["web.example.com".to_owned()],
+                    tls: true,
+                    certificate_file: Some(cert_path),
+                    private_key_file: Some(key_path),
+                    upstreams: vec!["http://127.0.0.1:9".to_owned()],
+                    ..Default::default()
+                }],
+                streams: vec![StreamConfig {
+                    listen: shared_addr,
+                    mode: StreamMode::TlsPassthrough,
+                    routes: vec![StreamRouteConfig {
+                        sni: Some("web.example.com".to_owned()),
+                        remote_ip: vec!["198.51.100.0/24".to_owned()],
+                        upstreams: vec![passthrough_addr.to_string()],
+                        proxy_protocol: None,
+                        ..Default::default()
+                    }],
+                    connect_timeout_secs: 2,
+                    idle_timeout_secs: 5,
+                    handshake_timeout_secs: 5,
+                    max_handshake_bytes: 16384,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let tls_ep = {
+            let map = runtime.endpoints.borrow();
+            match &map.get(&shared_addr).unwrap().handler {
+                Endpoint::Tls(ep) => ep.clone(),
+                _ => panic!("expected shared TLS endpoint"),
+            }
+        };
+
+        let hello = build_tls_client_hello_record("web.example.com");
+
+        // 1) Non-matching IP on shared port 443 where no passthrough route can match that IP
+        // must take the zero-overhead HttpsDirect fast path without reading from the socket.
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe_listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(TcpStream::connect(probe_addr), probe_listener.accept());
+        let (_client, (mut downstream, _)) = (client.unwrap(), accepted.unwrap());
+        let dispatch = tls_ep
+            .clone()
+            .inspect(
+                &mut downstream,
+                "203.0.113.10".parse().unwrap(),
+                &CancellationToken::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(dispatch, TlsDispatch::HttpsDirect { .. }),
+            "non-matching IP should bypass SNI inspection via HttpsDirect when no passthrough route can match it"
+        );
+
+        // 2) When another passthrough route can match the IP (e.g., unconditional SNI),
+        // non-matching IP sending `web.example.com` still falls through cleanly to HttpsBuffered.
+        let mixed_ep = Arc::new(TlsEndpoint {
+            https: tls_ep.https.as_ref().map(|h| HttpsEndpoint {
+                server: h.server.clone(),
+                acceptor: h.acceptor.clone(),
+            }),
+            passthrough: Some(Arc::new(
+                StreamProxy::try_new(StreamConfig {
+                    listen: shared_addr,
+                    mode: StreamMode::TlsPassthrough,
+                    routes: vec![
+                        StreamRouteConfig {
+                            sni: Some("web.example.com".to_owned()),
+                            remote_ip: vec!["198.51.100.0/24".to_owned()],
+                            upstreams: vec![passthrough_addr.to_string()],
+                            ..Default::default()
+                        },
+                        StreamRouteConfig {
+                            sni: Some("other.example.com".to_owned()),
+                            upstreams: vec![passthrough_addr.to_string()],
+                            ..Default::default()
+                        },
+                    ],
+                    connect_timeout_secs: 2,
+                    idle_timeout_secs: 5,
+                    handshake_timeout_secs: 5,
+                    max_handshake_bytes: 16384,
+                })
+                .unwrap(),
+            )),
+            tcp: None,
+        });
+        let (client2, accepted2) =
+            tokio::join!(TcpStream::connect(probe_addr), probe_listener.accept());
+        let (mut client2, (mut downstream2, _)) = (client2.unwrap(), accepted2.unwrap());
+        client2.write_all(&hello).await.unwrap();
+        let dispatch2 = mixed_ep
+            .inspect(
+                &mut downstream2,
+                "203.0.113.10".parse().unwrap(),
+                &CancellationToken::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(dispatch2, TlsDispatch::HttpsBuffered { .. }),
+            "non-matching IP on mixed passthrough listener should fall through to HttpsBuffered"
+        );
+
+        // 3) Matching IP via incoming PROXY protocol v2 end-to-end on shared port 443 goes to passthrough.
+        let pp_v2 = proxy_protocol::encode(
+            proxy_protocol::Version::V2,
+            Some(Addresses {
+                source: "198.51.100.42:40000".parse().unwrap(),
+                destination: shared_addr,
+            }),
+        );
+        let mut matched_client = TcpStream::connect(shared_addr).await.unwrap();
+        matched_client.write_all(pp_v2.as_slice()).await.unwrap();
+        matched_client.write_all(&hello).await.unwrap();
+
+        let (mut backend_sock, _) = timeout(Duration::from_secs(3), passthrough_backend.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut received = vec![0u8; hello.len()];
+        backend_sock.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, hello);
+        backend_sock.write_all(b"pt-ok").await.unwrap();
+        let mut reply = [0u8; 5];
+        matched_client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pt-ok");
+
+        drop(matched_client);
+        drop(backend_sock);
+        runtime.shutdown(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn layer4_proxy_protocol_source_ip_drives_remote_ip_routing_end_to_end() {
+        let mobile_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mobile_addr = mobile_backend.local_addr().unwrap();
+        let default_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let default_addr = default_backend.local_addr().unwrap();
+        let port = free_port().await;
+        let listen = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let mobile_task = tokio::spawn(async move {
+            let (mut sock, _) = mobile_backend.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            sock.write_all(b"mob!").await.unwrap();
+        });
+        let default_task = tokio::spawn(async move {
+            let (mut sock, _) = default_backend.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            sock.write_all(b"def!").await.unwrap();
+        });
+
+        let mut proxy_protocol_accept = BTreeMap::new();
+        proxy_protocol_accept.insert(
+            port,
+            crate::config::ProxyAccept::Required(vec!["127.0.0.1/32".to_owned()]),
+        );
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                proxy_protocol_accept,
+                streams: vec![StreamConfig {
+                    listen,
+                    mode: StreamMode::Tcp,
+                    routes: vec![
+                        StreamRouteConfig {
+                            remote_ip: vec!["100.64.0.0/10".to_owned()],
+                            upstreams: vec![mobile_addr.to_string()],
+                            ..Default::default()
+                        },
+                        StreamRouteConfig {
+                            upstreams: vec![default_addr.to_string()],
+                            ..Default::default()
+                        },
+                    ],
+                    connect_timeout_secs: 2,
+                    idle_timeout_secs: 5,
+                    handshake_timeout_secs: 5,
+                    max_handshake_bytes: 16384,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        for (src_ip, expected) in [
+            ("100.64.9.9:50001", b"mob!"),
+            ("203.0.113.9:50002", b"def!"),
+        ] {
+            let header = proxy_protocol::encode(
+                proxy_protocol::Version::V2,
+                Some(Addresses {
+                    source: src_ip.parse().unwrap(),
+                    destination: listen,
+                }),
+            );
+            let mut client = TcpStream::connect(listen).await.unwrap();
+            client.write_all(header.as_slice()).await.unwrap();
+            client.write_all(b"ping").await.unwrap();
+            let mut out = [0u8; 4];
+            client.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, expected);
+        }
+
+        mobile_task.await.unwrap();
+        default_task.await.unwrap();
+        runtime.shutdown(Duration::from_secs(1)).await;
     }
 }

@@ -96,6 +96,7 @@ jobs:
           python3 -B tests/tls_logging.py "$tmp/raddy"
           python3 -B tests/https_listeners.py "$tmp/raddy"
           python3 -B tests/ws_half_close.py "$tmp/raddy"
+          python3 -B tests/v06_features.py "$tmp/raddy"
           mkdir dist
           cp tests/xray_soak.py LICENSE NOTICE "$tmp/"
           tar -C "$tmp" -czf "dist/raddy-linux-$ARCH.tar.gz" raddy xray_soak.py LICENSE NOTICE

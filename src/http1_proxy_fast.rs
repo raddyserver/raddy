@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     collections::VecDeque,
     future::poll_fn,
@@ -11,6 +13,8 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, StatusCode};
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
@@ -118,19 +122,110 @@ fn has_invalid_header_ctl(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
-type Span = (u32, u32);
-type HeaderSpan = (Span, Span);
+pub(crate) type Span = (u32, u32);
+pub(crate) type HeaderSpan = (Span, Span);
 
 #[inline]
 fn slice(buf: &[u8], span: Span) -> &[u8] {
     &buf[span.0 as usize..span.1 as usize]
 }
 
-/// Pre-parsed dial target for an `http://` upstream (avoids per-connect DNS/URI parsing).
+/// Unified upstream transport stream for TCP and Unix domain sockets.
+pub(crate) enum UpstreamStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl UpstreamStream {
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.try_read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.try_read(buf),
+        }
+    }
+
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.try_write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.try_write(buf),
+        }
+    }
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(s) => s.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Pre-parsed dial target for an `http://` or `unix://` upstream (avoids per-connect DNS/URI parsing).
 #[derive(Clone, Debug)]
 pub(crate) enum UpstreamTarget {
     Addr(SocketAddr),
     Host(String, u16),
+    #[cfg(unix)]
+    Unix(PathBuf),
 }
 
 impl UpstreamTarget {
@@ -145,30 +240,48 @@ impl UpstreamTarget {
         }
     }
 
-    async fn connect(&self, connect_timeout: Duration) -> io::Result<TcpStream> {
-        let stream = match self {
-            Self::Addr(addr) => timeout(connect_timeout, TcpStream::connect(*addr))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
-                })??,
-            Self::Host(host, port) => {
-                timeout(connect_timeout, TcpStream::connect((host.as_str(), *port)))
+    #[cfg(unix)]
+    pub(crate) fn from_unix(path: PathBuf) -> Self {
+        Self::Unix(path)
+    }
+
+    async fn connect(&self, connect_timeout: Duration) -> io::Result<UpstreamStream> {
+        match self {
+            Self::Addr(addr) => {
+                let stream = timeout(connect_timeout, TcpStream::connect(*addr))
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
-                    })??
+                    })??;
+                let _ = stream.set_nodelay(true);
+                Ok(UpstreamStream::Tcp(stream))
             }
-        };
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+            Self::Host(host, port) => {
+                let stream = timeout(connect_timeout, TcpStream::connect((host.as_str(), *port)))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
+                    })??;
+                let _ = stream.set_nodelay(true);
+                Ok(UpstreamStream::Tcp(stream))
+            }
+            #[cfg(unix)]
+            Self::Unix(path) => {
+                let stream = timeout(connect_timeout, UnixStream::connect(path))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
+                    })??;
+                Ok(UpstreamStream::Unix(stream))
+            }
+        }
     }
 }
 
-/// Lightweight raw `TcpStream` keep-alive pool for the single-task HTTP/1.1 fast path.
+/// Lightweight raw TCP/Unix keep-alive pool for the single-task HTTP/1.1 fast path.
 #[derive(Default)]
 pub(crate) struct RawTcpPool {
-    idle: Mutex<VecDeque<(Instant, TcpStream)>>,
+    idle: Mutex<VecDeque<(Instant, UpstreamStream)>>,
     sweeper: OnceLock<JoinHandle<()>>,
 }
 
@@ -181,7 +294,7 @@ impl Drop for RawTcpPool {
 }
 
 impl RawTcpPool {
-    fn take_verified(&self) -> Option<TcpStream> {
+    fn take_verified(&self) -> Option<UpstreamStream> {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         while let Some((since, stream)) = idle.pop_back() {
@@ -195,7 +308,7 @@ impl RawTcpPool {
         None
     }
 
-    fn put(self: &Arc<Self>, stream: TcpStream) {
+    fn put(self: &Arc<Self>, stream: UpstreamStream) {
         {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -232,7 +345,7 @@ impl RawTcpPool {
     }
 }
 
-fn is_socket_clean_idle(stream: &TcpStream) -> bool {
+fn is_socket_clean_idle(stream: &UpstreamStream) -> bool {
     let mut probe = [0u8; 1];
     loop {
         match stream.try_read(&mut probe) {
@@ -304,7 +417,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GenericBufferedStream<S> {
 struct HeldUpstream {
     upstream_id: usize,
     pool: Arc<RawTcpPool>,
-    stream: TcpStream,
+    stream: UpstreamStream,
 }
 
 impl HeldUpstream {
@@ -347,6 +460,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let max_header_size = server.max_header_size();
+    let direct_ip = peer.ip().to_canonical();
     let mut down_read = BytesMut::with_capacity(2048);
     let mut up_write = BytesMut::new();
     let mut up_read = BytesMut::new();
@@ -389,7 +503,9 @@ where
             ReadHead::Ready(meta) => meta,
         };
 
-        // Resolve target route/proxy on the parsed host/method/path.
+        // Resolve client IP (when trusted_proxies is configured) and target route/proxy.
+        let (client_ip, peer_was_trusted) =
+            server.resolve_client_ip_from_spans(direct_ip, &down_read, &header_spans);
         let target = {
             let host = match parsed.host_normalized(&down_read) {
                 Some(host) => host,
@@ -411,7 +527,7 @@ where
                 return Ok(FastExit::Delegate(stream, down_read.freeze()));
             };
             let path_only = path_str.split_once('?').map_or(path_str, |(p, _)| p);
-            server.resolve_fast_proxy(&host, method_str, path_only, secure)
+            server.resolve_fast_proxy(&host, method_str, path_only, secure, direct_ip, client_ip)
         };
 
         let Some((site, proxy)) = target else {
@@ -454,7 +570,7 @@ where
         if down_write.capacity() == 0 {
             down_write.reserve(INITIAL_BUF_CAP);
         }
-        let peer_ip_str = peer_ip.get_or_insert_with(|| peer.ip().to_string());
+        let peer_ip_str = peer_ip.get_or_insert_with(|| direct_ip.to_string());
 
         // Format upstream HTTP/1.1 request (headers + inline body) directly into `up_write`.
         format_upstream_request(
@@ -463,6 +579,7 @@ where
             &parsed,
             &header_spans,
             peer_ip_str,
+            peer_was_trusted,
             secure,
             proxy.header_up(),
         );
@@ -935,12 +1052,14 @@ fn header_op_suppresses(ops: &[HeaderOperation], name: &[u8]) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_upstream_request(
     out: &mut BytesMut,
     buf: &[u8],
     parsed: &ParsedRequest,
     header_spans: &[HeaderSpan],
     peer_ip: &str,
+    peer_was_trusted: bool,
     secure: bool,
     header_up: &[HeaderOperation],
 ) {
@@ -990,6 +1109,23 @@ fn format_upstream_request(
     }
     if !has_ops || !header_op_suppresses(header_up, b"x-forwarded-for") {
         out.extend_from_slice(b"x-forwarded-for: ");
+        if peer_was_trusted {
+            let xff_custom_hop = parsed.custom_hop_len > 0
+                && parsed.custom_hop[..parsed.custom_hop_len]
+                    .iter()
+                    .any(|&span| slice(buf, span).eq_ignore_ascii_case(b"x-forwarded-for"));
+            if !xff_custom_hop {
+                for &(name_span, val_span) in header_spans {
+                    if slice(buf, name_span).eq_ignore_ascii_case(b"x-forwarded-for") {
+                        let existing = trim_ows(slice(buf, val_span));
+                        if !existing.is_empty() {
+                            out.extend_from_slice(existing);
+                            out.extend_from_slice(b", ");
+                        }
+                    }
+                }
+            }
+        }
         out.extend_from_slice(peer_ip.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
@@ -1174,7 +1310,7 @@ async fn send_and_read_headers(
     header_timeout: Duration,
     replayable: bool,
     is_head: bool,
-) -> Result<(TcpStream, ParsedResponse), SendError> {
+) -> Result<(UpstreamStream, ParsedResponse), SendError> {
     let mut deadline: Option<Instant> = None;
 
     // Acquire a reused socket (sticky first, then shared pool) or dial fresh.
@@ -1308,7 +1444,7 @@ enum ReadRespError {
 }
 
 async fn read_upstream_response_headers(
-    stream: &mut TcpStream,
+    stream: &mut UpstreamStream,
     buf: &mut BytesMut,
     header_spans: &mut Vec<HeaderSpan>,
     is_head: bool,
@@ -1640,7 +1776,7 @@ fn format_downstream_response_headers(
 #[allow(clippy::too_many_arguments)]
 async fn relay_response<S: AsyncWrite + Unpin>(
     downstream: &mut S,
-    mut upstream: TcpStream,
+    mut upstream: UpstreamStream,
     upstream_id: usize,
     pool: &Arc<RawTcpPool>,
     held: &mut Option<HeldUpstream>,
@@ -1772,7 +1908,7 @@ async fn relay_response<S: AsyncWrite + Unpin>(
 }
 
 async fn relay_chunked_body<S: AsyncWrite + Unpin>(
-    upstream: &mut TcpStream,
+    upstream: &mut UpstreamStream,
     downstream: &mut S,
     buf: &mut BytesMut,
     idle_timeout: Duration,
@@ -1916,7 +2052,7 @@ async fn relay_chunked_body<S: AsyncWrite + Unpin>(
 }
 
 async fn read_chunk_bytes(
-    upstream: &mut TcpStream,
+    upstream: &mut UpstreamStream,
     buf: &mut BytesMut,
     idle_timeout: Duration,
 ) -> Result<(), BoxError> {
@@ -2202,7 +2338,7 @@ mod tests {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let _ = s.write_all(bad_chunk).await;
             });
-            let mut up = TcpStream::connect(addr).await.unwrap();
+            let mut up = UpstreamStream::Tcp(TcpStream::connect(addr).await.unwrap());
             let (mut down_r, mut down_w) = tokio::io::duplex(1024);
             let mut buf = BytesMut::new();
             let err = relay_chunked_body(&mut up, &mut down_w, &mut buf, Duration::from_secs(2))
@@ -2230,7 +2366,7 @@ mod tests {
                 .write_all(b"2\r\nok\r\n0\r\nContent-Length: 99\r\nX-Check: 1\r\n\r\n")
                 .await;
         });
-        let mut up = TcpStream::connect(addr).await.unwrap();
+        let mut up = UpstreamStream::Tcp(TcpStream::connect(addr).await.unwrap());
         let (mut down_r, mut down_w) = tokio::io::duplex(1024);
         let mut buf = BytesMut::new();
         relay_chunked_body(&mut up, &mut down_w, &mut buf, Duration::from_secs(2))
@@ -2365,7 +2501,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
         let pool = Arc::new(RawTcpPool::default());
-        let conn = TcpStream::connect(addr).await.unwrap();
+        let conn = UpstreamStream::Tcp(TcpStream::connect(addr).await.unwrap());
         pool.put(conn);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
@@ -2666,5 +2802,131 @@ mod tests {
         drop(client);
         proxy_task.await.unwrap().unwrap();
         origin_task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_proxy_unix_socket_trusted_proxies_xff_append_and_ip_routing() {
+        use crate::config::{Config, ProxySettings, SiteConfig};
+        use crate::routes::{HttpAction, HttpRoute, RequestMatcher};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("raddy-fast-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mobile_sock = dir.join("mobile.sock");
+        let default_sock = dir.join("default.sock");
+
+        let mobile_listener = tokio::net::UnixListener::bind(&mobile_sock).unwrap();
+        let default_listener = tokio::net::UnixListener::bind(&default_sock).unwrap();
+
+        let mobile_task = tokio::spawn(async move {
+            let (mut s, _) = mobile_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req.contains("host: fast.unix.test\r\n"), "{req}");
+            assert!(
+                req.contains("x-forwarded-for: 185.10.1.2, 173.245.48.1\r\n"),
+                "trusted peer must append direct_ip to XFF: {req}"
+            );
+            assert!(
+                req.contains("cf-connecting-ip: 185.10.1.2\r\n"),
+                "CF-Connecting-IP must be preserved: {req}"
+            );
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nmobile")
+                .await
+                .unwrap();
+        });
+
+        let default_task = tokio::spawn(async move {
+            let (mut s, _) = default_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req.contains("host: fast.unix.test\r\n"), "{req}");
+            assert!(
+                req.contains("x-forwarded-for: 198.51.100.5\r\n"),
+                "untrusted peer must overwrite XFF with direct_ip: {req}"
+            );
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndefault")
+                .await
+                .unwrap();
+        });
+
+        let mut config = Config {
+            trusted_proxies: vec!["cloudflare".to_owned()],
+            client_ip_headers: vec!["CF-Connecting-IP".to_owned(), "X-Forwarded-For".to_owned()],
+            ..Config::default()
+        };
+        config.sites.push(SiteConfig {
+            hosts: vec!["fast.unix.test".to_owned()],
+            tls: false,
+            routes: vec![
+                HttpRoute {
+                    matcher: RequestMatcher {
+                        client_ip: vec!["185.10.0.0/16".to_owned()],
+                        ..RequestMatcher::default()
+                    },
+                    action: HttpAction::ReverseProxy {
+                        upstreams: vec![format!("unix//{}", mobile_sock.display())],
+                        proxy: ProxySettings::default(),
+                    },
+                },
+                HttpRoute {
+                    matcher: RequestMatcher::default(),
+                    action: HttpAction::ReverseProxy {
+                        upstreams: vec![format!("unix//{}", default_sock.display())],
+                        proxy: ProxySettings::default(),
+                    },
+                },
+            ],
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(config).unwrap());
+
+        // 1) Trusted Cloudflare peer with mobile client_ip -> mobile.sock + XFF appended
+        let (mut c1, s1) = tokio::io::duplex(8192);
+        let t1 = tokio::spawn(serve_connection_with_drain(
+            s1,
+            server.clone(),
+            "173.245.48.1:44001".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        c1.write_all(
+            b"GET /check HTTP/1.1\r\nHost: fast.unix.test\r\nCF-Connecting-IP: 185.10.1.2\r\nX-Forwarded-For: 185.10.1.2\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        assert!(String::from_utf8_lossy(&r1).ends_with("\r\n\r\nmobile"));
+        drop(c1);
+        t1.await.unwrap().unwrap();
+        mobile_task.await.unwrap();
+
+        // 2) Untrusted peer spoofing CF-Connecting-IP -> default.sock + XFF overwritten
+        let (mut c2, s2) = tokio::io::duplex(8192);
+        let t2 = tokio::spawn(serve_connection_with_drain(
+            s2,
+            server,
+            "198.51.100.5:44002".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        c2.write_all(
+            b"GET /check HTTP/1.1\r\nHost: fast.unix.test\r\nCF-Connecting-IP: 185.10.1.2\r\nX-Forwarded-For: 185.10.1.2\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2).ends_with("\r\n\r\ndefault"));
+        drop(c2);
+        t2.await.unwrap().unwrap();
+        default_task.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

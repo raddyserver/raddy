@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::path::Path;
 use std::{future::poll_fn, sync::Mutex, task::Poll, time::Duration};
 
 use http::{Request, Response, Uri};
@@ -7,28 +9,89 @@ use hyper::{
 };
 use hyper_util::{
     client::legacy::connect::HttpConnector,
-    rt::{TokioExecutor, TokioTimer},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use tower_service::Service;
 
-use crate::server::{Body, BoxError, empty_body};
+use crate::{
+    http1_proxy_fast::UpstreamStream,
+    server::{Body, BoxError, empty_body},
+};
 
 const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
 const INITIAL_CONN_WINDOW: u32 = 2 * 1024 * 1024;
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_H2C_CONNS: usize = 64;
 
-fn h2_builder() -> http2::Builder<TokioExecutor> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct H2Config {
+    pub(crate) keepalive_interval: Option<Duration>,
+    pub(crate) keepalive_timeout: Duration,
+    pub(crate) max_frame_size: u32,
+}
+
+impl Default for H2Config {
+    fn default() -> Self {
+        Self {
+            keepalive_interval: None,
+            keepalive_timeout: Duration::from_secs(10),
+            max_frame_size: 16_384,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum H2cTarget<'a> {
+    Tcp(&'a HttpConnector, &'a Uri),
+    #[cfg(unix)]
+    Unix(&'a Path, Duration),
+}
+
+impl H2cTarget<'_> {
+    fn is_unix(&self) -> bool {
+        match self {
+            Self::Tcp(_, _) => false,
+            #[cfg(unix)]
+            Self::Unix(_, _) => true,
+        }
+    }
+
+    async fn dial(&self) -> Result<TokioIo<UpstreamStream>, BoxError> {
+        match *self {
+            Self::Tcp(connector, target) => {
+                let socket = connector.clone().call(target.clone()).await?;
+                Ok(TokioIo::new(UpstreamStream::Tcp(socket.into_inner())))
+            }
+            #[cfg(unix)]
+            Self::Unix(path, connect_timeout) => {
+                let stream =
+                    tokio::time::timeout(connect_timeout, tokio::net::UnixStream::connect(path))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "upstream Unix socket connect timed out",
+                            )
+                        })??;
+                Ok(TokioIo::new(UpstreamStream::Unix(stream)))
+            }
+        }
+    }
+}
+
+fn h2_builder(config: H2Config, is_unix: bool) -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
         .adaptive_window(true)
         .initial_stream_window_size(INITIAL_STREAM_WINDOW)
         .initial_connection_window_size(INITIAL_CONN_WINDOW)
-        .keep_alive_interval(KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-        .keep_alive_while_idle(true);
+        .max_frame_size(Some(config.max_frame_size));
+    if !is_unix && let Some(interval) = config.keepalive_interval {
+        builder
+            .keep_alive_interval(interval)
+            .keep_alive_timeout(config.keepalive_timeout)
+            .keep_alive_while_idle(true);
+    }
     builder
 }
 
@@ -114,18 +177,19 @@ impl Pool {
 
     async fn connect(
         &self,
-        connector: &HttpConnector,
-        target: Uri,
+        target: H2cTarget<'_>,
+        h2_config: H2Config,
         skip_generations: &[u64],
     ) -> Result<(u64, SendRequest<Body>, bool), BoxError> {
+        let is_unix = target.is_unix();
         {
             let _dial = self.dial.lock().await;
             if let Some((generation, tx)) = self.try_acquire_ready(skip_generations).await {
                 return Ok((generation, tx, true));
             }
             if self.live_count() < MAX_H2C_CONNS {
-                let socket = connector.clone().call(target).await?;
-                let (mut tx, conn) = h2_builder().handshake(socket).await?;
+                let io = target.dial().await?;
+                let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
                 tokio::spawn(async move {
                     if let Err(error) = conn.await {
                         tracing::debug!(%error, "h2c upstream connection closed");
@@ -170,8 +234,8 @@ impl Pool {
         }
 
         // Fallback if every candidate closed while waiting.
-        let socket = connector.clone().call(target).await?;
-        let (mut tx, conn) = h2_builder().handshake(socket).await?;
+        let io = target.dial().await?;
+        let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
         tokio::spawn(async move {
             if let Err(error) = conn.await {
                 tracing::debug!(%error, "h2c upstream connection closed");
@@ -195,9 +259,9 @@ impl Pool {
 
     pub(crate) async fn request(
         &self,
-        connector: &HttpConnector,
-        target: Uri,
+        target: H2cTarget<'_>,
         mut request: Request<Body>,
+        h2_config: H2Config,
     ) -> Result<Response<Incoming>, BoxError> {
         let mut skip_generations: Vec<u64> = Vec::new();
         let replay_parts = clone_empty_request_parts(&request);
@@ -248,9 +312,8 @@ impl Pool {
         }
 
         for attempt in 0..4 {
-            let (generation, mut tx, reused) = self
-                .connect(connector, target.clone(), &skip_generations)
-                .await?;
+            let (generation, mut tx, reused) =
+                self.connect(target, h2_config, &skip_generations).await?;
             match tx.try_send_request(request).await {
                 Ok(response) => return Ok(response),
                 Err(mut error) => match error.take_message() {
@@ -297,11 +360,13 @@ impl Pool {
 pub(crate) async fn request_once<I>(
     io: I,
     request: Request<Body>,
+    h2_config: H2Config,
+    is_unix: bool,
 ) -> Result<Response<Incoming>, BoxError>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    let (mut tx, conn) = h2_builder().handshake(io).await?;
+    let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
     tokio::spawn(async move {
         if let Err(error) = conn.await {
             tracing::debug!(%error, "h2c proxy-protocol upstream connection closed");
@@ -381,7 +446,14 @@ mod tests {
                     .version(Version::HTTP_2)
                     .body(empty_body())
                     .unwrap();
-                let resp = pool.request(&connector, target, req).await.unwrap();
+                let resp = pool
+                    .request(
+                        H2cTarget::Tcp(&connector, &target),
+                        req,
+                        H2Config::default(),
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(resp.status(), StatusCode::OK);
                 let body = resp.into_body().collect().await.unwrap().to_bytes();
                 assert_eq!(body, host.as_bytes());
@@ -442,7 +514,11 @@ mod tests {
             .body(empty_body())
             .unwrap();
         let r1 = pool
-            .request(&connector, target.clone(), req1)
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req1,
+                H2Config::default(),
+            )
             .await
             .unwrap();
         assert_eq!(r1.into_body().collect().await.unwrap().to_bytes(), "conn-1");
@@ -453,7 +529,14 @@ mod tests {
             .version(Version::HTTP_2)
             .body(empty_body())
             .unwrap();
-        let r2 = pool.request(&connector, target, req2).await.unwrap();
+        let r2 = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req2,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
         assert_eq!(r2.into_body().collect().await.unwrap().to_bytes(), "conn-2");
         assert_eq!(accepts.load(Ordering::Relaxed), 2);
         server.abort();
@@ -531,7 +614,11 @@ mod tests {
                 .body(empty_body())
                 .unwrap();
             let resp = slow_pool
-                .request(&slow_conn, slow_target, req)
+                .request(
+                    H2cTarget::Tcp(&slow_conn, &slow_target),
+                    req,
+                    H2Config::default(),
+                )
                 .await
                 .unwrap();
             resp.into_body().collect().await.unwrap().to_bytes()
@@ -551,7 +638,14 @@ mod tests {
                     .version(Version::HTTP_2)
                     .body(empty_body())
                     .unwrap();
-                let resp = pool.request(&connector, target, req).await.unwrap();
+                let resp = pool
+                    .request(
+                        H2cTarget::Tcp(&connector, &target),
+                        req,
+                        H2Config::default(),
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(resp.status(), StatusCode::OK);
                 resp.into_body().collect().await.unwrap().to_bytes()
             });
@@ -622,7 +716,11 @@ mod tests {
                     .unwrap();
                 let resp = tokio::time::timeout(
                     Duration::from_secs(5),
-                    pool.request(&connector, target, req),
+                    pool.request(
+                        H2cTarget::Tcp(&connector, &target),
+                        req,
+                        H2Config::default(),
+                    ),
                 )
                 .await
                 .expect("must scale out instead of deadlocking at max_concurrent_streams")
@@ -641,5 +739,72 @@ mod tests {
             accepts.load(Ordering::Relaxed)
         );
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn multiplexes_distinct_hosts_over_unix_socket() {
+        let dir = std::env::temp_dir().join(format!("raddy-h2cpool-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("h2c.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _ = h2_server::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(|req: Request<Incoming>| async move {
+                                let auth = req
+                                    .uri()
+                                    .authority()
+                                    .map(|a| a.as_str().to_owned())
+                                    .unwrap_or_default();
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(auth))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let pool = Arc::new(Pool::default());
+        let h2_cfg = H2Config {
+            keepalive_interval: Some(Duration::from_secs(1)),
+            keepalive_timeout: Duration::from_secs(5),
+            max_frame_size: 32_768,
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..10 {
+            let pool = pool.clone();
+            let path = sock_path.clone();
+            tasks.spawn(async move {
+                let host = format!("xhttp-{i}.unix.test");
+                let req = Request::get(format!("http://{host}/xhttp"))
+                    .version(Version::HTTP_2)
+                    .body(empty_body())
+                    .unwrap();
+                let resp = pool
+                    .request(H2cTarget::Unix(&path, Duration::from_secs(2)), req, h2_cfg)
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body, host.as_bytes());
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

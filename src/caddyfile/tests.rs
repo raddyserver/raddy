@@ -1348,3 +1348,326 @@ tcp://127.0.0.1:5432 {
         assert!(parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn parses_global_h2_and_trusted_proxies_options() {
+    let config = parse(
+        r#"
+{
+    h2_keepalive_interval 30s
+    h2_keepalive_timeout 15s
+    h2_max_frame_size 32768
+    trusted_proxies static cloudflare 10.0.0.0/8
+    trusted_proxies private_ranges
+    client_ip_headers CF-Connecting-IP X-Forwarded-For
+}
+http://example.test:8080 {
+    respond "ok"
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.h2_keepalive_interval_secs, Some(30));
+    assert_eq!(config.h2_keepalive_timeout_secs, 15);
+    assert_eq!(config.h2_max_frame_size, 32768);
+    assert_eq!(
+        config.trusted_proxies,
+        ["cloudflare", "10.0.0.0/8", "private_ranges"]
+    );
+    assert_eq!(
+        config.client_ip_headers,
+        ["CF-Connecting-IP", "X-Forwarded-For"]
+    );
+
+    let off = parse(
+        r#"
+{
+    h2_keepalive_interval off
+}
+http://example.test:8080 {
+    respond "ok"
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(off.h2_keepalive_interval_secs, None);
+
+    for invalid in [
+        "{ h2_keepalive_interval 0s }\nhttp://a:8080 { respond ok }",
+        "{ h2_keepalive_timeout 0s }\nhttp://a:8080 { respond ok }",
+        "{ h2_max_frame_size 16383 }\nhttp://a:8080 { respond ok }",
+        "{ h2_max_frame_size 16777216 }\nhttp://a:8080 { respond ok }",
+        "{ trusted_proxies }\nhttp://a:8080 { respond ok }",
+        "{ trusted_proxies static }\nhttp://a:8080 { respond ok }",
+        "{ trusted_proxies not-a-cidr }\nhttp://a:8080 { respond ok }",
+        "{ client_ip_headers }\nhttp://a:8080 { respond ok }",
+        "{ client_ip_headers \"bad header\" }\nhttp://a:8080 { respond ok }",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn parses_unix_socket_upstreams_and_transport_http_h2c() {
+    let config = parse(
+        r#"
+http://a.example.test:8080 {
+    reverse_proxy unix//var/run/app.sock unix:/var/run/app2.sock unix/rel/app3.sock
+}
+http://b.example.test:8080 {
+    reverse_proxy unix//var/run/xray.sock 127.0.0.1:9000 {
+        transport http {
+            versions h2c
+        }
+    }
+}
+http://c.example.test:8080 {
+    reverse_proxy {
+        to h2c+unix//var/run/xray2.sock h2c://unix:/var/run/xray3.sock
+    }
+}
+tls://vpn.example.test:9443 {
+    proxy unix//var/run/reality.sock {
+        to unix:///var/run/reality2.sock
+        upstream {
+            dial unix:/var/run/reality3.sock
+        }
+        proxy_protocol v2
+    }
+}
+tcp://127.0.0.1:5432 {
+    proxy unix/rel/pg.sock
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.sites[0].upstreams,
+        [
+            "unix//var/run/app.sock",
+            "unix:/var/run/app2.sock",
+            "unix/rel/app3.sock"
+        ]
+    );
+    assert_eq!(
+        config.sites[1].upstreams,
+        ["h2c+unix//var/run/xray.sock", "h2c://127.0.0.1:9000"]
+    );
+    assert_eq!(
+        config.sites[2].upstreams,
+        [
+            "h2c+unix//var/run/xray2.sock",
+            "h2c://unix:/var/run/xray3.sock"
+        ]
+    );
+    assert_eq!(
+        config.streams[0].routes[0].upstreams,
+        [
+            "unix//var/run/reality.sock",
+            "unix:///var/run/reality2.sock",
+            "unix:/var/run/reality3.sock"
+        ]
+    );
+    assert_eq!(config.streams[1].routes[0].upstreams, ["unix/rel/pg.sock"]);
+
+    for invalid in [
+        "http://a:8080 { reverse_proxy https://127.0.0.1:8443 { transport http { versions h2c } } }",
+        "http://a:8080 { reverse_proxy 127.0.0.1:9000 { transport http { versions 2 } } }",
+        "http://a:8080 { reverse_proxy 127.0.0.1:9000 { transport http {} } }",
+        "http://a:8080 { reverse_proxy 127.0.0.1:9000 { transport fastcgi {} } }",
+        "http://a:8080 { reverse_proxy unix// }",
+        "tls://a.example.test:9443 { proxy unix/ }",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn parses_http_and_layer4_source_ip_routing() {
+    let config = parse(
+        r#"
+http://app.example.test:8080 {
+    @mobile remote_ip 185.0.0.0/16 2001:db8::/32
+    @cf_vip {
+        path /api/*
+        client_ip 198.51.100.0/24
+    }
+    handle {
+        reverse_proxy 127.0.0.1:8000
+    }
+    handle @mobile {
+        reverse_proxy unix//var/run/mobile.sock
+    }
+    handle @cf_vip {
+        reverse_proxy 127.0.0.1:8001
+    }
+}
+tls://vpn.example.test:9443 {
+    handle remote_ip 185.0.0.0/16 {
+        proxy unix//var/run/xray-mobile.sock {
+            proxy_protocol v2
+        }
+    }
+    handle {
+        remote_ip 95.24.0.0/14
+        proxy 127.0.0.1:8444
+    }
+    proxy 127.0.0.1:8443
+}
+tcp://127.0.0.1:5432 {
+    handle remote_ip 10.0.0.0/8 {
+        proxy unix//var/run/pg-int.sock
+    }
+    proxy 127.0.0.1:5433
+}
+"#,
+    )
+    .unwrap();
+    // HTTP: matched routes (@cf_vip and @mobile) sort before the unconditional catch-all handle.
+    let http_routes = &config.sites[0].routes;
+    assert_eq!(http_routes.len(), 3);
+    assert!(!http_routes[0].matcher.is_empty());
+    assert!(!http_routes[1].matcher.is_empty());
+    assert!(http_routes[2].matcher.is_empty());
+    assert!(
+        http_routes
+            .iter()
+            .any(|r| r.matcher.remote_ip == ["185.0.0.0/16", "2001:db8::/32"])
+    );
+    assert!(
+        http_routes
+            .iter()
+            .any(|r| r.matcher.client_ip == ["198.51.100.0/24"] && r.matcher.paths == ["/api/*"])
+    );
+
+    // Layer 4 tls:// preserves handle order before default fallback proxy.
+    let tls_routes = &config.streams[0].routes;
+    assert_eq!(tls_routes.len(), 3);
+    assert_eq!(tls_routes[0].sni.as_deref(), Some("vpn.example.test"));
+    assert_eq!(tls_routes[0].remote_ip, ["185.0.0.0/16"]);
+    assert_eq!(tls_routes[0].upstreams, ["unix//var/run/xray-mobile.sock"]);
+    assert_eq!(tls_routes[1].remote_ip, ["95.24.0.0/14"]);
+    assert_eq!(tls_routes[1].upstreams, ["127.0.0.1:8444"]);
+    assert!(tls_routes[2].remote_ip.is_empty());
+    assert_eq!(tls_routes[2].upstreams, ["127.0.0.1:8443"]);
+
+    // Layer 4 tcp:// supports handle remote_ip + fallback proxy.
+    let tcp_routes = &config.streams[1].routes;
+    assert_eq!(tcp_routes.len(), 2);
+    assert_eq!(tcp_routes[0].remote_ip, ["10.0.0.0/8"]);
+    assert_eq!(tcp_routes[0].upstreams, ["unix//var/run/pg-int.sock"]);
+    assert!(tcp_routes[1].remote_ip.is_empty());
+    assert_eq!(tcp_routes[1].upstreams, ["127.0.0.1:5433"]);
+
+    // Layer 4 block syntax: combined tls + remote_ip and standalone TCP remote_ip.
+    let l4 = parse(
+        r#"
+{
+    layer4 {
+        :9443 {
+            @mobile_vpn {
+                tls {
+                    sni vpn.example.test
+                }
+                remote_ip 185.0.0.0/16
+            }
+            @default_vpn tls sni vpn.example.test
+            route @mobile_vpn {
+                proxy unix//var/run/xray-mobile.sock
+            }
+            route @default_vpn {
+                proxy 127.0.0.1:8443
+            }
+        }
+        :5432 {
+            @mobile remote_ip 10.0.0.0/8
+            route @mobile {
+                proxy unix//var/run/pg-mobile.sock
+            }
+            route {
+                proxy 127.0.0.1:5433
+            }
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(l4.streams[0].mode, StreamMode::TlsPassthrough);
+    assert_eq!(l4.streams[0].routes.len(), 2);
+    assert_eq!(l4.streams[0].routes[0].remote_ip, ["185.0.0.0/16"]);
+    assert_eq!(
+        l4.streams[0].routes[0].sni.as_deref(),
+        Some("vpn.example.test")
+    );
+    assert!(l4.streams[0].routes[1].remote_ip.is_empty());
+    assert_eq!(l4.streams[1].mode, StreamMode::Tcp);
+    assert_eq!(l4.streams[1].routes.len(), 2);
+    assert_eq!(l4.streams[1].routes[0].remote_ip, ["10.0.0.0/8"]);
+    assert!(l4.streams[1].routes[1].remote_ip.is_empty());
+
+    // Stream handle without remote_ip/remote_ip_file is rejected.
+    assert!(parse("tls://a.example.test:9443 { handle { proxy 127.0.0.1:8443 } }").is_err());
+}
+
+#[tokio::test]
+async fn config_load_resolves_relative_cidr_files_and_records_source_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "raddy-cidr-files-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("lists")).unwrap();
+    let cf_file = dir.join("lists/cf.txt");
+    let http_file = dir.join("lists/http.txt");
+    let l4_file = dir.join("lists/l4.txt");
+    std::fs::write(&cf_file, "cloudflare\n").unwrap();
+    std::fs::write(&http_file, "198.51.100.0/24 # vip\n").unwrap();
+    std::fs::write(&l4_file, "185.0.0.0/16 # mobile\n").unwrap();
+
+    let caddyfile = dir.join("Raddyfile");
+    std::fs::write(
+        &caddyfile,
+        r#"
+{
+    trusted_proxies_file ./lists/cf.txt
+}
+http://app.example.test:8080 {
+    @vip client_ip_file ./lists/http.txt
+    handle @vip {
+        respond "vip"
+    }
+    handle {
+        respond "std"
+    }
+}
+tls://vpn.example.test:9443 {
+    handle remote_ip_file ./lists/l4.txt {
+        proxy 127.0.0.1:8444
+    }
+    proxy 127.0.0.1:8443
+}
+"#,
+    )
+    .unwrap();
+
+    let config = crate::config::Config::load(&caddyfile).await.unwrap();
+    assert_eq!(
+        config.trusted_proxies_file,
+        vec![dir.join("./lists/cf.txt")]
+    );
+    for expected in [&cf_file, &http_file, &l4_file] {
+        let canonical = std::fs::canonicalize(expected).unwrap();
+        assert!(
+            config.source_files.contains(&canonical),
+            "missing {} in {:?}",
+            canonical.display(),
+            config.source_files
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

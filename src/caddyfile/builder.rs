@@ -230,6 +230,86 @@ impl Builder {
                 no_children(directive)?;
                 self.config.static_cache_ttl_secs = duration_arg(directive)?;
             }
+            "h2_keepalive_interval" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                if args[0] == "off" {
+                    self.config.h2_keepalive_interval_secs = None;
+                } else {
+                    let secs = duration_arg(directive)?;
+                    if secs == 0 {
+                        return Err(at(
+                            &directive.args[0],
+                            "h2_keepalive_interval must be positive or off",
+                        ));
+                    }
+                    self.config.h2_keepalive_interval_secs = Some(secs);
+                }
+            }
+            "h2_keepalive_timeout" => {
+                no_children(directive)?;
+                let secs = duration_arg(directive)?;
+                if secs == 0 {
+                    return Err(at(
+                        &directive.args[0],
+                        "h2_keepalive_timeout must be positive",
+                    ));
+                }
+                self.config.h2_keepalive_timeout_secs = secs;
+            }
+            "h2_max_frame_size" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                let size: u32 = parse_number(args[0], &directive.args[0])?;
+                if !(16_384..=16_777_215).contains(&size) {
+                    return Err(at(
+                        &directive.args[0],
+                        "h2_max_frame_size must be between 16384 and 16777215 bytes",
+                    ));
+                }
+                self.config.h2_max_frame_size = size;
+            }
+            "trusted_proxies" => {
+                no_children(directive)?;
+                let entries = match args.as_slice() {
+                    ["static", rest @ ..] => rest,
+                    rest => rest,
+                };
+                if entries.is_empty() {
+                    return Err(at(
+                        &directive.name,
+                        "trusted_proxies expects at least one IP, CIDR, cloudflare, or private_ranges",
+                    ));
+                }
+                self.config
+                    .trusted_proxies
+                    .extend(entries.iter().map(|entry| (*entry).to_owned()));
+            }
+            "trusted_proxies_file" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config
+                    .trusted_proxies_file
+                    .push(resolve_source_path(&directive.args[0]));
+            }
+            "client_ip_headers" => {
+                no_children(directive)?;
+                if args.is_empty() {
+                    return Err(at(
+                        &directive.name,
+                        "client_ip_headers expects at least one HTTP header name",
+                    ));
+                }
+                for token in &directive.args {
+                    HeaderName::from_bytes(token.text.as_bytes()).map_err(|_| {
+                        at(
+                            token,
+                            format!("invalid client_ip_headers entry {:?}", token.text),
+                        )
+                    })?;
+                    self.config.client_ip_headers.push(token.text.clone());
+                }
+            }
             "stream_connect_timeout" => {
                 no_children(directive)?;
                 self.connect_timeout_secs = duration_arg(directive)?;
@@ -441,11 +521,8 @@ impl Builder {
         }
         let address = stream_address(&directive.name)?;
         let mut listen_ip = address.listen.unwrap_or(self.default_bind);
-        let mut route = StreamRouteConfig {
-            sni: address.sni,
-            upstreams: Vec::new(),
-            proxy_protocol: None,
-        };
+        let mut handled_routes = Vec::new();
+        let mut default_route: Option<StreamRouteConfig> = None;
         let mut settings = StreamConfig {
             listen: SocketAddr::new(listen_ip, address.port),
             mode: address.mode.clone(),
@@ -460,13 +537,22 @@ impl Builder {
             let args = strings(&child.args);
             match child.name.text.as_str() {
                 "proxy" => {
-                    if !route.upstreams.is_empty() {
+                    if default_route.is_some() {
                         return Err(at(
                             &child.name,
                             "only one proxy is allowed per stream block",
                         ));
                     }
-                    (route.upstreams, route.proxy_protocol) = layer4_upstreams(child)?;
+                    let (upstreams, proxy_protocol) = layer4_upstreams(child)?;
+                    default_route = Some(StreamRouteConfig {
+                        sni: address.sni.clone(),
+                        upstreams,
+                        proxy_protocol,
+                        ..StreamRouteConfig::default()
+                    });
+                }
+                "handle" => {
+                    handled_routes.push(stream_handle_route(child, address.sni.clone())?);
                 }
                 "bind" => {
                     no_children(child)?;
@@ -516,7 +602,11 @@ impl Builder {
                 }
             }
         }
-        if route.upstreams.is_empty() {
+        let mut routes = handled_routes;
+        if let Some(fallback) = default_route {
+            routes.push(fallback);
+        }
+        if routes.is_empty() {
             return Err(at(&directive.name, "stream block requires proxy"));
         }
         if let Some(index) =
@@ -548,27 +638,32 @@ impl Builder {
             }
             let previous = self.stream_settings.entry(settings.listen).or_default();
             merge_stream_settings(stream, &settings, previous, &specified, &directive.name)?;
-            if let Some(sni) = &route.sni {
-                let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
-                if stream.routes.iter().any(|route| {
-                    route.sni.as_deref().is_some_and(|current| {
-                        current
-                            .trim_end_matches('.')
-                            .eq_ignore_ascii_case(&normalized)
-                    })
-                }) {
-                    return Err(at(
-                        &directive.name,
-                        format!(
-                            "duplicate TLS SNI route {normalized} on port {}; use one block per SNI",
-                            address.port
-                        ),
-                    ));
+            for route in &routes {
+                if !route.has_ip_filter()
+                    && let Some(sni) = &route.sni
+                {
+                    let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
+                    if stream.routes.iter().any(|existing| {
+                        !existing.has_ip_filter()
+                            && existing.sni.as_deref().is_some_and(|current| {
+                                current
+                                    .trim_end_matches('.')
+                                    .eq_ignore_ascii_case(&normalized)
+                            })
+                    }) {
+                        return Err(at(
+                            &directive.name,
+                            format!(
+                                "duplicate TLS SNI route {normalized} on port {}; use one block per SNI",
+                                address.port
+                            ),
+                        ));
+                    }
                 }
             }
-            stream.routes.push(route);
+            stream.routes.extend(routes);
         } else {
-            settings.routes.push(route);
+            settings.routes = routes;
             if settings.mode == StreamMode::TlsPassthrough {
                 self.stream_settings.insert(settings.listen, specified);
             }
@@ -854,6 +949,9 @@ impl Builder {
                 }
             }
             "reverse_proxy" => {
+                let mut upstreams = Vec::new();
+                let mut transport_seen = false;
+                let mut transport_h2c = false;
                 for upstream in args.iter().skip(usize::from(args.first() == Some(&"*"))) {
                     if upstream.starts_with('/') || upstream.starts_with('@') {
                         return Err(at(
@@ -861,8 +959,7 @@ impl Builder {
                             "reverse_proxy request matchers are not supported",
                         ));
                     }
-                    site.upstreams
-                        .push(http_upstream(upstream, &directive.name)?);
+                    upstreams.push(http_upstream(upstream, &directive.name)?);
                 }
                 for child in &directive.children {
                     let child_args = strings(&child.args);
@@ -875,7 +972,47 @@ impl Builder {
                                 ));
                             }
                             for upstream in child_args {
-                                site.upstreams.push(http_upstream(upstream, &child.name)?);
+                                upstreams.push(http_upstream(upstream, &child.name)?);
+                            }
+                        }
+                        "transport" => {
+                            if transport_seen {
+                                return Err(at(
+                                    &child.name,
+                                    "duplicate transport block in reverse_proxy",
+                                ));
+                            }
+                            transport_seen = true;
+                            if child_args != ["http"]
+                                || !child.has_block
+                                || child.children.is_empty()
+                            {
+                                return Err(at(
+                                    &child.name,
+                                    "only 'transport http { versions h2c }' is supported in reverse_proxy",
+                                ));
+                            }
+                            for opt in &child.children {
+                                let opt_args = strings(&opt.args);
+                                match opt.name.text.as_str() {
+                                    "versions" => {
+                                        no_children(opt)?;
+                                        if opt_args == ["h2c"] {
+                                            transport_h2c = true;
+                                        } else {
+                                            return Err(at(
+                                                &opt.name,
+                                                "transport http versions only supports h2c",
+                                            ));
+                                        }
+                                    }
+                                    other => {
+                                        return Err(at(
+                                            &opt.name,
+                                            format!("unsupported transport http option {other:?}"),
+                                        ));
+                                    }
+                                }
                             }
                         }
                         "http1_pool" => {
@@ -972,6 +1109,12 @@ impl Builder {
                         }
                     }
                 }
+                if transport_h2c {
+                    for upstream in &mut upstreams {
+                        *upstream = convert_upstream_to_h2c(upstream, &directive.name)?;
+                    }
+                }
+                site.upstreams.extend(upstreams);
                 if site.upstreams.is_empty() {
                     return Err(at(&directive.name, "reverse_proxy requires an upstream"));
                 }
@@ -1133,7 +1276,7 @@ impl Builder {
             handshake_timeout_secs: self.handshake_timeout_secs,
             max_handshake_bytes: self.max_handshake_bytes,
         };
-        let mut matchers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut matchers: BTreeMap<String, Layer4Matcher> = BTreeMap::new();
         let mut specified = StreamSettings::default();
         for child in &directive.children {
             let args = strings(&child.args);
@@ -1141,8 +1284,8 @@ impl Builder {
                 if matchers.contains_key(&child.name.text) {
                     return Err(at(&child.name, "duplicate layer4 matcher"));
                 }
-                let names = tls_matcher(child)?;
-                matchers.insert(child.name.text.clone(), names);
+                let parsed = layer4_matcher(child)?;
+                matchers.insert(child.name.text.clone(), parsed);
                 continue;
             }
             match child.name.text.as_str() {
@@ -1160,20 +1303,32 @@ impl Builder {
                         }
                     };
                     let (upstreams, proxy_protocol) = layer4_upstreams(proxy)?;
-                    if let Some(matcher) = matcher {
-                        let sni = matchers.get(matcher).ok_or_else(|| {
+                    if let Some(matcher_name) = matcher {
+                        let parsed = matchers.get(matcher_name).ok_or_else(|| {
                             anyhow!(
-                                "{}:{}: undefined layer4 matcher {matcher}",
+                                "{}:{}: undefined layer4 matcher {matcher_name}",
                                 child.name.line,
                                 child.name.column
                             )
                         })?;
-                        stream.mode = StreamMode::TlsPassthrough;
-                        for pattern in sni {
+                        if !parsed.sni.is_empty() {
+                            stream.mode = StreamMode::TlsPassthrough;
+                            for pattern in &parsed.sni {
+                                stream.routes.push(StreamRouteConfig {
+                                    sni: Some(pattern.clone()),
+                                    upstreams: upstreams.clone(),
+                                    proxy_protocol,
+                                    remote_ip: parsed.remote_ip.clone(),
+                                    remote_ip_file: parsed.remote_ip_file.clone(),
+                                });
+                            }
+                        } else {
                             stream.routes.push(StreamRouteConfig {
-                                sni: Some(pattern.clone()),
-                                upstreams: upstreams.clone(),
+                                sni: None,
+                                upstreams,
                                 proxy_protocol,
+                                remote_ip: parsed.remote_ip.clone(),
+                                remote_ip_file: parsed.remote_ip_file.clone(),
                             });
                         }
                     } else {
@@ -1181,6 +1336,7 @@ impl Builder {
                             sni: None,
                             upstreams,
                             proxy_protocol,
+                            ..StreamRouteConfig::default()
                         });
                     }
                 }
@@ -1213,14 +1369,12 @@ impl Builder {
                 }
             }
         }
-        if stream.mode == StreamMode::TlsPassthrough
-            && !stream
-                .routes
-                .iter()
-                .any(|route| route.sni.as_deref() == Some("*"))
-            && let Some(fallback) = stream.routes.iter_mut().find(|route| route.sni.is_none())
-        {
-            fallback.sni = Some("*".to_owned());
+        if stream.mode == StreamMode::TlsPassthrough {
+            for route in &mut stream.routes {
+                if route.sni.is_none() {
+                    route.sni = Some("*".to_owned());
+                }
+            }
         }
         if let Some(index) = self.config.streams.iter().position(|current| {
             current.listen.port() == stream.listen.port() && current.mode == stream.mode
@@ -1251,29 +1405,201 @@ impl Builder {
     }
 }
 
-fn tls_matcher(directive: &Directive) -> Result<Vec<String>> {
+#[derive(Clone, Debug, Default)]
+struct Layer4Matcher {
+    sni: Vec<String>,
+    remote_ip: Vec<String>,
+    remote_ip_file: Vec<PathBuf>,
+}
+
+fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<StreamRouteConfig> {
+    if !directive.has_block {
+        return Err(at(&directive.name, "stream handle requires a block"));
+    }
+    let mut remote_ip = Vec::new();
+    let mut remote_ip_file = Vec::new();
     let args = strings(&directive.args);
-    if args.first() != Some(&"tls") {
+    match args.as_slice() {
+        [] => {}
+        ["remote_ip", cidrs @ ..] if !cidrs.is_empty() => {
+            remote_ip.extend(cidrs.iter().map(|cidr| (*cidr).to_owned()));
+        }
+        ["remote_ip_file", _] => {
+            remote_ip_file.push(resolve_source_path(&directive.args[1]));
+        }
+        _ => {
+            return Err(at(
+                &directive.name,
+                "stream handle expects 'remote_ip <cidrs...>', 'remote_ip_file <path>', or a block with remote_ip/remote_ip_file",
+            ));
+        }
+    }
+    let mut upstreams = Vec::new();
+    let mut proxy_protocol = None;
+    let mut proxy_seen = false;
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "remote_ip" => {
+                no_children(child)?;
+                if child_args.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "remote_ip requires at least one IP or CIDR",
+                    ));
+                }
+                remote_ip.extend(child_args.iter().map(|cidr| (*cidr).to_owned()));
+            }
+            "remote_ip_file" => {
+                no_children(child)?;
+                one_arg(child)?;
+                remote_ip_file.push(resolve_source_path(&child.args[0]));
+            }
+            "proxy" => {
+                if proxy_seen {
+                    return Err(at(
+                        &child.name,
+                        "only one proxy is allowed per stream handle block",
+                    ));
+                }
+                proxy_seen = true;
+                (upstreams, proxy_protocol) = layer4_upstreams(child)?;
+            }
+            option => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported stream handle directive {option:?}"),
+                ));
+            }
+        }
+    }
+    if !proxy_seen || upstreams.is_empty() {
+        return Err(at(&directive.name, "stream handle block requires proxy"));
+    }
+    if remote_ip.is_empty() && remote_ip_file.is_empty() {
         return Err(at(
             &directive.name,
-            "only the tls layer4 matcher is supported",
+            "stream handle requires remote_ip or remote_ip_file; use top-level proxy for fallback",
         ));
     }
+    Ok(StreamRouteConfig {
+        sni,
+        upstreams,
+        proxy_protocol,
+        remote_ip,
+        remote_ip_file,
+    })
+}
+
+fn layer4_matcher(directive: &Directive) -> Result<Layer4Matcher> {
+    let args = strings(&directive.args);
+    if !args.is_empty() {
+        return match args[0] {
+            "tls" => {
+                let sni = parse_tls_matcher_rule(&directive.name, &args[1..], &directive.children)?;
+                Ok(Layer4Matcher {
+                    sni,
+                    ..Layer4Matcher::default()
+                })
+            }
+            "remote_ip" => {
+                no_children(directive)?;
+                if args.len() < 2 {
+                    return Err(at(
+                        &directive.name,
+                        "remote_ip matcher requires at least one IP or CIDR",
+                    ));
+                }
+                Ok(Layer4Matcher {
+                    remote_ip: args[1..].iter().map(|cidr| (*cidr).to_owned()).collect(),
+                    ..Layer4Matcher::default()
+                })
+            }
+            "remote_ip_file" => {
+                no_children(directive)?;
+                if directive.args.len() != 2 {
+                    return Err(at(
+                        &directive.name,
+                        "remote_ip_file matcher expects exactly one file path",
+                    ));
+                }
+                Ok(Layer4Matcher {
+                    remote_ip_file: vec![resolve_source_path(&directive.args[1])],
+                    ..Layer4Matcher::default()
+                })
+            }
+            _ => Err(at(
+                &directive.name,
+                "unsupported layer4 matcher; expected tls, remote_ip, or remote_ip_file",
+            )),
+        };
+    }
+    if !directive.has_block || directive.children.is_empty() {
+        return Err(at(
+            &directive.name,
+            "layer4 matcher requires a rule or block",
+        ));
+    }
+    let mut matcher = Layer4Matcher::default();
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "tls" => {
+                matcher.sni.extend(parse_tls_matcher_rule(
+                    &child.name,
+                    &child_args,
+                    &child.children,
+                )?);
+            }
+            "remote_ip" => {
+                no_children(child)?;
+                if child_args.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "remote_ip matcher requires at least one IP or CIDR",
+                    ));
+                }
+                matcher
+                    .remote_ip
+                    .extend(child_args.iter().map(|cidr| (*cidr).to_owned()));
+            }
+            "remote_ip_file" => {
+                no_children(child)?;
+                one_arg(child)?;
+                matcher
+                    .remote_ip_file
+                    .push(resolve_source_path(&child.args[0]));
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!(
+                        "unsupported layer4 matcher rule {other:?}; expected tls, remote_ip, or remote_ip_file"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(matcher)
+}
+
+fn parse_tls_matcher_rule(
+    token: &Token,
+    args: &[&str],
+    children: &[Directive],
+) -> Result<Vec<String>> {
     let mut names = Vec::new();
-    match &args[1..] {
-        [] if directive.children.is_empty() => names.push("*".to_owned()),
+    match args {
+        [] if children.is_empty() => names.push("*".to_owned()),
         [] => {}
         ["sni", patterns @ ..] if !patterns.is_empty() => {
             names.extend(patterns.iter().map(|name| (*name).to_owned()));
         }
         _ => {
-            return Err(at(
-                &directive.name,
-                "tls matcher supports only sni <names...>",
-            ));
+            return Err(at(token, "tls matcher supports only sni <names...>"));
         }
     }
-    for child in &directive.children {
+    for child in children {
         if child.name.text != "sni" || child.args.is_empty() || !child.children.is_empty() {
             return Err(at(
                 &child.name,
@@ -2027,6 +2353,24 @@ fn add_matcher(
                     .push(value.to_owned());
             }
         }
+        "remote_ip" => {
+            matcher.remote_ip.extend(args);
+        }
+        "remote_ip_file" => {
+            if tokens.len() != 1 {
+                return Err(at(name, "remote_ip_file expects exactly one file path"));
+            }
+            matcher.remote_ip_file.push(resolve_source_path(&tokens[0]));
+        }
+        "client_ip" => {
+            matcher.client_ip.extend(args);
+        }
+        "client_ip_file" => {
+            if tokens.len() != 1 {
+                return Err(at(name, "client_ip_file expects exactly one file path"));
+            }
+            matcher.client_ip_file.push(resolve_source_path(&tokens[0]));
+        }
         _ => {
             return Err(at(name, "unsupported HTTP matcher"));
         }
@@ -2149,7 +2493,9 @@ fn matcher_order(matcher: &RequestMatcher) -> (u8, (usize, bool, usize)) {
         + usize::from(matcher.query.is_some())
         + usize::from(matcher.path_regexp.is_some())
         + matcher.header_regexp.len()
-        + usize::from(matcher.expression.is_some());
+        + usize::from(matcher.expression.is_some())
+        + usize::from(!matcher.remote_ip.is_empty() || !matcher.remote_ip_file.is_empty())
+        + usize::from(!matcher.client_ip.is_empty() || !matcher.client_ip_file.is_empty());
     match matcher.paths.as_slice() {
         [] if extra == 0 => (2, (0, false, 0)),
         [path] => {
@@ -2267,8 +2613,17 @@ fn response_header(site: &mut SiteConfig, token: &Token, values: &[&str]) -> Res
 }
 
 fn http_upstream(upstream: &str, token: &Token) -> Result<String> {
-    if upstream.starts_with("unix/") {
-        return Err(at(token, format!("unsupported HTTP upstream {upstream:?}")));
+    if crate::config::parse_http_unix_upstream(upstream).is_some() {
+        return Ok(upstream.to_owned());
+    }
+    if upstream.starts_with("unix/")
+        || upstream.starts_with("unix://")
+        || upstream.starts_with("h2c+unix")
+    {
+        return Err(at(
+            token,
+            format!("invalid Unix socket upstream {upstream:?}"),
+        ));
     }
     if upstream.contains("://") {
         Ok(upstream.to_owned())
@@ -2277,12 +2632,47 @@ fn http_upstream(upstream: &str, token: &Token) -> Result<String> {
     }
 }
 
+fn convert_upstream_to_h2c(upstream: &str, token: &Token) -> Result<String> {
+    if let Some((is_h2c, path)) = crate::config::parse_http_unix_upstream(upstream) {
+        if is_h2c {
+            return Ok(upstream.to_owned());
+        }
+        return Ok(format!("h2c+unix/{path}"));
+    }
+    if let Some(rest) = upstream.strip_prefix("http://") {
+        return Ok(format!("h2c://{rest}"));
+    }
+    if upstream.starts_with("h2c://") {
+        return Ok(upstream.to_owned());
+    }
+    Err(at(
+        token,
+        format!("transport http versions h2c cannot be used with upstream {upstream:?}"),
+    ))
+}
+
 fn tcp_upstream(upstream: &str, token: &Token) -> Result<String> {
+    if crate::config::parse_unix_socket_path(upstream).is_some() {
+        return Ok(upstream.to_owned());
+    }
     let upstream = upstream.strip_prefix("tcp/").unwrap_or(upstream);
     if upstream.contains("://") || upstream.starts_with("udp/") || upstream.starts_with("unix/") {
         return Err(at(token, format!("unsupported TCP upstream {upstream:?}")));
     }
     Ok(upstream.to_owned())
+}
+
+fn resolve_source_path(token: &Token) -> PathBuf {
+    let path = PathBuf::from(&token.text);
+    if path.is_absolute() {
+        return path;
+    }
+    if let Some(parent) = token.source.as_deref().and_then(|source| source.parent())
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.join(path);
+    }
+    path
 }
 
 fn parse_listen(value: &str, token: &Token) -> Result<SocketAddr> {
@@ -2458,5 +2848,6 @@ pub(super) fn build(tokens: &[Token]) -> Result<Config> {
         builder.config.https_addr = *primary;
     }
     builder.config.validate()?;
+    builder.config.record_ip_set_source_files();
     Ok(builder.config)
 }

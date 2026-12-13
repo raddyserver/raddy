@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use http::{HeaderName, HeaderValue, Method, uri::PathAndQuery};
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,14 @@ pub struct RequestMatcher {
     pub path_regexp: Option<RegexpMatcher>,
     pub header_regexp: BTreeMap<String, RegexpMatcher>,
     pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_ip: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_ip_file: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_ip: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_ip_file: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -198,6 +206,40 @@ fn normalize_regexp(pattern: &str) -> String {
 }
 
 impl RequestMatcher {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.methods.is_empty()
+            && self.headers.is_empty()
+            && self.query.is_none()
+            && self.path_regexp.is_none()
+            && self.header_regexp.is_empty()
+            && self.expression.is_none()
+            && self.remote_ip.is_empty()
+            && self.remote_ip_file.is_empty()
+            && self.client_ip.is_empty()
+            && self.client_ip_file.is_empty()
+    }
+
+    pub fn compile_remote_ip(&self) -> Result<Option<crate::ip_set::IpSet>> {
+        if self.remote_ip.is_empty() && self.remote_ip_file.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::ip_set::IpSet::from_cidrs(&self.remote_ip, &self.remote_ip_file)
+                .context("invalid remote_ip matcher")?,
+        ))
+    }
+
+    pub fn compile_client_ip(&self) -> Result<Option<crate::ip_set::IpSet>> {
+        if self.client_ip.is_empty() && self.client_ip_file.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::ip_set::IpSet::from_cidrs(&self.client_ip, &self.client_ip_file)
+                .context("invalid client_ip matcher")?,
+        ))
+    }
+
     pub fn validate(&self) -> Result<()> {
         for path in &self.paths {
             validate_match_path(path)?;
@@ -226,6 +268,8 @@ impl RequestMatcher {
             HeaderName::from_bytes(header.as_bytes())?;
             regexp.compile()?;
         }
+        self.compile_remote_ip()?;
+        self.compile_client_ip()?;
         Ok(())
     }
 }
@@ -794,5 +838,55 @@ mod tests {
         validate_target("/{err.status_code}.html", true).unwrap();
         validate_target("/err?msg={err.status_text}", false).unwrap();
         assert!(validate_target("/{unknown}.html", false).is_err());
+    }
+
+    #[test]
+    fn request_matcher_ip_filters_validate_compile_and_round_trip() {
+        let empty = RequestMatcher::default();
+        assert!(empty.is_empty());
+        assert!(empty.compile_remote_ip().unwrap().is_none());
+        assert!(empty.compile_client_ip().unwrap().is_none());
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(!json.contains("remote_ip"));
+        assert!(!json.contains("client_ip"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-routes-ip-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_file = dir.join("empty.txt");
+        std::fs::write(&empty_file, "# empty list\n").unwrap();
+
+        let matcher = RequestMatcher {
+            remote_ip: vec!["185.0.0.0/16".to_owned()],
+            client_ip_file: vec![empty_file.clone()],
+            ..RequestMatcher::default()
+        };
+        assert!(!matcher.is_empty());
+        matcher.validate().unwrap();
+        let remote = matcher.compile_remote_ip().unwrap().unwrap();
+        assert!(remote.contains("185.0.1.2".parse().unwrap()));
+        // Empty file still produces Some(empty_set) so it matches 0 IPs rather than all IPs.
+        let client = matcher.compile_client_ip().unwrap().unwrap();
+        assert!(client.is_empty());
+        assert!(!client.contains("185.0.1.2".parse().unwrap()));
+
+        let round_trip: RequestMatcher =
+            serde_json::from_str(&serde_json::to_string(&matcher).unwrap()).unwrap();
+        assert_eq!(round_trip.remote_ip, vec!["185.0.0.0/16"]);
+        assert_eq!(round_trip.client_ip_file, vec![empty_file]);
+
+        let invalid = RequestMatcher {
+            client_ip: vec!["not-a-cidr".to_owned()],
+            ..RequestMatcher::default()
+        };
+        assert!(invalid.validate().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

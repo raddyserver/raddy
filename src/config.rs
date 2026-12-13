@@ -77,6 +77,18 @@ pub struct Config {
     pub static_cache_entries: usize,
     #[serde(default = "default_static_cache_ttl")]
     pub static_cache_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_keepalive_interval_secs: Option<u64>,
+    #[serde(default = "default_h2_keepalive_timeout")]
+    pub h2_keepalive_timeout_secs: u64,
+    #[serde(default = "default_h2_max_frame_size")]
+    pub h2_max_frame_size: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies_file: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_ip_headers: Vec<String>,
     #[serde(default)]
     pub sites: Vec<SiteConfig>,
     #[serde(default)]
@@ -130,6 +142,26 @@ pub struct StreamRouteConfig {
     pub upstreams: Vec<String>,
     #[serde(default)]
     pub proxy_protocol: Option<crate::proxy_protocol::Version>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_ip: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_ip_file: Vec<PathBuf>,
+}
+
+impl StreamRouteConfig {
+    pub fn has_ip_filter(&self) -> bool {
+        !self.remote_ip.is_empty() || !self.remote_ip_file.is_empty()
+    }
+
+    pub fn compile_remote_ip(&self) -> Result<Option<crate::ip_set::IpSet>> {
+        if !self.has_ip_filter() {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::ip_set::IpSet::from_cidrs(&self.remote_ip, &self.remote_ip_file)
+                .context("invalid stream remote_ip matcher")?,
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -358,6 +390,12 @@ impl Default for Config {
             max_connections: 0,
             static_cache_entries: default_static_cache_entries(),
             static_cache_ttl_secs: default_static_cache_ttl(),
+            h2_keepalive_interval_secs: None,
+            h2_keepalive_timeout_secs: default_h2_keepalive_timeout(),
+            h2_max_frame_size: default_h2_max_frame_size(),
+            trusted_proxies: Vec::new(),
+            trusted_proxies_file: Vec::new(),
+            client_ip_headers: Vec::new(),
             sites: Vec::new(),
             streams: Vec::new(),
             proxy_protocol_accept: BTreeMap::new(),
@@ -370,9 +408,13 @@ impl Config {
     pub async fn load(path: &Path) -> Result<Self> {
         if path.extension().is_none_or(|extension| extension != "json") {
             let source = path.to_owned();
-            return tokio::task::spawn_blocking(move || crate::caddyfile::parse_file(&source))
-                .await?
-                .with_context(|| format!("invalid Caddyfile configuration in {}", path.display()));
+            return tokio::task::spawn_blocking(move || {
+                let mut config = crate::caddyfile::parse_file(&source)?;
+                config.record_ip_set_source_files();
+                Ok::<_, anyhow::Error>(config)
+            })
+            .await?
+            .with_context(|| format!("invalid Caddyfile configuration in {}", path.display()));
         }
         let text = tokio::fs::read_to_string(path)
             .await
@@ -385,8 +427,131 @@ impl Config {
         config
             .source_files
             .push(tokio::fs::canonicalize(path).await?);
-        config.validate()?;
-        Ok(config)
+        let base_dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            if let Some(base_dir) = &base_dir {
+                config.resolve_ip_set_paths(base_dir);
+            }
+            config.validate()?;
+            config.record_ip_set_source_files();
+            Ok(config)
+        })
+        .await?
+    }
+
+    fn resolve_ip_set_paths(&mut self, base_dir: &Path) {
+        fn resolve_list(paths: &mut [PathBuf], base_dir: &Path) {
+            for path in paths {
+                if !path.is_absolute() {
+                    *path = base_dir.join(&*path);
+                }
+            }
+        }
+        fn resolve_http_routes(routes: &mut [crate::routes::HttpRoute], base_dir: &Path) {
+            for route in routes {
+                resolve_list(&mut route.matcher.remote_ip_file, base_dir);
+                resolve_list(&mut route.matcher.client_ip_file, base_dir);
+                match &mut route.action {
+                    crate::routes::HttpAction::Handle { routes, .. }
+                    | crate::routes::HttpAction::Route { routes } => {
+                        resolve_http_routes(routes, base_dir);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        resolve_list(&mut self.trusted_proxies_file, base_dir);
+        for site in &mut self.sites {
+            resolve_http_routes(&mut site.routes, base_dir);
+            for err_route in &mut site.error_routes {
+                resolve_http_routes(&mut err_route.routes, base_dir);
+            }
+        }
+        for stream in &mut self.streams {
+            for route in &mut stream.routes {
+                resolve_list(&mut route.remote_ip_file, base_dir);
+            }
+        }
+    }
+
+    pub fn compile_trusted_proxies(&self) -> Result<Option<crate::ip_set::IpSet>> {
+        if self.trusted_proxies.is_empty() && self.trusted_proxies_file.is_empty() {
+            return Ok(None);
+        }
+        let set =
+            crate::ip_set::IpSet::from_cidrs(&self.trusted_proxies, &self.trusted_proxies_file)
+                .context("invalid trusted_proxies configuration")?;
+        if set.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(set))
+        }
+    }
+
+    pub fn resolved_client_ip_headers(&self) -> Result<Vec<http::HeaderName>> {
+        if self.client_ip_headers.is_empty() {
+            return Ok(vec![http::HeaderName::from_static("x-forwarded-for")]);
+        }
+        self.client_ip_headers
+            .iter()
+            .map(|name| {
+                http::HeaderName::from_bytes(name.as_bytes())
+                    .with_context(|| format!("invalid client_ip_headers entry {name:?}"))
+            })
+            .collect()
+    }
+
+    pub(crate) fn record_ip_set_source_files(&mut self) {
+        fn push_unique(files: &mut Vec<PathBuf>, path: &Path) {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            if !files.contains(&resolved) {
+                files.push(resolved);
+            }
+        }
+        fn collect_http_routes(files: &mut Vec<PathBuf>, routes: &[crate::routes::HttpRoute]) {
+            for route in routes {
+                for path in route
+                    .matcher
+                    .remote_ip_file
+                    .iter()
+                    .chain(&route.matcher.client_ip_file)
+                {
+                    push_unique(files, path);
+                }
+                match &route.action {
+                    crate::routes::HttpAction::Handle { routes, .. }
+                    | crate::routes::HttpAction::Route { routes } => {
+                        collect_http_routes(files, routes);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut extra = Vec::new();
+        for path in &self.trusted_proxies_file {
+            push_unique(&mut extra, path);
+        }
+        for site in &self.sites {
+            collect_http_routes(&mut extra, &site.routes);
+            for err_route in &site.error_routes {
+                collect_http_routes(&mut extra, &err_route.routes);
+            }
+        }
+        for stream in &self.streams {
+            for route in &stream.routes {
+                for path in &route.remote_ip_file {
+                    push_unique(&mut extra, path);
+                }
+            }
+        }
+        for path in extra {
+            if !self.source_files.contains(&path) {
+                self.source_files.push(path);
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -401,6 +566,17 @@ impl Config {
         if self.max_header_size < 8192 {
             bail!("max_header_size must be at least 8192 bytes");
         }
+        if self.h2_keepalive_interval_secs == Some(0) {
+            bail!("h2_keepalive_interval_secs must be greater than zero when set");
+        }
+        if self.h2_keepalive_timeout_secs == 0 {
+            bail!("h2_keepalive_timeout_secs must be greater than zero");
+        }
+        if !(16_384..=16_777_215).contains(&self.h2_max_frame_size) {
+            bail!("h2_max_frame_size must be between 16384 and 16777215 bytes");
+        }
+        self.compile_trusted_proxies()?;
+        self.resolved_client_ip_headers()?;
         if self
             .https_listeners()
             .iter()
@@ -515,16 +691,24 @@ impl Config {
             if stream.routes.is_empty() {
                 bail!("streams[{index}].routes must not be empty");
             }
-            if stream.mode == StreamMode::Tcp && stream.routes.len() != 1 {
-                bail!("TCP streams[{index}] must have exactly one default route");
-            }
-            let mut sni_names = BTreeMap::new();
+            let mut tcp_unconditional = false;
+            let mut unconditional_sni = std::collections::BTreeSet::new();
             for route in &stream.routes {
                 if route.upstreams.is_empty() {
                     bail!("streams[{index}] route requires at least one upstream");
                 }
+                route
+                    .compile_remote_ip()
+                    .with_context(|| format!("invalid streams[{index}] route"))?;
                 match (&stream.mode, route.sni.as_deref()) {
-                    (StreamMode::Tcp, None | Some("*")) => {}
+                    (StreamMode::Tcp, None | Some("*")) => {
+                        if !route.has_ip_filter() && std::mem::replace(&mut tcp_unconditional, true)
+                        {
+                            bail!(
+                                "TCP streams[{index}] can have at most one unconditional default route"
+                            );
+                        }
+                    }
                     (StreamMode::Tcp, Some(_)) => bail!("TCP route cannot use SNI"),
                     (StreamMode::TlsPassthrough, None) => {
                         bail!("TLS passthrough route requires sni; use \"*\" for fallback")
@@ -532,7 +716,7 @@ impl Config {
                     (StreamMode::TlsPassthrough, Some(name)) => {
                         validate_sni_pattern(name)?;
                         let normalized = name.trim_end_matches('.').to_ascii_lowercase();
-                        if sni_names.insert(normalized.clone(), ()).is_some() {
+                        if !route.has_ip_filter() && !unconditional_sni.insert(normalized.clone()) {
                             bail!("duplicate SNI route {normalized}");
                         }
                     }
@@ -595,7 +779,8 @@ impl Config {
                 }
                 if stream.mode == StreamMode::TlsPassthrough {
                     for route in &stream.routes {
-                        if let Some(name) = &route.sni
+                        if !route.has_ip_filter()
+                            && let Some(name) = &route.sni
                             && https_names
                                 .contains(&(*addr, name.trim_end_matches('.').to_ascii_lowercase()))
                         {
@@ -704,12 +889,71 @@ impl Config {
     }
 }
 
+/// Parses a Unix domain socket address into its filesystem path:
+/// - `unix//abs/path.sock` -> `Some("/abs/path.sock")`
+/// - `unix:///abs/path.sock` -> `Some("/abs/path.sock")`
+/// - `unix:/abs/path.sock` -> `Some("/abs/path.sock")`
+/// - `unix/rel/path.sock` -> `Some("rel/path.sock")`
+pub fn parse_unix_socket_path(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix("unix://") {
+        return rest.starts_with('/').then_some(rest);
+    }
+    if let Some(rest) = s.strip_prefix("unix:") {
+        return (rest.starts_with('/') || rest.starts_with("./") || rest.starts_with("../"))
+            .then_some(rest);
+    }
+    if let Some(rest) = s.strip_prefix("unix/") {
+        return Some(rest);
+    }
+    None
+}
+
+/// Parses an HTTP or h2c Unix domain socket upstream into `(is_h2c, socket_path)`.
+///
+/// Supports:
+/// - HTTP/1.1: `unix//...`, `unix:///...`, `unix:/...`, `unix/...`
+/// - h2c: `h2c+unix//...`, `h2c+unix:///...`, `h2c+unix:/...`, `h2c+unix/...`,
+///   `h2c://unix//...`, `h2c://unix:///...`, `h2c://unix:/...`, `h2c://unix/...`
+pub fn parse_http_unix_upstream(s: &str) -> Option<(bool, &str)> {
+    if s.starts_with("h2c+unix") {
+        return parse_unix_socket_path(&s["h2c+".len()..]).map(|path| (true, path));
+    }
+    if let Some(rest) = s.strip_prefix("h2c://") {
+        return parse_unix_socket_path(rest).map(|path| (true, path));
+    }
+    parse_unix_socket_path(s).map(|path| (false, path))
+}
+
+fn validate_unix_socket_path(path: &str, raw: &str) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        bail!("Unix domain socket upstreams are only supported on Unix platforms: {raw:?}");
+    }
+    #[cfg(unix)]
+    {
+        if path.is_empty() || path.ends_with('/') {
+            bail!("Unix domain socket upstream requires a non-empty socket path: {raw:?}");
+        }
+        if path.contains('\0') {
+            bail!("Unix domain socket path must not contain NUL bytes: {raw:?}");
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn validate_http_upstreams(upstreams: &[String]) -> Result<()> {
     for upstream in upstreams {
+        if let Some((_, path)) = parse_http_unix_upstream(upstream) {
+            validate_unix_socket_path(path, upstream)?;
+            continue;
+        }
         let url =
             url::Url::parse(upstream).with_context(|| format!("invalid upstream {upstream:?}"))?;
         if !matches!(url.scheme(), "http" | "https" | "h2c") || url.host_str().is_none() {
-            bail!("upstream must be an absolute http://, https:// or h2c:// URL: {upstream}");
+            bail!(
+                "upstream must be an absolute http://, https://, h2c:// URL or Unix socket path: {upstream}"
+            );
         }
         if url.port() == Some(0) {
             bail!("upstream port must be in 1..65535: {upstream}");
@@ -781,6 +1025,9 @@ fn validate_sni_pattern(pattern: &str) -> Result<()> {
 }
 
 fn validate_tcp_upstream(upstream: &str) -> Result<()> {
+    if let Some(path) = parse_unix_socket_path(upstream) {
+        return validate_unix_socket_path(path, upstream);
+    }
     if let Ok(addr) = upstream.parse::<SocketAddr>() {
         if addr.port() == 0 {
             bail!("invalid TCP upstream {upstream:?}; port must be 1..65535");
@@ -915,6 +1162,12 @@ fn default_static_cache_entries() -> usize {
 fn default_static_cache_ttl() -> u64 {
     30
 }
+fn default_h2_keepalive_timeout() -> u64 {
+    10
+}
+fn default_h2_max_frame_size() -> u32 {
+    16384
+}
 fn default_stream_connect_timeout() -> u64 {
     10
 }
@@ -946,6 +1199,7 @@ mod tests {
                 sni: None,
                 upstreams: vec!["127.0.0.1:9000".to_owned()],
                 proxy_protocol: None,
+                ..StreamRouteConfig::default()
             }],
             connect_timeout_secs: 10,
             idle_timeout_secs: 300,
@@ -1041,6 +1295,7 @@ mod tests {
                     sni: Some("example.com".to_owned()),
                     upstreams: vec!["127.0.0.1:9000".to_owned()],
                     proxy_protocol: None,
+                    ..StreamRouteConfig::default()
                 }],
                 ..stream(8443)
             }],
@@ -1151,5 +1406,303 @@ mod tests {
             config.sites[0].responses[0].body,
             r#"msg: quote" and \slash and "redirect_http": false"#
         );
+    }
+
+    #[test]
+    fn unix_socket_parsers_and_validators_handle_all_supported_forms() {
+        assert_eq!(
+            parse_unix_socket_path("unix//abs/path.sock"),
+            Some("/abs/path.sock")
+        );
+        assert_eq!(
+            parse_unix_socket_path("unix:///abs/path.sock"),
+            Some("/abs/path.sock")
+        );
+        assert_eq!(
+            parse_unix_socket_path("unix:/abs/path.sock"),
+            Some("/abs/path.sock")
+        );
+        assert_eq!(
+            parse_unix_socket_path("unix/rel/path.sock"),
+            Some("rel/path.sock")
+        );
+        assert_eq!(parse_unix_socket_path("unix:8080"), None);
+        assert_eq!(parse_unix_socket_path("unix://host/path.sock"), None);
+        assert_eq!(parse_unix_socket_path("127.0.0.1:8080"), None);
+
+        assert_eq!(
+            parse_http_unix_upstream("unix//var/run/app.sock"),
+            Some((false, "/var/run/app.sock"))
+        );
+        assert_eq!(
+            parse_http_unix_upstream("unix:///var/run/app.sock"),
+            Some((false, "/var/run/app.sock"))
+        );
+        assert_eq!(
+            parse_http_unix_upstream("unix:/var/run/app.sock"),
+            Some((false, "/var/run/app.sock"))
+        );
+        assert_eq!(
+            parse_http_unix_upstream("unix/rel/app.sock"),
+            Some((false, "rel/app.sock"))
+        );
+        assert_eq!(
+            parse_http_unix_upstream("h2c+unix//var/run/xray.sock"),
+            Some((true, "/var/run/xray.sock"))
+        );
+        assert_eq!(
+            parse_http_unix_upstream("h2c+unix:///var/run/xray.sock"),
+            Some((true, "/var/run/xray.sock"))
+        );
+        assert_eq!(
+            parse_http_unix_upstream("h2c+unix:/var/run/xray.sock"),
+            Some((true, "/var/run/xray.sock"))
+        );
+        assert_eq!(
+            parse_http_unix_upstream("h2c://unix//var/run/xray.sock"),
+            Some((true, "/var/run/xray.sock"))
+        );
+        assert_eq!(
+            parse_http_unix_upstream("h2c://unix:/var/run/xray.sock"),
+            Some((true, "/var/run/xray.sock"))
+        );
+        assert_eq!(parse_http_unix_upstream("h2c://127.0.0.1:8080"), None);
+
+        #[cfg(unix)]
+        {
+            for ok in [
+                "unix//var/run/app.sock",
+                "unix:///var/run/app.sock",
+                "unix:/var/run/app.sock",
+                "unix/rel/app.sock",
+            ] {
+                validate_tcp_upstream(ok).unwrap();
+                validate_http_upstreams(&[ok.to_owned()]).unwrap();
+            }
+            for ok in [
+                "h2c+unix//var/run/xray.sock",
+                "h2c+unix:///var/run/xray.sock",
+                "h2c+unix:/var/run/xray.sock",
+                "h2c://unix//var/run/xray.sock",
+                "h2c://unix:/var/run/xray.sock",
+            ] {
+                validate_http_upstreams(&[ok.to_owned()]).unwrap();
+            }
+            for bad in [
+                "unix/",
+                "unix///",
+                "unix:///tmp/",
+                "unix//bad\0path.sock",
+                "unix://host/path.sock",
+                "h2c+unix//bad\0path.sock",
+                "h2c://unix/",
+            ] {
+                assert!(validate_http_upstreams(&[bad.to_owned()]).is_err(), "{bad}");
+            }
+            assert!(validate_tcp_upstream("unix/").is_err());
+            assert!(validate_tcp_upstream("unix//bad\0.sock").is_err());
+        }
+    }
+
+    #[test]
+    fn h2_and_trusted_proxies_defaults_validate_and_compile() {
+        let mut config = Config {
+            sites: vec![site(8080, false)],
+            ..Config::default()
+        };
+        assert_eq!(config.h2_keepalive_interval_secs, None);
+        assert_eq!(config.h2_keepalive_timeout_secs, 10);
+        assert_eq!(config.h2_max_frame_size, 16384);
+        assert!(config.compile_trusted_proxies().unwrap().is_none());
+        assert_eq!(
+            config.resolved_client_ip_headers().unwrap(),
+            vec![http::HeaderName::from_static("x-forwarded-for")]
+        );
+        config.validate().unwrap();
+
+        config.h2_keepalive_interval_secs = Some(0);
+        assert!(config.validate().is_err());
+        config.h2_keepalive_interval_secs = Some(30);
+
+        config.h2_keepalive_timeout_secs = 0;
+        assert!(config.validate().is_err());
+        config.h2_keepalive_timeout_secs = 15;
+
+        config.h2_max_frame_size = 16383;
+        assert!(config.validate().is_err());
+        config.h2_max_frame_size = 16_777_216;
+        assert!(config.validate().is_err());
+        config.h2_max_frame_size = 32768;
+
+        config.trusted_proxies = vec!["cloudflare".to_owned(), "private_ranges".to_owned()];
+        config.client_ip_headers =
+            vec!["CF-Connecting-IP".to_owned(), "X-Forwarded-For".to_owned()];
+        config.validate().unwrap();
+        let trusted = config.compile_trusted_proxies().unwrap().unwrap();
+        assert!(trusted.contains("104.16.1.1".parse().unwrap()));
+        assert!(trusted.contains("10.0.0.1".parse().unwrap()));
+        assert!(!trusted.contains("8.8.8.8".parse().unwrap()));
+        assert_eq!(
+            config.resolved_client_ip_headers().unwrap(),
+            vec![
+                http::HeaderName::from_static("cf-connecting-ip"),
+                http::HeaderName::from_static("x-forwarded-for"),
+            ]
+        );
+
+        config.client_ip_headers = vec!["bad header".to_owned()];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn stream_ip_filters_allow_disambiguated_sni_and_shared_443_https_fallback() {
+        let mut config = Config {
+            https_addr: "127.0.0.1:8443".parse().unwrap(),
+            sites: vec![SiteConfig {
+                certificate_file: Some("cert.pem".into()),
+                private_key_file: Some("key.pem".into()),
+                ..site(8443, true)
+            }],
+            streams: vec![StreamConfig {
+                listen: "127.0.0.1:8443".parse().unwrap(),
+                mode: StreamMode::TlsPassthrough,
+                routes: vec![
+                    StreamRouteConfig {
+                        sni: Some("example.com".to_owned()),
+                        upstreams: vec!["127.0.0.1:9001".to_owned()],
+                        remote_ip: vec!["185.0.0.0/16".to_owned()],
+                        ..StreamRouteConfig::default()
+                    },
+                    StreamRouteConfig {
+                        sni: Some("example.com".to_owned()),
+                        upstreams: vec!["127.0.0.1:9002".to_owned()],
+                        remote_ip: vec!["198.51.100.0/24".to_owned()],
+                        ..StreamRouteConfig::default()
+                    },
+                ],
+                ..stream(8443)
+            }],
+            ..Config::default()
+        };
+        // IP-filtered passthrough routes for example.com coexist with HTTPS example.com on port 8443.
+        config.validate().unwrap();
+
+        // Adding an unconditional passthrough route for example.com conflicts with HTTPS example.com.
+        config.streams[0].routes.push(StreamRouteConfig {
+            sni: Some("example.com".to_owned()),
+            upstreams: vec!["127.0.0.1:9003".to_owned()],
+            ..StreamRouteConfig::default()
+        });
+        assert!(config.validate().is_err());
+
+        // Without the HTTPS site, one unconditional fallback alongside IP-filtered routes is valid.
+        config.sites.clear();
+        config.validate().unwrap();
+
+        // A second unconditional route for the same SNI is rejected.
+        config.streams[0].routes.push(StreamRouteConfig {
+            sni: Some("example.com".to_owned()),
+            upstreams: vec!["127.0.0.1:9004".to_owned()],
+            ..StreamRouteConfig::default()
+        });
+        assert!(config.validate().is_err());
+
+        // TCP stream allows multiple IP-filtered routes + at most one unconditional default.
+        let mut tcp = Config {
+            streams: vec![StreamConfig {
+                routes: vec![
+                    StreamRouteConfig {
+                        upstreams: vec!["127.0.0.1:9001".to_owned()],
+                        remote_ip: vec!["10.0.0.0/8".to_owned()],
+                        ..StreamRouteConfig::default()
+                    },
+                    StreamRouteConfig {
+                        upstreams: vec!["127.0.0.1:9002".to_owned()],
+                        ..StreamRouteConfig::default()
+                    },
+                ],
+                ..stream(9000)
+            }],
+            ..Config::default()
+        };
+        tcp.validate().unwrap();
+        tcp.streams[0].routes.push(StreamRouteConfig {
+            upstreams: vec!["127.0.0.1:9003".to_owned()],
+            ..StreamRouteConfig::default()
+        });
+        assert!(tcp.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn json_config_load_resolves_relative_cidr_files_and_records_source_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-json-cidr-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("lists")).unwrap();
+        let cf_file = dir.join("lists/cf.txt");
+        let http_remote = dir.join("lists/http-remote.txt");
+        let http_client = dir.join("lists/http-client.txt");
+        let l4_file = dir.join("lists/l4.txt");
+        std::fs::write(&cf_file, "cloudflare\n").unwrap();
+        std::fs::write(&http_remote, "185.0.0.0/16\n").unwrap();
+        std::fs::write(&http_client, "198.51.100.0/24\n").unwrap();
+        std::fs::write(&l4_file, "10.0.0.0/8\n").unwrap();
+
+        let json_path = dir.join("raddy.json");
+        std::fs::write(
+            &json_path,
+            serde_json::json!({
+                "http_addr": "127.0.0.1:8080",
+                "trusted_proxies_file": ["./lists/cf.txt"],
+                "sites": [{
+                    "hosts": ["app.example.test"],
+                    "tls": false,
+                    "routes": [{
+                        "matcher": { "remote_ip_file": ["./lists/http-remote.txt"] },
+                        "type": "handle",
+                        "strip_prefix": null,
+                        "routes": [{
+                            "matcher": { "client_ip_file": ["./lists/http-client.txt"] },
+                            "type": "respond",
+                            "response": { "status": 200, "body": "ok" }
+                        }]
+                    }]
+                }],
+                "streams": [{
+                    "listen": "127.0.0.1:9443",
+                    "type": "tls_passthrough",
+                    "routes": [{
+                        "sni": "vpn.example.test",
+                        "remote_ip_file": ["./lists/l4.txt"],
+                        "upstreams": ["127.0.0.1:8443"]
+                    }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let config = Config::load(&json_path).await.unwrap();
+        assert_eq!(
+            config.trusted_proxies_file,
+            vec![dir.join("./lists/cf.txt")]
+        );
+        assert!(config.compile_trusted_proxies().unwrap().is_some());
+        for expected in [&cf_file, &http_remote, &http_client, &l4_file] {
+            let canonical = std::fs::canonicalize(expected).unwrap();
+            assert!(
+                config.source_files.contains(&canonical),
+                "missing {} in {:?}",
+                canonical.display(),
+                config.source_files
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,6 +6,7 @@ mod expression;
 mod h2c_pool;
 mod http1_pool;
 mod http1_proxy_fast;
+pub mod ip_set;
 pub mod proxy_protocol;
 pub mod routes;
 pub mod runtime;

@@ -1,9 +1,11 @@
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     convert::Infallible,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
@@ -163,6 +165,8 @@ pub struct Server {
     has_static_http: bool,
     has_fast_http_proxy: bool,
     has_fast_https_proxy: bool,
+    trusted_proxies: Option<Arc<crate::ip_set::IpSet>>,
+    client_ip_headers: Arc<[HeaderName]>,
     clients: Arc<ProxyClients>,
     handshake_log: Arc<crate::tls_log::HandshakeLog>,
     http_challenges: Arc<crate::acme::HttpChallenges>,
@@ -173,10 +177,11 @@ struct ProxyClients {
     websocket_client: ProxyClient,
     connector: HttpConnector,
     tls: rustls::ClientConfig,
+    connect_timeout: Duration,
 }
 
 impl ProxyClients {
-    fn new(connect_timeout: Duration) -> Self {
+    fn new(connect_timeout: Duration, h2_config: crate::h2c_pool::H2Config) -> Self {
         let tls = shared_upstream_tls_config().clone();
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
@@ -194,16 +199,21 @@ impl ProxyClients {
             .enable_http1()
             .enable_http2()
             .wrap_connector(connector);
-        let client = Client::builder(TokioExecutor::new())
+        let mut client_builder = Client::builder(TokioExecutor::new());
+        client_builder
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(128)
             .http2_adaptive_window(true)
             .http2_initial_stream_window_size(1024 * 1024)
             .http2_initial_connection_window_size(2 * 1024 * 1024)
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .build(connector);
+            .http2_max_frame_size(Some(h2_config.max_frame_size));
+        if let Some(interval) = h2_config.keepalive_interval {
+            client_builder
+                .http2_keep_alive_interval(interval)
+                .http2_keep_alive_timeout(h2_config.keepalive_timeout);
+        }
+        let client = client_builder.build(connector);
         let websocket_client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(0)
             .build(websocket_connector);
@@ -212,6 +222,7 @@ impl ProxyClients {
             websocket_client,
             connector: proxy_connector,
             tls,
+            connect_timeout,
         }
     }
 
@@ -222,6 +233,7 @@ impl ProxyClients {
         proxy_protocol: Option<ProxyVersion>,
         addresses: Option<Addresses>,
         mut request: Request<Body>,
+        h2_config: crate::h2c_pool::H2Config,
     ) -> Result<Response<Incoming>, BoxError> {
         if upstream.h2c {
             if let Some(host) = request.headers_mut().remove(HOST) {
@@ -233,6 +245,40 @@ impl ProxyClients {
                 parts.authority = Some(authority);
                 *request.uri_mut() = Uri::from_parts(parts)?;
             }
+            #[cfg(unix)]
+            if let Some(path) = &upstream.unix_path {
+                if let Some(version) = proxy_protocol {
+                    let mut sock =
+                        timeout(self.connect_timeout, tokio::net::UnixStream::connect(path))
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "upstream Unix socket connect timed out",
+                                )
+                            })??;
+                    timeout(
+                        proxy_protocol::HEADER_TIMEOUT,
+                        proxy_protocol::write(&mut sock, version, addresses),
+                    )
+                    .await??;
+                    return crate::h2c_pool::request_once(
+                        TokioIo::new(sock),
+                        request,
+                        h2_config,
+                        true,
+                    )
+                    .await;
+                }
+                let pool = upstream.h2c_pool.get_or_init(Default::default);
+                return pool
+                    .request(
+                        crate::h2c_pool::H2cTarget::Unix(path, self.connect_timeout),
+                        request,
+                        h2_config,
+                    )
+                    .await;
+            }
             if let Some(version) = proxy_protocol {
                 let mut connector = ProxyConnector {
                     inner: self.connector.clone(),
@@ -240,12 +286,67 @@ impl ProxyClients {
                     addresses,
                 };
                 let socket = connector.call(upstream.origin_uri.clone()).await?;
-                return crate::h2c_pool::request_once(socket, request).await;
+                return crate::h2c_pool::request_once(socket, request, h2_config, false).await;
             }
             let pool = upstream.h2c_pool.get_or_init(Default::default);
             return pool
-                .request(&self.connector, upstream.origin_uri.clone(), request)
+                .request(
+                    crate::h2c_pool::H2cTarget::Tcp(&self.connector, &upstream.origin_uri),
+                    request,
+                    h2_config,
+                )
                 .await;
+        }
+        #[cfg(unix)]
+        if let Some(path) = &upstream.unix_path {
+            let mut sock = timeout(self.connect_timeout, tokio::net::UnixStream::connect(path))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream Unix socket connect timed out",
+                    )
+                })??;
+            if let Some(version) = proxy_protocol {
+                timeout(
+                    proxy_protocol::HEADER_TIMEOUT,
+                    proxy_protocol::write(&mut sock, version, addresses),
+                )
+                .await??;
+            }
+            if !request.headers().contains_key(HOST) {
+                request
+                    .headers_mut()
+                    .insert(HOST, HeaderValue::from_static("localhost"));
+            }
+            if request.uri().scheme().is_some()
+                || request.uri().authority().is_some()
+                || request.uri().path_and_query().is_none()
+            {
+                *request.uri_mut() = Uri::from(
+                    request
+                        .uri()
+                        .path_and_query()
+                        .cloned()
+                        .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
+                );
+            }
+            let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(sock)).await?;
+            if websocket {
+                tokio::spawn(async move {
+                    if let Err(error) = conn.with_upgrades().await {
+                        tracing::debug!(%error, "Unix WebSocket upstream connection closed");
+                    }
+                });
+            } else {
+                tokio::spawn(async move {
+                    if let Err(error) = conn.await {
+                        tracing::debug!(%error, "Unix HTTP/1.1 upstream connection closed");
+                    }
+                });
+            }
+            tx.ready().await?;
+            return Ok(tx.send_request(request).await?);
         }
         if let Some(version) = proxy_protocol {
             let connector = ProxyConnector {
@@ -266,9 +367,16 @@ impl ProxyClients {
                     .wrap_connector(connector)
             } else {
                 builder
+                    .pool_timer(TokioTimer::new())
                     .http2_adaptive_window(true)
                     .http2_initial_stream_window_size(1024 * 1024)
-                    .http2_initial_connection_window_size(2 * 1024 * 1024);
+                    .http2_initial_connection_window_size(2 * 1024 * 1024)
+                    .http2_max_frame_size(Some(h2_config.max_frame_size));
+                if let Some(interval) = h2_config.keepalive_interval {
+                    builder
+                        .http2_keep_alive_interval(interval)
+                        .http2_keep_alive_timeout(h2_config.keepalive_timeout);
+                }
                 hyper_rustls::HttpsConnectorBuilder::new()
                     .with_tls_config(self.tls.clone())
                     .https_or_http()
@@ -354,7 +462,11 @@ fn header_ops_have_duplicates(ops: &[HeaderOperation]) -> bool {
 }
 
 impl ProxyHandler {
-    fn new(upstreams: &[String], settings: &ProxySettings) -> Result<Arc<Self>> {
+    fn new(
+        upstreams: &[String],
+        settings: &ProxySettings,
+        h2_config: crate::h2c_pool::H2Config,
+    ) -> Result<Arc<Self>> {
         settings.validate()?;
         let compiled_upstreams: Vec<Upstream> = upstreams
             .iter()
@@ -382,7 +494,7 @@ impl ProxyHandler {
             clients: settings
                 .connect_timeout_secs
                 .filter(|&secs| secs != 10)
-                .map(|secs| Box::new(ProxyClients::new(Duration::from_secs(secs)))),
+                .map(|secs| Box::new(ProxyClients::new(Duration::from_secs(secs), h2_config))),
             settings: settings.clone(),
             upstreams: compiled_upstreams,
             header_up,
@@ -427,6 +539,8 @@ struct Match {
     path_regexp: Option<RouteRegexp>,
     header_regexp: Vec<(HeaderName, RouteRegexp)>,
     expression: Option<crate::expression::Expression>,
+    remote_ip: Option<crate::ip_set::IpSet>,
+    client_ip: Option<crate::ip_set::IpSet>,
 }
 
 type CaptureGroup = Arc<HashMap<String, String>>;
@@ -952,6 +1066,8 @@ impl Match {
                 .as_deref()
                 .map(crate::expression::Expression::new)
                 .transpose()?,
+            remote_ip: matcher.compile_remote_ip()?,
+            client_ip: matcher.compile_client_ip()?,
         })
     }
 
@@ -959,8 +1075,19 @@ impl Match {
         &self,
         request: &Request<Option<Incoming>>,
         path: Option<&str>,
+        ips: Option<ClientIpInfo>,
         staged: &mut Vec<(String, CaptureGroup)>,
     ) -> bool {
+        if let Some(set) = &self.remote_ip
+            && !ips.is_some_and(|info| set.contains(info.direct_ip))
+        {
+            return false;
+        }
+        if let Some(set) = &self.client_ip
+            && !ips.is_some_and(|info| set.contains(info.client_ip))
+        {
+            return false;
+        }
         if !self.methods.is_empty() && !self.methods.contains(request.method()) {
             return false;
         }
@@ -1149,7 +1276,7 @@ impl Route {
                         Action::Respond(Respond::new(response, site)?)
                     }
                     HttpAction::ReverseProxy { upstreams, proxy } => {
-                        Action::Proxy(ProxyHandler::new(upstreams, proxy)?)
+                        Action::Proxy(ProxyHandler::new(upstreams, proxy, h2_config_from(global))?)
                     }
                     HttpAction::FileServer { root, index } => Action::Files(
                         StaticFiles::with_root(root, index, &site.response_headers, global)
@@ -1193,17 +1320,139 @@ struct Peer {
 
 impl Peer {
     fn new(address: SocketAddr) -> Result<Self, header::InvalidHeaderValue> {
+        let canonical = address.ip().to_canonical();
         Ok(Self {
-            address,
-            forwarded_for: HeaderValue::try_from(address.ip().to_string())?,
+            address: SocketAddr::new(canonical, address.port()),
+            forwarded_for: HeaderValue::try_from(canonical.to_string())?,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClientIpInfo {
+    direct_ip: IpAddr,
+    client_ip: IpAddr,
+    trusted: bool,
+}
+
+fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == b' ' || first == b'\t' {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last == b' ' || last == b'\t' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn parse_client_ip_token(text: &str) -> Option<IpAddr> {
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Some(addr.ip());
+    }
+    if let Some(inner) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(v6) = inner.parse::<std::net::Ipv6Addr>()
+    {
+        return Some(IpAddr::V6(v6));
+    }
+    None
+}
+
+/// Walks comma-separated header values right-to-left, canonicalizing valid `IpAddr`s
+/// (including `IP:port`, `[IPv6]:port`, and `[IPv6]` tokens) and stopping on the first
+/// malformed token so earlier spoofed tokens are never trusted.
+/// Returns the rightmost valid IP not in `trusted` (or the leftmost valid IP if all hops
+/// in the header were trusted).
+fn extract_client_ip_from_values<'a>(
+    values: impl DoubleEndedIterator<Item = &'a [u8]>,
+    trusted: &crate::ip_set::IpSet,
+) -> Option<IpAddr> {
+    let mut leftmost_trusted: Option<IpAddr> = None;
+    for value in values.rev() {
+        for raw in value.rsplit(|&b| b == b',') {
+            let token = trim_ascii_ows(raw);
+            if token.is_empty() {
+                return leftmost_trusted;
+            }
+            let Ok(text) = std::str::from_utf8(token) else {
+                return leftmost_trusted;
+            };
+            let Some(ip) = parse_client_ip_token(text) else {
+                return leftmost_trusted;
+            };
+            let canonical = ip.to_canonical();
+            if !trusted.contains(canonical) {
+                return Some(canonical);
+            }
+            leftmost_trusted = Some(canonical);
+        }
+    }
+    leftmost_trusted
+}
+
+fn rewrite_proxy_addresses(
+    ips: Option<ClientIpInfo>,
+    addresses: Option<Addresses>,
+) -> Option<Addresses> {
+    match (ips, addresses) {
+        (Some(info), Some(addrs)) if info.trusted && info.client_ip != info.direct_ip => {
+            let dst_port = addrs.destination.port();
+            let dst_ip = match (info.client_ip, addrs.destination.ip().to_canonical()) {
+                (IpAddr::V4(_), IpAddr::V4(v4)) => IpAddr::V4(v4),
+                (IpAddr::V4(_), IpAddr::V6(_)) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                (IpAddr::V6(_), IpAddr::V6(v6)) => IpAddr::V6(v6),
+                (IpAddr::V6(_), IpAddr::V4(_)) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            };
+            Some(Addresses {
+                source: SocketAddr::new(info.client_ip, 0),
+                destination: SocketAddr::new(dst_ip, dst_port),
+            })
+        }
+        (_, addrs) => addrs,
+    }
+}
+
+fn resolve_client_ip(
+    direct_ip: IpAddr,
+    trusted: Option<&crate::ip_set::IpSet>,
+    headers: &HeaderMap,
+    header_names: &[HeaderName],
+) -> (IpAddr, bool) {
+    let direct = direct_ip.to_canonical();
+    let Some(trusted_set) = trusted else {
+        return (direct, false);
+    };
+    if !trusted_set.contains(direct) {
+        return (direct, false);
+    }
+    for name in header_names {
+        let values = headers.get_all(name);
+        if values.iter().next().is_none() {
+            continue;
+        }
+        let collected: Vec<&[u8]> = values.iter().map(HeaderValue::as_bytes).collect();
+        if let Some(ip) = extract_client_ip_from_values(collected.into_iter(), trusted_set) {
+            return (ip, true);
+        }
+    }
+    (direct, true)
 }
 
 struct RouteRequest<'a> {
     request: &'a mut Request<Option<Incoming>>,
     site: &'a Site,
     peer: Option<&'a Peer>,
+    ips: Option<ClientIpInfo>,
     secure: bool,
     connections: &'a crate::runtime::Connections,
     captures: RouteCaptures,
@@ -1281,7 +1530,7 @@ fn replace_uri(uri: &mut Uri, target: &str) -> Result<()> {
 fn expression_value(
     name: &str,
     request: &Request<Option<Incoming>>,
-    peer: Option<SocketAddr>,
+    ips: Option<ClientIpInfo>,
     secure: bool,
     error: Option<&RouteError>,
     captures: &RouteCaptures,
@@ -1307,8 +1556,11 @@ fn expression_value(
             .unwrap_or_default()
             .into(),
         "scheme" | "http.request.scheme" => (if secure { "https" } else { "http" }).into(),
-        "remote_host" | "http.request.remote.host" | "client_ip" | "http.vars.client_ip" => peer
-            .map(|peer| cel::Value::from(peer.ip().to_string()))
+        "remote_host" | "http.request.remote.host" => ips
+            .map(|info| cel::Value::from(info.direct_ip.to_string()))
+            .unwrap_or_else(|| cel::Value::from("")),
+        "client_ip" | "http.vars.client_ip" => ips
+            .map(|info| cel::Value::from(info.client_ip.to_string()))
             .unwrap_or_else(|| cel::Value::from("")),
         "err.status_code" | "http.error.status_code" => error
             .map(|error| cel::Value::Int(i64::from(error.status.as_u16())))
@@ -1354,7 +1606,7 @@ fn request_value<'a>(name: &str, uri: &'a Uri) -> Option<&'a str> {
 }
 
 fn expand_request_values<'a>(template: &'a str, uri: &Uri) -> Cow<'a, str> {
-    expand_values(template, uri, None, None)
+    expand_values(template, uri, None, None, None)
 }
 
 fn expand_values<'a>(
@@ -1362,8 +1614,9 @@ fn expand_values<'a>(
     uri: &Uri,
     error: Option<&RouteError>,
     captures: Option<&RouteCaptures>,
+    ips: Option<ClientIpInfo>,
 ) -> Cow<'a, str> {
-    expand_values_with(template, uri, error, captures, false)
+    expand_values_with(template, uri, error, captures, ips, false)
 }
 
 fn expand_values_with<'a>(
@@ -1371,6 +1624,7 @@ fn expand_values_with<'a>(
     uri: &Uri,
     error: Option<&RouteError>,
     captures: Option<&RouteCaptures>,
+    ips: Option<ClientIpInfo>,
     file_pattern: bool,
 ) -> Cow<'a, str> {
     let Some((first, mut rest)) = template.split_once('{') else {
@@ -1392,6 +1646,14 @@ fn expand_values_with<'a>(
                 && matches!(name, "err.message" | "http.error.message")
             {
                 output.push_str(&error.message);
+            } else if let Some(info) = ips
+                && matches!(name, "client_ip" | "http.vars.client_ip")
+            {
+                output.push_str(&info.client_ip.to_string());
+            } else if let Some(info) = ips
+                && matches!(name, "remote_host" | "http.request.remote.host")
+            {
+                output.push_str(&info.direct_ip.to_string());
             } else if let Some(value) = request_value(name, uri)
                 .or_else(|| captures.and_then(|captures| captures.value(name)))
             {
@@ -1548,11 +1810,22 @@ fn strip_route_prefix(uri: &mut Uri, prefix: &str) -> Result<()> {
     replace_uri(uri, &target)
 }
 
+fn h2_config_from(config: &Config) -> crate::h2c_pool::H2Config {
+    crate::h2c_pool::H2Config {
+        keepalive_interval: config.h2_keepalive_interval_secs.map(Duration::from_secs),
+        keepalive_timeout: Duration::from_secs(config.h2_keepalive_timeout_secs),
+        max_frame_size: config.h2_max_frame_size,
+    }
+}
+
 pub(crate) struct Upstream {
     scheme: http::uri::Scheme,
     authority: http::uri::Authority,
+    display: String,
     origin_uri: Uri,
     fast_target: crate::http1_proxy_fast::UpstreamTarget,
+    #[cfg(unix)]
+    unix_path: Option<PathBuf>,
     host_header: HeaderValue,
     h2c: bool,
     healthy: AtomicBool,
@@ -1562,8 +1835,33 @@ pub(crate) struct Upstream {
 }
 
 impl Upstream {
-    fn new(url: &str) -> Result<Self> {
-        let url = url::Url::parse(url)?;
+    fn new(raw: &str) -> Result<Self> {
+        #[cfg(unix)]
+        if let Some((h2c, path)) = crate::config::parse_http_unix_upstream(raw) {
+            let path_buf = PathBuf::from(path);
+            let scheme = http::uri::Scheme::HTTP;
+            let authority = http::uri::Authority::from_static("localhost");
+            let origin_uri = Uri::builder()
+                .scheme(scheme.clone())
+                .authority(authority.clone())
+                .path_and_query(http::uri::PathAndQuery::from_static("/"))
+                .build()?;
+            return Ok(Self {
+                scheme,
+                authority,
+                display: raw.to_owned(),
+                origin_uri,
+                fast_target: crate::http1_proxy_fast::UpstreamTarget::from_unix(path_buf.clone()),
+                unix_path: Some(path_buf),
+                host_header: HeaderValue::from_static("localhost"),
+                h2c,
+                healthy: AtomicBool::new(true),
+                h2c_pool: Default::default(),
+                http1_pool: Default::default(),
+                raw_pool: Default::default(),
+            });
+        }
+        let url = url::Url::parse(raw)?;
         let h2c = url.scheme() == "h2c";
         let authority_str = &url[url::Position::BeforeHost..url::Position::AfterPort];
         let scheme: http::uri::Scheme = if h2c { "http" } else { url.scheme() }.parse()?;
@@ -1583,8 +1881,11 @@ impl Upstream {
         Ok(Self {
             scheme,
             authority,
+            display: authority_str.to_owned(),
             origin_uri,
             fast_target,
+            #[cfg(unix)]
+            unix_path: None,
             host_header: HeaderValue::from_str(authority_str)?,
             h2c,
             healthy: AtomicBool::new(true),
@@ -1607,7 +1908,20 @@ impl Upstream {
     }
 
     pub(crate) fn authority_str(&self) -> &str {
-        self.authority.as_str()
+        &self.display
+    }
+
+    fn http1_target<'a>(
+        &'a self,
+        connector: &'a HttpConnector,
+        connect_timeout: Duration,
+    ) -> crate::http1_pool::Http1Target<'a> {
+        #[cfg(unix)]
+        if let Some(path) = &self.unix_path {
+            return crate::http1_pool::Http1Target::Unix(path, connect_timeout);
+        }
+        let _ = connect_timeout;
+        crate::http1_pool::Http1Target::Tcp(connector, &self.origin_uri)
     }
 
     fn apply_host(&self, headers: &mut HeaderMap) {
@@ -1993,6 +2307,7 @@ impl Respond {
         request: &Request<Option<Incoming>>,
         error: Option<&RouteError>,
         captures: Option<&RouteCaptures>,
+        ips: Option<ClientIpInfo>,
     ) -> Response<Body> {
         let status = if self.implicit_status {
             error.map_or(self.status, |error| error.status)
@@ -2002,7 +2317,7 @@ impl Respond {
         let content = if matches!(status.as_u16(), 204 | 205 | 304) {
             Bytes::new()
         } else if let Some(template) = &self.template {
-            Bytes::from(expand_values(template, request.uri(), error, captures).into_owned())
+            Bytes::from(expand_values(template, request.uri(), error, captures, ips).into_owned())
         } else {
             self.body.clone()
         };
@@ -2102,6 +2417,9 @@ fn normalize_response_path(path: &str, merge_slashes: bool) -> String {
 
 impl Server {
     pub fn new(config: Config) -> Result<Self> {
+        let h2_config = h2_config_from(&config);
+        let trusted_proxies = config.compile_trusted_proxies()?.map(Arc::new);
+        let client_ip_headers: Arc<[HeaderName]> = config.resolved_client_ip_headers()?.into();
         let sites =
             config
                 .sites
@@ -2132,7 +2450,7 @@ impl Server {
                             })
                             .collect::<Result<_>>()?,
                         proxy: (!site.upstreams.is_empty())
-                            .then(|| ProxyHandler::new(&site.upstreams, &site.proxy))
+                            .then(|| ProxyHandler::new(&site.upstreams, &site.proxy, h2_config))
                             .transpose()?,
                         static_files: StaticFiles::new(site, &config)?,
                         config: site.clone(),
@@ -2175,10 +2493,49 @@ impl Server {
             has_static_http,
             has_fast_http_proxy,
             has_fast_https_proxy,
-            clients: Arc::new(ProxyClients::new(Duration::from_secs(10))),
+            trusted_proxies,
+            client_ip_headers,
+            clients: Arc::new(ProxyClients::new(Duration::from_secs(10), h2_config)),
             handshake_log: Arc::default(),
             http_challenges: Arc::default(),
         })
+    }
+
+    fn h2_config(&self) -> crate::h2c_pool::H2Config {
+        h2_config_from(&self.config)
+    }
+
+    pub(crate) fn resolve_client_ip_from_spans(
+        &self,
+        direct_ip: IpAddr,
+        buf: &[u8],
+        header_spans: &[crate::http1_proxy_fast::HeaderSpan],
+    ) -> (IpAddr, bool) {
+        let direct = direct_ip.to_canonical();
+        let Some(trusted_set) = self.trusted_proxies.as_deref() else {
+            return (direct, false);
+        };
+        if !trusted_set.contains(direct) {
+            return (direct, false);
+        }
+        for target_name in self.client_ip_headers.iter() {
+            let target_bytes = target_name.as_str().as_bytes();
+            let values: Vec<&[u8]> = header_spans
+                .iter()
+                .filter_map(|&(name_span, val_span)| {
+                    let name = &buf[name_span.0 as usize..name_span.1 as usize];
+                    name.eq_ignore_ascii_case(target_bytes)
+                        .then_some(&buf[val_span.0 as usize..val_span.1 as usize])
+                })
+                .collect();
+            if values.is_empty() {
+                continue;
+            }
+            if let Some(ip) = extract_client_ip_from_values(values.into_iter(), trusted_set) {
+                return (ip, true);
+            }
+        }
+        (direct, true)
     }
 
     pub(crate) fn spawn_health_checks(
@@ -2234,7 +2591,14 @@ impl Server {
                                     .clients
                                     .as_deref()
                                     .unwrap_or(&server.clients)
-                                    .request_upstream(upstream, false, proxy.settings.proxy_protocol, None, request)
+                                    .request_upstream(
+                                        upstream,
+                                        false,
+                                        proxy.settings.proxy_protocol,
+                                        None,
+                                        request,
+                                        server.h2_config(),
+                                    )
                                     .await?;
                                 let ok = response.status().is_success();
                                 // Drain a small response body so HTTP/1.1 keep-alive connections
@@ -2255,7 +2619,7 @@ impl Server {
                             }) => matches!(result, Ok(Ok(true))),
                         };
                         if upstream.healthy.swap(healthy, Ordering::Relaxed) != healthy {
-                            info!(upstream = %upstream.authority, healthy, "upstream health changed");
+                            info!(upstream = %upstream.display, healthy, "upstream health changed");
                         }
                         tokio::select! {
                             _ = stop.cancelled() => return,
@@ -2335,6 +2699,8 @@ impl Server {
                     has_static_http: false,
                     has_fast_http_proxy: false,
                     has_fast_https_proxy: view_fast_https,
+                    trusted_proxies: self.trusted_proxies.clone(),
+                    client_ip_headers: self.client_ip_headers.clone(),
                     clients: self.clients.clone(),
                     handshake_log: Arc::default(),
                     http_challenges: self.http_challenges.clone(),
@@ -2424,6 +2790,8 @@ impl Server {
         method: &str,
         raw_path: &str,
         secure: bool,
+        direct_ip: IpAddr,
+        client_ip: IpAddr,
     ) -> Option<(&Site, &Arc<ProxyHandler>)> {
         if !secure && raw_path.starts_with(crate::acme::HTTP01_PREFIX) {
             return None;
@@ -2442,7 +2810,8 @@ impl Server {
             let proxy = site.proxy.as_ref()?;
             return proxy.fast_http1_eligible.then_some((site, proxy));
         }
-        resolve_fast_proxy_routes(&site.routes, method, raw_path).map(|proxy| (site, proxy))
+        resolve_fast_proxy_routes(&site.routes, method, raw_path, direct_ip, client_ip)
+            .map(|proxy| (site, proxy))
     }
 
     async fn handle(
@@ -2498,16 +2867,30 @@ impl Server {
             return Ok(response);
         }
         drop(host);
+        let ips = peer.map(|peer| {
+            let direct_ip = peer.address.ip().to_canonical();
+            let (client_ip, trusted) = resolve_client_ip(
+                direct_ip,
+                self.trusted_proxies.as_deref(),
+                request.headers(),
+                &self.client_ip_headers,
+            );
+            ClientIpInfo {
+                direct_ip,
+                client_ip,
+                trusted,
+            }
+        });
         if !site.routes.is_empty() || !site.error_routes.is_empty() {
             return Ok(self
-                .route_request(request, site, peer, secure, connections)
+                .route_request(request, site, peer, ips, secure, connections)
                 .await);
         }
         if let Some(rule) = site.respond(request.uri().path()) {
-            return Ok(rule.response(&request, None, None));
+            return Ok(rule.response(&request, None, None, ips));
         }
         Ok(if let Some(proxy) = &site.proxy {
-            self.proxy_response(request, site, proxy, peer, secure, connections)
+            self.proxy_response(request, site, proxy, peer, ips, secure, connections)
                 .await
         } else if let Some(files) = &site.static_files {
             Self::static_response(request, files).await
@@ -2521,6 +2904,7 @@ impl Server {
         mut request: Request<Option<Incoming>>,
         site: &Site,
         peer: Option<&Peer>,
+        ips: Option<ClientIpInfo>,
         secure: bool,
         connections: &crate::runtime::Connections,
     ) -> Response<Body> {
@@ -2528,6 +2912,7 @@ impl Server {
             request: &mut request,
             site,
             peer,
+            ips,
             secure,
             connections,
             captures: RouteCaptures::default(),
@@ -2601,10 +2986,12 @@ impl Server {
             }
             if !scope.rewrite_chain_matched {
                 staged_captures.clear();
-                if !route
-                    .matcher
-                    .matches(request, cached_path.as_deref(), &mut staged_captures)
-                {
+                if !route.matcher.matches(
+                    request,
+                    cached_path.as_deref(),
+                    context.ips,
+                    &mut staged_captures,
+                ) {
                     continue;
                 }
                 if let Some(expression) = &route.matcher.expression {
@@ -2612,7 +2999,7 @@ impl Server {
                         expression_value(
                             name,
                             request,
-                            context.peer.map(|peer| peer.address),
+                            context.ips,
                             context.secure,
                             error,
                             &context.captures,
@@ -2661,7 +3048,13 @@ impl Server {
                 Action::Error(status, message) => {
                     return Err(RouteError::new(
                         *status,
-                        expand_values(message, request.uri(), error, Some(&context.captures)),
+                        expand_values(
+                            message,
+                            request.uri(),
+                            error,
+                            Some(&context.captures),
+                            context.ips,
+                        ),
                     ));
                 }
                 Action::Header(headers) => {
@@ -2677,6 +3070,7 @@ impl Server {
                                     request.uri(),
                                     error,
                                     Some(&context.captures),
+                                    context.ips,
                                 )
                                 .into_owned()
                             },
@@ -2688,8 +3082,14 @@ impl Server {
                     if !scope.ordered {
                         scope.rewrite_chain_matched = true;
                     }
-                    let to = expand_values(to, request.uri(), error, Some(&context.captures))
-                        .into_owned();
+                    let to = expand_values(
+                        to,
+                        request.uri(),
+                        error,
+                        Some(&context.captures),
+                        context.ips,
+                    )
+                    .into_owned();
                     if replace_uri(request.uri_mut(), &to).is_err() {
                         return Err(RouteError::new(
                             StatusCode::BAD_REQUEST,
@@ -2716,6 +3116,7 @@ impl Server {
                                     request.uri(),
                                     error,
                                     Some(&context.captures),
+                                    context.ips,
                                     true,
                                 )
                                 .into_owned(),
@@ -2725,6 +3126,7 @@ impl Server {
                                         request.uri(),
                                         error,
                                         Some(&context.captures),
+                                        context.ips,
                                     )
                                     .into_owned()
                                 }),
@@ -2770,7 +3172,7 @@ impl Server {
                     }
                 }
                 Action::Respond(rule) => {
-                    break rule.response(request, error, Some(&context.captures));
+                    break rule.response(request, error, Some(&context.captures), context.ips);
                 }
                 Action::Proxy(proxy) => {
                     break self
@@ -2779,6 +3181,7 @@ impl Server {
                             context.site,
                             proxy,
                             context.peer,
+                            context.ips,
                             context.secure,
                             context.connections,
                         )
@@ -2802,8 +3205,14 @@ impl Server {
         for headers in response_headers.into_iter().rev() {
             if headers.applies(&response) {
                 headers.apply(response.headers_mut(), |template| {
-                    expand_values(template, request.uri(), error, Some(&context.captures))
-                        .into_owned()
+                    expand_values(
+                        template,
+                        request.uri(),
+                        error,
+                        Some(&context.captures),
+                        context.ips,
+                    )
+                    .into_owned()
                 });
             }
         }
@@ -2811,31 +3220,35 @@ impl Server {
         Ok(response)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn proxy_response(
         &self,
         mut request: Request<Option<Incoming>>,
         site: &Site,
         proxy: &ProxyHandler,
         peer: Option<&Peer>,
+        ips: Option<ClientIpInfo>,
         secure: bool,
         connections: &crate::runtime::Connections,
     ) -> Response<Body> {
-        self.proxy_attempt(&mut request, site, proxy, peer, secure, connections)
+        self.proxy_attempt(&mut request, site, proxy, peer, ips, secure, connections)
             .await
             .unwrap_or_else(|error| error.response())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn proxy_attempt(
         &self,
         request: &mut Request<Option<Incoming>>,
         site: &Site,
         proxy: &ProxyHandler,
         peer: Option<&Peer>,
+        ips: Option<ClientIpInfo>,
         secure: bool,
         connections: &crate::runtime::Connections,
     ) -> Result<Response<Body>, RouteError> {
         match self
-            .proxy(request, site, proxy, peer, secure, connections)
+            .proxy(request, site, proxy, peer, ips, secure, connections)
             .await
         {
             Ok(response) => Ok(response),
@@ -2853,12 +3266,14 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn proxy(
         &self,
         request: &mut Request<Option<Incoming>>,
         site: &Site,
         proxy: &ProxyHandler,
         peer: Option<&Peer>,
+        ips: Option<ClientIpInfo>,
         secure: bool,
         connections: &crate::runtime::Connections,
     ) -> std::result::Result<Response<Body>, BoxError> {
@@ -2917,7 +3332,16 @@ impl Server {
                     progress: sender,
                 })
             });
-        let trailers = prepare_proxy_headers(&mut parts.headers, &parts.uri, peer, secure)?;
+        let peer_was_trusted = ips.is_some_and(|info| info.trusted);
+        let trailers = prepare_proxy_headers(
+            &mut parts.headers,
+            &parts.uri,
+            peer,
+            peer_was_trusted,
+            secure,
+        )?;
+        let proxy_addresses = rewrite_proxy_addresses(ips, connections.addresses);
+        let h2_config = self.h2_config();
         let mut parts = Some(parts);
         let mut retries = if replayable {
             proxy.settings.lb_retries
@@ -2991,8 +3415,7 @@ impl Server {
                         let pool = upstream.http1_pool.get_or_init(Default::default);
                         let (response, lease) = pool
                             .request(
-                                &clients.connector,
-                                &upstream.origin_uri,
+                                upstream.http1_target(&clients.connector, clients.connect_timeout),
                                 request,
                                 replayable,
                             )
@@ -3004,8 +3427,9 @@ impl Server {
                             upstream,
                             websocket.is_some(),
                             proxy.settings.proxy_protocol,
-                            connections.addresses,
+                            proxy_addresses,
                             request,
+                            h2_config,
                         )
                         .await?;
                     Ok((response, None))
@@ -3038,7 +3462,7 @@ impl Server {
             (Some(response), _) => response,
             (_, Some((upstream, error))) => {
                 let error = anyhow::Error::from_boxed(error);
-                return Err(format!("{}: {error:#}", upstream.authority).into());
+                return Err(format!("{}: {error:#}", upstream.display).into());
             }
             _ if websocket.is_some() && proxy.upstreams.iter().all(|upstream| upstream.h2c) => {
                 return Err("HTTP/1.1 WebSocket upgrade is not supported by h2c upstreams".into());
@@ -3380,6 +3804,7 @@ where
     let io = TokioIo::new(io);
     let max_header_size = server.config.max_header_size.min(u32::MAX as usize) as u32;
     let drain = connections.drain.clone();
+    let h2_config = server.h2_config();
     let session = Arc::new((server, connections, Peer::new(peer)?));
     let service = service_fn(move |request: Request<Incoming>| {
         let session = session.clone();
@@ -3396,9 +3821,13 @@ where
         .adaptive_window(true)
         .initial_stream_window_size(1024 * 1024)
         .initial_connection_window_size(2 * 1024 * 1024)
-        .keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(10))
+        .max_frame_size(Some(h2_config.max_frame_size))
         .max_header_list_size(max_header_size);
+    if let Some(interval) = h2_config.keepalive_interval {
+        builder
+            .keep_alive_interval(interval)
+            .keep_alive_timeout(h2_config.keepalive_timeout);
+    }
     let connection = builder.serve_connection(io, service);
     tokio::pin!(connection);
     tokio::select! {
@@ -3424,6 +3853,7 @@ where
     let io = TokioIo::new(io);
     let max_header_size = server.config.max_header_size;
     let drain = connections.drain.clone();
+    let h2_config = server.h2_config();
     let session = Arc::new((server, connections, Peer::new(peer)?));
     let service = service_fn(move |request: Request<Incoming>| {
         let session = session.clone();
@@ -3440,15 +3870,17 @@ where
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(15))
         .max_buf_size(max_header_size);
-    builder
-        .http2()
-        .timer(TokioTimer::new())
+    let mut h2 = builder.http2();
+    h2.timer(TokioTimer::new())
         .adaptive_window(true)
         .initial_stream_window_size(1024 * 1024)
         .initial_connection_window_size(2 * 1024 * 1024)
-        .keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(10))
+        .max_frame_size(Some(h2_config.max_frame_size))
         .max_header_list_size(max_header_size.min(u32::MAX as usize) as u32);
+    if let Some(interval) = h2_config.keepalive_interval {
+        h2.keep_alive_interval(interval)
+            .keep_alive_timeout(h2_config.keepalive_timeout);
+    }
     let connection = builder.serve_connection_with_upgrades(io, service);
     tokio::pin!(connection);
     tokio::select! {
@@ -4066,6 +4498,8 @@ fn resolve_fast_proxy_routes<'a>(
     routes: &'a [Route],
     method: &str,
     raw_path: &str,
+    direct_ip: IpAddr,
+    client_ip: IpAddr,
 ) -> Option<&'a Arc<ProxyHandler>> {
     let mut stack: Vec<(&'a [Route], bool)> = Vec::with_capacity(4);
     stack.push((routes, false));
@@ -4087,6 +4521,16 @@ fn resolve_fast_proxy_routes<'a>(
             || m.expression.is_some()
         {
             return None;
+        }
+        if let Some(set) = &m.remote_ip
+            && !set.contains(direct_ip)
+        {
+            continue;
+        }
+        if let Some(set) = &m.client_ip
+            && !set.contains(client_ip)
+        {
+            continue;
         }
         if !m.methods.is_empty() && !m.methods.iter().any(|allowed| allowed.as_str() == method) {
             continue;
@@ -4195,6 +4639,7 @@ fn prepare_proxy_headers(
     headers: &mut HeaderMap,
     uri: &Uri,
     peer: Option<&Peer>,
+    peer_was_trusted: bool,
     secure: bool,
 ) -> Result<bool, header::InvalidHeaderValue> {
     let uri_host = uri
@@ -4219,7 +4664,29 @@ fn prepare_proxy_headers(
         HeaderValue::from_static(if secure { "https" } else { "http" }),
     );
     if let Some(peer) = peer {
-        headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
+        if peer_was_trusted && headers.contains_key(X_FORWARDED_FOR) {
+            let mut combined = String::new();
+            for value in headers.get_all(X_FORWARDED_FOR) {
+                if let Ok(text) = value.to_str() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push_str(", ");
+                        }
+                        combined.push_str(trimmed);
+                    }
+                }
+            }
+            if !combined.is_empty() {
+                combined.push_str(", ");
+                combined.push_str(peer.forwarded_for.to_str().unwrap_or_default());
+                headers.insert(X_FORWARDED_FOR, HeaderValue::try_from(combined)?);
+            } else {
+                headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
+            }
+        } else {
+            headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
+        }
     } else {
         headers.remove(X_FORWARDED_FOR);
     }
@@ -4730,7 +5197,7 @@ mod tests {
         headers.insert(HOST, HeaderValue::from_static("www.example.com"));
         let http = Upstream::new("http://127.0.0.1:9000").unwrap();
         let uri = Uri::from_static("/");
-        prepare_proxy_headers(&mut headers, &uri, None, false).unwrap();
+        prepare_proxy_headers(&mut headers, &uri, None, false, false).unwrap();
         http.apply_host(&mut headers);
         assert_eq!(headers[HOST], "www.example.com");
         assert_eq!(headers[X_FORWARDED_HOST], "www.example.com");
@@ -4739,7 +5206,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(X_FORWARDED_HOST, HeaderValue::from_static("untrusted"));
         headers.insert(X_FORWARDED_FOR, HeaderValue::from_static("203.0.113.7"));
-        prepare_proxy_headers(&mut headers, &uri, None, true).unwrap();
+        prepare_proxy_headers(&mut headers, &uri, None, false, true).unwrap();
         http.apply_host(&mut headers);
         assert!(!headers.contains_key(X_FORWARDED_HOST));
         assert!(!headers.contains_key(X_FORWARDED_FOR));
@@ -4753,7 +5220,14 @@ mod tests {
         headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
         headers.append(X_FORWARDED_FOR, HeaderValue::from_static("other"));
         let peer = Peer::new("198.51.100.4:1234".parse().unwrap()).unwrap();
-        prepare_proxy_headers(&mut headers, &Uri::from_static("/"), Some(&peer), false).unwrap();
+        prepare_proxy_headers(
+            &mut headers,
+            &Uri::from_static("/"),
+            Some(&peer),
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             single_header(&headers, X_FORWARDED_FOR),
             Some("198.51.100.4")
@@ -4776,7 +5250,7 @@ mod tests {
         for name in ["close", "x-drop", "x-keep"] {
             headers.insert(name, HeaderValue::from_static("1"));
         }
-        assert!(!prepare_proxy_headers(&mut headers, &uri, Some(&peer), false).unwrap());
+        assert!(!prepare_proxy_headers(&mut headers, &uri, Some(&peer), false, false).unwrap());
         assert!(!headers.contains_key(CONNECTION));
         assert!(!headers.contains_key(header::TE));
         assert!(!headers.contains_key("x-drop"));
@@ -4798,7 +5272,7 @@ mod tests {
             HeaderValue::from_static("HOST, x-forwarded-proto"),
         );
         headers.insert(header::TE, HeaderValue::from_static("deflate, Trailers"));
-        assert!(prepare_proxy_headers(&mut headers, &uri, None, true).unwrap());
+        assert!(prepare_proxy_headers(&mut headers, &uri, None, false, true).unwrap());
         assert_eq!(headers[HOST], "public.example:8080");
         assert_eq!(headers[X_FORWARDED_PROTO], "https");
         assert!(!headers.contains_key(header::TE));
@@ -5574,5 +6048,561 @@ mod tests {
         let _ = t2.await;
         let _ = t1.await;
         origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h2_keepalive_none_sends_no_ping_and_some_sends_ping() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn count_server_pings(interval: Option<u64>, observe: Duration) -> usize {
+            let config = Config {
+                h2_keepalive_interval_secs: interval,
+                h2_keepalive_timeout_secs: 2,
+                h2_max_frame_size: 32_768,
+                ..Config::default()
+            };
+            let server = Arc::new(Server::new(config).unwrap());
+            let (mut client, server_io) = tokio::io::duplex(16 * 1024);
+            let drain = tokio_util::sync::CancellationToken::new();
+            let connections = crate::runtime::Connections {
+                drain: drain.clone(),
+                ..crate::runtime::Connections::default()
+            };
+            let task = tokio::spawn(serve_http2_with_drain(
+                server_io,
+                server,
+                "127.0.0.1:43300".parse().unwrap(),
+                true,
+                connections,
+            ));
+
+            // Send HTTP/2 client connection preface + empty SETTINGS frame.
+            client
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+                .await
+                .unwrap();
+
+            let mut pings = 0usize;
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            let deadline = Instant::now() + observe;
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match timeout(rem, client.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        while buf.len() >= 9 {
+                            let len = ((buf[0] as usize) << 16)
+                                | ((buf[1] as usize) << 8)
+                                | (buf[2] as usize);
+                            if buf.len() < 9 + len {
+                                break;
+                            }
+                            let frame_type = buf[3];
+                            let flags = buf[4];
+                            // ACK server SETTINGS so server transitions to established idle state.
+                            if frame_type == 0x04 && (flags & 0x01) == 0 {
+                                let _ = client
+                                    .write_all(b"\x00\x00\x00\x04\x01\x00\x00\x00\x00")
+                                    .await;
+                            }
+                            // Frame type 0x06 without ACK flag = unsolicited server PING.
+                            if frame_type == 0x06 && (flags & 0x01) == 0 {
+                                pings += 1;
+                                // Reply PING ACK cleanly.
+                                let mut ack = vec![0, 0, 8, 0x06, 0x01, 0, 0, 0, 0];
+                                ack.extend_from_slice(&buf[9..9 + len.min(8)]);
+                                let _ = client.write_all(&ack).await;
+                            }
+                            buf.drain(..9 + len);
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                }
+            }
+            drain.cancel();
+            drop(client);
+            let _ = task.await;
+            pings
+        }
+
+        assert_eq!(
+            count_server_pings(None, Duration::from_millis(1200)).await,
+            0,
+            "h2_keepalive_interval=None must send zero unsolicited PINGs"
+        );
+        assert!(
+            count_server_pings(Some(1), Duration::from_millis(1600)).await >= 1,
+            "h2_keepalive_interval=Some(1) must emit at least one PING"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_proxies_resolves_right_to_left_anti_spoofing_placeholders_and_http_ip_matchers()
+     {
+        let trusted = crate::ip_set::IpSet::from_specs(&["cloudflare".to_owned()]).unwrap();
+        let cf_and_xff = vec![
+            HeaderName::from_static("cf-connecting-ip"),
+            HeaderName::from_static("x-forwarded-for"),
+        ];
+        let xff_only = vec![HeaderName::from_static("x-forwarded-for")];
+
+        // 1) Untrusted peer spoofing CF-Connecting-IP & XFF -> ignored!
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("cf-connecting-ip", HeaderValue::from_static("1.2.3.4"));
+        spoofed.insert("x-forwarded-for", HeaderValue::from_static("5.6.7.8"));
+        assert_eq!(
+            resolve_client_ip(
+                "198.51.100.7".parse().unwrap(),
+                Some(&trusted),
+                &spoofed,
+                &cf_and_xff,
+            ),
+            ("198.51.100.7".parse().unwrap(), false)
+        );
+
+        // 2) Trusted Cloudflare peer with right-to-left XFF chain + garbage token stop
+        let mut chain = HeaderMap::new();
+        chain.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, garbage, 173.245.48.2"),
+        );
+        assert_eq!(
+            resolve_client_ip(
+                "173.245.48.1".parse().unwrap(),
+                Some(&trusted),
+                &chain,
+                &xff_only,
+            ),
+            ("173.245.48.2".parse().unwrap(), true)
+        );
+
+        let mut valid_chain = HeaderMap::new();
+        valid_chain.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("9.9.9.9, 203.0.113.9, 173.245.48.2"),
+        );
+        assert_eq!(
+            resolve_client_ip(
+                "173.245.48.1".parse().unwrap(),
+                Some(&trusted),
+                &valid_chain,
+                &xff_only,
+            ),
+            ("203.0.113.9".parse().unwrap(), true)
+        );
+
+        // 3) End-to-end HTTP remote_ip + client_ip routing + {client_ip}/{remote_host} placeholders
+        let mut config = Config {
+            trusted_proxies: vec!["cloudflare".to_owned()],
+            client_ip_headers: vec!["CF-Connecting-IP".to_owned(), "X-Forwarded-For".to_owned()],
+            ..Config::default()
+        };
+        config.sites.push(SiteConfig {
+            hosts: vec!["ip.test".to_owned()],
+            tls: false,
+            routes: vec![
+                HttpRoute {
+                    matcher: RequestMatcher {
+                        remote_ip: vec!["cloudflare".to_owned()],
+                        client_ip: vec!["185.10.0.0/16".to_owned()],
+                        ..RequestMatcher::default()
+                    },
+                    action: HttpAction::Respond {
+                        response: crate::config::RespondConfig {
+                            path: None,
+                            status: 200,
+                            implicit_status: false,
+                            body: "mobile:{client_ip}|direct:{remote_host}".to_owned(),
+                            close: false,
+                        },
+                    },
+                },
+                HttpRoute {
+                    matcher: RequestMatcher::default(),
+                    action: HttpAction::Respond {
+                        response: crate::config::RespondConfig {
+                            path: None,
+                            status: 200,
+                            implicit_status: false,
+                            body: "default:{http.vars.client_ip}|direct:{http.request.remote.host}"
+                                .to_owned(),
+                            close: false,
+                        },
+                    },
+                },
+            ],
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(config).unwrap());
+
+        // Trusted Cloudflare peer carrying mobile client IP -> matches mobile route + placeholders
+        let cf_peer = Peer::new("173.245.48.1:50001".parse().unwrap()).unwrap();
+        let req1 = Request::builder()
+            .uri("/")
+            .header(HOST, "ip.test")
+            .header("cf-connecting-ip", "185.10.20.30")
+            .body(None)
+            .unwrap();
+        let resp1 = server
+            .handle(
+                req1,
+                Some(&cf_peer),
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp1.into_body().collect().await.unwrap().to_bytes(),
+            "mobile:185.10.20.30|direct:173.245.48.1"
+        );
+
+        // Untrusted peer spoofing CF-Connecting-IP -> falls through to default with direct IP
+        let direct_peer = Peer::new("198.51.100.9:50002".parse().unwrap()).unwrap();
+        let req2 = Request::builder()
+            .uri("/")
+            .header(HOST, "ip.test")
+            .header("cf-connecting-ip", "185.10.20.30")
+            .body(None)
+            .unwrap();
+        let resp2 = server
+            .handle(
+                req2,
+                Some(&direct_peer),
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp2.into_body().collect().await.unwrap().to_bytes(),
+            "default:198.51.100.9|direct:198.51.100.9"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_websocket_upgrade_and_h2c_with_proxy_protocol_v2() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("raddy-server-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws_sock = dir.join("ws.sock");
+        let h2c_sock = dir.join("h2c.sock");
+
+        // 1) Unix socket WebSocket backend expecting outgoing PROXY v2 header carrying real client IP!
+        let ws_listener = tokio::net::UnixListener::bind(&ws_sock).unwrap();
+        let ws_task = tokio::spawn(async move {
+            let (mut sock, _) = ws_listener.accept().await.unwrap();
+            let mut pp_v2 = [0u8; 28];
+            sock.read_exact(&mut pp_v2).await.unwrap();
+            assert_eq!(&pp_v2[..12], b"\r\n\r\n\0\r\nQUIT\n");
+            assert_eq!(pp_v2[12], 0x21);
+            assert_eq!(pp_v2[13], 0x11);
+            assert_eq!(u16::from_be_bytes([pp_v2[14], pp_v2[15]]), 12);
+            assert_eq!(&pp_v2[16..20], &[203, 0, 113, 50]);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let text = String::from_utf8_lossy(&buf);
+            assert!(
+                text.to_ascii_lowercase().contains("host: ws.unix.test\r\n"),
+                "Host must be preserved over Unix WS upstream: {text}"
+            );
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = websocket_accept(&key);
+            let reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            let mut frame = [0u8; 64];
+            let n = sock.read(&mut frame).await.unwrap();
+            assert_eq!(&frame[..n], b"unix-ws-ping");
+            sock.write_all(b"unix-ws-pong").await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        // 2) Unix socket h2c backend expecting outgoing PROXY v2 header + HTTP/2 request!
+        let h2c_listener = tokio::net::UnixListener::bind(&h2c_sock).unwrap();
+        let h2c_task = tokio::spawn(async move {
+            let (mut sock, _) = h2c_listener.accept().await.unwrap();
+            let mut pp_v2 = [0u8; 28];
+            sock.read_exact(&mut pp_v2).await.unwrap();
+            assert_eq!(&pp_v2[..12], b"\r\n\r\n\0\r\nQUIT\n");
+            assert_eq!(pp_v2[12], 0x21);
+            assert_eq!(pp_v2[13], 0x11);
+            assert_eq!(u16::from_be_bytes([pp_v2[14], pp_v2[15]]), 12);
+            assert_eq!(&pp_v2[16..20], &[203, 0, 113, 50]);
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(sock),
+                    service_fn(|req: Request<Incoming>| async move {
+                        let auth = req
+                            .uri()
+                            .authority()
+                            .map(|a| a.as_str().to_owned())
+                            .unwrap_or_default();
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                            "h2c-unix:{auth}"
+                        )))))
+                    }),
+                )
+                .await;
+        });
+
+        let mut config = Config {
+            trusted_proxies: vec!["cloudflare".to_owned()],
+            client_ip_headers: vec!["CF-Connecting-IP".to_owned()],
+            ..Config::default()
+        };
+        config.sites.push(SiteConfig {
+            hosts: vec!["ws.unix.test".to_owned()],
+            tls: true,
+            routes: vec![
+                HttpRoute {
+                    matcher: RequestMatcher {
+                        paths: vec!["/ws".to_owned()],
+                        ..RequestMatcher::default()
+                    },
+                    action: HttpAction::ReverseProxy {
+                        upstreams: vec![format!("unix//{}", ws_sock.display())],
+                        proxy: crate::config::ProxySettings {
+                            proxy_protocol: Some(ProxyVersion::V2),
+                            ..crate::config::ProxySettings::default()
+                        },
+                    },
+                },
+                HttpRoute {
+                    matcher: RequestMatcher {
+                        paths: vec!["/xhttp".to_owned()],
+                        ..RequestMatcher::default()
+                    },
+                    action: HttpAction::ReverseProxy {
+                        upstreams: vec![format!("h2c+unix//{}", h2c_sock.display())],
+                        proxy: crate::config::ProxySettings {
+                            proxy_protocol: Some(ProxyVersion::V2),
+                            ..crate::config::ProxySettings::default()
+                        },
+                    },
+                },
+            ],
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(config).unwrap());
+
+        // Exercise WSS -> Unix socket with PROXY v2 carrying Cloudflare real client IP
+        let cf_peer: SocketAddr = "173.245.48.1:51001".parse().unwrap();
+        let connections = crate::runtime::Connections {
+            addresses: Some(Addresses {
+                source: cf_peer,
+                destination: "127.0.0.1:443".parse().unwrap(),
+            }),
+            ..crate::runtime::Connections::default()
+        };
+        let (mut client, server_io) = tokio::io::duplex(8192);
+        let conn_task = tokio::spawn(serve_http1_with_drain(
+            server_io,
+            server.clone(),
+            cf_peer,
+            true,
+            connections.clone(),
+        ));
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let ws_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: ws.unix.test\r\nCF-Connecting-IP: 203.0.113.50\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(ws_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut tmp).await.unwrap();
+            resp.extend_from_slice(&tmp[..n]);
+        }
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 101 "),
+            "expected 101 Switching Protocols, got: {resp_text}"
+        );
+        client.write_all(b"unix-ws-ping").await.unwrap();
+        let mut pong = [0u8; 64];
+        let n = client.read(&mut pong).await.unwrap();
+        assert_eq!(&pong[..n], b"unix-ws-pong");
+        drop(client);
+        conn_task.await.unwrap().unwrap();
+        ws_task.await.unwrap();
+
+        // Exercise h2c -> Unix socket with PROXY v2 carrying Cloudflare real client IP
+        let peer_struct = Peer::new(cf_peer).unwrap();
+        let h2_req = Request::builder()
+            .uri("/xhttp")
+            .header(HOST, "ws.unix.test")
+            .header("cf-connecting-ip", "203.0.113.50")
+            .body(None)
+            .unwrap();
+        let h2_resp = server
+            .handle(h2_req, Some(&peer_struct), true, &connections)
+            .await
+            .unwrap();
+        assert_eq!(h2_resp.status(), StatusCode::OK);
+        assert_eq!(
+            h2_resp.into_body().collect().await.unwrap().to_bytes(),
+            "h2c-unix:ws.unix.test"
+        );
+        h2c_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_proxy_addresses_preserves_ipv6_client_behind_ipv4_and_dual_stack_listeners() {
+        let cf_v4: IpAddr = "173.245.48.1".parse().unwrap();
+        let client_v6: IpAddr = "2001:db8::42".parse().unwrap();
+        let ips_v6 = Some(ClientIpInfo {
+            direct_ip: cf_v4,
+            client_ip: client_v6,
+            trusted: true,
+        });
+
+        // 1) IPv6 client behind IPv4 listener (e.g. 0.0.0.0:443)
+        let rewritten_v4_dst = rewrite_proxy_addresses(
+            ips_v6,
+            Some(Addresses {
+                source: SocketAddr::new(cf_v4, 52000),
+                destination: "127.0.0.1:443".parse().unwrap(),
+            }),
+        );
+        let v1 = crate::proxy_protocol::encode(ProxyVersion::V1, rewritten_v4_dst);
+        assert_eq!(v1.as_slice(), b"PROXY TCP6 2001:db8::42 :: 0 443\r\n");
+        let v2 = crate::proxy_protocol::encode(ProxyVersion::V2, rewritten_v4_dst);
+        assert_eq!(v2.as_slice().len(), 52); // 16-byte header + 36-byte IPv6 addresses
+        assert_eq!(v2.as_slice()[12], 0x21); // v2 PROXY
+        assert_eq!(v2.as_slice()[13], 0x21); // AF_INET6 | STREAM
+        assert_eq!(
+            &v2.as_slice()[16..32],
+            &"2001:db8::42"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets()
+        );
+        assert_eq!(&v2.as_slice()[32..48], &[0u8; 16]);
+
+        // 2) IPv6 client behind dual-stack [::]:443 listener (IPv4-mapped IPv6 destination ::ffff:127.0.0.1)
+        let rewritten_dual_dst = rewrite_proxy_addresses(
+            ips_v6,
+            Some(Addresses {
+                source: "[::ffff:173.245.48.1]:52000".parse().unwrap(),
+                destination: "[::ffff:127.0.0.1]:443".parse().unwrap(),
+            }),
+        );
+        let v1_dual = crate::proxy_protocol::encode(ProxyVersion::V1, rewritten_dual_dst);
+        assert_eq!(v1_dual.as_slice(), b"PROXY TCP6 2001:db8::42 :: 0 443\r\n");
+        let v2_dual = crate::proxy_protocol::encode(ProxyVersion::V2, rewritten_dual_dst);
+        assert_eq!(v2_dual.as_slice().len(), 52);
+        assert_eq!(v2_dual.as_slice()[13], 0x21);
+
+        // 3) IPv4 client behind pure IPv6 Cloudflare listener
+        let cf_v6: IpAddr = "2400:cb00::1".parse().unwrap();
+        let client_v4: IpAddr = "203.0.113.77".parse().unwrap();
+        let ips_v4 = Some(ClientIpInfo {
+            direct_ip: cf_v6,
+            client_ip: client_v4,
+            trusted: true,
+        });
+        let rewritten_v6_dst = rewrite_proxy_addresses(
+            ips_v4,
+            Some(Addresses {
+                source: SocketAddr::new(cf_v6, 52000),
+                destination: "[2001:db8::1]:443".parse().unwrap(),
+            }),
+        );
+        let v1_v4 = crate::proxy_protocol::encode(ProxyVersion::V1, rewritten_v6_dst);
+        assert_eq!(
+            v1_v4.as_slice(),
+            b"PROXY TCP4 203.0.113.77 0.0.0.0 0 443\r\n"
+        );
+        let v2_v4 = crate::proxy_protocol::encode(ProxyVersion::V2, rewritten_v6_dst);
+        assert_eq!(v2_v4.as_slice().len(), 28);
+        assert_eq!(v2_v4.as_slice()[13], 0x11); // AF_INET | STREAM
+    }
+
+    #[test]
+    fn extract_client_ip_accepts_ip_port_and_bracketed_ipv6_tokens() {
+        let trusted = crate::ip_set::IpSet::from_cidrs(&["cloudflare".to_owned()], &[]).unwrap();
+        let xff_only = vec![HeaderName::from_static("x-forwarded-for")];
+        let cf_peer: IpAddr = "173.245.48.1".parse().unwrap();
+
+        // IPv4:port client + trusted proxy with port
+        let mut h1 = HeaderMap::new();
+        h1.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.10:54321, 173.245.48.2:443"),
+        );
+        assert_eq!(
+            resolve_client_ip(cf_peer, Some(&trusted), &h1, &xff_only),
+            ("203.0.113.10".parse().unwrap(), true)
+        );
+
+        // [IPv6]:port client + trusted IPv6 proxy with port
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("[2001:db8::9]:61234, [2400:cb00::1]:443"),
+        );
+        assert_eq!(
+            resolve_client_ip(cf_peer, Some(&trusted), &h2, &xff_only),
+            ("2001:db8::9".parse().unwrap(), true)
+        );
+
+        // Bracketed [IPv6] without port and IPv4-mapped [::ffff:x.x.x.x]:port
+        let mut h3 = HeaderMap::new();
+        h3.insert("x-forwarded-for", HeaderValue::from_static("[2001:db8::a]"));
+        assert_eq!(
+            resolve_client_ip(cf_peer, Some(&trusted), &h3, &xff_only),
+            ("2001:db8::a".parse().unwrap(), true)
+        );
+
+        let mut h4 = HeaderMap::new();
+        h4.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("[::ffff:198.51.100.8]:8080"),
+        );
+        assert_eq!(
+            resolve_client_ip(cf_peer, Some(&trusted), &h4, &xff_only),
+            ("198.51.100.8".parse().unwrap(), true)
+        );
+
+        // Malformed port / bracketed IPv4 still stops walk safely
+        let mut h5 = HeaderMap::new();
+        h5.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.5, [203.0.113.6], 173.245.48.2:443"),
+        );
+        assert_eq!(
+            resolve_client_ip(cf_peer, Some(&trusted), &h5, &xff_only),
+            ("173.245.48.2".parse().unwrap(), true)
+        );
+
+        let mut h6 = HeaderMap::new();
+        h6.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.5, 203.0.113.6:99999, 173.245.48.2"),
+        );
+        assert_eq!(
+            resolve_client_ip(cf_peer, Some(&trusted), &h6, &xff_only),
+            ("173.245.48.2".parse().unwrap(), true)
+        );
     }
 }

@@ -1,19 +1,31 @@
+#[cfg(unix)]
+use std::path::Path;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
-use http::{Request, Response, Uri, header::HOST};
+use http::{HeaderValue, Request, Response, Uri, header::HOST};
 use hyper::{
     body::Incoming,
     client::conn::http1::{self, SendRequest},
 };
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use tokio::{task::JoinHandle, time::Instant};
 use tower_service::Service;
 
-use crate::server::{Body, BoxError, empty_body};
+use crate::{
+    http1_proxy_fast::UpstreamStream,
+    server::{Body, BoxError, empty_body},
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Http1Target<'a> {
+    Tcp(&'a HttpConnector, &'a Uri),
+    #[cfg(unix)]
+    Unix(&'a Path, Duration),
+}
 
 const MAX_IDLE: usize = 128;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -90,19 +102,28 @@ impl Pool {
 
     pub(crate) async fn request(
         self: &Arc<Self>,
-        connector: &HttpConnector,
-        origin: &Uri,
+        target: Http1Target<'_>,
         mut request: Request<Body>,
         replayable: bool,
     ) -> Result<(Response<Incoming>, Lease), BoxError> {
         if !request.headers().contains_key(HOST) {
-            let authority = origin.authority().expect("configured HTTP origin");
-            let host = if authority.port_u16() == Some(80) {
-                authority.host()
-            } else {
-                authority.as_str()
-            };
-            request.headers_mut().insert(HOST, host.parse()?);
+            match target {
+                Http1Target::Tcp(_, origin) => {
+                    let authority = origin.authority().expect("configured HTTP origin");
+                    let host = if authority.port_u16() == Some(80) {
+                        authority.host()
+                    } else {
+                        authority.as_str()
+                    };
+                    request.headers_mut().insert(HOST, host.parse()?);
+                }
+                #[cfg(unix)]
+                Http1Target::Unix(_, _) => {
+                    request
+                        .headers_mut()
+                        .insert(HOST, HeaderValue::from_static("localhost"));
+                }
+            }
         }
         if request.uri().scheme().is_some()
             || request.uri().authority().is_some()
@@ -165,8 +186,26 @@ impl Pool {
                 },
             }
         }
-        let socket = connector.clone().call(origin.clone()).await?;
-        let (mut tx, conn) = http1::handshake(socket).await?;
+        let io = match target {
+            Http1Target::Tcp(connector, origin) => {
+                let socket = connector.clone().call(origin.clone()).await?;
+                TokioIo::new(UpstreamStream::Tcp(socket.into_inner()))
+            }
+            #[cfg(unix)]
+            Http1Target::Unix(path, connect_timeout) => {
+                let stream =
+                    tokio::time::timeout(connect_timeout, tokio::net::UnixStream::connect(path))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "upstream Unix socket connect timed out",
+                            )
+                        })??;
+                TokioIo::new(UpstreamStream::Unix(stream))
+            }
+        };
+        let (mut tx, conn) = http1::handshake(io).await?;
         tokio::spawn(async move {
             if let Err(error) = conn.await {
                 tracing::debug!(%error, "HTTP/1.1 pooled upstream connection closed");
@@ -265,7 +304,10 @@ mod tests {
             .uri("/one")
             .body(empty_body())
             .unwrap();
-        let (resp1, lease1) = pool.request(&connector, &origin, req1, true).await.unwrap();
+        let (resp1, lease1) = pool
+            .request(Http1Target::Tcp(&connector, &origin), req1, true)
+            .await
+            .unwrap();
         assert_eq!(resp1.status(), StatusCode::OK);
         assert_eq!(
             resp1.into_body().collect().await.unwrap().to_bytes(),
@@ -279,7 +321,10 @@ mod tests {
             .uri("/two")
             .body(empty_body())
             .unwrap();
-        let (resp2, lease2) = pool.request(&connector, &origin, req2, true).await.unwrap();
+        let (resp2, lease2) = pool
+            .request(Http1Target::Tcp(&connector, &origin), req2, true)
+            .await
+            .unwrap();
         assert_eq!(resp2.status(), StatusCode::OK);
         assert_eq!(
             resp2.into_body().collect().await.unwrap().to_bytes(),
@@ -318,7 +363,10 @@ mod tests {
             .uri("/warm")
             .body(empty_body())
             .unwrap();
-        let (resp1, lease1) = pool.request(&connector, &origin, req1, true).await.unwrap();
+        let (resp1, lease1) = pool
+            .request(Http1Target::Tcp(&connector, &origin), req1, true)
+            .await
+            .unwrap();
         let _ = resp1.into_body().collect().await.unwrap();
         lease1.recycle();
         tokio::task::yield_now().await;
@@ -329,7 +377,7 @@ mod tests {
             .body(Body::from_bytes(Bytes::from_static(b"data")))
             .unwrap();
         assert!(
-            pool.request(&connector, &origin, req2, false)
+            pool.request(Http1Target::Tcp(&connector, &origin), req2, false)
                 .await
                 .is_err()
         );
@@ -366,7 +414,10 @@ mod tests {
             .uri("/warm")
             .body(empty_body())
             .unwrap();
-        let (resp1, lease1) = pool.request(&connector, &origin, req1, true).await.unwrap();
+        let (resp1, lease1) = pool
+            .request(Http1Target::Tcp(&connector, &origin), req1, true)
+            .await
+            .unwrap();
         let _ = resp1.into_body().collect().await.unwrap();
         lease1.recycle();
         tokio::task::yield_now().await;
@@ -376,8 +427,71 @@ mod tests {
             .uri("/bad")
             .body(empty_body())
             .unwrap();
-        assert!(pool.request(&connector, &origin, req2, true).await.is_err());
+        assert!(
+            pool.request(Http1Target::Tcp(&connector, &origin), req2, true)
+                .await
+                .is_err()
+        );
         assert_eq!(accepts.load(Ordering::Relaxed), 1);
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pools_unix_socket_connections_and_preserves_host() {
+        let dir = std::env::temp_dir().join(format!("raddy-h1pool-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("backend.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            accepts_bg.fetch_add(1, Ordering::Relaxed);
+            for reply in [b"one".as_slice(), b"two".as_slice()] {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(
+                    req_str.contains("host: app.example.com\r\n"),
+                    "Host header must be preserved over Unix socket: {req_str}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    reply.len(),
+                    std::str::from_utf8(reply).unwrap()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let pool = Arc::new(Pool::default());
+        for (path, expected) in [("/a", "one"), ("/b", "two")] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(HOST, "app.example.com")
+                .body(empty_body())
+                .unwrap();
+            let (resp, lease) = pool
+                .request(
+                    Http1Target::Unix(&sock_path, Duration::from_secs(2)),
+                    req,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes(),
+                expected
+            );
+            lease.recycle();
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
