@@ -868,7 +868,7 @@ impl Builder {
                     let child_args = strings(&child.args);
                     match child.name.text.as_str() {
                         "to" | "upstream" => {
-                            if child_args.is_empty() || !child.children.is_empty() {
+                            if child_args.is_empty() || child.has_block {
                                 return Err(at(
                                     &child.name,
                                     "nested upstream options are not supported by HTTP reverse_proxy",
@@ -1302,6 +1302,15 @@ fn layer4_upstreams(
     for child in &directive.children {
         let args = strings(&child.args);
         match child.name.text.as_str() {
+            "to" => {
+                no_children(child)?;
+                if args.is_empty() {
+                    return Err(at(&child.name, "proxy to requires at least one upstream"));
+                }
+                for upstream in args {
+                    upstreams.push(tcp_upstream(upstream, &child.name)?);
+                }
+            }
             "upstream" => {
                 for upstream in args {
                     upstreams.push(tcp_upstream(upstream, &child.name)?);

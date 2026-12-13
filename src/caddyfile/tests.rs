@@ -1270,3 +1270,81 @@ example.com {
     );
     assert!(parse(":8080 {\nheader {\nmatch {\nstatus 4\n}\nX-A 1\n}\nrespond ok\n}").is_err());
 }
+
+#[test]
+fn stream_proxy_supports_to_directive_for_multiple_upstreams() {
+    let config = parse(
+        r#"
+tls://a.example.com:9443 {
+    proxy {
+        to 10.0.0.10:443 10.0.0.11:443
+    }
+}
+tls://b.example.com:9443 {
+    proxy {
+        to 10.0.1.10:443
+        to tcp/10.0.1.11:443
+        proxy_protocol v2
+        lb_policy round_robin
+    }
+}
+tls://c.example.com:9443 {
+    proxy 10.0.2.10:443 {
+        to 10.0.2.11:443
+    }
+}
+tcp://127.0.0.1:5432 {
+    proxy {
+        to 10.0.3.10:5432 10.0.3.11:5432
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.streams.len(), 2);
+    let tls = &config.streams[0];
+    assert_eq!(tls.mode, StreamMode::TlsPassthrough);
+    assert_eq!(tls.routes.len(), 3);
+    assert_eq!(tls.routes[0].upstreams, ["10.0.0.10:443", "10.0.0.11:443"]);
+    assert_eq!(tls.routes[1].upstreams, ["10.0.1.10:443", "10.0.1.11:443"]);
+    assert_eq!(
+        tls.routes[1].proxy_protocol,
+        Some(crate::proxy_protocol::Version::V2)
+    );
+    assert_eq!(tls.routes[2].upstreams, ["10.0.2.10:443", "10.0.2.11:443"]);
+    assert_eq!(config.streams[1].mode, StreamMode::Tcp);
+    assert_eq!(
+        config.streams[1].routes[0].upstreams,
+        ["10.0.3.10:5432", "10.0.3.11:5432"]
+    );
+
+    let l4 = parse(
+        r#"
+{
+    layer4 {
+        :9443 {
+            @app tls sni app.example.com
+            route @app {
+                proxy {
+                    to 10.0.4.10:443 10.0.4.11:443
+                }
+            }
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        l4.streams[0].routes[0].upstreams,
+        ["10.0.4.10:443", "10.0.4.11:443"]
+    );
+
+    for invalid in [
+        "tls://a.example.com:9443 { proxy { to } }",
+        "tls://a.example.com:9443 { proxy { to {} } }",
+        "tls://a.example.com:9443 { proxy { to 10.0.0.10:443 { dial 10.0.0.11:443 } } }",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
