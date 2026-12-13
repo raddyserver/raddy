@@ -107,9 +107,9 @@ Automatic DNS-01 issuance creates all required TXT records in two phases before 
 
 ## Routing, TLS passthrough, and PROXY protocol
 
-**WebSocket handling:** `reverse_proxy http://...` supports HTTP/1.1 WebSocket upgrades (`wss://` behind Raddy TLS termination) with no extra directives. After `101 Switching Protocols`, an upgraded connection has **no idle timeout** and uses a zero-heap-when-idle relay (`WsRelay`). Once Raddy reads EOF from either peer, the other direction has up to **10 seconds** of half-close grace to finish draining before both sockets close. This does not change TCP or TLS passthrough or the `stream_idle_timeout` setting.
+**WebSocket handling:** `reverse_proxy http://...` (and `unix//...`) supports HTTP/1.1 WebSocket upgrades (`wss://` behind Raddy TLS termination) with no extra directives. After `101 Switching Protocols`, an upgraded connection has **no idle timeout** and uses a zero-heap-when-idle relay (`WsRelay`). Once Raddy reads EOF from either peer, the other direction has up to **10 seconds** of half-close grace to finish draining before both sockets close. This does not change TCP or TLS passthrough or the `stream_idle_timeout` setting.
 
-**gRPC and XHTTP over `h2c://`:** Use `reverse_proxy h2c://...` for cleartext HTTP/2 (prior knowledge) upstreams such as gRPC or XHTTP behind Raddy TLS termination. Raddy pools multiple HTTP/2 connections per upstream and scales automatically under high concurrent stream loads while preserving `:authority`, paths, and response trailers.
+**gRPC and XHTTP over `h2c`:** Use `reverse_proxy h2c://...`, `h2c+unix//...`, or Caddy-style `transport http { versions h2c }` for cleartext HTTP/2 (prior knowledge) upstreams such as gRPC or Xray XHTTP behind Raddy TLS termination. Raddy pools multiple HTTP/2 connections per upstream and scales automatically under high concurrent stream loads while preserving `:authority`, paths, and response trailers.
 
 `handle` keeps the matched path; `handle_path` strips the matched prefix.
 
@@ -133,9 +133,9 @@ Configure Cloudflare DNS-01 or existing PEM files for the wildcard HTTPS site. `
 
 Inside `proxy` (in `tls://`, `tcp://`, and `layer4`), multiple upstreams can be listed inline (`proxy addr1 addr2`) or inside a block with `to` / `upstream` directives (`proxy { to addr1 addr2 }` or repeated `to` lines). L4 upstreams use round-robin balancing with automatic failover to the next backend on connect error, a TTL-respecting DNS cache for hostname upstreams, and `SO_KEEPALIVE` (`60s` idle / `15s` interval) on client and upstream sockets. `max_handshake_bytes` defaults to `16384` and can be raised up to `65536` for large post-quantum ClientHello handshakes.
 
-Matching order on a shared port is exact SNI, single-label wildcard, `tls://*:port`, then the optional `tcp://` fallback. HTTPS and passthrough cannot use the same SNI pattern, and listeners sharing a port must use the same bind address. SNI is routing information, not authentication.
+Matching order on a shared port is exact SNI, single-label wildcard, `tls://*:port`, then the optional `tcp://` fallback. Within each SNI tier, IP-filtered routes (`handle remote_ip` / `remote_ip_file`) are checked in declaration order ahead of the unconditional route. HTTPS and unconditional passthrough cannot use the same SNI pattern, while an IP-filtered `tls://` passthrough route can share an SNI with an HTTPS site so non-matching IPs fall through cleanly to HTTPS termination (taking the zero-peek direct HTTPS path when no passthrough or TCP route can match the peer IP). Listeners sharing a port must use the same bind address. SNI is routing information, not authentication.
 
-Enable outgoing `proxy_protocol v1` or `proxy_protocol v2` inside `proxy` or `reverse_proxy` only if the upstream expects it. For HTTP reverse proxying, outgoing PROXY protocol disables upstream connection pooling across requests. Incoming `proxy_protocol_accept` is a per-port setting: configure it only behind a trusted load balancer and list its IP addresses or CIDRs (IPv4-mapped IPv6 entries are canonicalized automatically). In strict mode, clients without a PROXY header or from an untrusted address are rejected.
+Enable outgoing `proxy_protocol v1` or `proxy_protocol v2` inside `proxy` or `reverse_proxy` only if the upstream expects it (supported over both TCP and Unix domain sockets). For HTTP reverse proxying, outgoing PROXY protocol disables upstream connection pooling across requests; when the peer is in `trusted_proxies`, the outgoing header carries the resolved real `client_ip`. Incoming `proxy_protocol_accept` is a per-port setting: configure it only behind a trusted load balancer and list its IP addresses or CIDRs (IPv4-mapped IPv6 entries are canonicalized automatically). In strict mode, clients without a PROXY header or from an untrusted address are rejected.
 
 **Mixed TLS listener (`from_trusted`):** In the global options block, `proxy_protocol_accept 443 from_trusted 192.0.2.10` requires a PROXY v1/v2 header from the listed TCP peers and accepts plain TLS handshakes (no PROXY header) from everyone else on port 443. Trust is determined by the actual socket peer, never by a header or SNI. A direct client keeps its socket IP and cannot use the raw TCP fallback, even when one is configured on the same port. Trusted peers retain full routing after a valid header. This is a port policy, not a site access rule; direct clients may access any matching HTTPS/passthrough site unless separately restricted. Use a TLS-capable listener and do not combine strict and mixed declarations on the same port. The JSON equivalent is `"proxy_protocol_accept": {"443": {"from_trusted": ["192.0.2.10"]}}`; a plain list selects strict mode.
 
@@ -160,6 +160,106 @@ Per-route timeout options take positive whole-second durations:
 
 Without a route override, the global `request_timeout` applies. In JSON, use `connect_timeout_secs`, `response_header_timeout_secs`, and `stream_idle_timeout_secs` in `proxy`.
 
+### Unix domain socket upstreams
+
+On Unix platforms (Linux/macOS), Raddy supports Unix domain socket upstreams across HTTP/1.1, WebSocket, `h2c` (Xray XHTTP/gRPC), health checks, and Layer 4 (`tls://`, `tcp://`, `layer4`), including multi-upstream `to` lists and outgoing `proxy_protocol v1|v2`:
+
+- **HTTP/1.1, WebSocket, and Layer 4 syntax:** `unix//abs/path.sock`, `unix:///abs/path.sock`, `unix:/abs/path.sock`, or relative `unix/rel.sock` (`unix:./rel.sock`, `unix:../rel.sock`).
+- **`h2c` (HTTP/2 cleartext) syntax:** `h2c+unix//abs/path.sock`, `h2c://unix//abs/path.sock` (or any `unix` form above), or Caddy-style `transport http { versions h2c }` inside `reverse_proxy` (which converts `unix//...` to `h2c+unix//...` and `http://...` to `h2c://...`, both at site level and inside `handle` / `handle_path` / `route` blocks).
+- **`Host` / `:authority` preservation:** Unix upstreams preserve the client's `Host` / `:authority` header by default (falling back to `localhost` only when absent, such as HTTP/1.0 or active health checks; override explicitly with `header_up Host ...`).
+
+```caddyfile
+tls://reality.example.com:443 {
+    proxy unix//run/xray/reality.sock {
+        proxy_protocol v2
+    }
+}
+
+app.example.com {
+    handle /xhttp/* {
+        reverse_proxy unix//run/xray/xhttp.sock {
+            transport http {
+                versions h2c
+            }
+        }
+    }
+
+    handle /ws/* {
+        reverse_proxy unix//run/xray/ws.sock {
+            proxy_protocol v2
+        }
+    }
+
+    handle {
+        reverse_proxy unix//run/app/http.sock
+    }
+}
+```
+
+### Source-IP CIDR routing
+
+Raddy compiles inline IPs/CIDRs and external CIDR files into merged-interval `IpSet` tables with `O(log N)` zero-allocation lookups and automatic IPv4-mapped IPv6 (`::ffff:0:0/96`–`/128`) canonicalization. Built-in presets `cloudflare` (official published IPv4 + IPv6 ranges) and `private_ranges` (RFC 1918, loopback, link-local, CGNAT `100.64.0.0/10`, `::1`, `fc00::/7`, `fe80::/10`) are accepted anywhere a CIDR is allowed.
+
+- **HTTP matchers:** Inside named `@matcher` blocks, use `remote_ip <cidrs...>` / `remote_ip_file <path>` (direct socket or `proxy_protocol_accept` peer IP) and `client_ip <cidrs...>` / `client_ip_file <path>` (resolved real client IP when behind `trusted_proxies`, otherwise equal to `remote_ip`). Both are evaluated on the HTTP/1.1 fast path as well as the full HTTP router.
+- **Layer 4 (`tls://`, `tcp://`, `layer4`):** Inside `tls://` and `tcp://`, use `handle remote_ip <cidrs...> { proxy ... }`, `handle remote_ip_file <path> { proxy ... }`, or `handle { remote_ip ...; remote_ip_file ...; proxy ... }` ahead of an optional top-level fallback `proxy`. Inside `layer4`, combine `@name { tls { sni ... }; remote_ip ...; remote_ip_file ... }`. Priority is SNI specificity (`exact > wildcard > *`) → IP-filtered routes (in order) → unconditional catch-all.
+- **CIDR files & reload:** Regular files up to 16 MiB with `#` full-line/inline comments, blank lines, CRLF, and optional UTF-8 BOM. Relative paths resolve against the referencing Caddyfile or JSON config directory. `SIGUSR1` reloads modified CIDR files off the async worker threads, and all referenced CIDR files are automatically protected against static file serving (`ProtectedPaths`).
+
+```caddyfile
+tls://edge.example.com:443 {
+    handle remote_ip_file /etc/raddy/mobile-asns.cidr {
+        proxy unix//run/xray/mobile.sock
+    }
+    proxy unix//run/xray/default.sock
+}
+
+app.example.com {
+    @mobile {
+        client_ip_file /etc/raddy/mobile-asns.cidr
+    }
+    handle @mobile {
+        reverse_proxy unix//run/xray/mobile-http.sock
+    }
+    handle {
+        reverse_proxy unix//run/xray/default-http.sock
+    }
+}
+```
+
+In JSON, set `remote_ip` / `remote_ip_file` / `client_ip` / `client_ip_file` inside HTTP route `matcher` objects, and `remote_ip` / `remote_ip_file` inside `streams[].routes[]`.
+
+### Trusted proxies and real client IP
+
+When Raddy sits behind Cloudflare or another reverse proxy, configure `trusted_proxies` / `trusted_proxies_file` and `client_ip_headers` in the global options block (or top-level JSON fields of the same name):
+
+```caddyfile
+{
+    trusted_proxies static cloudflare
+    # Or load from a file:
+    # trusted_proxies_file /etc/raddy/trusted-proxies.cidr
+    client_ip_headers CF-Connecting-IP X-Forwarded-For
+}
+```
+
+- **Right-to-left anti-spoofing:** Client IP headers are consulted **only** when the direct TCP peer (or accepted `proxy_protocol_accept` source) belongs to `trusted_proxies`. Header chains are walked right-to-left across multiple headers and comma-separated values (supporting bare IPs, `IP:port`, and `[IPv6]:port`), stopping at the first untrusted IP or malformed token so client-injected prefixes cannot spoof `client_ip`.
+- **`X-Forwarded-For` forwarding:** Requests from a trusted proxy append the direct peer IP to existing `X-Forwarded-For` values; requests from an untrusted peer overwrite `X-Forwarded-For` with the direct peer IP.
+- **Placeholders, CEL, and outgoing `proxy_protocol`:** `{client_ip}` / `{http.vars.client_ip}` expand to the resolved real client IP while `{remote_host}` / `{http.request.remote.host}` keep the direct peer IP. When `reverse_proxy` emits `proxy_protocol v1|v2` for a trusted-proxy request, the outgoing PROXY header carries the resolved `client_ip` (preserving IPv6 clients behind IPv4 or dual-stack listeners). Default `client_ip_headers` is `X-Forwarded-For`.
+
+### HTTP/2 tuning
+
+Configure HTTP/2 keepalive and frame size in the global options block (JSON: `h2_keepalive_interval_secs`, `h2_keepalive_timeout_secs`, `h2_max_frame_size`):
+
+```caddyfile
+{
+    h2_keepalive_interval off
+    h2_keepalive_timeout 10s
+    h2_max_frame_size 16384
+}
+```
+
+- `h2_keepalive_interval`: `off` (default) or a positive whole-second duration (e.g., `30s`). Leaving it `off` sends **zero unsolicited HTTP/2 `PING` frames**, which is mobile-friendly (avoids waking mobile radios and avoids unnecessary traffic on idle XHTTP/gRPC tunnels). When enabled, periodic PINGs apply to TCP HTTP/2 connections (skipped on local Unix socket `h2c` pools).
+- `h2_keepalive_timeout`: Positive whole-second timeout waiting for a `PING ACK` when `h2_keepalive_interval` is enabled (default `10s`).
+- `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` in bytes (`16384..=16777215`, default `16384`), applied to both inbound HTTP/2 servers and outbound HTTP/2 / `h2c` clients.
+
 ## Operating Raddy
 
 On HTTPS termination listeners, connections closed before TLS completes, invalid TLS record types, and handshake timeouts are logged individually at `debug` level. At `info` level, a nonempty `TLS handshake summary` reports counts per listener every minute (and on configuration drain). Other handshake failures and post-handshake decryption errors are logged as rate-limited warnings. No client IP or SNI is included in the summary.
@@ -171,7 +271,7 @@ On HTTPS termination listeners, connections closed before TLS completes, invalid
 - **Graceful shutdown:** On `SIGTERM` or `SIGINT`, Raddy stops accepting new connections and gives active traffic up to 30 seconds to finish by default. Use `run --grace-period-secs` to adjust this and give the container a longer `stop_grace_period`. A second `SIGINT`/`SIGTERM` exits immediately.
 - **Connection limits:** The global `max_connections` option limits accepted client TCP connections across ports (`0` disables the limit). It does not limit HTTP/2 streams or account for upstream file descriptors. Set host file-descriptor limits and load-test with your expected workload.
 - **Static file cache:** Static files support conditional requests (`ETag`, `Last-Modified`) and single byte ranges (`206`, `416`, `If-Range`). On Unix, cached entries can hold small file bodies up to 16 KiB (default 1,024 entries, 30-second TTL) with a process-wide file-descriptor budget; large files stream via zero-copy `sendfile` on Linux/macOS. Set `static_cache_ttl 0s` in the global block to reopen paths on every request.
-- **Security:** Keep production configuration, tokens, certificates, and ACME storage outside your static file root. Without a trusted `proxy_protocol_accept` listener, Raddy sets `X-Forwarded-For` from the immediate socket peer rather than trusting client-supplied chains.
+- **Security:** Keep production configuration, tokens, certificates, and ACME storage outside your static file root. Without a trusted `proxy_protocol_accept` listener or matching `trusted_proxies` entry, Raddy overwrites `X-Forwarded-For` with the immediate socket peer rather than trusting client-supplied chains. All referenced CIDR files (`trusted_proxies_file`, `remote_ip_file`, `client_ip_file`) are automatically blocked from static file serving.
 
 Linux builds use jemalloc with `background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0` to release unused pages after bursts of connections. Set `_RJEM_MALLOC_CONF` in the process or container environment to override these settings at startup (for example, `_RJEM_MALLOC_CONF=confirm_conf:true` logs the effective startup options).
 

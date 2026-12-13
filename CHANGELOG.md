@@ -4,6 +4,27 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Unix domain socket upstreams**: Added full Unix socket upstream support across HTTP/1.1 (`http1_proxy_fast` & `http1_pool`), WebSocket upgrades, `h2c` (Xray XHTTP/gRPC), active health checks, outgoing `proxy_protocol v1|v2`, and Layer 4 (`tls://`, `tcp://`, `layer4` with multi-upstream `to` failover). Supports `unix//abs.sock`, `unix:///abs.sock`, `unix:/abs.sock`, `unix/rel.sock`, `h2c+unix//...`, `h2c://unix//...`, and Caddy-style `transport http { versions h2c }`, preserving client `Host` / `:authority` headers by default.
+- **Source-IP CIDR routing (`IpSet`)**: Added merged-interval `O(log N)` IPv4/IPv6 CIDR matching (`src/ip_set.rs`) with IPv4-mapped IPv6 canonicalization, `cloudflare` and `private_ranges` presets, and reloadable external CIDR files (up to 16 MiB, `#` comments, BOM/CRLF handling, relative path resolution for both Caddyfile and JSON).
+  - **HTTP matchers**: `remote_ip`, `remote_ip_file`, `client_ip`, and `client_ip_file` (evaluated on both the full router and `http1_proxy_fast`).
+  - **Layer 4 matchers**: `handle remote_ip ... { proxy ... }` and `handle remote_ip_file <path> { proxy ... }` inside `tls://` and `tcp://`, plus `@name { tls { sni ... }; remote_ip ... }` in `layer4`, with SNI → IP-filtered → unconditional priority and shared-port fallback to HTTPS (`HttpsDirect` fast path when no passthrough/TCP route can match the peer IP).
+- **Trusted proxies & real client IP**: Added global `trusted_proxies [static] <entries...>`, `trusted_proxies_file <path>`, and `client_ip_headers <headers...>` (default `X-Forwarded-For`), supporting `{client_ip}` / `{http.vars.client_ip}` vs `{remote_host}` / `{http.request.remote.host}` placeholders and CEL expressions, `X-Forwarded-For` append for trusted peers vs overwrite for untrusted peers, and resolved real `client_ip` propagation in outgoing `proxy_protocol v1|v2` headers (including IPv6 clients behind IPv4 and dual-stack listeners).
+- **Configurable HTTP/2 tuning**: Added global `h2_keepalive_interval off|<duration>` (default `off` for zero unsolicited PINGs on mobile clients and idle XHTTP/gRPC streams), `h2_keepalive_timeout` (default `10s`), and `h2_max_frame_size` (default `16384`, RFC 9113 `16384..=16777215`) across inbound HTTP/2 servers and outbound HTTP/2 / `h2c` clients.
+
+### Changed
+
+- **Linux zero-copy `splice(2)` Layer 4 relay & performance**: Added zero-copy kernel `splice(2)` forwarding on Linux for bulk TCP/TLS passthrough streams with pooled `pipe2` FDs that drain cleanly back to startup FD baseline when tunnels close, and offloaded `Runtime::apply` / `Config::load` CIDR file validation and compilation to `tokio::task::spawn_blocking`.
+  - **Linux benchmarks vs `nginx 1.26.3` (1 CPU, amd64)**: Bulk 256 MiB Layer 4 TCP reaches `6,545.8 MiB/s` (`2.59×` faster, `5.0×` less CPU than nginx `ngx_stream_module`); HTTPS HTTP/2 over Unix socket reaches `75,734 RPS` (`+58.9%`, `4.8×` lower p99) on `unix//` and `52,249 RPS` (`+9.6%`, `3.6×` lower p99) on `h2c+unix//`; live Xray 26.11.9 VLESS XHTTP `stream-up` over `h2c+unix//` reaches `320.6 MiB/s` (`4.71×` faster, `33%` less CPU than nginx `grpc_pass`).
+
+### Security
+
+- **Right-to-left `trusted_proxies` anti-spoofing**: Client IP headers are ignored unless the direct socket peer (or accepted `proxy_protocol_accept` source) matches `trusted_proxies`. Header values are walked right-to-left across multiple headers and comma-separated tokens (handling bare IPs, `IP:port`, and `[IPv6]:port`) and stop immediately on the first untrusted IP or malformed token so client-injected prefixes cannot spoof `client_ip`.
+- **CIDR file hardening**: CIDR files are opened with `O_NONBLOCK`, verified as regular files (rejecting FIFOs/directories), capped at 16 MiB prior to UTF-8 validation, and automatically registered in `source_files` so static file serving (`ProtectedPaths`) never serves them.
+
 ## [0.5.3] - 2026-12-13
 
 ### Added
@@ -101,6 +122,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[Unreleased]: https://github.com/rawtls/raddy/compare/v0.5.3...HEAD
 [0.5.3]: https://github.com/rawtls/raddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/rawtls/raddy/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rawtls/raddy/compare/v0.5.0...v0.5.1
