@@ -160,6 +160,9 @@ pub struct Server {
     sites: Arc<[Site]>,
     http_routes: HostRoutes,
     https_routes: Arc<HostRoutes>,
+    has_static_http: bool,
+    has_fast_http_proxy: bool,
+    has_fast_https_proxy: bool,
     clients: Arc<ProxyClients>,
     handshake_log: Arc<crate::tls_log::HandshakeLog>,
     http_challenges: Arc<crate::acme::HttpChallenges>,
@@ -319,7 +322,7 @@ impl HostRoutes {
     }
 }
 
-struct Site {
+pub(crate) struct Site {
     config: SiteConfig,
     proxy_response_headers: HeaderMap,
     static_files: Option<Arc<StaticFiles>>,
@@ -329,40 +332,84 @@ struct Site {
     error_routes: Vec<(crate::routes::ErrorRoute, Vec<Route>)>,
 }
 
-struct ProxyHandler {
+pub(crate) struct ProxyHandler {
     clients: Option<Box<ProxyClients>>,
     settings: ProxySettings,
     upstreams: Vec<Upstream>,
     header_up: Vec<HeaderOperation>,
     header_down: Vec<HeaderOperation>,
+    fast_http1_eligible: bool,
     next_upstream: AtomicUsize,
+}
+
+fn header_ops_have_duplicates(ops: &[HeaderOperation]) -> bool {
+    for (i, a) in ops.iter().enumerate() {
+        for b in &ops[i + 1..] {
+            if a.name == b.name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl ProxyHandler {
     fn new(upstreams: &[String], settings: &ProxySettings) -> Result<Arc<Self>> {
         settings.validate()?;
+        let compiled_upstreams: Vec<Upstream> = upstreams
+            .iter()
+            .map(|url| Upstream::new(url))
+            .collect::<Result<_>>()?;
+        let header_up: Vec<HeaderOperation> = settings
+            .header_up
+            .iter()
+            .map(HeaderOperation::new)
+            .collect::<Result<_>>()?;
+        let header_down: Vec<HeaderOperation> = settings
+            .header_down
+            .iter()
+            .map(HeaderOperation::new)
+            .collect::<Result<_>>()?;
+        let fast_http1_eligible = settings.http1_pool
+            && settings.proxy_protocol.is_none()
+            && !compiled_upstreams.is_empty()
+            && compiled_upstreams
+                .iter()
+                .all(|u| u.scheme == http::uri::Scheme::HTTP && !u.h2c)
+            && !header_ops_have_duplicates(&header_up)
+            && !header_ops_have_duplicates(&header_down);
         Ok(Arc::new(Self {
             clients: settings
                 .connect_timeout_secs
                 .filter(|&secs| secs != 10)
                 .map(|secs| Box::new(ProxyClients::new(Duration::from_secs(secs)))),
             settings: settings.clone(),
-            upstreams: upstreams
-                .iter()
-                .map(|url| Upstream::new(url))
-                .collect::<Result<_>>()?,
-            header_up: settings
-                .header_up
-                .iter()
-                .map(HeaderOperation::new)
-                .collect::<Result<_>>()?,
-            header_down: settings
-                .header_down
-                .iter()
-                .map(HeaderOperation::new)
-                .collect::<Result<_>>()?,
+            upstreams: compiled_upstreams,
+            header_up,
+            header_down,
+            fast_http1_eligible,
             next_upstream: AtomicUsize::new(0),
         }))
+    }
+
+    pub(crate) fn settings(&self) -> &ProxySettings {
+        &self.settings
+    }
+
+    pub(crate) fn upstreams(&self) -> &[Upstream] {
+        &self.upstreams
+    }
+
+    pub(crate) fn header_up(&self) -> &[HeaderOperation] {
+        &self.header_up
+    }
+
+    pub(crate) fn header_down(&self) -> &[HeaderOperation] {
+        &self.header_down
+    }
+
+    pub(crate) fn next_upstream_index(&self) -> usize {
+        self.next_upstream.fetch_add(1, Ordering::Relaxed) % self.upstreams.len()
     }
 }
 
@@ -1316,15 +1363,17 @@ fn strip_route_prefix(uri: &mut Uri, prefix: &str) -> Result<()> {
     replace_uri(uri, &target)
 }
 
-struct Upstream {
+pub(crate) struct Upstream {
     scheme: http::uri::Scheme,
     authority: http::uri::Authority,
     origin_uri: Uri,
+    fast_target: crate::http1_proxy_fast::UpstreamTarget,
     host_header: HeaderValue,
     h2c: bool,
     healthy: AtomicBool,
     h2c_pool: std::sync::OnceLock<crate::h2c_pool::Pool>,
     http1_pool: std::sync::OnceLock<Arc<crate::http1_pool::Pool>>,
+    raw_pool: std::sync::OnceLock<Arc<crate::http1_proxy_fast::RawTcpPool>>,
 }
 
 impl Upstream {
@@ -1334,6 +1383,13 @@ impl Upstream {
         let authority_str = &url[url::Position::BeforeHost..url::Position::AfterPort];
         let scheme: http::uri::Scheme = if h2c { "http" } else { url.scheme() }.parse()?;
         let authority: http::uri::Authority = authority_str.parse()?;
+        let default_port = if scheme == http::uri::Scheme::HTTPS {
+            443
+        } else {
+            80
+        };
+        let fast_target =
+            crate::http1_proxy_fast::UpstreamTarget::from_authority(&authority, default_port);
         let origin_uri = Uri::builder()
             .scheme(scheme.clone())
             .authority(authority.clone())
@@ -1343,12 +1399,30 @@ impl Upstream {
             scheme,
             authority,
             origin_uri,
+            fast_target,
             host_header: HeaderValue::from_str(authority_str)?,
             h2c,
             healthy: AtomicBool::new(true),
             h2c_pool: Default::default(),
             http1_pool: Default::default(),
+            raw_pool: Default::default(),
         })
+    }
+
+    pub(crate) fn fast_target(&self) -> &crate::http1_proxy_fast::UpstreamTarget {
+        &self.fast_target
+    }
+
+    pub(crate) fn raw_pool(&self) -> &Arc<crate::http1_proxy_fast::RawTcpPool> {
+        self.raw_pool.get_or_init(Default::default)
+    }
+
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn authority_str(&self) -> &str {
+        self.authority.as_str()
     }
 
     fn apply_host(&self, headers: &mut HeaderMap) {
@@ -1366,13 +1440,24 @@ impl Upstream {
     }
 }
 
-struct HeaderOperation {
+pub(crate) struct HeaderOperation {
     name: HeaderName,
     value: Option<HeaderValue>,
     append: bool,
 }
 
 impl HeaderOperation {
+    pub(crate) fn name(&self) -> &HeaderName {
+        &self.name
+    }
+
+    pub(crate) fn value(&self) -> Option<&HeaderValue> {
+        self.value.as_ref()
+    }
+
+    pub(crate) fn append(&self) -> bool {
+        self.append
+    }
     fn new(header: &ProxyHeader) -> Result<Self> {
         let name = header.name.strip_prefix(['+', '-']).unwrap_or(&header.name);
         Ok(Self {
@@ -1755,6 +1840,10 @@ impl Respond {
 }
 
 impl Site {
+    pub(crate) fn proxy_response_headers(&self) -> &HeaderMap {
+        &self.proxy_response_headers
+    }
+
     fn apply_proxy_response_headers(&self, headers: &mut HeaderMap) {
         for (name, value) in &self.proxy_response_headers {
             headers.insert(name, value.clone());
@@ -1861,13 +1950,25 @@ impl Server {
                 .collect::<Result<Vec<_>>>()?;
         let mut http_routes = HostRoutes::default();
         let mut https_routes = HostRoutes::default();
+        let mut has_static_http = false;
+        let mut has_fast_http_proxy = false;
+        let mut has_fast_https_proxy = false;
         for (index, site) in sites.iter().enumerate() {
             let routes = if site.config.tls {
                 if site.config.listen.unwrap_or(config.https_addr) != config.https_addr {
                     continue;
                 }
+                if site_has_fast_proxy(site) {
+                    has_fast_https_proxy = true;
+                }
                 &mut https_routes
             } else {
+                if site.static_files.is_some() {
+                    has_static_http = true;
+                }
+                if site_has_fast_proxy(site) {
+                    has_fast_http_proxy = true;
+                }
                 &mut http_routes
             };
             for host in &site.config.hosts {
@@ -1879,6 +1980,9 @@ impl Server {
             sites: sites.into(),
             http_routes,
             https_routes: Arc::new(https_routes),
+            has_static_http,
+            has_fast_http_proxy,
+            has_fast_https_proxy,
             clients: Arc::new(ProxyClients::new(Duration::from_secs(10))),
             handshake_log: Arc::default(),
             http_challenges: Arc::default(),
@@ -2028,10 +2132,14 @@ impl Server {
                 self.clone()
             } else {
                 let mut routes = HostRoutes::default();
+                let mut view_fast_https = false;
                 for (index, site) in self.sites.iter().enumerate().filter(|(_, site)| {
                     site.config.tls
                         && site.config.listen.unwrap_or(self.config.https_addr) == address
                 }) {
+                    if site_has_fast_proxy(site) {
+                        view_fast_https = true;
+                    }
                     for host in &site.config.hosts {
                         routes.insert(host, index);
                     }
@@ -2041,6 +2149,9 @@ impl Server {
                     sites: self.sites.clone(),
                     http_routes: HostRoutes::default(),
                     https_routes: Arc::new(routes),
+                    has_static_http: false,
+                    has_fast_http_proxy: false,
+                    has_fast_https_proxy: view_fast_https,
                     clients: self.clients.clone(),
                     handshake_log: Arc::default(),
                     http_challenges: self.http_challenges.clone(),
@@ -2118,6 +2229,37 @@ impl Server {
 
     pub(crate) fn max_header_size(&self) -> usize {
         self.config.max_header_size
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.config.request_timeout()
+    }
+
+    pub(crate) fn resolve_fast_proxy(
+        &self,
+        host: &str,
+        method: &str,
+        raw_path: &str,
+        secure: bool,
+    ) -> Option<(&Site, &Arc<ProxyHandler>)> {
+        if !secure && raw_path.starts_with(crate::acme::HTTP01_PREFIX) {
+            return None;
+        }
+        let site = self.site(host, secure)?;
+        if !secure && site.config.tls && self.config.redirect_http {
+            return None;
+        }
+        if !site.error_routes.is_empty() {
+            return None;
+        }
+        if site.routes.is_empty() {
+            if site.respond(raw_path).is_some() {
+                return None;
+            }
+            let proxy = site.proxy.as_ref()?;
+            return proxy.fast_http1_eligible.then_some((site, proxy));
+        }
+        resolve_fast_proxy_routes(&site.routes, method, raw_path).map(|proxy| (site, proxy))
     }
 
     async fn handle(
@@ -2839,17 +2981,41 @@ impl Server {
             None => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
-                    crate::static_server::serve_connection_with_drain(
-                        stream,
-                        self,
-                        peer,
-                        connections,
-                    )
-                    .await
+                    if !self.has_static_http && self.has_fast_http_proxy {
+                        crate::http1_proxy_fast::serve_connection_with_drain(
+                            stream,
+                            self,
+                            peer,
+                            false,
+                            connections,
+                        )
+                        .await
+                    } else if self.has_static_http {
+                        crate::static_server::serve_connection_with_drain(
+                            stream,
+                            self,
+                            peer,
+                            connections,
+                        )
+                        .await
+                    } else {
+                        serve_connection_with_drain(stream, self, peer, false, connections).await
+                    }
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
-                    serve_connection_with_drain(stream, self, peer, false, connections).await
+                    if self.has_fast_http_proxy {
+                        crate::http1_proxy_fast::serve_connection_with_drain(
+                            stream,
+                            self,
+                            peer,
+                            false,
+                            connections,
+                        )
+                        .await
+                    } else {
+                        serve_connection_with_drain(stream, self, peer, false, connections).await
+                    }
                 }
             }
         };
@@ -2875,6 +3041,15 @@ impl Server {
                 let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                 let result = if is_h2 {
                     serve_http2_with_drain(stream, self, peer, true, connections).await
+                } else if self.has_fast_https_proxy {
+                    crate::http1_proxy_fast::serve_connection_with_drain(
+                        stream,
+                        self,
+                        peer,
+                        true,
+                        connections,
+                    )
+                    .await
                 } else {
                     serve_http1_with_drain(stream, self, peer, true, connections).await
                 };
@@ -2960,7 +3135,7 @@ where
     .await
 }
 
-async fn serve_http1_with_drain<I>(
+pub(crate) async fn serve_http1_with_drain<I>(
     io: I,
     server: Arc<Server>,
     peer: SocketAddr,
@@ -2987,8 +3162,7 @@ where
     builder
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(15))
-        .max_buf_size(max_header_size)
-        .writev(true);
+        .max_buf_size(max_header_size);
     let connection = builder.serve_connection(io, service).with_upgrades();
     tokio::pin!(connection);
     tokio::select! {
@@ -3073,8 +3247,7 @@ where
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(15))
-        .max_buf_size(max_header_size)
-        .writev(true);
+        .max_buf_size(max_header_size);
     builder
         .http2()
         .timer(TokioTimer::new())
@@ -3497,33 +3670,95 @@ async fn file_response(
 }
 
 fn parse_authority_host(authority: &str) -> Option<Cow<'_, str>> {
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority
-            .bytes()
-            .any(|b| b.is_ascii_control() || matches!(b, b' ' | b'\t' | b'/' | b'\\' | b'?' | b'#'))
-    {
-        return None;
-    }
-    let _ = http::uri::Authority::try_from(authority.as_bytes()).ok()?;
-    let host = if authority.starts_with('[') {
-        let end = authority.find(']')?;
-        let rest = &authority[end + 1..];
-        if !rest.is_empty() && !rest.starts_with(':') {
-            return None;
-        }
-        &authority[..=end]
-    } else {
-        authority.split(':').next()?.trim_end_matches('.')
-    };
-    if host.is_empty() {
-        return None;
-    }
-    if host.bytes().all(|b| !b.is_ascii_uppercase()) {
+    let (start, end, has_upper) =
+        crate::http1_proxy_fast::parse_fast_host_span(authority.as_bytes())?;
+    let host = &authority[start..end];
+    if !has_upper {
         Some(Cow::Borrowed(host))
     } else {
         Some(Cow::Owned(host.to_ascii_lowercase()))
     }
+}
+
+fn site_has_fast_proxy(site: &Site) -> bool {
+    if !site.error_routes.is_empty() {
+        return false;
+    }
+    if let Some(proxy) = &site.proxy {
+        return proxy.fast_http1_eligible;
+    }
+    routes_have_fast_proxy(&site.routes)
+}
+
+fn routes_have_fast_proxy(routes: &[Route]) -> bool {
+    routes.iter().any(|route| match &route.action {
+        Action::Proxy(proxy) => proxy.fast_http1_eligible,
+        Action::Handle {
+            routes,
+            strip_prefix: None,
+        }
+        | Action::Route(routes) => routes_have_fast_proxy(routes),
+        _ => false,
+    })
+}
+
+fn resolve_fast_proxy_routes<'a>(
+    routes: &'a [Route],
+    method: &str,
+    raw_path: &str,
+) -> Option<&'a Arc<ProxyHandler>> {
+    let mut stack: Vec<(&'a [Route], bool)> = Vec::with_capacity(4);
+    stack.push((routes, false));
+    let mut cached_path: Option<Cow<'_, str>> = None;
+    while let Some((remaining, handled)) = stack.last_mut() {
+        let Some((route, tail)) = remaining.split_first() else {
+            stack.pop();
+            continue;
+        };
+        *remaining = tail;
+        if *handled && matches!(route.action, Action::Handle { .. }) {
+            continue;
+        }
+        let m = &route.matcher;
+        if !m.headers.is_empty()
+            || m.query.is_some()
+            || m.path_regexp.is_some()
+            || !m.header_regexp.is_empty()
+            || m.expression.is_some()
+        {
+            return None;
+        }
+        if !m.methods.is_empty() && !m.methods.iter().any(|allowed| allowed.as_str() == method) {
+            continue;
+        }
+        if !m.paths.is_empty() {
+            let norm = cached_path.get_or_insert_with(|| normalize_match_path(raw_path));
+            if !m
+                .paths
+                .iter()
+                .any(|pattern| pattern.matches(norm, raw_path))
+            {
+                continue;
+            }
+        }
+        match &route.action {
+            Action::Handle {
+                routes,
+                strip_prefix: None,
+            } => {
+                *handled = true;
+                stack.push((routes, false));
+            }
+            Action::Route(routes) => {
+                stack.push((routes, false));
+            }
+            Action::Proxy(proxy) => {
+                return proxy.fast_http1_eligible.then_some(proxy);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn authorities_match(a: &str, b: &str) -> bool {

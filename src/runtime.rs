@@ -625,7 +625,7 @@ async fn accept(
         if endpoints.has_changed().unwrap_or(false) {
             cached_endpoint = endpoints.borrow_and_update().get(&address).cloned();
         }
-        if let Some(endpoint) = cached_endpoint.clone() {
+        if let Some(endpoint) = &cached_endpoint {
             let admission = if endpoint.max_connections == 0 {
                 None
             } else {
@@ -649,17 +649,76 @@ async fn accept(
                 };
                 Some(admission)
             };
-            let mut connections = connections.clone();
-            connections.admission = admission;
+            if endpoint.trusted.is_none() {
+                match &endpoint.handler {
+                    Endpoint::Stream(proxy) => {
+                        let proxy = proxy.clone();
+                        let force = connections.force.clone();
+                        connections.tasks.spawn(async move {
+                            let _admission = admission;
+                            let addresses = if proxy.needs_addresses() {
+                                local_destination(address, &socket).map(|destination| Addresses {
+                                    source: peer,
+                                    destination,
+                                })
+                            } else {
+                                None
+                            };
+                            tokio::select! {
+                                biased;
+                                _ = force.cancelled() => {},
+                                result = proxy.serve_socket_with_addresses(socket, addresses) => {
+                                    if let Err(error) = result {
+                                        tracing::debug!(%peer, %error, "stream connection closed");
+                                    }
+                                }
+                            }
+                        });
+                        continue;
+                    }
+                    Endpoint::Http(server) => {
+                        let server = server.clone();
+                        let mut conn = connections.clone();
+                        conn.admission = admission;
+                        conn.addresses =
+                            local_destination(address, &socket).map(|destination| Addresses {
+                                source: peer,
+                                destination,
+                            });
+                        let force = connections.force.clone();
+                        connections.tasks.spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = force.cancelled() => {},
+                                _ = server.serve_socket(socket, peer, None, conn) => {},
+                            }
+                        });
+                        continue;
+                    }
+                    Endpoint::Tls(_) => {}
+                }
+            }
+            let endpoint = endpoint.clone();
+            let mut conn = connections.clone();
+            conn.admission = admission;
             let force = connections.force.clone();
-            connections.tasks.clone().spawn(async move {
+            connections.tasks.spawn(async move {
                 tokio::select! {
                     biased;
                     _ = force.cancelled() => {},
-                    _ = serve(address, endpoint, socket, peer, connections) => {},
+                    _ = serve(address, endpoint, socket, peer, conn) => {},
                 }
             });
         }
+    }
+}
+
+#[inline]
+fn local_destination(address: SocketAddr, socket: &TcpStream) -> Option<SocketAddr> {
+    if address.ip().is_unspecified() || address.port() == 0 {
+        socket.local_addr().ok()
+    } else {
+        Some(address)
     }
 }
 
@@ -670,12 +729,7 @@ async fn serve(
     mut peer: SocketAddr,
     mut connections: Connections,
 ) {
-    let destination = if address.ip().is_unspecified() || address.port() == 0 {
-        socket.local_addr().ok()
-    } else {
-        Some(address)
-    };
-    if let Some(destination) = destination {
+    if let Some(destination) = local_destination(address, &socket) {
         connections.addresses = Some(Addresses {
             source: peer,
             destination,

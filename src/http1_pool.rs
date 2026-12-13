@@ -17,7 +17,6 @@ use crate::server::{Body, BoxError, empty_body};
 
 const MAX_IDLE: usize = 128;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const RECYCLE_READY_TIMEOUT: Duration = Duration::from_secs(2);
 type Sender = SendRequest<Body>;
 
 #[derive(Default)]
@@ -39,50 +38,28 @@ impl Pool {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         while let Some((since, tx)) = idle.pop_back() {
-            if now.saturating_duration_since(since) < IDLE_TIMEOUT && tx.is_ready() {
+            if now.saturating_duration_since(since) < IDLE_TIMEOUT && !tx.is_closed() {
                 return Some(tx);
             }
         }
         None
     }
 
-    fn put(self: &Arc<Self>, mut tx: Sender) {
-        if tx.is_ready() {
-            self.put_ready(tx);
-            return;
-        }
+    fn put(self: &Arc<Self>, tx: Sender) {
         if tx.is_closed() {
-            return;
-        }
-        // `conn` runs concurrently in its own task and may not have polled
-        // back to Idle/Ready yet when the final body frame finishes.
-        let pool = Arc::downgrade(self);
-        tokio::spawn(async move {
-            if tokio::time::timeout(RECYCLE_READY_TIMEOUT, tx.ready())
-                .await
-                .is_ok_and(|result| result.is_ok())
-                && let Some(pool) = pool.upgrade()
-            {
-                pool.put_ready(tx);
-            }
-        });
-    }
-
-    fn put_ready(self: &Arc<Self>, tx: Sender) {
-        if !tx.is_ready() {
             return;
         }
         {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             while idle.front().is_some_and(|(since, conn)| {
-                now.saturating_duration_since(*since) >= IDLE_TIMEOUT || !conn.is_ready()
+                now.saturating_duration_since(*since) >= IDLE_TIMEOUT || conn.is_closed()
             }) {
                 idle.pop_front();
             }
             if idle.len() >= MAX_IDLE {
                 idle.retain(|(since, conn)| {
-                    now.saturating_duration_since(*since) < IDLE_TIMEOUT && conn.is_ready()
+                    now.saturating_duration_since(*since) < IDLE_TIMEOUT && !conn.is_closed()
                 });
                 if idle.len() >= MAX_IDLE {
                     idle.pop_front();
@@ -99,7 +76,8 @@ impl Pool {
                         let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
                         let now = Instant::now();
                         idle.retain(|(since, conn)| {
-                            now.saturating_duration_since(*since) < IDLE_TIMEOUT && conn.is_ready()
+                            now.saturating_duration_since(*since) < IDLE_TIMEOUT
+                                && !conn.is_closed()
                         });
                         idle.front().map_or(now, |(since, _)| *since) + IDLE_TIMEOUT
                     };
@@ -141,6 +119,9 @@ impl Pool {
 
         let mut replay_parts: Option<http::request::Parts> = None;
         while let Some(mut tx) = self.take() {
+            if !tx.is_ready() && tx.ready().await.is_err() {
+                continue;
+            }
             if replayable && replay_parts.is_none() {
                 let mut parts = Request::new(()).into_parts().0;
                 parts.method = request.method().clone();
@@ -177,7 +158,7 @@ impl Pool {
             }
         }
         let socket = connector.clone().call(origin.clone()).await?;
-        let (mut tx, conn) = http1::Builder::new().writev(true).handshake(socket).await?;
+        let (mut tx, conn) = http1::handshake(socket).await?;
         tokio::spawn(async move {
             if let Err(error) = conn.await {
                 tracing::debug!(%error, "HTTP/1.1 pooled upstream connection closed");
@@ -228,8 +209,6 @@ mod tests {
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_bg = accepts.clone();
         let server = tokio::spawn(async move {
-            // Connection 1: serve first GET, then immediately close after reading
-            // the second GET (simulating an HTTP/1.1 keep-alive close race).
             let (mut s1, _) = listener.accept().await.unwrap();
             accepts_bg.fetch_add(1, Ordering::Relaxed);
             let mut buf = [0u8; 1024];
@@ -240,7 +219,6 @@ mod tests {
             let _ = s1.read(&mut buf).await.unwrap();
             drop(s1);
 
-            // Connection 2: serve the retried GET cleanly.
             let (mut s2, _) = listener.accept().await.unwrap();
             accepts_bg.fetch_add(1, Ordering::Relaxed);
             let _ = s2.read(&mut buf).await.unwrap();

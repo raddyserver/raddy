@@ -1,10 +1,14 @@
 use std::{
-    fmt, io,
-    net::SocketAddr,
+    collections::HashMap,
+    fmt,
+    future::Future,
+    io,
+    mem::MaybeUninit,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
@@ -17,7 +21,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, Sleep, sleep, timeout},
 };
 use tracing::{debug, info, warn};
 
@@ -27,9 +31,12 @@ use crate::{
 };
 
 const INITIAL_PREFIX_CAP: usize = 2048;
-const INITIAL_COPY_BUF: usize = 4 * 1024;
-const MAX_COPY_BUF: usize = 64 * 1024;
-const SHRINK_IDLE_AFTER: Duration = Duration::from_secs(5);
+const SCRATCH_BUF_SIZE: usize = 16 * 1024;
+const MAX_ITERS_PER_POLL: usize = 8;
+const DNS_CACHE_DEFAULT_TTL: Duration = Duration::from_secs(30);
+const DNS_CACHE_MIN_TTL: Duration = Duration::from_secs(1);
+const DNS_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
+const DNS_CACHE_MAX_ENTRIES: usize = 1024;
 
 pub(crate) struct BufferedStream {
     prefix: Bytes,
@@ -88,10 +95,117 @@ impl AsyncWrite for BufferedStream {
     }
 }
 
+struct CachedIps {
+    ips: Arc<[IpAddr]>,
+    expires_at: std::time::Instant,
+    inserted_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct DnsCache {
+    resolver: OnceLock<Option<TokioResolver>>,
+    entries: RwLock<HashMap<String, CachedIps>>,
+}
+
+impl DnsCache {
+    fn get_cached(&self, host: &str) -> Option<(Arc<[IpAddr]>, std::time::Instant)> {
+        let now = std::time::Instant::now();
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(host)?;
+        (entry.expires_at > now).then(|| (entry.ips.clone(), entry.inserted_at))
+    }
+
+    fn insert(&self, host: &str, ips: Arc<[IpAddr]>, ttl: Duration) {
+        let now = std::time::Instant::now();
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= DNS_CACHE_MAX_ENTRIES && !guard.contains_key(host) {
+            guard.retain(|_, entry| entry.expires_at > now);
+            if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            host.to_owned(),
+            CachedIps {
+                ips,
+                expires_at: now + ttl,
+                inserted_at: now,
+            },
+        );
+    }
+
+    fn invalidate(&self, host: &str) {
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(host);
+    }
+
+    async fn resolve_fresh(&self, host: &str, port: u16) -> io::Result<Arc<[IpAddr]>> {
+        let dns = self
+            .resolver
+            .get_or_init(|| Resolver::builder_tokio().ok().and_then(|b| b.build().ok()));
+        if let Some(dns) = dns
+            && let Ok(lookup) = dns.lookup_ip(host).await
+        {
+            let ips: Arc<[IpAddr]> = lookup.iter().collect();
+            if !ips.is_empty() {
+                let now = std::time::Instant::now();
+                let ttl = lookup
+                    .valid_until()
+                    .saturating_duration_since(now)
+                    .clamp(DNS_CACHE_MIN_TTL, DNS_CACHE_MAX_TTL);
+                self.insert(host, ips.clone(), ttl);
+                return Ok(ips);
+            }
+        }
+        let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, port))
+            .await?
+            .map(|addr| addr.ip())
+            .collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("DNS lookup returned no addresses for {host}"),
+            ));
+        }
+        let ips: Arc<[IpAddr]> = addrs.into();
+        self.insert(host, ips.clone(), DNS_CACHE_DEFAULT_TTL);
+        Ok(ips)
+    }
+
+    async fn connect(&self, host: &str, port: u16) -> io::Result<TcpStream> {
+        if let Some((ips, inserted_at)) = self.get_cached(host) {
+            match connect_any_ip(&ips, port).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) if inserted_at.elapsed() < DNS_CACHE_MIN_TTL => return Err(err),
+                Err(_) => {
+                    // Cached IP failed after at least 1s; refresh once before failing over.
+                    self.invalidate(host);
+                }
+            }
+        }
+        let ips = self.resolve_fresh(host, port).await?;
+        connect_any_ip(&ips, port).await
+    }
+}
+
+async fn connect_any_ip(ips: &[IpAddr], port: u16) -> io::Result<TcpStream> {
+    let mut last_err = None;
+    for &ip in ips {
+        match TcpStream::connect(SocketAddr::new(ip, port)).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
+}
+
 pub struct StreamProxy {
     listener: StreamConfig,
     routes: Arc<[StreamRoute]>,
-    resolver: OnceLock<Option<TokioResolver>>,
+    needs_addresses: bool,
+    dns_cache: DnsCache,
 }
 
 enum UpstreamTarget {
@@ -115,28 +229,10 @@ impl UpstreamTarget {
         Self::Raw(raw.to_owned())
     }
 
-    async fn connect(&self, resolver: &OnceLock<Option<TokioResolver>>) -> io::Result<TcpStream> {
+    async fn connect(&self, dns_cache: &DnsCache) -> io::Result<TcpStream> {
         match self {
             Self::Addr(addr) => TcpStream::connect(*addr).await,
-            Self::Host(host, port) => {
-                let dns = resolver
-                    .get_or_init(|| Resolver::builder_tokio().ok().and_then(|b| b.build().ok()));
-                if let Some(dns) = dns
-                    && let Ok(lookup) = dns.lookup_ip(host.as_str()).await
-                {
-                    let mut last_err = None;
-                    for ip in lookup.iter() {
-                        match TcpStream::connect(SocketAddr::new(ip, *port)).await {
-                            Ok(stream) => return Ok(stream),
-                            Err(err) => last_err = Some(err),
-                        }
-                    }
-                    if let Some(err) = last_err {
-                        return Err(err);
-                    }
-                }
-                TcpStream::connect((host.as_str(), *port)).await
-            }
+            Self::Host(host, port) => dns_cache.connect(host, *port).await,
             Self::Raw(raw) => TcpStream::connect(raw.as_str()).await,
         }
     }
@@ -178,11 +274,17 @@ impl StreamProxy {
                 proxy_protocol: route.proxy_protocol,
             })
             .collect::<Vec<_>>();
+        let needs_addresses = routes.iter().any(|route| route.proxy_protocol.is_some());
         Self {
             listener: config,
             routes: routes.into(),
-            resolver: OnceLock::new(),
+            needs_addresses,
+            dns_cache: DnsCache::default(),
         }
+    }
+
+    pub(crate) fn needs_addresses(&self) -> bool {
+        self.needs_addresses
     }
 
     pub async fn run(self) -> Result<()> {
@@ -339,21 +441,23 @@ impl StreamProxy {
         let (mut upstream, upstream_address) = self.connect_upstream(route).await?;
         upstream.set_nodelay(true)?;
         let idle = Duration::from_secs(self.listener.idle_timeout_secs);
-        timeout(idle, async {
-            match (route.proxy_protocol, prefix.is_empty()) {
-                (Some(version), false) => {
-                    let header = proxy_protocol::encode(version, addresses);
-                    write_all_vectored_pair(&mut upstream, header.as_slice(), &prefix).await
+        if route.proxy_protocol.is_some() || !prefix.is_empty() {
+            timeout(idle, async {
+                match (route.proxy_protocol, prefix.is_empty()) {
+                    (Some(version), false) => {
+                        let header = proxy_protocol::encode(version, addresses);
+                        write_all_vectored_pair(&mut upstream, header.as_slice(), &prefix).await
+                    }
+                    (Some(version), true) => {
+                        proxy_protocol::write(&mut upstream, version, addresses).await
+                    }
+                    (None, false) => upstream.write_all(&prefix).await,
+                    (None, true) => Ok(()),
                 }
-                (Some(version), true) => {
-                    proxy_protocol::write(&mut upstream, version, addresses).await
-                }
-                (None, false) => upstream.write_all(&prefix).await,
-                (None, true) => Ok(()),
-            }
-        })
-        .await
-        .context("timed out writing stream preface to upstream")??;
+            })
+            .await
+            .context("timed out writing stream preface to upstream")??;
+        }
         // Release the handshake buffer immediately before entering the long-lived relay loop.
         drop(prefix);
         debug!(
@@ -373,20 +477,33 @@ impl StreamProxy {
         if count == 0 {
             bail!("stream route has no upstreams");
         }
-        let start = route.next_upstream.fetch_add(1, Ordering::Relaxed) % count;
         let total_budget = Duration::from_secs(self.listener.connect_timeout_secs);
+        if count == 1 {
+            let target = &route.upstreams[0];
+            return match timeout(total_budget, target.connect(&self.dns_cache)).await {
+                Ok(Ok(stream)) => Ok((stream, target)),
+                Ok(Err(error)) => Err(anyhow::Error::new(error)
+                    .context(format!("failed to connect to upstream {target}"))),
+                Err(_) => Err(anyhow!("timed out connecting to upstream {target}")),
+            };
+        }
+        let start = route.next_upstream.fetch_add(1, Ordering::Relaxed) % count;
         let deadline = Instant::now() + total_budget;
         let mut last_error: Option<anyhow::Error> = None;
         for attempt in 0..count {
             let target = &route.upstreams[(start + attempt) % count];
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = if attempt == 0 {
+                total_budget
+            } else {
+                deadline.saturating_duration_since(Instant::now())
+            };
             if remaining.is_zero() {
                 return Err(last_error
                     .unwrap_or_else(|| anyhow!("timed out connecting to upstream {target}")));
             }
             let left = (count - attempt) as u32;
             let per_attempt = remaining / left;
-            match timeout(per_attempt, target.connect(&self.resolver)).await {
+            match timeout(per_attempt, target.connect(&self.dns_cache)).await {
                 Ok(Ok(stream)) => return Ok((stream, target)),
                 Ok(Err(error)) => {
                     debug!(upstream = %target, %error, attempt = attempt + 1, count, "stream upstream connect failed");
@@ -688,101 +805,241 @@ fn take_u16(data: &[u8], offset: usize) -> Result<u16> {
     Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
-async fn copy_bidirectional_idle(
-    client: &mut TcpStream,
-    upstream: &mut TcpStream,
-    idle: Duration,
-) -> Result<()> {
-    let (mut client_read, mut client_write) = client.split();
-    let (mut upstream_read, mut upstream_write) = upstream.split();
-    let start = Instant::now();
-    let last_write_ms = AtomicU64::new(0);
-    let copying = async {
-        tokio::try_join!(
-            copy_direction(&mut client_read, &mut upstream_write, start, &last_write_ms),
-            copy_direction(&mut upstream_read, &mut client_write, start, &last_write_ms),
-        )?;
-        Ok(())
-    };
-    let watchdog = async {
-        loop {
-            let latest = Duration::from_millis(last_write_ms.load(Ordering::Relaxed));
-            let elapsed = start.elapsed().saturating_sub(latest);
-            if elapsed >= idle {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "stream idle timeout").into());
-            }
-            sleep_until(Instant::now() + (idle - elapsed)).await;
+struct Direction {
+    /// Lazily allocated only when `poll_write` hits TCP backpressure (partial write or Pending).
+    pending: Vec<u8>,
+    written: usize,
+    read_done: bool,
+    write_shutdown: bool,
+}
+
+impl Direction {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            written: 0,
+            read_done: false,
+            write_shutdown: false,
         }
-    };
-    tokio::select! {
-        result = copying => result,
-        result = watchdog => result,
     }
+
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.written < self.pending.len()
+    }
+
+    #[inline]
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.written = 0;
+        if self.pending.capacity() > SCRATCH_BUF_SIZE {
+            self.pending.shrink_to(SCRATCH_BUF_SIZE);
+        }
+    }
+
+    #[inline]
+    fn release_if_empty(&mut self) {
+        if !self.has_pending() && self.pending.capacity() > 0 {
+            self.pending = Vec::new();
+            self.written = 0;
+        }
+    }
+}
+
+enum DirOutcome {
+    Done,
+    Pending,
+    Yielded,
 }
 
 #[inline]
-fn record_activity(start: Instant, last_write_ms: &AtomicU64) -> u64 {
-    let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if last_write_ms.load(Ordering::Relaxed) != now_ms {
-        last_write_ms.store(now_ms, Ordering::Relaxed);
+fn poll_direction(
+    dir: &mut Direction,
+    reader: &mut TcpStream,
+    writer: &mut TcpStream,
+    cx: &mut TaskContext<'_>,
+    scratch: &mut [MaybeUninit<u8>; SCRATCH_BUF_SIZE],
+    activity: &mut bool,
+) -> io::Result<DirOutcome> {
+    if dir.write_shutdown {
+        return Ok(DirOutcome::Done);
     }
-    now_ms
-}
 
-async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    reader: &mut R,
-    writer: &mut W,
-    start: Instant,
-    last_write_ms: &AtomicU64,
-) -> io::Result<()> {
-    let mut buffer = BytesMut::with_capacity(INITIAL_COPY_BUF);
-    let mut last_full_ms: u64 = 0;
-    let shrink_after_ms = u64::try_from(SHRINK_IDLE_AFTER.as_millis()).unwrap_or(u64::MAX);
-    loop {
-        let count = reader.read_buf(&mut buffer).await?;
-        if count == 0 {
-            return match writer.shutdown().await {
-                Ok(()) => Ok(()),
-                Err(error)
+    for _ in 0..MAX_ITERS_PER_POLL {
+        while dir.has_pending() {
+            match Pin::new(&mut *writer).poll_write(cx, &dir.pending[dir.written..]) {
+                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(n)) => {
+                    dir.written += n;
+                    *activity = true;
+                }
+                Poll::Ready(Err(err)) => return Err(err),
+                Poll::Pending => return Ok(DirOutcome::Pending),
+            }
+        }
+        if !dir.pending.is_empty() {
+            dir.clear_pending();
+        }
+
+        if dir.read_done {
+            return match Pin::new(&mut *writer).poll_shutdown(cx) {
+                Poll::Ready(Ok(())) => {
+                    dir.write_shutdown = true;
+                    Ok(DirOutcome::Done)
+                }
+                Poll::Ready(Err(err))
                     if matches!(
-                        error.kind(),
+                        err.kind(),
                         io::ErrorKind::NotConnected
                             | io::ErrorKind::BrokenPipe
                             | io::ErrorKind::ConnectionReset
                     ) =>
                 {
-                    Ok(())
+                    dir.write_shutdown = true;
+                    Ok(DirOutcome::Done)
                 }
-                Err(error) => Err(error),
+                Poll::Ready(Err(err)) => Err(err),
+                Poll::Pending => Ok(DirOutcome::Pending),
             };
         }
-        let mut pending = &buffer[..];
-        let mut now_ms = 0;
-        while !pending.is_empty() {
-            let sent = writer.write(pending).await?;
-            if sent == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
+
+        let mut read_buf = ReadBuf::uninit(scratch);
+        match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+            Poll::Pending => return Ok(DirOutcome::Pending),
+            Poll::Ready(Err(err)) => return Err(err),
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    dir.read_done = true;
+                    continue;
+                }
+                let mut offset = 0;
+                while offset < filled.len() {
+                    match Pin::new(&mut *writer).poll_write(cx, &filled[offset..]) {
+                        Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                        Poll::Ready(Ok(n)) => {
+                            offset += n;
+                            *activity = true;
+                        }
+                        Poll::Ready(Err(err)) => return Err(err),
+                        Poll::Pending => {
+                            dir.pending.clear();
+                            dir.pending.extend_from_slice(&filled[offset..]);
+                            dir.written = 0;
+                            return Ok(DirOutcome::Pending);
+                        }
+                    }
+                }
             }
-            pending = &pending[sent..];
-            if pending.is_empty() || sent < buffer.len() {
-                now_ms = record_activity(start, last_write_ms);
-            }
-        }
-        let cap = buffer.capacity();
-        buffer.clear();
-        if count == cap {
-            last_full_ms = now_ms;
-            if cap < MAX_COPY_BUF {
-                let next = (cap * 2).min(MAX_COPY_BUF);
-                buffer = BytesMut::with_capacity(next);
-            }
-        } else if cap > INITIAL_COPY_BUF
-            && count <= INITIAL_COPY_BUF / 2
-            && now_ms.saturating_sub(last_full_ms) >= shrink_after_ms
-        {
-            buffer = BytesMut::with_capacity(INITIAL_COPY_BUF);
         }
     }
+
+    Ok(DirOutcome::Yielded)
+}
+
+struct BiCopy<'a> {
+    client: &'a mut TcpStream,
+    upstream: &'a mut TcpStream,
+    c2u: Direction,
+    u2c: Direction,
+    tick: Duration,
+    max_quiet_ticks: u32,
+    quiet_ticks: u32,
+    activity: bool,
+    sleep: Pin<&'a mut Sleep>,
+}
+
+impl Future for BiCopy<'_> {
+    type Output = Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut scratch = [MaybeUninit::<u8>::uninit(); SCRATCH_BUF_SIZE];
+        let mut made_progress = false;
+
+        let c2u = poll_direction(
+            &mut this.c2u,
+            this.client,
+            this.upstream,
+            cx,
+            &mut scratch,
+            &mut made_progress,
+        )?;
+        let u2c = poll_direction(
+            &mut this.u2c,
+            this.upstream,
+            this.client,
+            cx,
+            &mut scratch,
+            &mut made_progress,
+        )?;
+
+        if matches!(c2u, DirOutcome::Done) && matches!(u2c, DirOutcome::Done) {
+            return Poll::Ready(Ok(()));
+        }
+
+        if made_progress {
+            this.activity = true;
+        }
+
+        if matches!(c2u, DirOutcome::Yielded) || matches!(u2c, DirOutcome::Yielded) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+
+        while this.sleep.as_mut().poll(cx).is_ready() {
+            if this.activity {
+                this.activity = false;
+                this.quiet_ticks = 0;
+            } else {
+                this.quiet_ticks += 1;
+                if this.quiet_ticks >= this.max_quiet_ticks {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "stream idle timeout",
+                    )
+                    .into()));
+                }
+                this.c2u.release_if_empty();
+                this.u2c.release_if_empty();
+            }
+            this.sleep.as_mut().reset(Instant::now() + this.tick);
+        }
+
+        Poll::Pending
+    }
+}
+
+fn idle_tick_schedule(idle: Duration) -> (Duration, u32) {
+    let quarter = idle / 4;
+    if quarter.is_zero() {
+        (idle, 1)
+    } else {
+        (quarter, 4)
+    }
+}
+
+async fn copy_bidirectional_idle(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    idle: Duration,
+) -> Result<()> {
+    let (tick, max_quiet_ticks) = idle_tick_schedule(idle);
+    let sleep = tokio::time::sleep(tick);
+    tokio::pin!(sleep);
+    BiCopy {
+        client,
+        upstream,
+        c2u: Direction::new(),
+        u2c: Direction::new(),
+        tick,
+        max_quiet_ticks,
+        quiet_ticks: 0,
+        activity: false,
+        sleep,
+    }
+    .await
 }
 
 pub async fn run_all(configs: Vec<StreamConfig>) -> Result<()> {
@@ -1155,5 +1412,82 @@ mod tests {
         for length in 0..39 {
             assert!(parse_client_hello(&hello[..length]).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn dns_cache_hits_without_requery_and_supports_invalidation() {
+        let cache = DnsCache::default();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        cache.insert(
+            "origin.raddy.test.",
+            Arc::from([loopback]),
+            Duration::from_secs(30),
+        );
+        let (ips, _) = cache.get_cached("origin.raddy.test.").unwrap();
+        assert_eq!(ips.as_ref(), &[loopback]);
+
+        // Connect through cached entry directly to a local listener without any DNS query.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (conn, accepted) =
+            tokio::join!(cache.connect("origin.raddy.test.", port), listener.accept());
+        assert!(conn.is_ok());
+        assert!(accepted.is_ok());
+
+        // Invalidation clears entry.
+        cache.invalidate("origin.raddy.test.");
+        assert!(cache.get_cached("origin.raddy.test.").is_none());
+
+        // Expired entry is not returned.
+        cache.insert(
+            "expired.raddy.test.",
+            Arc::from([loopback]),
+            Duration::from_nanos(1),
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(cache.get_cached("expired.raddy.test.").is_none());
+    }
+
+    #[tokio::test]
+    async fn bicopy_handles_backpressure_and_half_close_gracefully() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, relay) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (mut client, (mut downstream, _)) = (client.unwrap(), relay.unwrap());
+        let (backend, relay) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (mut backend, (mut upstream, _)) = (backend.unwrap(), relay.unwrap());
+
+        // Push 2 MiB with slow reader to exercise BiCopy's lazy backpressure Vec.
+        let payload: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        timeout(Duration::from_secs(10), async {
+            let sender = async {
+                client.write_all(&payload).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut ack = [0u8; 4];
+                client.read_exact(&mut ack).await.unwrap();
+                assert_eq!(&ack, b"done");
+            };
+            let receiver = async {
+                let mut received = Vec::with_capacity(payload.len());
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = backend.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&chunk[..n]);
+                }
+                assert_eq!(received.len(), payload.len());
+                assert_eq!(received, payload);
+                backend.write_all(b"done").await.unwrap();
+                backend.shutdown().await.unwrap();
+            };
+            let relay =
+                copy_bidirectional_idle(&mut downstream, &mut upstream, Duration::from_secs(3));
+            let (_, _, res) = tokio::join!(sender, receiver, relay);
+            res.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

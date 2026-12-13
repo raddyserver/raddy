@@ -724,6 +724,20 @@ impl StaticFiles {
         }))
     }
 
+    pub(crate) fn resolve_cached(&self, uri_path: &str) -> Option<Arc<CachedFile>> {
+        if self.ttl.is_zero() || self.capacity == 0 || uri_path.contains('%') {
+            return None;
+        }
+        let (relative, trailing_slash) = raw_relative_path_ref(uri_path)?;
+        if self.protected.contains(relative) {
+            return None;
+        }
+        self.cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(relative, trailing_slash, self.ttl)
+    }
+
     pub async fn resolve(self: &Arc<Self>, uri_path: &str) -> Result<Arc<CachedFile>, StaticError> {
         let (owned_path, trailing_slash) = if uri_path.contains('%') {
             let (relative, trailing) =
@@ -1528,6 +1542,7 @@ fn validate_relative_segments(decoded: &str) -> Option<(&Path, bool)> {
         return None;
     }
     let relative = Path::new(trimmed);
+    #[cfg(not(unix))]
     if relative
         .components()
         .any(|part| !matches!(part, Component::Normal(_)))
