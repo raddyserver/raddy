@@ -12,4 +12,5 @@ printf 'nameserver 127.0.0.1\n' > "$scratch/resolv.conf"
 sed 's/^hosts:.*/hosts: files dns/' /etc/nsswitch.conf > "$scratch/nsswitch.conf"
 mount --bind "$scratch/resolv.conf" /etc/resolv.conf
 mount --bind "$scratch/nsswitch.conf" /etc/nsswitch.conf
-python3 -B "$(dirname "$0")/dns_reconnect.py" "$@"
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python3 -B "$script_dir/dns_reconnect.py" "$@"
