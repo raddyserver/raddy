@@ -3077,10 +3077,6 @@ impl Server {
             let peer = peer.map(|peer| peer.address);
             let force = connections.force.clone();
             let admission = connections.admission.clone();
-            let ws_idle_timeout = proxy
-                .settings
-                .stream_idle_timeout_secs
-                .map(Duration::from_secs);
             connections.tasks.spawn(async move {
                 let _admission = admission;
                 tokio::select! {
@@ -3092,7 +3088,6 @@ impl Server {
                                 if let Err(error) = relay_websocket(
                                     TokioIo::new(downstream),
                                     TokioIo::new(upstream),
-                                    ws_idle_timeout,
                                 )
                                 .await
                                 {
@@ -3120,7 +3115,8 @@ impl Server {
                     .stream_idle_timeout_secs
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| self.config.request_timeout()),
-                progress.filter(|_| proxy.settings.stream_idle_timeout_secs.is_some()),
+                progress,
+                proxy.settings.stream_idle_timeout_secs.is_some(),
                 lease,
             ),
         ))
@@ -3506,46 +3502,111 @@ fn websocket_key(request: &Request<Option<Incoming>>) -> Option<&str> {
     (key.len() == 24 && STANDARD.decode_slice(key, &mut nonce).ok()? == 16).then_some(key)
 }
 
-async fn relay_websocket(
-    downstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    upstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    idle_timeout: Option<Duration>,
-) -> std::io::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[derive(Default)]
+struct WsDirState {
+    pending: Vec<u8>,
+    written: usize,
+    needs_flush: bool,
+    eof_read: bool,
+    shutdown_done: bool,
+}
 
-    async fn forward(
-        mut reader: impl tokio::io::AsyncRead + Unpin,
-        mut writer: impl tokio::io::AsyncWrite + Unpin,
-        eof: &tokio::sync::Notify,
-        idle_timeout: Option<Duration>,
-        last_activity: &std::sync::atomic::AtomicU64,
-        started: Instant,
-    ) -> std::io::Result<()> {
-        let mut buf = bytes::BytesMut::with_capacity(512);
-        loop {
-            let size = match idle_timeout {
-                Some(idle) => loop {
-                    match timeout(idle, reader.read_buf(&mut buf)).await {
-                        Ok(result) => break result?,
-                        Err(_) => {
-                            let elapsed_ms = started.elapsed().as_millis() as u64;
-                            let last_ms = last_activity.load(Ordering::Relaxed);
-                            if elapsed_ms.saturating_sub(last_ms) >= idle.as_millis() as u64 {
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "WebSocket tunnel idle timeout",
-                                ));
+impl WsDirState {
+    fn step<R, W>(
+        &mut self,
+        src: &mut R,
+        dst: &mut W,
+        cx: &mut TaskContext<'_>,
+        scratch: &mut [std::mem::MaybeUninit<u8>; 16 * 1024],
+        half_close_armed: &mut bool,
+    ) -> std::io::Result<bool>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        const MAX_BURST: usize = 8;
+
+        for _ in 0..MAX_BURST {
+            if self.written < self.pending.len() {
+                match Pin::new(&mut *dst).poll_write(cx, &self.pending[self.written..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "WebSocket relay write zero",
+                        ));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.written += n;
+                        self.needs_flush = true;
+                        if self.written >= self.pending.len() {
+                            self.pending = Vec::new();
+                            self.written = 0;
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(err)) => return Err(err),
+                    Poll::Pending => return Ok(false),
+                }
+            }
+
+            if !self.eof_read {
+                let mut read_buf = tokio::io::ReadBuf::uninit(scratch);
+                match Pin::new(&mut *src).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let filled = read_buf.filled();
+                        if filled.is_empty() {
+                            self.eof_read = true;
+                            *half_close_armed = true;
+                        } else {
+                            let mut off = 0;
+                            while off < filled.len() {
+                                match Pin::new(&mut *dst).poll_write(cx, &filled[off..]) {
+                                    Poll::Ready(Ok(0)) => {
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::WriteZero,
+                                            "WebSocket relay write zero",
+                                        ));
+                                    }
+                                    Poll::Ready(Ok(n)) => {
+                                        off += n;
+                                        self.needs_flush = true;
+                                    }
+                                    Poll::Ready(Err(err)) => return Err(err),
+                                    Poll::Pending => {
+                                        self.pending = filled[off..].to_vec();
+                                        self.written = 0;
+                                        return Ok(false);
+                                    }
+                                }
                             }
+                            continue;
                         }
                     }
-                },
-                None => reader.read_buf(&mut buf).await?,
-            };
-            if size == 0 {
-                eof.notify_one();
-                return match writer.shutdown().await {
-                    Ok(()) => Ok(()),
-                    Err(err)
+                    Poll::Ready(Err(err)) => return Err(err),
+                    Poll::Pending => {
+                        if self.needs_flush {
+                            match Pin::new(&mut *dst).poll_flush(cx) {
+                                Poll::Ready(Ok(())) => self.needs_flush = false,
+                                Poll::Ready(Err(err)) => return Err(err),
+                                Poll::Pending => {}
+                            }
+                        }
+                        return Ok(false);
+                    }
+                }
+            }
+
+            if !self.shutdown_done {
+                if self.needs_flush {
+                    match Pin::new(&mut *dst).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => self.needs_flush = false,
+                        Poll::Ready(Err(err)) => return Err(err),
+                        Poll::Pending => return Ok(false),
+                    }
+                }
+                match Pin::new(&mut *dst).poll_shutdown(cx) {
+                    Poll::Ready(Ok(())) => self.shutdown_done = true,
+                    Poll::Ready(Err(err))
                         if matches!(
                             err.kind(),
                             std::io::ErrorKind::NotConnected
@@ -3553,73 +3614,99 @@ async fn relay_websocket(
                                 | std::io::ErrorKind::ConnectionReset
                         ) =>
                     {
-                        Ok(())
+                        self.shutdown_done = true;
                     }
-                    Err(err) => Err(err),
-                };
-            }
-            if idle_timeout.is_some() {
-                last_activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-            }
-            match idle_timeout {
-                Some(idle) => {
-                    timeout(idle, async {
-                        writer.write_all(&buf).await?;
-                        writer.flush().await
-                    })
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "WebSocket tunnel write timed out",
-                        )
-                    })??;
-                }
-                None => {
-                    writer.write_all(&buf).await?;
-                    writer.flush().await?;
+                    Poll::Ready(Err(err)) => return Err(err),
+                    Poll::Pending => return Ok(false),
                 }
             }
-            let cap = buf.capacity();
-            buf.clear();
-            if size == cap && cap < 16 * 1024 {
-                buf.reserve(cap * 2);
+            return Ok(false);
+        }
+
+        if self.needs_flush {
+            match Pin::new(&mut *dst).poll_flush(cx) {
+                Poll::Ready(Ok(())) => self.needs_flush = false,
+                Poll::Ready(Err(err)) => return Err(err),
+                Poll::Pending => return Ok(false),
             }
         }
+        Ok(true)
     }
+}
 
-    const HALF_CLOSE_GRACE: Duration = Duration::from_secs(10);
-    let eof = tokio::sync::Notify::new();
-    let started = Instant::now();
-    let last_activity = std::sync::atomic::AtomicU64::new(0);
-    let (client_read, client_write) = tokio::io::split(downstream);
-    let (origin_read, origin_write) = tokio::io::split(upstream);
-    let copy = async {
-        tokio::try_join!(
-            forward(
-                client_read,
-                origin_write,
-                &eof,
-                idle_timeout,
-                &last_activity,
-                started
-            ),
-            forward(
-                origin_read,
-                client_write,
-                &eof,
-                idle_timeout,
-                &last_activity,
-                started
-            )
-        )
-    };
-    tokio::pin!(copy);
-    tokio::select! {
-        result = &mut copy => result?,
-        _ = eof.notified() => timeout(HALF_CLOSE_GRACE, copy).await??,
-    };
-    Ok(())
+struct WsRelay<A, B> {
+    a: A,
+    b: B,
+    a_to_b: WsDirState,
+    b_to_a: WsDirState,
+    half_close: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<A, B> Future for WsRelay<A, B>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    type Output = std::io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        const HALF_CLOSE_GRACE: Duration = Duration::from_secs(10);
+
+        let this = self.get_mut();
+        let mut scratch = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024];
+        let mut half_close_armed = false;
+
+        let burst_a = this.a_to_b.step(
+            &mut this.a,
+            &mut this.b,
+            cx,
+            &mut scratch,
+            &mut half_close_armed,
+        )?;
+        let burst_b = this.b_to_a.step(
+            &mut this.b,
+            &mut this.a,
+            cx,
+            &mut scratch,
+            &mut half_close_armed,
+        )?;
+
+        if this.a_to_b.shutdown_done && this.b_to_a.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
+        if half_close_armed && this.half_close.is_none() {
+            this.half_close = Some(Box::pin(tokio::time::sleep(HALF_CLOSE_GRACE)));
+        }
+        if let Some(sleep) = this.half_close.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "WebSocket half-close grace period expired",
+            )));
+        }
+        if burst_a || burst_b {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+/// Relays an upgraded WebSocket tunnel with zero idle timeout (per docs/CONFIGURATION.md)
+/// and zero heap copy buffers when idle; enforces only a 10-second half-close grace window
+/// once either peer sends EOF.
+async fn relay_websocket(
+    downstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    upstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    WsRelay {
+        a: downstream,
+        b: upstream,
+        a_to_b: WsDirState::default(),
+        b_to_a: WsDirState::default(),
+        half_close: None,
+    }
+    .await
 }
 
 fn websocket_accept(key: &str) -> String {
@@ -3715,10 +3802,15 @@ pub struct UpstreamBody {
     body: Incoming,
     idle: Duration,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
+    extend_idle_on_upload: bool,
     lease: Option<crate::http1_pool::Lease>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     last_activity: Option<Instant>,
     done: bool,
+}
+
+fn upload_finished(progress: Option<&tokio::sync::watch::Receiver<Instant>>) -> bool {
+    progress.is_none_or(|rx| rx.has_changed().is_err())
 }
 
 impl hyper::body::Body for UpstreamBody {
@@ -3739,7 +3831,9 @@ impl hyper::body::Body for UpstreamBody {
                 if this.body.is_end_stream() {
                     this.done = true;
                     this.sleep = None;
-                    if let Some(lease) = this.lease.take() {
+                    if let Some(lease) = this.lease.take()
+                        && upload_finished(this.progress.as_ref())
+                    {
                         lease.recycle();
                     }
                 }
@@ -3754,7 +3848,9 @@ impl hyper::body::Body for UpstreamBody {
             Poll::Ready(None) => {
                 this.done = true;
                 this.sleep = None;
-                if let Some(lease) = this.lease.take() {
+                if let Some(lease) = this.lease.take()
+                    && upload_finished(this.progress.as_ref())
+                {
                     lease.recycle();
                 }
                 Poll::Ready(None)
@@ -3783,7 +3879,10 @@ impl hyper::body::Body for UpstreamBody {
                 match sleep.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(()) => {
-                        let updated = this.progress.as_ref().map(|receiver| *receiver.borrow());
+                        let updated = this
+                            .extend_idle_on_upload
+                            .then(|| this.progress.as_ref().map(|receiver| *receiver.borrow()))
+                            .flatten();
                         match updated {
                             Some(updated) if updated > last && updated.elapsed() < this.idle => {
                                 this.last_activity = Some(updated);
@@ -3825,10 +3924,13 @@ fn upstream_body(
     body: Incoming,
     idle: Duration,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
+    extend_idle_on_upload: bool,
     mut lease: Option<crate::http1_pool::Lease>,
 ) -> Body {
     if body.is_end_stream() {
-        if let Some(lease) = lease.take() {
+        if let Some(lease) = lease.take()
+            && upload_finished(progress.as_ref())
+        {
             lease.recycle();
         }
         return Body::Empty;
@@ -3837,6 +3939,7 @@ fn upstream_body(
         body,
         idle,
         progress,
+        extend_idle_on_upload,
         lease,
         sleep: None,
         last_activity: None,
@@ -5281,5 +5384,195 @@ mod tests {
             .body(())
             .unwrap();
         assert!(validate_request_host(&h2_missing_host).is_err());
+    }
+
+    #[tokio::test]
+    async fn upgraded_websocket_survives_past_stream_idle_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = websocket_accept(&key);
+            let reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            let mut echo = [0u8; 64];
+            let n = sock.read(&mut echo).await.unwrap();
+            assert_eq!(&echo[..n], b"after-idle");
+            sock.write_all(b"pong-idle").await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+            http://wsidle.test {{
+                reverse_proxy http://{origin_addr} {{
+                    stream_idle_timeout 1s
+                }}
+            }}
+            "#
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let (mut client, server_io) = tokio::io::duplex(8192);
+        let peer: SocketAddr = "127.0.0.1:43220".parse().unwrap();
+        let connections = crate::runtime::Connections::default();
+        let conn_task = tokio::spawn(serve_http1_with_drain(
+            server_io,
+            server,
+            peer,
+            false,
+            connections.clone(),
+        ));
+
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: wsidle.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            resp.extend_from_slice(&tmp[..n]);
+        }
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101 "),
+            "{}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        // Stay completely idle longer than stream_idle_timeout (1s): upgraded WS must NOT time out!
+        tokio::time::sleep(Duration::from_millis(1350)).await;
+        client.write_all(b"after-idle").await.unwrap();
+        let mut reply = [0u8; 64];
+        let n = timeout(Duration::from_secs(2), client.read(&mut reply))
+            .await
+            .expect("WS tunnel should still be alive after idle period")
+            .unwrap();
+        assert_eq!(&reply[..n], b"pong-idle");
+        drop(client);
+        conn_task.await.unwrap().unwrap();
+        origin_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http1_pool_early_response_during_open_upload_does_not_block_next_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            // Conn 1: receives POST headers, replies immediately with 200 OK (Content-Length: 5)
+            // while client upload body is still open.
+            let (mut s1, _) = origin.accept().await.unwrap();
+            let mut b1 = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !b1.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s1.read(&mut tmp).await.unwrap();
+                b1.extend_from_slice(&tmp[..n]);
+            }
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nearly")
+                .await
+                .unwrap();
+
+            // Conn 2: serves second unrelated request immediately while Conn 1 upload is still open.
+            let (mut s2, _) = origin.accept().await.unwrap();
+            let mut b2 = Vec::new();
+            while !b2.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s2.read(&mut tmp).await.unwrap();
+                b2.extend_from_slice(&tmp[..n]);
+            }
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond")
+                .await
+                .unwrap();
+            // Keep s1 alive until test finishes
+            let _ = s1.read(&mut tmp).await;
+        });
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+            http://upload.test {{
+                reverse_proxy http://{origin_addr}
+            }}
+            "#
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let peer: SocketAddr = "127.0.0.1:43221".parse().unwrap();
+
+        // Client 1: opens streaming chunked POST and leaves body open after reading early 200 OK.
+        let (mut c1, s_io1) = tokio::io::duplex(8192);
+        let t1 = tokio::spawn(serve_http1_with_drain(
+            s_io1,
+            server.clone(),
+            peer,
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        c1.write_all(
+            b"POST /stream HTTP/1.1\r\nHost: upload.test\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r1 = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !r1.ends_with(b"early") {
+            let n = c1.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            r1.extend_from_slice(&tmp[..n]);
+        }
+
+        // Client 2: sends an unrelated GET while Client 1's upload is still open — must not block!
+        let (mut c2, s_io2) = tokio::io::duplex(8192);
+        let t2 = tokio::spawn(serve_http1_with_drain(
+            s_io2,
+            server,
+            peer,
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        c2.write_all(b"GET /other HTTP/1.1\r\nHost: upload.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        timeout(Duration::from_secs(1), c2.read_to_end(&mut r2))
+            .await
+            .expect("second user must not stall behind first user's open upload")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&r2).ends_with("\r\n\r\nsecond"),
+            "{}",
+            String::from_utf8_lossy(&r2)
+        );
+
+        // Close Client 1 upload cleanly.
+        let _ = c1.write_all(b"0\r\n\r\n").await;
+        drop(c1);
+        drop(c2);
+        let _ = t2.await;
+        let _ = t1.await;
+        origin_task.abort();
     }
 }

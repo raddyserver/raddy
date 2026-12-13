@@ -119,8 +119,13 @@ impl Pool {
 
         let mut replay_parts: Option<http::request::Parts> = None;
         while let Some(mut tx) = self.take() {
-            if !tx.is_ready() && tx.ready().await.is_err() {
-                continue;
+            if !tx.is_ready() {
+                // Allow a brief tick for a just-recycled connection driver to mark itself ready,
+                // but never block an unrelated caller behind a long-lived/stalled upload body.
+                match tokio::time::timeout(Duration::from_millis(5), tx.ready()).await {
+                    Ok(Ok(())) => {}
+                    _ => continue,
+                }
             }
             if replayable && replay_parts.is_none() {
                 let mut parts = Request::new(()).into_parts().0;

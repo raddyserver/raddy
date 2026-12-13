@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
@@ -27,7 +27,8 @@ use crate::{
     proxy_protocol::{self, Addresses},
     server::Server,
     stream::{
-        BufferedStream, StreamProxy, is_resource_accept_error, is_transient_accept_error, read_sni,
+        BufferedStream, StreamProxy, configure_tcp_socket, is_resource_accept_error,
+        is_transient_accept_error, read_sni,
     },
 };
 
@@ -98,25 +99,41 @@ enum Inspection {
     Tls(Option<String>),
 }
 
+enum TlsDispatch {
+    Closed,
+    HttpsDirect {
+        server: Arc<Server>,
+        acceptor: TlsAcceptor,
+    },
+    HttpsBuffered {
+        server: Arc<Server>,
+        acceptor: TlsAcceptor,
+        prefix: Bytes,
+    },
+    Stream {
+        proxy: Arc<StreamProxy>,
+        route_index: usize,
+        prefix: BytesMut,
+        sni: Option<String>,
+    },
+}
+
 impl TlsEndpoint {
-    async fn serve(
-        &self,
-        mut socket: TcpStream,
-        peer: SocketAddr,
-        connections: Connections,
+    async fn inspect(
+        self: Arc<Self>,
+        socket: &mut TcpStream,
+        drain: &CancellationToken,
         allow_tcp_fallback: bool,
-    ) -> Result<()> {
-        let tcp = self.tcp.as_deref().filter(|_| allow_tcp_fallback);
+    ) -> Result<TlsDispatch> {
+        let tcp = self.tcp.as_ref().filter(|_| allow_tcp_fallback);
         if self.passthrough.is_none()
             && tcp.is_none()
             && let Some(https) = &self.https
         {
-            https
-                .server
-                .clone()
-                .serve_socket(socket, peer, Some(https.acceptor.clone()), connections)
-                .await;
-            return Ok(());
+            return Ok(TlsDispatch::HttpsDirect {
+                server: https.server.clone(),
+                acceptor: https.acceptor.clone(),
+            });
         }
         let (handshake_timeout, limit) = self
             .passthrough
@@ -148,31 +165,30 @@ impl TlsEndpoint {
                 return Ok(Inspection::Tcp);
             }
             started_tls = true;
-            Ok(Inspection::Tls(
-                read_sni(&mut socket, &mut prefix, limit).await?,
-            ))
+            Ok(Inspection::Tls(read_sni(socket, &mut prefix, limit).await?))
         };
         let sni = match tokio::select! {
             biased;
-            _ = connections.drain.cancelled() => return Ok(()),
+            _ = drain.cancelled() => return Ok(TlsDispatch::Closed),
             result = timeout(handshake_timeout, inspect) => result,
         } {
-            Ok(Ok(Inspection::Closed)) => return Ok(()),
+            Ok(Ok(Inspection::Closed)) => return Ok(TlsDispatch::Closed),
             Ok(Ok(Inspection::Tcp)) => {
-                return Self::tcp_fallback(tcp, socket, prefix, connections.addresses).await;
+                return Ok(Self::tcp_fallback_dispatch(tcp, prefix));
             }
             Ok(Ok(Inspection::Tls(sni))) => sni,
             Err(_) if !started_tls => {
-                return Self::tcp_fallback(tcp, socket, prefix, connections.addresses).await;
+                return Ok(Self::tcp_fallback_dispatch(tcp, prefix));
             }
             Err(error) => return Err(error).context("timed out reading TLS ClientHello"),
             Ok(Err(error)) => return Err(error),
         };
         let name = sni.as_deref();
-        let passthrough = self
-            .passthrough
-            .as_ref()
-            .and_then(|proxy| proxy.route(name).map(|route| (proxy, route)));
+        let passthrough = self.passthrough.as_ref().and_then(|proxy| {
+            proxy
+                .route_index(name)
+                .map(|route_index| (proxy, route_index, proxy.route_specificity(route_index)))
+        });
         let https = self.https.as_ref().and_then(|https| match name {
             Some(sni) => https
                 .server
@@ -184,42 +200,36 @@ impl TlsEndpoint {
         });
         match (https, passthrough) {
             (Some((https, priority)), route)
-                if route.is_none_or(|(_, route)| priority > route.specificity()) =>
+                if route.is_none_or(|(_, _, specificity)| priority > specificity) =>
             {
-                socket.set_nodelay(true)?;
-                https
-                    .server
-                    .clone()
-                    .serve_tls(
-                        BufferedStream::new(prefix.freeze(), socket),
-                        peer,
-                        https.acceptor.clone(),
-                        connections,
-                    )
-                    .await;
-                Ok(())
+                Ok(TlsDispatch::HttpsBuffered {
+                    server: https.server.clone(),
+                    acceptor: https.acceptor.clone(),
+                    prefix: prefix.freeze(),
+                })
             }
-            (_, Some((proxy, route))) => {
-                proxy
-                    .relay(socket, route, prefix, name, connections.addresses)
-                    .await
-            }
-            _ => Self::tcp_fallback(tcp, socket, prefix, connections.addresses).await,
+            (_, Some((proxy, route_index, _))) => Ok(TlsDispatch::Stream {
+                proxy: proxy.clone(),
+                route_index,
+                prefix,
+                sni,
+            }),
+            _ => Ok(Self::tcp_fallback_dispatch(tcp, prefix)),
         }
     }
 
-    async fn tcp_fallback(
-        tcp: Option<&StreamProxy>,
-        socket: TcpStream,
-        prefix: BytesMut,
-        addresses: Option<Addresses>,
-    ) -> Result<()> {
+    fn tcp_fallback_dispatch(tcp: Option<&Arc<StreamProxy>>, prefix: BytesMut) -> TlsDispatch {
         if let Some(proxy) = tcp
-            && let Some(route) = proxy.route(None)
+            && let Some(route_index) = proxy.route_index(None)
         {
-            proxy.relay(socket, route, prefix, None, addresses).await?;
+            return TlsDispatch::Stream {
+                proxy: proxy.clone(),
+                route_index,
+                prefix,
+                sni: None,
+            };
         }
-        Ok(())
+        TlsDispatch::Closed
     }
 }
 
@@ -673,6 +683,7 @@ async fn accept(
                 match &endpoint.handler {
                     Endpoint::Stream(proxy) => {
                         let proxy = proxy.clone();
+                        let drain = connections.drain.clone();
                         let force = connections.force.clone();
                         connections.tasks.spawn(async move {
                             let _admission = admission;
@@ -687,7 +698,7 @@ async fn accept(
                             tokio::select! {
                                 biased;
                                 _ = force.cancelled() => {},
-                                result = proxy.serve_socket_with_addresses(socket, addresses) => {
+                                result = proxy.serve_socket_with_drain(socket, addresses, &drain) => {
                                     if let Err(error) = result {
                                         tracing::debug!(%peer, %error, "stream connection closed");
                                     }
@@ -749,6 +760,9 @@ async fn serve(
     mut peer: SocketAddr,
     mut connections: Connections,
 ) {
+    let ListenerEndpoint {
+        handler, trusted, ..
+    } = endpoint;
     if let Some(destination) = local_destination(address, &socket) {
         connections.addresses = Some(Addresses {
             source: peer,
@@ -756,7 +770,7 @@ async fn serve(
         });
     }
     let mut allow_tcp_fallback = true;
-    if let Some(policy) = &endpoint.trusted {
+    if let Some(policy) = trusted {
         let source = peer.ip().to_canonical();
         if policy
             .networks
@@ -790,21 +804,63 @@ async fn serve(
             return;
         }
     }
-    match endpoint.handler {
+    match handler {
         Endpoint::Http(server) => {
-            server.serve_socket(socket, peer, None, connections).await;
+            Box::pin(server.serve_socket(socket, peer, None, connections)).await;
         }
         Endpoint::Tls(endpoint) => {
-            if let Err(error) = endpoint
-                .serve(socket, peer, connections, allow_tcp_fallback)
+            let dispatch = match endpoint
+                .inspect(&mut socket, &connections.drain, allow_tcp_fallback)
                 .await
             {
-                tracing::debug!(%peer, %error, "TLS listener connection closed");
+                Ok(dispatch) => dispatch,
+                Err(error) => {
+                    tracing::debug!(%peer, %error, "TLS listener connection closed");
+                    return;
+                }
+            };
+            match dispatch {
+                TlsDispatch::Closed => {}
+                TlsDispatch::HttpsDirect { server, acceptor } => {
+                    Box::pin(server.serve_socket(socket, peer, Some(acceptor), connections)).await;
+                }
+                TlsDispatch::HttpsBuffered {
+                    server,
+                    acceptor,
+                    prefix,
+                } => {
+                    configure_tcp_socket(&socket);
+                    Box::pin(server.serve_tls(
+                        BufferedStream::new(prefix, socket),
+                        peer,
+                        acceptor,
+                        connections,
+                    ))
+                    .await;
+                }
+                TlsDispatch::Stream {
+                    proxy,
+                    route_index,
+                    prefix,
+                    sni,
+                } => {
+                    let Connections {
+                        addresses,
+                        admission: _admission,
+                        ..
+                    } = connections;
+                    if let Err(error) = proxy
+                        .relay_by_index(socket, route_index, prefix, sni, addresses)
+                        .await
+                    {
+                        tracing::debug!(%peer, %error, "TLS listener connection closed");
+                    }
+                }
             }
         }
         Endpoint::Stream(proxy) => {
             if let Err(error) = proxy
-                .serve_socket_with_addresses(socket, connections.addresses)
+                .serve_socket_with_drain(socket, connections.addresses, &connections.drain)
                 .await
             {
                 tracing::debug!(%peer, %error, "stream connection closed");
@@ -998,11 +1054,25 @@ mod tests {
         let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let front_addr = frontend.local_addr().unwrap();
         let (client, accepted) = tokio::join!(TcpStream::connect(front_addr), frontend.accept());
-        let (mut client, (downstream, peer)) = (client.unwrap(), accepted.unwrap());
+        let (mut client, (mut downstream, _peer)) = (client.unwrap(), accepted.unwrap());
         let ep = endpoint.clone();
         let task = tokio::spawn(async move {
-            ep.serve(downstream, peer, Connections::default(), true)
-                .await
+            match ep
+                .inspect(&mut downstream, &CancellationToken::new(), true)
+                .await?
+            {
+                TlsDispatch::Stream {
+                    proxy,
+                    route_index,
+                    prefix,
+                    sni,
+                } => {
+                    proxy
+                        .relay_by_index(downstream, route_index, prefix, sni, None)
+                        .await
+                }
+                _ => panic!("expected TCP fallback stream dispatch"),
+            }
         });
         client.write_all(&[0x16, 0x00]).await.unwrap();
         client.shutdown().await.unwrap();
@@ -1013,11 +1083,25 @@ mod tests {
 
         // Case 2: client sends 1 byte 0x16 and waits -> tcp handshake_timeout (1s) triggers fallback!
         let (client, accepted) = tokio::join!(TcpStream::connect(front_addr), frontend.accept());
-        let (mut client, (downstream, peer)) = (client.unwrap(), accepted.unwrap());
+        let (mut client, (mut downstream, _peer)) = (client.unwrap(), accepted.unwrap());
         let ep = endpoint.clone();
         let task = tokio::spawn(async move {
-            ep.serve(downstream, peer, Connections::default(), true)
-                .await
+            match ep
+                .inspect(&mut downstream, &CancellationToken::new(), true)
+                .await?
+            {
+                TlsDispatch::Stream {
+                    proxy,
+                    route_index,
+                    prefix,
+                    sni,
+                } => {
+                    proxy
+                        .relay_by_index(downstream, route_index, prefix, sni, None)
+                        .await
+                }
+                _ => panic!("expected TCP fallback stream dispatch"),
+            }
         });
         let started = Instant::now();
         client.write_all(&[0x16]).await.unwrap();
@@ -1056,6 +1140,179 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "second shutdown signal did not interrupt 30s grace period"
+        );
+    }
+
+    fn build_tls_client_hello_record(sni: &str) -> Vec<u8> {
+        let host = sni.as_bytes();
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&0u16.to_be_bytes());
+        sni_ext.extend_from_slice(&((host.len() + 5) as u16).to_be_bytes());
+        sni_ext.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+        sni_ext.push(0);
+        sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(host);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[3, 3]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&sni_ext);
+
+        let mut handshake = vec![1];
+        let body_len = body.len() as u32;
+        handshake.extend_from_slice(&body_len.to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = vec![22, 3, 1];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[tokio::test]
+    async fn shared_tls_port_reload_drops_previous_server_while_passthrough_tunnel_stays_open() {
+        let cert = rcgen::generate_simple_self_signed(vec!["web.example.com".to_owned()]).unwrap();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "raddy-shared-tls-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cert_path = temp_dir.join("cert.pem");
+        let key_path = temp_dir.join("key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let http_port = free_port().await;
+        let shared_port = free_port().await;
+        let http_addr = SocketAddr::from(([127, 0, 0, 1], http_port));
+        let shared_addr = SocketAddr::from(([127, 0, 0, 1], shared_port));
+
+        let make_config = |idle_timeout_secs: u64| Config {
+            http_addr,
+            https_addr: shared_addr,
+            data_dir: temp_dir.clone(),
+            sites: vec![crate::config::SiteConfig {
+                hosts: vec!["web.example.com".to_owned()],
+                tls: true,
+                certificate_file: Some(cert_path.clone()),
+                private_key_file: Some(key_path.clone()),
+                upstreams: vec!["http://127.0.0.1:9".to_owned()],
+                ..Default::default()
+            }],
+            streams: vec![StreamConfig {
+                listen: shared_addr,
+                mode: StreamMode::TlsPassthrough,
+                routes: vec![StreamRouteConfig {
+                    sni: Some("reality.example.com".to_owned()),
+                    upstreams: vec![backend_addr.to_string()],
+                    proxy_protocol: None,
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs,
+                handshake_timeout_secs: 5,
+                max_handshake_bytes: 16384,
+            }],
+            ..Default::default()
+        };
+
+        let mut runtime = Runtime::new();
+        runtime.apply(make_config(30)).await.unwrap();
+
+        let (weak_tls_endpoint, weak_https_server, weak_http_server) = {
+            let map = runtime.endpoints.borrow();
+            let (weak_tls, weak_https) = match &map.get(&shared_addr).unwrap().handler {
+                Endpoint::Tls(tls) => (
+                    Arc::downgrade(tls),
+                    Arc::downgrade(&tls.https.as_ref().unwrap().server),
+                ),
+                _ => panic!("expected shared TLS endpoint"),
+            };
+            let weak_http = match &map.get(&http_addr).unwrap().handler {
+                Endpoint::Http(server) => Arc::downgrade(server),
+                _ => panic!("expected HTTP endpoint"),
+            };
+            (weak_tls, weak_https, weak_http)
+        };
+        assert!(weak_tls_endpoint.upgrade().is_some());
+        assert!(weak_https_server.upgrade().is_some());
+        assert!(weak_http_server.upgrade().is_some());
+
+        // Open a long-lived REALITY-style TLS passthrough tunnel on the shared HTTPS port.
+        let hello = build_tls_client_hello_record("reality.example.com");
+        let mut client = TcpStream::connect(shared_addr).await.unwrap();
+        client.write_all(&hello).await.unwrap();
+
+        let (mut backend_sock, _) = timeout(Duration::from_secs(3), backend.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut received_hello = vec![0u8; hello.len()];
+        backend_sock.read_exact(&mut received_hello).await.unwrap();
+        assert_eq!(received_hello, hello);
+        backend_sock.write_all(b"reality-ok").await.unwrap();
+        let mut ack = [0u8; 10];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"reality-ok");
+
+        // Trigger a reload (SIGUSR1 equivalent) while the passthrough tunnel remains open.
+        runtime.apply(make_config(45)).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak_tls_endpoint.upgrade().is_some()
+            || weak_https_server.upgrade().is_some()
+            || weak_http_server.upgrade().is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "active TLS passthrough tunnel pinned previous generation Server/TlsEndpoint after reload"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Confirm the open passthrough tunnel continues relaying after reload.
+        client.write_all(b"after-reload").await.unwrap();
+        let mut msg = [0u8; 12];
+        backend_sock.read_exact(&mut msg).await.unwrap();
+        assert_eq!(&msg, b"after-reload");
+        backend_sock.write_all(b"still-open").await.unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"still-open");
+
+        drop(client);
+        drop(backend_sock);
+        runtime.shutdown(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn serve_future_is_compact_when_https_tail_calls_are_boxed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (_client, (socket, peer)) = (client.unwrap(), accepted.unwrap());
+        let endpoint = ListenerEndpoint {
+            handler: Endpoint::Tls(Arc::new(TlsEndpoint::default())),
+            trusted: None,
+            max_connections: 0,
+        };
+        let fut = serve(addr, endpoint, socket, peer, Connections::default());
+        let fut_size = std::mem::size_of_val(&fut);
+        assert!(
+            fut_size < 2048,
+            "serve() future size ({fut_size} bytes) is unexpectedly large; HTTPS tail calls should stay boxed"
         );
     }
 }

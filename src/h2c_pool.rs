@@ -1,4 +1,4 @@
-use std::{sync::Mutex, time::Duration};
+use std::{future::poll_fn, sync::Mutex, task::Poll, time::Duration};
 
 use http::{Request, Response, Uri};
 use hyper::{
@@ -11,12 +11,13 @@ use hyper_util::{
 };
 use tower_service::Service;
 
-use crate::server::{Body, BoxError};
+use crate::server::{Body, BoxError, empty_body};
 
 const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
 const INITIAL_CONN_WINDOW: u32 = 2 * 1024 * 1024;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_H2C_CONNS: usize = 64;
 
 fn h2_builder() -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
@@ -39,50 +40,136 @@ struct Active {
 /// Per-upstream HTTP/2 cleartext (h2c) connection pool.
 ///
 /// Keyed strictly by `Upstream` rather than client request `:authority`, so wildcard
-/// or multi-host sites multiplex all traffic to an h2c backend over a single HTTP/2
-/// connection instead of spawning one connection per distinct `Host` header.
+/// or multi-host sites multiplex traffic over shared HTTP/2 connections instead of
+/// spawning one connection per distinct `Host` header. When all active connections
+/// reach the upstream's `SETTINGS_MAX_CONCURRENT_STREAMS` limit, the pool scales
+/// out to additional connections (up to `MAX_H2C_CONNS`) instead of blocking new
+/// streams behind long-lived gRPC/XHTTP tunnels.
 #[derive(Default)]
 pub(crate) struct Pool {
-    active: Mutex<Option<Active>>,
+    active: Mutex<Vec<Active>>,
     next_generation: std::sync::atomic::AtomicU64,
+    next_wait_index: std::sync::atomic::AtomicUsize,
     dial: tokio::sync::Mutex<()>,
 }
 
+fn is_refused_stream(err: &hyper::Error) -> bool {
+    format!("{err:?}").contains("REFUSED_STREAM")
+}
+
+fn clone_empty_request_parts(request: &Request<Body>) -> Option<http::request::Parts> {
+    if !hyper::body::Body::is_end_stream(request.body()) {
+        return None;
+    }
+    let mut parts = Request::new(()).into_parts().0;
+    parts.method = request.method().clone();
+    parts.uri = request.uri().clone();
+    parts.version = request.version();
+    parts.headers = request.headers().clone();
+    Some(parts)
+}
+
 impl Pool {
-    fn current(&self) -> Option<(u64, SendRequest<Body>)> {
+    fn snapshot(&self) -> Vec<(u64, SendRequest<Body>)> {
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_ref() {
-            if !active.tx.is_closed() {
-                return Some((active.generation, active.tx.clone()));
-            }
-            *guard = None;
-        }
-        None
+        guard.retain(|active| !active.tx.is_closed());
+        guard
+            .iter()
+            .map(|active| (active.generation, active.tx.clone()))
+            .collect()
+    }
+
+    fn live_count(&self) -> usize {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|active| !active.tx.is_closed());
+        guard.len()
     }
 
     fn evict(&self, generation: u64) {
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .as_ref()
-            .is_some_and(|active| active.generation == generation || active.tx.is_closed())
-        {
-            *guard = None;
+        guard.retain(|active| active.generation != generation && !active.tx.is_closed());
+    }
+
+    /// Probes active h2c connections non-blockingly and returns the first handle that
+    /// immediately has stream capacity (`Poll::Ready(Ok(()))`), evicting closed/GOAWAY
+    /// connections along the way and skipping saturated (`Poll::Pending`) ones.
+    async fn try_acquire_ready(
+        &self,
+        skip_generations: &[u64],
+    ) -> Option<(u64, SendRequest<Body>)> {
+        let candidates = self.snapshot();
+        for (generation, mut tx) in candidates {
+            if skip_generations.contains(&generation) {
+                continue;
+            }
+            let status = poll_fn(|cx| Poll::Ready(tx.poll_ready(cx))).await;
+            match status {
+                Poll::Ready(Ok(())) => return Some((generation, tx)),
+                Poll::Ready(Err(_)) => self.evict(generation),
+                Poll::Pending => continue,
+            }
         }
+        None
     }
 
     async fn connect(
         &self,
         connector: &HttpConnector,
         target: Uri,
-        failed_generation: Option<u64>,
+        skip_generations: &[u64],
     ) -> Result<(u64, SendRequest<Body>, bool), BoxError> {
-        let _dial = self.dial.lock().await;
-        if let Some((generation, mut tx)) = self.current() {
-            if failed_generation != Some(generation) && tx.ready().await.is_ok() {
+        {
+            let _dial = self.dial.lock().await;
+            if let Some((generation, tx)) = self.try_acquire_ready(skip_generations).await {
                 return Ok((generation, tx, true));
             }
-            self.evict(generation);
+            if self.live_count() < MAX_H2C_CONNS {
+                let socket = connector.clone().call(target).await?;
+                let (mut tx, conn) = h2_builder().handshake(socket).await?;
+                tokio::spawn(async move {
+                    if let Err(error) = conn.await {
+                        tracing::debug!(%error, "h2c upstream connection closed");
+                    }
+                });
+                tx.ready().await?;
+                let generation = self
+                    .next_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .wrapping_add(1);
+                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                guard.retain(|active| !active.tx.is_closed());
+                guard.push(Active {
+                    generation,
+                    tx: tx.clone(),
+                });
+                return Ok((generation, tx, false));
+            }
         }
+
+        // Pool is at MAX_H2C_CONNS and all connections are currently saturated;
+        // wait on an existing connection for a stream slot to open.
+        let candidates = self.snapshot();
+        if !candidates.is_empty() {
+            let start = self
+                .next_wait_index
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % candidates.len();
+            for (generation, mut tx) in candidates[start..]
+                .iter()
+                .chain(&candidates[..start])
+                .cloned()
+            {
+                if skip_generations.contains(&generation) {
+                    continue;
+                }
+                if tx.ready().await.is_ok() {
+                    return Ok((generation, tx, true));
+                }
+                self.evict(generation);
+            }
+        }
+
+        // Fallback if every candidate closed while waiting.
         let socket = connector.clone().call(target).await?;
         let (mut tx, conn) = h2_builder().handshake(socket).await?;
         tokio::spawn(async move {
@@ -96,10 +183,13 @@ impl Pool {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(Active {
-            generation,
-            tx: tx.clone(),
-        });
+        guard.retain(|active| !active.tx.is_closed());
+        if guard.len() < MAX_H2C_CONNS {
+            guard.push(Active {
+                generation,
+                tx: tx.clone(),
+            });
+        }
         Ok((generation, tx, false))
     }
 
@@ -109,57 +199,66 @@ impl Pool {
         target: Uri,
         mut request: Request<Body>,
     ) -> Result<Response<Incoming>, BoxError> {
-        let mut failed_generation: Option<u64> = None;
+        let mut skip_generations: Vec<u64> = Vec::new();
+        let replay_parts = clone_empty_request_parts(&request);
 
-        if let Some((generation, mut tx)) = self.current() {
-            if tx.ready().await.is_ok() {
-                match tx.try_send_request(request).await {
-                    Ok(response) => return Ok(response),
-                    Err(mut error) => match error.take_message() {
-                        Some(unsent) => {
-                            request = unsent;
-                            if !tx.is_closed() && tx.ready().await.is_ok() {
-                                // Connection is still live (e.g., transient REFUSED_STREAM);
-                                // retry once on it without evicting the active connection.
-                                return match tx.send_request(request).await {
-                                    Ok(response) => Ok(response),
-                                    Err(err) => {
-                                        if tx.is_closed() {
-                                            self.evict(generation);
-                                        }
-                                        Err(err.into())
+        if let Some((generation, mut tx)) = self.try_acquire_ready(&skip_generations).await {
+            match tx.try_send_request(request).await {
+                Ok(response) => return Ok(response),
+                Err(mut error) => match error.take_message() {
+                    Some(unsent) => {
+                        request = unsent;
+                        let ready_state = poll_fn(|cx| Poll::Ready(tx.poll_ready(cx))).await;
+                        if !tx.is_closed() && matches!(ready_state, Poll::Ready(Ok(()))) {
+                            // Connection is still healthy with capacity (e.g., transient REFUSED_STREAM);
+                            // retry once on it without evicting the live connection.
+                            return match tx.send_request(request).await {
+                                Ok(response) => Ok(response),
+                                Err(err) => {
+                                    if tx.is_closed() {
+                                        self.evict(generation);
                                     }
-                                };
-                            }
+                                    Err(err.into())
+                                }
+                            };
+                        }
+                        if tx.is_closed() || matches!(ready_state, Poll::Ready(Err(_))) {
                             self.evict(generation);
-                            failed_generation = Some(generation);
                         }
-                        None => {
-                            if tx.is_closed() {
-                                self.evict(generation);
-                            }
-                            return Err(error.into_error().into());
+                        skip_generations.push(generation);
+                    }
+                    None => {
+                        let err = error.into_error();
+                        if tx.is_closed() {
+                            self.evict(generation);
                         }
-                    },
-                }
-            } else {
-                self.evict(generation);
-                failed_generation = Some(generation);
+                        if is_refused_stream(&err)
+                            && let Some(parts) = replay_parts.clone()
+                        {
+                            // RFC 9113 §8.1.4: REFUSED_STREAM guarantees zero server processing;
+                            // retry on another or newly dialed connection.
+                            skip_generations.push(generation);
+                            request = Request::from_parts(parts, empty_body());
+                        } else {
+                            return Err(err.into());
+                        }
+                    }
+                },
             }
         }
 
-        for attempt in 0..2 {
+        for attempt in 0..4 {
             let (generation, mut tx, reused) = self
-                .connect(connector, target.clone(), failed_generation)
+                .connect(connector, target.clone(), &skip_generations)
                 .await?;
             match tx.try_send_request(request).await {
                 Ok(response) => return Ok(response),
                 Err(mut error) => match error.take_message() {
-                    Some(unsent) if attempt == 0 && reused => {
+                    Some(unsent) if attempt < 3 && reused => {
                         request = unsent;
                         if tx.is_closed() || tx.ready().await.is_err() {
                             self.evict(generation);
-                            failed_generation = Some(generation);
+                            skip_generations.push(generation);
                         } else {
                             return match tx.send_request(request).await {
                                 Ok(response) => Ok(response),
@@ -173,15 +272,24 @@ impl Pool {
                         }
                     }
                     Some(_) | None => {
+                        let err = error.into_error();
                         if tx.is_closed() {
                             self.evict(generation);
                         }
-                        return Err(error.into_error().into());
+                        if attempt < 3
+                            && is_refused_stream(&err)
+                            && let Some(parts) = replay_parts.clone()
+                        {
+                            skip_generations.push(generation);
+                            request = Request::from_parts(parts, empty_body());
+                            continue;
+                        }
+                        return Err(err.into());
                     }
                 },
             }
         }
-        unreachable!("h2c request retry loop always returns by attempt 1")
+        unreachable!("h2c request retry loop always returns by attempt 3")
     }
 }
 
@@ -455,6 +563,83 @@ mod tests {
         let _ = release_stream_tx.send(());
         assert_eq!(slow_req.await.unwrap(), "slow-1");
         assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scales_out_connections_beyond_max_concurrent_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        // All 5 streams must arrive simultaneously before any stream responds;
+        // with max_concurrent_streams(2), a single-connection pool deadlocks here!
+        let barrier = Arc::new(tokio::sync::Barrier::new(5));
+        let barrier_bg = barrier.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                let barrier = barrier_bg.clone();
+                tokio::spawn(async move {
+                    let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                    builder.max_concurrent_streams(2);
+                    let _ = builder
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let barrier = barrier.clone();
+                                async move {
+                                    barrier.wait().await;
+                                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                                        format!("ok-{conn_id}"),
+                                    ))))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+        let pool = Arc::new(Pool::default());
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..5 {
+            let pool = pool.clone();
+            let connector = connector.clone();
+            let target = target.clone();
+            tasks.spawn(async move {
+                let req = Request::get(format!("http://xray.example/stream/{i}"))
+                    .version(Version::HTTP_2)
+                    .body(empty_body())
+                    .unwrap();
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    pool.request(&connector, target, req),
+                )
+                .await
+                .expect("must scale out instead of deadlocking at max_concurrent_streams")
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                resp.into_body().collect().await.unwrap().to_bytes()
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            let body = res.unwrap();
+            assert!(body.starts_with(b"ok-"));
+        }
+        assert!(
+            accepts.load(Ordering::Relaxed) >= 3,
+            "expected >= 3 h2c connections for 5 simultaneous streams with max_concurrent_streams=2, got {}",
+            accepts.load(Ordering::Relaxed)
+        );
         server.abort();
     }
 }

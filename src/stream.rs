@@ -23,6 +23,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, Sleep, sleep, timeout},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -212,7 +213,7 @@ impl DnsCache {
                 format!("timed out connecting to {host}:{port}"),
             ));
         }
-        let ips = timeout(remaining, self.resolve_fresh(host, port))
+        let ips = timeout(remaining, Box::pin(self.resolve_fresh(host, port)))
             .await
             .map_err(|_| {
                 io::Error::new(
@@ -296,7 +297,7 @@ impl UpstreamTarget {
             Self::Addr(addr) => timeout(budget, TcpStream::connect(*addr))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?,
-            Self::Host(host, port) => dns_cache.connect(host, *port, budget).await,
+            Self::Host(host, port) => Box::pin(dns_cache.connect(host, *port, budget)).await,
             Self::Raw(raw) => timeout(budget, TcpStream::connect(raw.as_str()))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?,
@@ -444,6 +445,14 @@ pub(crate) async fn bind_listener(address: SocketAddr, _reuse_port: bool) -> Res
     Ok(TcpListener::bind(address).await?)
 }
 
+pub(crate) fn configure_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
+
 impl StreamProxy {
     pub(crate) async fn serve_socket(&self, client: TcpStream) -> Result<()> {
         let addresses =
@@ -460,8 +469,27 @@ impl StreamProxy {
 
     pub(crate) async fn serve_socket_with_addresses(
         &self,
+        client: TcpStream,
+        addresses: Option<Addresses>,
+    ) -> Result<()> {
+        self.serve_socket_inner(client, addresses, None).await
+    }
+
+    pub(crate) async fn serve_socket_with_drain(
+        &self,
+        client: TcpStream,
+        addresses: Option<Addresses>,
+        drain: &CancellationToken,
+    ) -> Result<()> {
+        self.serve_socket_inner(client, addresses, Some(drain))
+            .await
+    }
+
+    async fn serve_socket_inner(
+        &self,
         mut client: TcpStream,
         addresses: Option<Addresses>,
+        drain: Option<&CancellationToken>,
     ) -> Result<()> {
         let (sni, prefix) = match self.listener.mode {
             StreamMode::Tcp => (None, BytesMut::new()),
@@ -469,11 +497,20 @@ impl StreamProxy {
                 let mut prefix = BytesMut::with_capacity(
                     self.listener.max_handshake_bytes.min(INITIAL_PREFIX_CAP),
                 );
-                let sni = timeout(
+                let read_future = timeout(
                     Duration::from_secs(self.listener.handshake_timeout_secs),
                     read_sni(&mut client, &mut prefix, self.listener.max_handshake_bytes),
-                )
-                .await
+                );
+                let sni = match drain {
+                    Some(drain) => {
+                        tokio::select! {
+                            biased;
+                            _ = drain.cancelled() => return Ok(()),
+                            result = read_future => result,
+                        }
+                    }
+                    None => read_future.await,
+                }
                 .context("timed out reading TLS ClientHello")??;
                 (sni, prefix)
             }
@@ -484,8 +521,7 @@ impl StreamProxy {
                 sni.as_deref().unwrap_or("<absent>")
             )
         })?;
-        self.relay(client, route, prefix, sni.as_deref(), addresses)
-            .await
+        self.relay(client, route, prefix, sni, addresses).await
     }
 
     pub(crate) fn handshake_settings(&self) -> (Duration, usize) {
@@ -495,17 +531,32 @@ impl StreamProxy {
         )
     }
 
+    pub(crate) async fn relay_by_index(
+        &self,
+        client: TcpStream,
+        route_index: usize,
+        prefix: BytesMut,
+        sni: Option<String>,
+        addresses: Option<Addresses>,
+    ) -> Result<()> {
+        let route = self
+            .routes
+            .get(route_index)
+            .ok_or_else(|| anyhow!("stream route index {route_index} out of bounds"))?;
+        self.relay(client, route, prefix, sni, addresses).await
+    }
+
     pub(crate) async fn relay(
         &self,
         mut client: TcpStream,
         route: &StreamRoute,
         prefix: BytesMut,
-        sni: Option<&str>,
+        sni: Option<String>,
         addresses: Option<Addresses>,
     ) -> Result<()> {
-        client.set_nodelay(true)?;
+        configure_tcp_socket(&client);
         let (mut upstream, upstream_address) = self.connect_upstream(route).await?;
-        upstream.set_nodelay(true)?;
+        configure_tcp_socket(&upstream);
         let idle = Duration::from_secs(self.listener.idle_timeout_secs);
         if route.proxy_protocol.is_some() || !prefix.is_empty() {
             timeout(idle, async {
@@ -524,13 +575,14 @@ impl StreamProxy {
             .await
             .context("timed out writing stream preface to upstream")??;
         }
-        // Release the handshake buffer immediately before entering the long-lived relay loop.
+        // Release handshake buffers immediately before entering the long-lived relay loop.
         drop(prefix);
         debug!(
-            sni = sni.unwrap_or("-"),
+            sni = sni.as_deref().unwrap_or("-"),
             upstream = %upstream_address,
             "stream connected"
         );
+        drop(sni);
         copy_bidirectional_idle(&mut client, &mut upstream, idle).await?;
         Ok(())
     }
@@ -589,14 +641,14 @@ impl StreamProxy {
         Err(last_error.unwrap_or_else(|| anyhow!("failed to connect to any upstream")))
     }
 
-    pub(crate) fn route(&self, sni: Option<&str>) -> Option<&StreamRoute> {
+    pub(crate) fn route_index(&self, sni: Option<&str>) -> Option<usize> {
         match self.listener.mode {
-            StreamMode::Tcp => self.routes.first(),
+            StreamMode::Tcp => (!self.routes.is_empty()).then_some(0),
             StreamMode::TlsPassthrough => {
                 let fallback = || {
                     self.routes
                         .iter()
-                        .find(|route| route.sni.as_deref() == Some("*"))
+                        .position(|route| route.sni.as_deref() == Some("*"))
                 };
                 let Some(sni) = sni.map(|sni| sni.trim_end_matches('.').to_ascii_lowercase())
                 else {
@@ -604,9 +656,9 @@ impl StreamProxy {
                 };
                 self.routes
                     .iter()
-                    .find(|route| route.sni.as_deref() == Some(sni.as_str()))
+                    .position(|route| route.sni.as_deref() == Some(sni.as_str()))
                     .or_else(|| {
-                        self.routes.iter().find(|route| {
+                        self.routes.iter().position(|route| {
                             route
                                 .sni
                                 .as_deref()
@@ -616,6 +668,14 @@ impl StreamProxy {
                     .or_else(fallback)
             }
         }
+    }
+
+    pub(crate) fn route_specificity(&self, index: usize) -> u8 {
+        self.routes.get(index).map_or(0, StreamRoute::specificity)
+    }
+
+    pub(crate) fn route(&self, sni: Option<&str>) -> Option<&StreamRoute> {
+        self.route_index(sni).map(|index| &self.routes[index])
     }
 }
 
@@ -909,19 +969,8 @@ impl Direction {
 
     #[inline]
     fn clear_pending(&mut self) {
-        self.pending.clear();
+        self.pending = Vec::new();
         self.written = 0;
-        if self.pending.capacity() > SCRATCH_BUF_SIZE {
-            self.pending.shrink_to(SCRATCH_BUF_SIZE);
-        }
-    }
-
-    #[inline]
-    fn release_if_empty(&mut self) {
-        if !self.has_pending() && self.pending.capacity() > 0 {
-            self.pending = Vec::new();
-            self.written = 0;
-        }
     }
 }
 
@@ -1002,8 +1051,7 @@ fn poll_direction(
                         }
                         Poll::Ready(Err(err)) => return Err(err),
                         Poll::Pending => {
-                            dir.pending.clear();
-                            dir.pending.extend_from_slice(&filled[offset..]);
+                            dir.pending = filled[offset..].to_vec();
                             dir.written = 0;
                             return Ok(DirOutcome::Pending);
                         }
@@ -1079,8 +1127,6 @@ impl Future for BiCopy<'_> {
                     )
                     .into()));
                 }
-                this.c2u.release_if_empty();
-                this.u2c.release_if_empty();
             }
             if let Some(next_deadline) = Instant::now().checked_add(this.tick) {
                 this.sleep.as_mut().reset(next_deadline);
@@ -1672,5 +1718,55 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn direction_clear_pending_immediately_releases_heap_capacity() {
+        let mut dir = Direction::new();
+        assert_eq!(dir.pending.capacity(), 0);
+        dir.pending = vec![0xAB; 4096];
+        dir.written = 4096;
+        assert!(!dir.has_pending());
+        assert!(dir.pending.capacity() >= 4096);
+        dir.clear_pending();
+        assert_eq!(dir.pending.len(), 0);
+        assert_eq!(dir.pending.capacity(), 0);
+        assert_eq!(dir.written, 0);
+    }
+
+    #[tokio::test]
+    async fn tls_passthrough_serve_socket_with_drain_exits_on_cancelled_drain() {
+        let proxy = StreamProxy::new(StreamConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: StreamMode::TlsPassthrough,
+            routes: vec![crate::config::StreamRouteConfig {
+                sni: Some("*".to_owned()),
+                upstreams: vec!["127.0.0.1:9".to_owned()],
+                proxy_protocol: None,
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 30,
+            max_handshake_bytes: 16384,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (_client, (server, _)) = (client.unwrap(), accepted.unwrap());
+
+        let drain = CancellationToken::new();
+        let drain_trigger = drain.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drain_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let res = proxy.serve_socket_with_drain(server, None, &drain).await;
+        assert!(res.is_ok());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "serve_socket_with_drain did not exit promptly on drain cancellation"
+        );
     }
 }

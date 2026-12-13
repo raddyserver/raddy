@@ -313,8 +313,13 @@ impl HeldUpstream {
     }
 }
 
+enum FastExit<S> {
+    Done,
+    Delegate(S, Bytes),
+}
+
 pub(crate) async fn serve_connection_with_drain<S>(
-    mut stream: S,
+    stream: S,
     server: Arc<Server>,
     peer: SocketAddr,
     secure: bool,
@@ -323,13 +328,31 @@ pub(crate) async fn serve_connection_with_drain<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let peer_ip = peer.ip().to_string();
+    match run_fast_loop(stream, &server, peer, secure, &connections.drain).await? {
+        FastExit::Done => Ok(()),
+        FastExit::Delegate(stream, prefix) => {
+            delegate_to_hyper(stream, prefix, server, peer, secure, connections).await
+        }
+    }
+}
+
+async fn run_fast_loop<S>(
+    mut stream: S,
+    server: &Server,
+    peer: SocketAddr,
+    secure: bool,
+    drain: &CancellationToken,
+) -> Result<FastExit<S>, BoxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let max_header_size = server.max_header_size();
-    let mut down_read = BytesMut::with_capacity(INITIAL_BUF_CAP);
-    let mut up_write = BytesMut::with_capacity(4 * 1024);
-    let mut up_read = BytesMut::with_capacity(INITIAL_BUF_CAP);
-    let mut down_write = BytesMut::with_capacity(INITIAL_BUF_CAP);
+    let mut down_read = BytesMut::with_capacity(2048);
+    let mut up_write = BytesMut::new();
+    let mut up_read = BytesMut::new();
+    let mut down_write = BytesMut::new();
     let mut header_spans: Vec<HeaderSpan> = Vec::with_capacity(16);
+    let mut peer_ip: Option<String> = None;
     let mut held: Option<HeldUpstream> = None;
 
     loop {
@@ -347,7 +370,7 @@ where
             &mut header_spans,
             &mut held,
             max_header_size,
-            &connections.drain,
+            drain,
         )
         .await?
         {
@@ -355,14 +378,13 @@ where
                 if let Some(h) = held.take() {
                     h.release();
                 }
-                return Ok(());
+                return Ok(FastExit::Done);
             }
             ReadHead::Delegate => {
                 if let Some(h) = held.take() {
                     h.release();
                 }
-                return delegate_to_hyper(stream, down_read, server, peer, secure, connections)
-                    .await;
+                return Ok(FastExit::Delegate(stream, down_read.freeze()));
             }
             ReadHead::Ready(meta) => meta,
         };
@@ -375,8 +397,7 @@ where
                     if let Some(h) = held.take() {
                         h.release();
                     }
-                    return delegate_to_hyper(stream, down_read, server, peer, secure, connections)
-                        .await;
+                    return Ok(FastExit::Delegate(stream, down_read.freeze()));
                 }
             };
             let method = slice(&down_read, parsed.method);
@@ -387,8 +408,7 @@ where
                 if let Some(h) = held.take() {
                     h.release();
                 }
-                return delegate_to_hyper(stream, down_read, server, peer, secure, connections)
-                    .await;
+                return Ok(FastExit::Delegate(stream, down_read.freeze()));
             };
             let path_only = path_str.split_once('?').map_or(path_str, |(p, _)| p);
             server.resolve_fast_proxy(&host, method_str, path_only, secure)
@@ -398,7 +418,7 @@ where
             if let Some(h) = held.take() {
                 h.release();
             }
-            return delegate_to_hyper(stream, down_read, server, peer, secure, connections).await;
+            return Ok(FastExit::Delegate(stream, down_read.freeze()));
         };
 
         // For requests with a Content-Length body, check if the full body is already buffered
@@ -410,8 +430,7 @@ where
                 if let Some(h) = held.take() {
                     h.release();
                 }
-                return delegate_to_hyper(stream, down_read, server, peer, secure, connections)
-                    .await;
+                return Ok(FastExit::Delegate(stream, down_read.freeze()));
             }
             let total_needed = parsed.header_len + body_len;
             if down_read.len() < total_needed {
@@ -421,10 +440,21 @@ where
                 if let Some(h) = held.take() {
                     h.release();
                 }
-                return delegate_to_hyper(stream, down_read, server, peer, secure, connections)
-                    .await;
+                return Ok(FastExit::Delegate(stream, down_read.freeze()));
             }
         }
+
+        // Lazily initialize fast-proxy buffers only once a request actually takes the fast path.
+        if up_write.capacity() == 0 {
+            up_write.reserve(4 * 1024);
+        }
+        if up_read.capacity() == 0 {
+            up_read.reserve(INITIAL_BUF_CAP);
+        }
+        if down_write.capacity() == 0 {
+            down_write.reserve(INITIAL_BUF_CAP);
+        }
+        let peer_ip_str = peer_ip.get_or_insert_with(|| peer.ip().to_string());
 
         // Format upstream HTTP/1.1 request (headers + inline body) directly into `up_write`.
         format_upstream_request(
@@ -432,7 +462,7 @@ where
             &down_read,
             &parsed,
             &header_spans,
-            &peer_ip,
+            peer_ip_str,
             secure,
             proxy.header_up(),
         );
@@ -445,10 +475,10 @@ where
         down_read.advance(parsed.header_len + body_len);
 
         // Execute upstream exchange with retries, pooling, and streaming response relay.
-        let close_downstream = client_close || connections.drain.is_cancelled();
+        let close_downstream = client_close || drain.is_cancelled();
         let outcome = forward_exchange(
             &mut stream,
-            &server,
+            server,
             site,
             proxy,
             &up_write,
@@ -466,14 +496,14 @@ where
             if let Some(h) = held.take() {
                 h.release();
             }
-            return Ok(());
+            return Ok(FastExit::Done);
         }
     }
 }
 
 async fn delegate_to_hyper<S>(
     stream: S,
-    down_read: BytesMut,
+    prefix: Bytes,
     server: Arc<Server>,
     peer: SocketAddr,
     secure: bool,
@@ -482,7 +512,7 @@ async fn delegate_to_hyper<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let buffered = GenericBufferedStream::new(down_read.freeze(), stream);
+    let buffered = GenericBufferedStream::new(prefix, stream);
     if secure {
         crate::server::serve_http1_with_drain(buffered, server, peer, true, connections).await
     } else {
@@ -1692,7 +1722,11 @@ async fn relay_response<S: AsyncWrite + Unpin>(
             }
         }
         RespBodyMode::Chunked => {
-            write_all_timed(downstream, down_write).await?;
+            if up_read.is_empty() {
+                write_all_flush(downstream, down_write).await?;
+            } else {
+                write_all_timed(downstream, down_write).await?;
+            }
             relay_chunked_body(&mut upstream, downstream, up_read, stream_idle_timeout).await?;
             if !resp.upstream_close && up_read.is_empty() {
                 *held = Some(HeldUpstream {
@@ -2556,6 +2590,78 @@ mod tests {
             "{hyper_text}"
         );
         assert!(hyper_text.ends_with("\r\n\r\nvia-hyper"), "{hyper_text}");
+
+        drop(client);
+        proxy_task.await.unwrap().unwrap();
+        origin_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_proxy_flushes_chunked_headers_before_first_chunk() {
+        use tokio::net::TcpListener;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (send_chunk_tx, send_chunk_rx) = tokio::sync::oneshot::channel::<()>();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let mut b = [0u8; 1024];
+            let _ = sock.read(&mut b).await.unwrap();
+            // Send 200 OK chunked headers with NO chunk yet; wait until client confirms headers arrived.
+            sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+            let _ = send_chunk_rx.await;
+            sock.write_all(b"5\r\nhello\r\n0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+            http://stream.test {{
+                reverse_proxy http://{origin_addr}
+            }}
+            "#
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let (mut client, server_io) = tokio::io::duplex(8192);
+        let peer: SocketAddr = "127.0.0.1:43219".parse().unwrap();
+        let proxy_task = tokio::spawn(serve_connection_with_drain(
+            server_io,
+            server,
+            peer,
+            false,
+            crate::runtime::Connections::default(),
+        ));
+
+        client
+            .write_all(
+                b"GET /xhttp/down HTTP/1.1\r\nHost: stream.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = timeout(Duration::from_secs(2), client.read(&mut tmp))
+                .await
+                .expect("200 OK chunked headers must flush before first chunk")
+                .unwrap();
+            assert!(n > 0);
+            head.extend_from_slice(&tmp[..n]);
+        }
+        let head_str = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        assert!(head_str.starts_with("http/1.1 200 ok\r\n"), "{head_str}");
+        assert!(head_str.contains("transfer-encoding: chunked\r\n"));
+
+        // Now release first chunk and verify complete delivery.
+        let _ = send_chunk_tx.send(());
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"5\r\nhello\r\n0\r\n\r\n");
 
         drop(client);
         proxy_task.await.unwrap().unwrap();
