@@ -16,7 +16,7 @@ RUN apt-get update \
 COPY --from=build /build/target/release/raddy /usr/local/bin/raddy
 COPY LICENSE NOTICE /usr/share/doc/raddy/
 RUN setcap cap_net_bind_service=+ep /usr/local/bin/raddy
-LABEL org.opencontainers.image.description="Raddy HTTP(S) and TCP reverse proxy"
+LABEL org.opencontainers.image.description="Raddy high-performance HTTPS reverse proxy, static file server, and Layer 4 TLS/TCP proxy"
 EXPOSE 80/tcp 443/tcp
 USER 10001:10001
 WORKDIR /data

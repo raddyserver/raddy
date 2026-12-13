@@ -1,8 +1,19 @@
 # Raddy
 
-Raddy — обратный прокси и файловый сервер на Rust. Он умеет отдавать статику по HTTPS, проксировать приложение и передавать обычный TCP. На одном порту Raddy может завершать HTTPS для одного имени и пропускать TLS к другому сервису.
+Raddy — высокопроизводительный обратный прокси, файловый сервер и Layer 4 TCP/TLS-маршрутизатор на Rust. Он обслуживает сайты с автоматическим HTTPS, проксирует HTTP/1.1, WebSocket и `h2c` (gRPC/XHTTP), а также умеет делить порт `443` между завершением HTTPS, SNI TLS passthrough и обычным TCP.
 
-[English](README.md) · [Настройка](docs/CONFIGURATION.ru.md) · [Замеры](docs/BENCHMARKS.md) · [Релизы](https://github.com/rawtls/raddy/releases)
+[English](README.md) · [Настройка](docs/CONFIGURATION.ru.md) · [Замеры](docs/BENCHMARKS.md) · [История изменений](CHANGELOG.md) · [Релизы](https://github.com/rawtls/raddy/releases)
+
+## Почему Raddy
+
+- **Быстрее nginx на статике, HTTP и HTTPS** (`v0.5.3`, 1 CPU, Linux amd64):
+  - **HTTP-статика (1 КиБ):** `326 060 RPS` (`2.42×` nginx) · **HTTPS-статика:** `157 513 RPS` (`+70.6%` к nginx)
+  - **HTTP reverse proxy:** `119 693 RPS` (`+18.9%` к nginx, `+12.0%` к HAProxy)
+  - **HTTPS reverse proxy:** `94 272 RPS` (`+39.5%` к nginx, `+38.0%` к HAProxy) · **HTTPS reconnect:** `2 842 RPS` (`+61.3%` к nginx)
+  - **Память WebSocket:** `136.0 МиБ` на 10 000 открытых WSS-туннелей и `234.0 → 33.2 МиБ` на 20 000 туннелей (`~10 КиБ/туннель`, `-58.3%` к `v0.5.2`)
+- **Автоматический HTTPS из коробки:** **ACME HTTP-01** без настройки и без токена Cloudflare, а также **Cloudflare DNS-01** (включая wildcard-сертификаты, двухфазную публикацию TXT и проверку по авторитетным NS).
+- **Общий порт для HTTPS и Layer 4:** завершение HTTPS, SNI TLS passthrough (например, Xray REALITY) и обычный TCP на одном порту, PROXY protocol v1/v2 (строгий и смешанный `from_trusted`), несколько backend в `proxy { to ... }` с round-robin и failover, а также TTL-кэш DNS (`0` лишних запросов после прогрева).
+- **Современные транспорты и перезагрузка без простоя:** однозадачный быстрый путь HTTP/1.1 reverse proxy, многосоединительный пул `h2c://` для gRPC/XHTTP, zero-heap в простое `WsRelay` для WebSocket и горячая перезагрузка по `SIGUSR1` с сохранением активных рукопожатий и туннелей.
 
 ## Быстрый старт
 
@@ -14,23 +25,24 @@ Raddy — обратный прокси и файловый сервер на Ru
 }
 ```
 
-Запустите контейнер:
+Запустите контейнер (`ghcr.io/rawtls/raddy:v0.5.3` или `:latest` для последнего стабильного релиза):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
-  ghcr.io/rawtls/raddy:v0.5.1
+  ghcr.io/rawtls/raddy:v0.5.3
 ```
 
-Откройте `http://127.0.0.1:8080/`. Для этого примера не нужны домен или токен Cloudflare. Для развёртывания на Linux есть [пример Docker Compose](docs/CONFIGURATION.ru.md#docker-compose-linux-сеть-хоста) с отдельным томом для сертификатов и ротацией логов.
+Откройте `http://127.0.0.1:8080/`. Для этого примера не нужны домен или токен Cloudflare. Для развёртывания на Linux с отдельным томом для сертификатов и ротацией логов смотрите [пример Docker Compose (Linux, сеть хоста)](docs/CONFIGURATION.ru.md#docker-compose-linux-сеть-хоста).
 
 ## Что дальше
 
-- [Включить HTTPS через Cloudflare DNS-01](docs/CONFIGURATION.md#cloudflare-dns-01)
-- [Настроить TCP и TLS passthrough](docs/CONFIGURATION.ru.md#tcp-и-tls-passthrough)
-- [Сравнить стабильные релизы: скорость HTTPS и память после закрытия 20 000 WebSocket-туннелей](docs/BENCHMARKS.releases.md).
-- Сравнить Raddy, Caddy, nginx, Traefik, HAProxy и Pingap: [HTTP/HTTPS-прокси](docs/BENCHMARKS.proxy.md) · [TCP/TLS passthrough](docs/BENCHMARKS.layer4.md). Отдельно — [прямая раздача статики](docs/BENCHMARKS.md).
+- [Автоматический HTTPS без токена Cloudflare (ACME HTTP-01)](docs/CONFIGURATION.ru.md#автоматический-https-http-01)
+- [Автоматический HTTPS и wildcard через Cloudflare DNS-01](docs/CONFIGURATION.ru.md#cloudflare-dns-01)
+- [TCP, TLS passthrough, маршрутизация и PROXY protocol](docs/CONFIGURATION.ru.md#tcp-и-tls-passthrough)
+- [Сравнить стабильные релизы `v0.5.1` → `v0.5.2` → `v0.5.3`: скорость HTTPS и память 20 000 WSS-туннелей](docs/BENCHMARKS.releases.md)
+- Сравнить Raddy, nginx, HAProxy, Caddy, Traefik и Pingap: [HTTP/HTTPS-прокси](docs/BENCHMARKS.proxy.md) · [TCP/TLS passthrough](docs/BENCHMARKS.layer4.md) · [Прямая раздача статики](docs/BENCHMARKS.md)
 
-Проект развивается. Поддержка синтаксиса Caddyfile частичная: Raddy [не является полной заменой Caddy](docs/CONFIGURATION.ru.md#границы-совместимости).
+Raddy поддерживает подмножество синтаксиса Caddyfile и JSON и [не является полной заменой Caddy](docs/CONFIGURATION.ru.md#границы-совместимости).
 
-[Apache-2.0](LICENSE) · [Сообщить об уязвимости](SECURITY.md)
+[Apache-2.0](LICENSE) · [История изменений](CHANGELOG.md) · [Сообщить об уязвимости](SECURITY.md)

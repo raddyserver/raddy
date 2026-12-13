@@ -17,8 +17,8 @@
 <text x="42" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTP static file</text>
 <text x="42" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="158" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="158" width="9.32" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.15 ms</text>
+<rect x="120" y="158" width="7.25" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.12 ms</text>
 <text x="42" y="202" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="189" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="189" width="251.00" height="15" rx="4" fill="#7dd3fc"/>
@@ -35,8 +35,8 @@
 <text x="506" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS static · keep-alive</text>
 <text x="506" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="158" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="158" width="30.65" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.56 ms</text>
+<rect x="584" y="158" width="12.88" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.24 ms</text>
 <text x="506" y="202" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="189" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="189" width="251.00" height="15" rx="4" fill="#7dd3fc"/>
@@ -53,8 +53,8 @@
 <text x="42" y="355" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS static · new connections</text>
 <text x="42" y="392" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="379" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="379" width="106.52" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="392" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.26 ms</text>
+<rect x="120" y="379" width="105.43" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="392" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.21 ms</text>
 <text x="42" y="423" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="410" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="410" width="251.00" height="15" rx="4" fill="#7dd3fc"/>
@@ -71,8 +71,8 @@
 <text x="506" y="355" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS reverse proxy · POST</text>
 <text x="506" y="392" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="379" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="379" width="102.31" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="392" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.54 ms</text>
+<rect x="584" y="379" width="106.51" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="392" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.64 ms</text>
 <text x="506" y="423" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="410" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="410" width="251.00" height="15" rx="4" fill="#7dd3fc"/>

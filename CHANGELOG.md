@@ -1,0 +1,110 @@
+# Changelog
+
+All notable changes to Raddy are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.5.3] - 2026-12-13
+
+### Added
+
+- **Automatic HTTPS via ACME HTTP-01**: Named HTTPS sites without local PEM files or Cloudflare credentials now obtain and renew certificates automatically using ACME HTTP-01 challenges, with cached certificates loaded immediately on restart.
+- **Inbound TLS cipher preference (`tls_cipher_preference`)**: Global option (`auto`, `client`, `chacha20`, `aes128`) that automatically prefers ChaCha20-Poly1305 on x86-64 CPUs lacking AES-NI + PCLMULQDQ and honors client preference elsewhere.
+- **Direct HTTP/1.1 reverse-proxy fast path and pooling**: Added a single-task HTTP/1.1 → HTTP/1.1 proxy relay (`http1_proxy_fast`) and per-upstream HTTP/1.1 connection pool (`http1_pool on|off`, enabled by default) with seamless mid-connection fallback to Hyper for upgrades, streaming/duplex uploads, and custom route pipelines.
+- **Multi-connection `h2c://` upstream pool**: Replaced per-host `h2c` clients with an origin-keyed HTTP/2 cleartext pool that multiplexes multi-host traffic and automatically scales out to additional connections when `SETTINGS_MAX_CONCURRENT_STREAMS` is saturated (supporting high-concurrency gRPC and Xray XHTTP `stream-up-h2c`).
+- **Layer 4 `proxy { to ... }` syntax**: Added support for the `to` subdirective inside `tls://`, `tcp://`, and `layer4` `proxy` blocks for configuring multiple upstreams consistently with `reverse_proxy`.
+- **Layer 4 DNS TTL cache**: Added an in-memory TTL-respecting DNS cache for Layer 4 upstream connections with stale-IP invalidation on connection refusal or timeout and multi-IP failover.
+- **Integration test coverage**: Added end-to-end tests for ACME HTTP-01 (`tests/acme_http01.py`), HTTP/1.1 pooling (`tests/http1_pool.py`), TLS cipher preference (`tests/tls_cipher_preference.py`), and long-lived tunnel churn (`tests/tunnel_churn.py`).
+
+### Changed
+
+- **Zero-heap idle WebSocket relay (`WsRelay`)**: Replaced per-direction `BytesMut` buffers and `tokio::io::split` locks with a single-future relay using a stack scratch buffer and lazy backpressure buffers released immediately on drain, cutting idle WSS buffer overhead to zero bytes per tunnel.
+- **Lock-free Layer 4 `BiCopy` relay**: Rewrote TCP/TLS passthrough forwarding as a single-future bidirectional relay with immediate backpressure buffer release and `SO_KEEPALIVE` (60s idle / 15s interval) on client and upstream sockets.
+- **Reload-clean shared-port TLS dispatch**: Shared HTTPS + TLS passthrough listeners (`Endpoint::Tls`) now drop previous-generation `Server`, `CertificateStore`, `StaticFiles`, and connection pools and box HTTPS tail calls before entering long-lived passthrough (e.g., Xray REALITY) tunnels.
+- **Static file fast path**: Optimized plain HTTP static serving with single-syscall responses, single-flight cache fills, a process-wide cached FD budget, cooperative yielding under HTTP pipelining, and zero-copy `sendfile` progress deadline tracking on Linux and macOS.
+- **Faster ACME DNS-01 provisioning**: Enabled concurrent certificate issuance, two-phase DNS-01 TXT creation, authoritative NS propagation checks (preventing recursive `NXDOMAIN` negative caching), and concurrent TXT cleanup.
+- **Benchmarks and documentation**: Refreshed HTTP static, reverse proxy, Layer 4, DNS reconnect, and release-to-release benchmarks and charts (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/BENCHMARKS.releases.md](docs/BENCHMARKS.releases.md)).
+
+### Fixed
+
+- **WebSocket idle timeout regression**: Ensured `stream_idle_timeout` does not close idle upgraded WebSocket tunnels, preserving the documented behavior of no idle timeout after `101 Switching Protocols` and a 10-second half-close grace window after EOF.
+- **HTTP/1.1 proxy framing and pooling**:
+  - Enforced strict ASCII hex digit validation and checked `chunk_size + 2` overflow before forwarding chunk-size lines; capped cumulative chunk trailers at 64 KiB and stripped forbidden framing/hop-by-hop trailers.
+  - Made `HEAD`, `GET`, and `OPTIONS` checks case-sensitive, omitted error bodies on `HEAD` `502`/`503`/`504` keep-alive responses, rejected duplicate `Transfer-Encoding`, deduplicated identical `Content-Length`, stripped `Content-Length` on `204 No Content`, and rejected control characters in upstream response headers/reason phrases.
+  - Added dynamic fallback for upstream responses with >64 headers and >8 custom `Connection` hop-by-hop tokens.
+  - Verified pooled TCP sockets before reuse (discarding unsolicited upstream `408` and `CLOSE_WAIT` sockets), prevented replays after `1xx` interim responses or malformed upstream HTTP responses, and flushed chunked response headers immediately over TLS before awaiting the first chunk.
+  - Prevented cross-user head-of-line blocking in `http1_pool` when an upstream returns an early response while a streaming upload body is still open.
+  - Released sticky upstream sockets on partial client headers, enforced `max_header_size` on complete fast-path headers, and returned `TimedOut` instead of delegating timed-out slow-header clients.
+- **HTTP/2 (`h2c`) recovery**: Fixed graceful `GOAWAY` races while streams are in flight and avoided evicting healthy connections on transient `REFUSED_STREAM`.
+- **Routing, expressions, and static files**:
+  - Fixed `handle_path` prefix stripping for percent-encoded dot-segments (`/%2e/...`, `/x/%2e%2e/...`) and `%2f` separators, and preserved both stripped prefixes and `?query` strings on `301` directory redirects.
+  - Aligned `ResponseHeaders` fast static path with the slow path when `Set` and `Add` target the same header, and re-evaluated matchers on consecutive `rewrite` rules inside ordered `route` blocks.
+  - Fixed CEL placeholder scanning across `//` line comments and 4-quote triple-string endings, and fixed `normalize_regexp` handling of leading `]` in character classes and `(?x)` comments.
+  - Fixed stale large-file cache refresh on in-place edits and unlinked FDs (`nlink == 0` on Linux) for both `GET` and `HEAD`, preserving `403`/`500` errors instead of reporting `404`.
+- **Runtime, reload, and TLS passthrough**:
+  - Fixed `max_connections` double-counting on WebSocket upgrades by using a reference-counted admission lease.
+  - Updated idle `accept()` workers to release previous-generation state immediately on `SIGUSR1` reloads and bound `Server::run` HTTP listeners before spawning ACME renewals.
+  - Allowed spec-valid multi-record 16 KiB TLS ClientHellos in `read_sni`, rejected multi-trailing-dot SNIs, and handled graceful drain cancellation during TLS passthrough handshakes.
+- **ACME and Cloudflare**:
+  - Preserved fallback reads from legacy `v0.5.2` certificate cache directories on upgrade, drained sibling DNS-01 cleanups on concurrent issuance errors, added idempotent `81058` duplicate recovery to `Cloudflare::set_records`, ignored zero/past `Retry-After` values, and prevented 60-second renewal loops on short-lived or clock-skewed certificates.
+
+### Security
+
+- Enforced strict RFC 3986 origin-form URI byte validation in the HTTP/1.1 proxy fast path (closing `#` fragment and illegal-character route-matcher bypasses) and strict `Host` validation (validating bracketed IPv6 with `Ipv6Addr`, rejecting port `0`/leading zeros and malformed dots, and requiring `:authority`/`Host` on HTTP/2).
+- Eliminated exponential backtracking (ReDoS) in escaped path glob matching (`PathMode::Escaped`) with failure memoization and a bounded step budget, and fixed wildcard metacharacter handling after `*`/`%*`.
+- Escaped backslashes in static directory redirect `Location` headers to prevent `/\host/` open redirects, and enforced directory-inode protection from the first request for lazily created external/bind-mounted `data_dir` paths.
+- Tightened ACME DNS-01 `identifier_allowed` wildcard verification, restricted IP hosts to `GeneralName::IPAddress` SAN matching only, and eliminated a `0o755` TOCTOU window when creating secret directories.
+
+## [0.5.2] - 2026-12-08
+
+### Added
+
+- **Mixed direct TLS and trusted PROXY listener (`proxy_protocol_accept <port> from_trusted ...`)**: Allows a single TLS-capable port (such as 443) to require PROXY protocol v1/v2 headers from trusted load balancers while accepting direct TLS clients without a PROXY header.
+- **Tuned jemalloc allocator on Linux**: Enabled `tikv-jemallocator` with `background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0` on Linux builds to return memory promptly after connection bursts, overridable via `_RJEM_MALLOC_CONF`.
+- **Release benchmarks**: Added Debian stable release comparison benchmarks (`v0.5.1` vs `v0.5.2`) and Pingap comparisons.
+
+### Fixed
+
+- Waited for mixed listener reload completion before probing during graceful reload transitions.
+
+## [0.5.1] - 2026-11-23
+
+### Added
+
+- **Multiline site address lists**: Supported trailing commas in Caddyfile HTTP(S) site blocks to continue address lists across multiple lines with comments and blank lines.
+- **Bounded WebSocket half-close handling**: Added a 10-second half-close grace period once either peer sends EOF on an upgraded WebSocket connection while keeping active/idle WebSocket tunnels free of idle timeouts (`tests/ws_half_close.py`).
+
+## [0.5.0] - 2026-11-22
+
+### Added
+
+- **Independent multiple HTTPS listeners**: Supported multiple HTTPS ports with independent bind addresses, SNI certificate selection, and HTTP routes in both Caddyfile (`https://host:port` + `bind`) and JSON (`listen`).
+- Added multi-listener HTTPS integration tests (`tests/https_listeners.py`).
+
+## [0.4.1] - 2026-11-22
+
+### Added
+
+- **Per-route HTTP proxy timeouts**: Added `connect_timeout`, `response_header_timeout`, and `stream_idle_timeout` inside `reverse_proxy` (and `*_secs` JSON equivalents), with duplex upload-activity idle extension on the same HTTP exchange.
+- **Aggregated TLS handshake noise logging**: Added `HandshakeLog` (`src/tls_log.rs`) to log expected pre-handshake closes, invalid TLS record types, and handshake timeouts at debug level and emit per-minute info summaries without client IPs or SNIs (`tests/tls_logging.py`).
+
+## [0.4.0] - 2026-11-20
+
+### Added
+
+- **Xray & proxy hardening**: Expanded HTTP/2 (`h2c`), WebSocket, XHTTP, and Layer 4 TLS passthrough proxying with end-to-end Xray soak testing (`tests/xray_soak.py`) and HTTP proxy integration tests (`tests/http_proxy.py`).
+- **Benchmark suites and documentation**: Made English the default README (`README.md` + `README.ru.md`), added `docs/CONFIGURATION.md` / `docs/CONFIGURATION.ru.md`, and published HTTP static, reverse proxy, and Layer 4 benchmark suites and SVG charts.
+
+## [0.3.0] - 2026-11-20
+
+### Added
+
+- Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
+
+[0.5.3]: https://github.com/rawtls/raddy/compare/v0.5.2...v0.5.3
+[0.5.2]: https://github.com/rawtls/raddy/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/rawtls/raddy/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/rawtls/raddy/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/rawtls/raddy/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/rawtls/raddy/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/rawtls/raddy/releases/tag/v0.3.0

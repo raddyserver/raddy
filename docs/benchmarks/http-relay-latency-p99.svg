@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 694" width="960" height="694" role="img" aria-labelledby="title description">
 <title id="title">Tail latency (p99)</title>
-<desc id="description">Raddy v0.5.2 · Median of run p99 values · milliseconds · lower is better Numeric results are also available in the benchmark table.</desc>
+<desc id="description">Raddy v0.5.3 · Median of run p99 values · milliseconds · lower is better Numeric results are also available in the benchmark table.</desc>
 <rect width="960" height="694" rx="20" fill="#0f172a"/>
 <g font-family="system-ui, -apple-system, sans-serif">
 <text x="28" y="47" fill="#f8fafc" font-size="28" font-weight="700" text-anchor="start">Tail latency (p99)</text>
-<text x="28" y="75" fill="#b0bfd8" font-size="14" font-weight="400" text-anchor="start">Raddy v0.5.2 · Median of run p99 values · milliseconds · lower is better</text>
+<text x="28" y="75" fill="#b0bfd8" font-size="14" font-weight="400" text-anchor="start">Raddy v0.5.3 · Median of run p99 values · milliseconds · lower is better</text>
 <circle cx="374" cy="38" r="5" fill="#34d399"/>
 <text x="387" y="43" fill="#dbe4f4" font-size="15" font-weight="400" text-anchor="start">Raddy</text>
 <circle cx="470" cy="38" r="5" fill="#7dd3fc"/>
@@ -21,8 +21,8 @@
 <text x="42" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTP proxy · keep-alive GET</text>
 <text x="42" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="158" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="158" width="24.74" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.64 ms</text>
+<rect x="120" y="158" width="14.80" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.38 ms</text>
 <text x="42" y="202" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="189" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="189" width="198.87" height="15" rx="4" fill="#7dd3fc"/>
@@ -47,8 +47,8 @@
 <text x="506" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS proxy · keep-alive GET</text>
 <text x="506" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="158" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="158" width="39.64" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">1.08 ms</text>
+<rect x="584" y="158" width="17.66" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">0.48 ms</text>
 <text x="506" y="202" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="189" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="189" width="209.50" height="15" rx="4" fill="#7dd3fc"/>
@@ -73,8 +73,8 @@
 <text x="42" y="417" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS proxy · new connections</text>
 <text x="42" y="454" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="441" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="441" width="79.07" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">4.57 ms</text>
+<rect x="120" y="441" width="94.74" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">5.47 ms</text>
 <text x="42" y="485" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="472" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="472" width="248.49" height="15" rx="4" fill="#7dd3fc"/>
@@ -99,8 +99,8 @@
 <text x="506" y="417" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">HTTPS proxy · keep-alive POST</text>
 <text x="506" y="454" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="441" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="441" width="107.23" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.65 ms</text>
+<rect x="584" y="441" width="103.83" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">2.57 ms</text>
 <text x="506" y="485" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="472" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="472" width="242.92" height="15" rx="4" fill="#7dd3fc"/>

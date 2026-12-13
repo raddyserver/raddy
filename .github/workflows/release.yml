@@ -34,10 +34,21 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.release_tag || github.ref }}
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          expected="${RELEASE_TAG#v}"
+          actual=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Tag $RELEASE_TAG expects Cargo.toml version $expected, found $actual" >&2
+            exit 1
+          fi
       - name: Test locked dependencies
         run: |
           docker run --rm -v "$PWD:/build" -w /build rust:1.94.0-bookworm \
-            bash -ec 'rustup component add clippy && cargo test --locked --all-targets && cargo clippy --locked --all-targets -- -D warnings'
+            bash -ec 'rustup component add rustfmt clippy && cargo fmt --all -- --check && cargo test --locked --all-targets && cargo clippy --locked --all-targets -- -D warnings'
       - name: Build image and exercise a real HTTP request
         env:
           ARCH: ${{ matrix.arch }}
@@ -119,7 +130,12 @@ jobs:
           version="$RELEASE_TAG"
           [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
           flags=()
-          if [[ "$version" == *-rc.* ]]; then flags=(--prerelease --latest=false); fi
+          image_tags=(--tag "$image:$version" --tag "$image:${version#v}")
+          if [[ "$version" == *-rc.* ]]; then
+            flags=(--prerelease --latest=false)
+          else
+            image_tags+=(--tag "$image:latest")
+          fi
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
           for arch in amd64 arm64; do
@@ -128,7 +144,7 @@ jobs:
             docker push "$image:$version-$arch"
           done
           docker buildx imagetools create \
-            --tag "$image:$version" --tag "$image:${version#v}" \
+            "${image_tags[@]}" \
             "$image:$version-amd64" "$image:$version-arm64"
           docker buildx imagetools inspect "$image:$version"
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)

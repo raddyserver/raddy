@@ -1,9 +1,13 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -47,3 +51,4 @@ jobs:
           python3 -B tests/tls_cipher_preference.py target/debug/raddy
           python3 -B tests/https_listeners.py target/debug/raddy
           python3 -B tests/ws_half_close.py target/debug/raddy
+          python3 -B tests/tunnel_churn.py target/debug/raddy

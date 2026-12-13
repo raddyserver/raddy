@@ -2,8 +2,10 @@
 	email admin@example.com
 	data_dir ./raddy-data
 	default_bind 0.0.0.0
+	tls_cipher_preference auto
 
 	# Общий Cloudflare DNS-01 для сайтов с автоматическими сертификатами.
+	# Удалите блок cloudflare, чтобы использовать автоматический HTTP-01.
 	cloudflare {
 		api_token {env.CF_API_TOKEN}
 		# При раздельных правах:
@@ -11,10 +13,21 @@
 	}
 }
 
-# HTTPS + reverse proxy. Для DNS-01 нужен Cloudflare.
+# HTTPS + reverse proxy (HTTP/1.1, WebSocket и h2c/gRPC).
 example.com {
-	reverse_proxy http://127.0.0.1:8081
 	header X-Content-Type-Options nosniff
+
+	handle /grpc.Service/* {
+		reverse_proxy h2c://127.0.0.1:8082
+	}
+
+	handle {
+		reverse_proxy http://127.0.0.1:8081 {
+			connect_timeout 10s
+			response_header_timeout 30s
+			stream_idle_timeout 5m
+		}
+	}
 }
 
 # TLS passthrough: app.example.com — SNI-маршрут, :9443 — listener.
@@ -24,7 +37,9 @@ tls://app.example.com:9443 {
 	idle_timeout 5m
 	handshake_timeout 10s
 	max_handshake_bytes 16384
-	proxy 10.0.0.10:443 10.0.0.11:443
+	proxy {
+		to 10.0.0.10:443 10.0.0.11:443
+	}
 }
 
 tls://*.internal.example.com:9443 {

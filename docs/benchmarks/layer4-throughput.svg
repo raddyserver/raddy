@@ -21,8 +21,8 @@
 <text x="42" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">TCP relay · keep-alive</text>
 <text x="42" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="158" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="158" width="245.23" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">147,346</text>
+<rect x="120" y="158" width="247.49" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">148,705</text>
 <text x="42" y="202" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="189" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="189" width="209.76" height="15" rx="4" fill="#7dd3fc"/>
@@ -47,8 +47,8 @@
 <text x="506" y="134" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">TCP relay · new connections</text>
 <text x="506" y="171" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="158" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="158" width="201.93" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">27,884</text>
+<rect x="584" y="158" width="239.70" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="171" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">33,100</text>
 <text x="506" y="202" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="189" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="189" width="110.93" height="15" rx="4" fill="#7dd3fc"/>
@@ -73,8 +73,8 @@
 <text x="42" y="417" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">TLS passthrough · keep-alive</text>
 <text x="42" y="454" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="120" y="441" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="120" y="441" width="243.24" height="15" rx="4" fill="#34d399"/>
-<text x="451" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">90,484</text>
+<rect x="120" y="441" width="239.07" height="15" rx="4" fill="#34d399"/>
+<text x="451" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">88,930</text>
 <text x="42" y="485" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="120" y="472" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="120" y="472" width="251.00" height="15" rx="4" fill="#7dd3fc"/>
@@ -99,8 +99,8 @@
 <text x="506" y="417" fill="#f8fafc" font-size="18" font-weight="650" text-anchor="start">TLS passthrough · new connections</text>
 <text x="506" y="454" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Raddy</text>
 <rect x="584" y="441" width="251" height="15" rx="4" fill="#32405a"/>
-<rect x="584" y="441" width="248.86" height="15" rx="4" fill="#34d399"/>
-<text x="915" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">1,723</text>
+<rect x="584" y="441" width="241.33" height="15" rx="4" fill="#34d399"/>
+<text x="915" y="454" fill="#dbe4f4" font-size="14" font-weight="650" text-anchor="end">1,671</text>
 <text x="506" y="485" fill="#dbe4f4" font-size="13" font-weight="400" text-anchor="start">Caddy</text>
 <rect x="584" y="472" width="251" height="15" rx="4" fill="#32405a"/>
 <rect x="584" y="472" width="246.71" height="15" rx="4" fill="#7dd3fc"/>

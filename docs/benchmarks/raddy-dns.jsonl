@@ -1,6 +1,6 @@
-{"backend": "127.0.0.1", "samples": 1000, "rate": 100.0, "p50_ms": 1.485, "p99_ms": 2.356, "A": 0, "AAAA": 0}
-{"backend": "origin.raddy.test.", "samples": 1000, "rate": 100.0, "p50_ms": 1.803, "p99_ms": 2.914, "A": 1000, "AAAA": 1000}
-{"backend": "origin.raddy.test.", "samples": 1000, "rate": 100.0, "p50_ms": 1.609, "p99_ms": 2.292, "A": 1000, "AAAA": 1000}
-{"backend": "127.0.0.1", "samples": 1000, "rate": 100.0, "p50_ms": 1.451, "p99_ms": 2.12, "A": 0, "AAAA": 0}
-{"backend": "127.0.0.1", "samples": 1000, "rate": 100.0, "p50_ms": 1.453, "p99_ms": 2.013, "A": 0, "AAAA": 0}
-{"backend": "origin.raddy.test.", "samples": 1000, "rate": 100.0, "p50_ms": 1.613, "p99_ms": 2.31, "A": 1000, "AAAA": 1000}
+{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.72, "p99_ms": 2.951, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.646, "p99_ms": 2.799, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.608, "p99_ms": 2.53, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.551, "p99_ms": 2.332, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.54, "p99_ms": 2.1, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.524, "p99_ms": 2.149, "A": 0, "AAAA": 0}
