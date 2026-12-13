@@ -1,8 +1,9 @@
 use std::{
-    io,
+    fmt, io,
+    net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
@@ -11,18 +12,24 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
+use hickory_resolver::{Resolver, TokioResolver};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     task::JoinSet,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::{StreamConfig, StreamMode},
     proxy_protocol::{self, Addresses, Version},
 };
+
+const INITIAL_PREFIX_CAP: usize = 2048;
+const INITIAL_COPY_BUF: usize = 4 * 1024;
+const MAX_COPY_BUF: usize = 64 * 1024;
+const SHRINK_IDLE_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct BufferedStream {
     prefix: Bytes,
@@ -84,11 +91,70 @@ impl AsyncWrite for BufferedStream {
 pub struct StreamProxy {
     listener: StreamConfig,
     routes: Arc<[StreamRoute]>,
+    resolver: OnceLock<Option<TokioResolver>>,
+}
+
+enum UpstreamTarget {
+    Addr(SocketAddr),
+    Host(String, u16),
+    Raw(String),
+}
+
+impl UpstreamTarget {
+    fn parse(raw: &str) -> Self {
+        if let Ok(addr) = raw.parse::<SocketAddr>() {
+            return Self::Addr(addr);
+        }
+        if let Some((host, port)) = raw.rsplit_once(':')
+            && let Ok(port) = port.parse::<u16>()
+            && !host.is_empty()
+        {
+            let host = host.trim_matches(['[', ']']);
+            return Self::Host(host.to_owned(), port);
+        }
+        Self::Raw(raw.to_owned())
+    }
+
+    async fn connect(&self, resolver: &OnceLock<Option<TokioResolver>>) -> io::Result<TcpStream> {
+        match self {
+            Self::Addr(addr) => TcpStream::connect(*addr).await,
+            Self::Host(host, port) => {
+                let dns = resolver
+                    .get_or_init(|| Resolver::builder_tokio().ok().and_then(|b| b.build().ok()));
+                if let Some(dns) = dns
+                    && let Ok(lookup) = dns.lookup_ip(host.as_str()).await
+                {
+                    let mut last_err = None;
+                    for ip in lookup.iter() {
+                        match TcpStream::connect(SocketAddr::new(ip, *port)).await {
+                            Ok(stream) => return Ok(stream),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    if let Some(err) = last_err {
+                        return Err(err);
+                    }
+                }
+                TcpStream::connect((host.as_str(), *port)).await
+            }
+            Self::Raw(raw) => TcpStream::connect(raw.as_str()).await,
+        }
+    }
+}
+
+impl fmt::Display for UpstreamTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Addr(addr) => write!(f, "{addr}"),
+            Self::Host(host, port) => write!(f, "{host}:{port}"),
+            Self::Raw(raw) => f.write_str(raw),
+        }
+    }
 }
 
 pub(crate) struct StreamRoute {
     sni: Option<String>,
-    upstreams: Vec<String>,
+    upstreams: Vec<UpstreamTarget>,
     next_upstream: AtomicUsize,
     proxy_protocol: Option<Version>,
 }
@@ -103,7 +169,11 @@ impl StreamProxy {
                     .sni
                     .as_deref()
                     .map(|name| name.trim_end_matches('.').to_ascii_lowercase()),
-                upstreams: route.upstreams.clone(),
+                upstreams: route
+                    .upstreams
+                    .iter()
+                    .map(|raw| UpstreamTarget::parse(raw))
+                    .collect(),
                 next_upstream: AtomicUsize::new(0),
                 proxy_protocol: route.proxy_protocol,
             })
@@ -111,6 +181,7 @@ impl StreamProxy {
         Self {
             listener: config,
             routes: routes.into(),
+            resolver: OnceLock::new(),
         }
     }
 
@@ -119,9 +190,44 @@ impl StreamProxy {
     }
 }
 
+pub(crate) fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    )
+}
+
+pub(crate) fn is_resource_accept_error(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    ) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::OutOfMemory
+}
+
 async fn accept_loop(proxy: Arc<StreamProxy>, listener: TcpListener) -> Result<()> {
+    let address = proxy.listener.listen;
+    let mut last_warning: Option<Instant> = None;
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(error) if is_transient_accept_error(&error) => continue,
+            Err(error) if is_resource_accept_error(&error) => {
+                if last_warning.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
+                {
+                    warn!(%address, %error, "accept resource limit; backing off");
+                    last_warning = Some(Instant::now());
+                }
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to accept on {address}"));
+            }
+        };
         let proxy = proxy.clone();
         tokio::spawn(async move {
             if let Err(error) = proxy.serve_socket(stream).await {
@@ -132,21 +238,33 @@ async fn accept_loop(proxy: Arc<StreamProxy>, listener: TcpListener) -> Result<(
 }
 
 pub(crate) fn listener_workers() -> usize {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     return std::thread::available_parallelism().map_or(1, usize::from);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "linux"))]
     return 1;
 }
 
+pub(crate) fn listener_workers_for(address: SocketAddr) -> usize {
+    if address.port() == 0 {
+        return 1;
+    }
+    listener_workers()
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) async fn bind_listener(address: std::net::SocketAddr) -> Result<TcpListener> {
+pub(crate) async fn bind_listener(address: SocketAddr, reuse_port: bool) -> Result<TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(address),
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )?;
     socket.set_reuse_address(true)?;
-    socket.set_reuse_port(true)?;
+    #[cfg(target_os = "linux")]
+    if reuse_port && address.port() != 0 {
+        socket.set_reuse_port(true)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reuse_port;
     socket.set_nonblocking(true)?;
     socket.bind(&socket2::SockAddr::from(address))?;
     socket.listen(4096)?;
@@ -154,7 +272,7 @@ pub(crate) async fn bind_listener(address: std::net::SocketAddr) -> Result<TcpLi
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) async fn bind_listener(address: std::net::SocketAddr) -> Result<TcpListener> {
+pub(crate) async fn bind_listener(address: SocketAddr, _reuse_port: bool) -> Result<TcpListener> {
     Ok(TcpListener::bind(address).await?)
 }
 
@@ -180,7 +298,9 @@ impl StreamProxy {
         let (sni, prefix) = match self.listener.mode {
             StreamMode::Tcp => (None, BytesMut::new()),
             StreamMode::TlsPassthrough => {
-                let mut prefix = BytesMut::with_capacity(self.listener.max_handshake_bytes);
+                let mut prefix = BytesMut::with_capacity(
+                    self.listener.max_handshake_bytes.min(INITIAL_PREFIX_CAP),
+                );
                 let sni = timeout(
                     Duration::from_secs(self.listener.handshake_timeout_secs),
                     read_sni(&mut client, &mut prefix, self.listener.max_handshake_bytes),
@@ -196,7 +316,7 @@ impl StreamProxy {
                 sni.as_deref().unwrap_or("<absent>")
             )
         })?;
-        self.relay(client, route, &prefix, sni.as_deref(), addresses)
+        self.relay(client, route, prefix, sni.as_deref(), addresses)
             .await
     }
 
@@ -211,35 +331,77 @@ impl StreamProxy {
         &self,
         mut client: TcpStream,
         route: &StreamRoute,
-        prefix: &[u8],
+        prefix: BytesMut,
         sni: Option<&str>,
         addresses: Option<Addresses>,
     ) -> Result<()> {
         client.set_nodelay(true)?;
-        let upstream_address = route.select();
-        let mut upstream = timeout(
-            Duration::from_secs(self.listener.connect_timeout_secs),
-            TcpStream::connect(upstream_address),
-        )
-        .await
-        .context("timed out connecting to upstream")?
-        .with_context(|| format!("failed to connect to upstream {upstream_address}"))?;
+        let (mut upstream, upstream_address) = self.connect_upstream(route).await?;
         upstream.set_nodelay(true)?;
         let idle = Duration::from_secs(self.listener.idle_timeout_secs);
         timeout(idle, async {
-            if let Some(version) = route.proxy_protocol {
-                proxy_protocol::write(&mut upstream, version, addresses).await?;
+            match (route.proxy_protocol, prefix.is_empty()) {
+                (Some(version), false) => {
+                    let header = proxy_protocol::encode(version, addresses);
+                    write_all_vectored_pair(&mut upstream, header.as_slice(), &prefix).await
+                }
+                (Some(version), true) => {
+                    proxy_protocol::write(&mut upstream, version, addresses).await
+                }
+                (None, false) => upstream.write_all(&prefix).await,
+                (None, true) => Ok(()),
             }
-            upstream.write_all(prefix).await
         })
-        .await??;
+        .await
+        .context("timed out writing stream preface to upstream")??;
+        // Release the handshake buffer immediately before entering the long-lived relay loop.
+        drop(prefix);
         debug!(
             sni = sni.unwrap_or("-"),
-            upstream = upstream_address,
+            upstream = %upstream_address,
             "stream connected"
         );
         copy_bidirectional_idle(&mut client, &mut upstream, idle).await?;
         Ok(())
+    }
+
+    async fn connect_upstream<'a>(
+        &self,
+        route: &'a StreamRoute,
+    ) -> Result<(TcpStream, &'a UpstreamTarget)> {
+        let count = route.upstreams.len();
+        if count == 0 {
+            bail!("stream route has no upstreams");
+        }
+        let start = route.next_upstream.fetch_add(1, Ordering::Relaxed) % count;
+        let total_budget = Duration::from_secs(self.listener.connect_timeout_secs);
+        let deadline = Instant::now() + total_budget;
+        let mut last_error: Option<anyhow::Error> = None;
+        for attempt in 0..count {
+            let target = &route.upstreams[(start + attempt) % count];
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(last_error
+                    .unwrap_or_else(|| anyhow!("timed out connecting to upstream {target}")));
+            }
+            let left = (count - attempt) as u32;
+            let per_attempt = remaining / left;
+            match timeout(per_attempt, target.connect(&self.resolver)).await {
+                Ok(Ok(stream)) => return Ok((stream, target)),
+                Ok(Err(error)) => {
+                    debug!(upstream = %target, %error, attempt = attempt + 1, count, "stream upstream connect failed");
+                    last_error = Some(
+                        anyhow::Error::new(error)
+                            .context(format!("failed to connect to upstream {target}")),
+                    );
+                }
+                Err(_) => {
+                    debug!(upstream = %target, attempt = attempt + 1, count, "stream upstream connect timed out");
+                    last_error = Some(anyhow!("timed out connecting to upstream {target}"));
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("failed to connect to any upstream")))
     }
 
     pub(crate) fn route(&self, sni: Option<&str>) -> Option<&StreamRoute> {
@@ -272,6 +434,34 @@ impl StreamProxy {
     }
 }
 
+async fn write_all_vectored_pair(
+    stream: &mut TcpStream,
+    mut first: &[u8],
+    mut second: &[u8],
+) -> io::Result<()> {
+    while !first.is_empty() {
+        let written = if second.is_empty() {
+            stream.write(first).await?
+        } else {
+            let slices = [io::IoSlice::new(first), io::IoSlice::new(second)];
+            stream.write_vectored(&slices).await?
+        };
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        if written >= first.len() {
+            second = &second[written - first.len()..];
+            first = &[];
+        } else {
+            first = &first[written..];
+        }
+    }
+    if !second.is_empty() {
+        stream.write_all(second).await?;
+    }
+    Ok(())
+}
+
 impl StreamRoute {
     pub(crate) fn specificity(&self) -> u8 {
         match self.sni.as_deref() {
@@ -279,12 +469,6 @@ impl StreamRoute {
             Some(name) if name.starts_with("*.") => 1,
             Some(_) => 2,
         }
-    }
-}
-
-impl StreamRoute {
-    fn select(&self) -> &str {
-        &self.upstreams[self.next_upstream.fetch_add(1, Ordering::Relaxed) % self.upstreams.len()]
     }
 }
 
@@ -305,20 +489,29 @@ pub(crate) async fn read_sni(
     buffer: &mut BytesMut,
     limit: usize,
 ) -> Result<Option<String>> {
+    // Allow 5-byte TLS record header overhead above the handshake payload limit so a
+    // spec-maximum 16,384-byte TLSPlaintext record fits within the default 16,384 limit.
+    let wire_limit = limit.saturating_add(5);
     let mut record_offset = 0;
     let mut fragmented = Vec::new();
     let mut hello_length = None;
     loop {
         while buffer.len() < record_offset + 5 {
-            read_chunk(stream, buffer, limit).await?;
+            read_chunk(stream, buffer, wire_limit).await?;
         }
         if buffer[record_offset] != 22 {
             bail!("TLS connection does not start with a handshake record");
+        }
+        if buffer[record_offset + 1] != 3 || buffer[record_offset + 2] > 4 {
+            bail!("unsupported TLS record version");
         }
         let record_length = usize::from(u16::from_be_bytes([
             buffer[record_offset + 3],
             buffer[record_offset + 4],
         ]));
+        if record_length == 0 {
+            bail!("empty TLS handshake record");
+        }
         let record_end = record_offset
             .checked_add(
                 5_usize
@@ -326,11 +519,11 @@ pub(crate) async fn read_sni(
                     .ok_or_else(|| anyhow!("TLS record length overflow"))?,
             )
             .ok_or_else(|| anyhow!("TLS record length overflow"))?;
-        if record_end > limit {
+        if record_end > wire_limit {
             bail!("TLS record exceeds handshake limit");
         }
         while buffer.len() < record_end {
-            read_chunk(stream, buffer, limit).await?;
+            read_chunk(stream, buffer, wire_limit).await?;
         }
         let handshake = &buffer[record_offset + 5..record_end];
         if record_offset == 0 && handshake.len() >= 4 {
@@ -356,6 +549,9 @@ async fn read_chunk(stream: &mut TcpStream, buffer: &mut BytesMut, limit: usize)
         bail!("TLS handshake exceeds configured limit");
     }
     let remaining = limit - buffer.len();
+    if buffer.len() == buffer.capacity() {
+        buffer.reserve(remaining.min(4096));
+    }
     if stream.read_buf(&mut buffer.limit(remaining)).await? == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -404,13 +600,15 @@ fn parse_client_hello(data: &[u8]) -> Result<Option<String>> {
     let end = cursor
         .checked_add(extension_bytes)
         .ok_or_else(|| anyhow!("extension length overflow"))?;
-    if end > data.len() {
+    if end != data.len() {
         bail!(
-            "truncated ClientHello extensions: end={} len={}",
+            "invalid ClientHello extensions length: end={} len={}",
             end,
             data.len()
         );
     }
+    let mut result = None;
+    let mut seen_sni = false;
     while cursor < end {
         if cursor + 4 > end {
             bail!("truncated TLS extension header");
@@ -426,14 +624,24 @@ fn parse_client_hello(data: &[u8]) -> Result<Option<String>> {
             cursor = extension_end;
             continue;
         }
+        if seen_sni {
+            bail!("ClientHello contains duplicate SNI extension");
+        }
+        seen_sni = true;
+        if cursor + 2 > extension_end {
+            bail!("truncated SNI extension");
+        }
         let list_length = take_u16(data, cursor)? as usize;
         let mut names = cursor + 2;
         let names_end = names
             .checked_add(list_length)
-            .filter(|end| *end <= extension_end)
-            .ok_or_else(|| anyhow!("truncated SNI extension"))?;
+            .filter(|end| *end == extension_end)
+            .ok_or_else(|| anyhow!("invalid SNI extension length"))?;
         let mut sni = None;
         while names < names_end {
+            if names + 3 > names_end {
+                bail!("truncated SNI entry");
+            }
             let name_type = take_u8(data, names)?;
             let length = take_u16(data, names + 1)? as usize;
             names += 3;
@@ -446,23 +654,25 @@ fn parse_client_hello(data: &[u8]) -> Result<Option<String>> {
                     bail!("ClientHello contains multiple host_name entries");
                 }
                 let name = std::str::from_utf8(&data[names..name_end])?;
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+                let normalized = name.trim_end_matches('.');
+                if normalized.is_empty()
+                    || normalized.split('.').any(|label| {
+                        label.is_empty()
+                            || !label
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    })
                 {
                     bail!("invalid SNI hostname");
                 }
-                sni = Some(name.trim_end_matches('.').to_ascii_lowercase());
+                sni = Some(normalized.to_ascii_lowercase());
             }
             names = name_end;
         }
-        if names != names_end {
-            bail!("invalid SNI extension");
-        }
-        return Ok(sni);
+        result = sni;
+        cursor = extension_end;
     }
-    Ok(None)
+    Ok(result)
 }
 
 fn take_u8(data: &[u8], offset: usize) -> Result<u8> {
@@ -486,17 +696,17 @@ async fn copy_bidirectional_idle(
     let (mut client_read, mut client_write) = client.split();
     let (mut upstream_read, mut upstream_write) = upstream.split();
     let start = Instant::now();
-    let last_write = AtomicU64::new(0);
+    let last_write_ms = AtomicU64::new(0);
     let copying = async {
         tokio::try_join!(
-            copy_direction(&mut client_read, &mut upstream_write, start, &last_write),
-            copy_direction(&mut upstream_read, &mut client_write, start, &last_write),
+            copy_direction(&mut client_read, &mut upstream_write, start, &last_write_ms),
+            copy_direction(&mut upstream_read, &mut client_write, start, &last_write_ms),
         )?;
         Ok(())
     };
     let watchdog = async {
         loop {
-            let latest = Duration::from_nanos(last_write.load(Ordering::Relaxed));
+            let latest = Duration::from_millis(last_write_ms.load(Ordering::Relaxed));
             let elapsed = start.elapsed().saturating_sub(latest);
             if elapsed >= idle {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "stream idle timeout").into());
@@ -510,33 +720,67 @@ async fn copy_bidirectional_idle(
     }
 }
 
+#[inline]
+fn record_activity(start: Instant, last_write_ms: &AtomicU64) -> u64 {
+    let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if last_write_ms.load(Ordering::Relaxed) != now_ms {
+        last_write_ms.store(now_ms, Ordering::Relaxed);
+    }
+    now_ms
+}
+
 async fn copy_direction<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     start: Instant,
-    last_write: &AtomicU64,
+    last_write_ms: &AtomicU64,
 ) -> io::Result<()> {
-    let mut buffer = BytesMut::with_capacity(8 * 1024);
+    let mut buffer = BytesMut::with_capacity(INITIAL_COPY_BUF);
+    let mut last_full_ms: u64 = 0;
+    let shrink_after_ms = u64::try_from(SHRINK_IDLE_AFTER.as_millis()).unwrap_or(u64::MAX);
     loop {
-        buffer.clear();
         let count = reader.read_buf(&mut buffer).await?;
         if count == 0 {
-            return writer.shutdown().await;
+            return match writer.shutdown().await {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotConnected
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
         }
         let mut pending = &buffer[..];
+        let mut now_ms = 0;
         while !pending.is_empty() {
             let sent = writer.write(pending).await?;
             if sent == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
-            last_write.store(
-                u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
             pending = &pending[sent..];
+            if pending.is_empty() || sent < buffer.len() {
+                now_ms = record_activity(start, last_write_ms);
+            }
         }
-        if count == buffer.capacity() && count < 64 * 1024 {
-            buffer.reserve(count);
+        let cap = buffer.capacity();
+        buffer.clear();
+        if count == cap {
+            last_full_ms = now_ms;
+            if cap < MAX_COPY_BUF {
+                let next = (cap * 2).min(MAX_COPY_BUF);
+                buffer = BytesMut::with_capacity(next);
+            }
+        } else if cap > INITIAL_COPY_BUF
+            && count <= INITIAL_COPY_BUF / 2
+            && now_ms.saturating_sub(last_full_ms) >= shrink_after_ms
+        {
+            buffer = BytesMut::with_capacity(INITIAL_COPY_BUF);
         }
     }
 }
@@ -546,29 +790,22 @@ pub async fn run_all(configs: Vec<StreamConfig>) -> Result<()> {
 }
 
 async fn run_proxies(proxies: impl IntoIterator<Item = StreamProxy>) -> Result<()> {
-    let workers = listener_workers();
     let mut listeners = Vec::new();
     let mut addresses = std::collections::HashSet::new();
     for proxy in proxies {
-        if !addresses.insert(proxy.listener.listen) {
-            bail!(
-                "use Runtime for shared stream listeners on {}",
-                proxy.listener.listen
-            );
+        let address = proxy.listener.listen;
+        if address.port() != 0 && !addresses.insert(address) {
+            bail!("use Runtime for shared stream listeners on {address}");
         }
+        let workers = listener_workers_for(address);
         let proxy = Arc::new(proxy);
         for _ in 0..workers {
-            let listener = bind_listener(proxy.listener.listen)
+            let listener = bind_listener(address, true)
                 .await
-                .with_context(|| {
-                    format!(
-                        "could not bind stream listener on {}",
-                        proxy.listener.listen
-                    )
-                })?;
+                .with_context(|| format!("could not bind stream listener on {address}"))?;
             listeners.push((proxy.clone(), listener));
         }
-        info!(address = %proxy.listener.listen, mode = ?proxy.listener.mode, workers, "TCP stream listening");
+        info!(%address, mode = ?proxy.listener.mode, workers, "TCP stream listening");
     }
     let mut tasks = JoinSet::new();
     for (proxy, listener) in listeners {
@@ -622,16 +859,7 @@ mod tests {
         }
     }
 
-    fn test_client_hello() -> Vec<u8> {
-        let name = b"www.example.com";
-        let mut names = vec![0_u8];
-        names.extend_from_slice(&(name.len() as u16).to_be_bytes());
-        names.extend_from_slice(name);
-        let mut sni_extension = Vec::new();
-        sni_extension.extend_from_slice(&0_u16.to_be_bytes());
-        sni_extension.extend_from_slice(&(2 + names.len() as u16).to_be_bytes());
-        sni_extension.extend_from_slice(&(names.len() as u16).to_be_bytes());
-        sni_extension.extend_from_slice(&names);
+    fn build_client_hello_with_extensions(extensions: &[u8]) -> Vec<u8> {
         let mut hello = vec![1, 0, 0, 0, 3, 3];
         hello.extend_from_slice(&[0_u8; 32]);
         hello.push(0);
@@ -639,17 +867,159 @@ mod tests {
         hello.extend_from_slice(&[0x13, 0x01]);
         hello.push(1);
         hello.push(0);
-        hello.extend_from_slice(&(sni_extension.len() as u16).to_be_bytes());
-        hello.extend_from_slice(&sni_extension);
+        hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello.extend_from_slice(extensions);
         let length = hello.len() - 4;
         hello[1..4].copy_from_slice(&(length as u32).to_be_bytes()[1..]);
         hello
+    }
+
+    fn sni_extension_bytes(name: &[u8]) -> Vec<u8> {
+        let mut names = vec![0_u8];
+        names.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        names.extend_from_slice(name);
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&0_u16.to_be_bytes());
+        ext.extend_from_slice(&(2 + names.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&(names.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&names);
+        ext
+    }
+
+    fn test_client_hello() -> Vec<u8> {
+        build_client_hello_with_extensions(&sni_extension_bytes(b"www.example.com"))
     }
 
     #[test]
     fn parses_fragmented_and_tls13_client_hello() {
         let parsed = parse_client_hello(&test_client_hello()).unwrap();
         assert_eq!(parsed.as_deref(), Some("www.example.com"));
+    }
+
+    #[test]
+    fn rejects_dot_only_duplicate_sni_and_trailing_bytes() {
+        // Dot-only SNI
+        let dot_only = build_client_hello_with_extensions(&sni_extension_bytes(b"..."));
+        assert!(parse_client_hello(&dot_only).is_err());
+
+        // Empty label in SNI
+        let empty_label = build_client_hello_with_extensions(&sni_extension_bytes(b"a..b.com"));
+        assert!(parse_client_hello(&empty_label).is_err());
+
+        // Duplicate SNI extensions
+        let mut dup = sni_extension_bytes(b"a.example.com");
+        dup.extend_from_slice(&sni_extension_bytes(b"b.example.com"));
+        let dup_hello = build_client_hello_with_extensions(&dup);
+        assert!(parse_client_hello(&dup_hello).is_err());
+
+        // Trailing bytes inside SNI extension
+        let mut trailing_sni = sni_extension_bytes(b"a.example.com");
+        let ext_len = u16::from_be_bytes([trailing_sni[2], trailing_sni[3]]) + 1;
+        trailing_sni[2..4].copy_from_slice(&ext_len.to_be_bytes());
+        trailing_sni.push(0x00);
+        let trailing_sni_hello = build_client_hello_with_extensions(&trailing_sni);
+        assert!(parse_client_hello(&trailing_sni_hello).is_err());
+
+        // Trailing bytes after extensions block
+        let mut trailing_hello = test_client_hello();
+        trailing_hello.push(0x00);
+        let new_len = trailing_hello.len() - 4;
+        trailing_hello[1..4].copy_from_slice(&(new_len as u32).to_be_bytes()[1..]);
+        assert!(parse_client_hello(&trailing_hello).is_err());
+    }
+
+    #[tokio::test]
+    async fn allows_spec_max_16384_byte_tls_record() {
+        // Build a 16,384-byte ClientHello payload (with padding extension) inside one TLS record
+        // -> 16,389 wire bytes including 5-byte TLS record header.
+        let sni_ext = sni_extension_bytes(b"pq.example.com");
+        let base_overhead = 4 + 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + sni_ext.len() + 4;
+        let pad_len = 16384 - base_overhead;
+        let mut exts = sni_ext;
+        exts.extend_from_slice(&21_u16.to_be_bytes()); // padding extension
+        exts.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        exts.extend(std::iter::repeat_n(0_u8, pad_len));
+        let hello = build_client_hello_with_extensions(&exts);
+        assert_eq!(hello.len(), 16384);
+        let mut record = vec![22, 3, 1];
+        record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hello);
+        assert_eq!(record.len(), 16389);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut client, (mut server, _)) = (client.unwrap(), accepted.unwrap());
+        let expected = record.clone();
+        let writer = tokio::spawn(async move {
+            client.write_all(&record).await.unwrap();
+        });
+        let mut buf = BytesMut::with_capacity(INITIAL_PREFIX_CAP);
+        let sni = read_sni(&mut server, &mut buf, 16384).await.unwrap();
+        assert_eq!(sni.as_deref(), Some("pq.example.com"));
+        assert_eq!(buf.as_ref(), expected.as_slice());
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_sni_rejects_bad_record_version_and_empty_record() {
+        for bad in [
+            &[22u8, 4, 0, 0, 5, 1, 0, 0, 1, 0][..],
+            &[22, 3, 3, 0, 0][..],
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut client, (mut server, _)) = (client.unwrap(), accepted.unwrap());
+            client.write_all(bad).await.unwrap();
+            let mut buf = BytesMut::new();
+            assert!(read_sni(&mut server, &mut buf, 16384).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_connect_fails_over_to_healthy_backend() {
+        // Reserve a closed port by binding then dropping a listener.
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut sock, _) = live.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).await.unwrap();
+            sock.write_all(&buf).await.unwrap();
+        });
+
+        let proxy = StreamProxy::new(StreamConfig {
+            listen: "127.0.0.1:9443".parse().unwrap(),
+            mode: StreamMode::Tcp,
+            routes: vec![crate::config::StreamRouteConfig {
+                sni: None,
+                upstreams: vec![dead_addr.to_string(), live_addr.to_string()],
+                proxy_protocol: None,
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 5,
+            max_handshake_bytes: 16384,
+        });
+
+        let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = frontend.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(front_addr), frontend.accept());
+        let (mut client, (downstream, _)) = (client.unwrap(), accepted.unwrap());
+
+        let relay = tokio::spawn(async move { proxy.serve_socket(downstream).await });
+        client.write_all(b"ping").await.unwrap();
+        let mut out = [0u8; 4];
+        client.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"ping");
+        drop(client);
+        echo_task.await.unwrap();
+        relay.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -666,7 +1036,7 @@ mod tests {
         let expected = record.clone();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = BytesMut::with_capacity(16384);
+            let mut buffer = BytesMut::with_capacity(INITIAL_PREFIX_CAP);
             let sni = read_sni(&mut stream, &mut buffer, 16384).await.unwrap();
             assert_eq!(sni.as_deref(), Some("www.example.com"));
             assert_eq!(buffer.as_ref(), expected);

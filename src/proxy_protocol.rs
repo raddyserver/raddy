@@ -1,15 +1,19 @@
 use std::{
-    io,
+    io::{self, Write as _},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+};
 
 const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 const V1_MAX: usize = 107;
+const V2_FIXED_LEN: usize = 16;
 const V2_MAX_PAYLOAD: usize = 4096;
 pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -50,95 +54,168 @@ impl Addresses {
     }
 }
 
-pub(crate) async fn read(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Addresses>> {
-    match stream.read_u8().await? {
-        b'P' => read_v1(stream).await,
-        b'\r' => read_v2(stream).await,
+pub(crate) struct EncodedHeader {
+    buf: [u8; V1_MAX],
+    len: usize,
+}
+
+impl EncodedHeader {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+pub(crate) async fn read(stream: &mut TcpStream) -> io::Result<Option<Addresses>> {
+    let mut buf = [0u8; V1_MAX];
+    let n = stream.peek(&mut buf).await?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed before PROXY protocol header",
+        ));
+    }
+    match buf[0] {
+        b'P' => read_v1(stream, &mut buf, n).await,
+        b'\r' => read_v2(stream, &mut buf, n).await,
         _ => Err(invalid("missing PROXY protocol header")),
     }
 }
 
-async fn read_v1(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Addresses>> {
-    let mut line = [0; V1_MAX];
-    line[0] = b'P';
-    for end in 1..line.len() {
-        line[end] = stream.read_u8().await?;
-        if line[end] != b'\n' {
-            continue;
+async fn read_v1(
+    stream: &mut TcpStream,
+    buf: &mut [u8; V1_MAX],
+    mut peeked: usize,
+) -> io::Result<Option<Addresses>> {
+    let mut len = 0;
+    loop {
+        if let Some(rel) = buf[len..len + peeked].iter().position(|&b| b == b'\n') {
+            let consume = rel + 1;
+            stream.read_exact(&mut buf[len..len + consume]).await?;
+            return parse_v1(&buf[..len + consume]);
         }
-        let line = line[..=end]
-            .strip_suffix(b"\r\n")
-            .ok_or_else(|| invalid("invalid PROXY v1 line ending"))?;
-        if !line.iter().all(|byte| (b' '..=b'~').contains(byte)) {
-            return Err(invalid("invalid PROXY v1 characters"));
+        if len + peeked == V1_MAX {
+            return Err(invalid("PROXY v1 header too long"));
         }
-        let line = std::str::from_utf8(line).map_err(|_| invalid("invalid PROXY v1 characters"))?;
-        let body = line
-            .strip_prefix("PROXY ")
-            .ok_or_else(|| invalid("invalid PROXY v1 signature"))?;
-        let mut fields = body.split(' ');
-        let family = fields.next().unwrap_or_default();
-        if family == "UNKNOWN" {
-            return Ok(None);
+        // Drain the bytes already visible in the kernel buffer so the next peek blocks cleanly.
+        stream.read_exact(&mut buf[len..len + peeked]).await?;
+        len += peeked;
+        if len >= 6 && &buf[..6] != b"PROXY " {
+            return Err(invalid("invalid PROXY v1 signature"));
         }
-        let mut address = || {
-            let addr = fields
-                .next()
-                .and_then(|addr| addr.parse().ok())
-                .ok_or_else(|| invalid("invalid PROXY v1 address"))?;
-            Ok::<_, io::Error>(addr)
-        };
-        let src = address()?;
-        let dst = address()?;
-        if !matches!(
-            (family, src, dst),
-            ("TCP4", std::net::IpAddr::V4(_), std::net::IpAddr::V4(_))
-                | ("TCP6", std::net::IpAddr::V6(_), std::net::IpAddr::V6(_))
-        ) {
-            return Err(invalid("invalid PROXY v1 address family"));
+        peeked = stream.peek(&mut buf[len..]).await?;
+        if peeked == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed during PROXY v1 header",
+            ));
         }
-        let mut port = || {
-            fields
-                .next()
-                .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
-                .and_then(|port| port.parse().ok())
-                .ok_or_else(|| invalid("invalid PROXY v1 port"))
-        };
-        let source = SocketAddr::new(src, port()?);
-        let destination = SocketAddr::new(dst, port()?);
-        if fields.next().is_some() {
-            return Err(invalid("extra PROXY v1 fields"));
-        }
-        return Ok(Some(
-            Addresses {
-                source,
-                destination,
-            }
-            .canonical(),
-        ));
     }
-    Err(invalid("PROXY v1 header too long"))
 }
 
-async fn read_v2(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Addresses>> {
-    let mut fixed = [0; 15];
+fn parse_v1(raw: &[u8]) -> io::Result<Option<Addresses>> {
+    let line = raw
+        .strip_suffix(b"\r\n")
+        .ok_or_else(|| invalid("invalid PROXY v1 line ending"))?;
+    if !line.iter().all(|byte| (b' '..=b'~').contains(byte)) {
+        return Err(invalid("invalid PROXY v1 characters"));
+    }
+    let line = std::str::from_utf8(line).map_err(|_| invalid("invalid PROXY v1 characters"))?;
+    let body = line
+        .strip_prefix("PROXY ")
+        .ok_or_else(|| invalid("invalid PROXY v1 signature"))?;
+    let mut fields = body.split(' ');
+    let family = fields.next().unwrap_or_default();
+    if family == "UNKNOWN" {
+        return Ok(None);
+    }
+    let mut address = || {
+        let addr = fields
+            .next()
+            .and_then(|addr| addr.parse().ok())
+            .ok_or_else(|| invalid("invalid PROXY v1 address"))?;
+        Ok::<_, io::Error>(addr)
+    };
+    let src = address()?;
+    let dst = address()?;
+    if !matches!(
+        (family, src, dst),
+        ("TCP4", std::net::IpAddr::V4(_), std::net::IpAddr::V4(_))
+            | ("TCP6", std::net::IpAddr::V6(_), std::net::IpAddr::V6(_))
+    ) {
+        return Err(invalid("invalid PROXY v1 address family"));
+    }
+    let mut port = || {
+        fields
+            .next()
+            .filter(|port| {
+                !port.is_empty()
+                    && port.bytes().all(|byte| byte.is_ascii_digit())
+                    && (port.len() == 1 || !port.starts_with('0'))
+            })
+            .and_then(|port| port.parse().ok())
+            .ok_or_else(|| invalid("invalid PROXY v1 port"))
+    };
+    let source = SocketAddr::new(src, port()?);
+    let destination = SocketAddr::new(dst, port()?);
+    if fields.next().is_some() {
+        return Err(invalid("extra PROXY v1 fields"));
+    }
+    Ok(Some(
+        Addresses {
+            source,
+            destination,
+        }
+        .canonical(),
+    ))
+}
+
+async fn read_v2(
+    stream: &mut TcpStream,
+    buf: &mut [u8; V1_MAX],
+    peeked: usize,
+) -> io::Result<Option<Addresses>> {
+    if peeked >= V2_FIXED_LEN {
+        let (ver_cmd, fam_proto, length) = parse_v2_fixed(&buf[..V2_FIXED_LEN])?;
+        let total = V2_FIXED_LEN + length;
+        if total <= buf.len() {
+            stream.read_exact(&mut buf[..total]).await?;
+            return parse_v2_payload(ver_cmd, fam_proto, &buf[V2_FIXED_LEN..total]);
+        }
+        let mut full = vec![0u8; total];
+        stream.read_exact(&mut full).await?;
+        return parse_v2_payload(ver_cmd, fam_proto, &full[V2_FIXED_LEN..]);
+    }
+    let mut fixed = [0u8; V2_FIXED_LEN];
     stream.read_exact(&mut fixed).await?;
-    if fixed[..11] != V2_SIGNATURE[1..] || !matches!(fixed[11], 0x20 | 0x21) {
+    let (ver_cmd, fam_proto, length) = parse_v2_fixed(&fixed)?;
+    if length <= buf.len() {
+        stream.read_exact(&mut buf[..length]).await?;
+        parse_v2_payload(ver_cmd, fam_proto, &buf[..length])
+    } else {
+        let mut payload = vec![0u8; length];
+        stream.read_exact(&mut payload).await?;
+        parse_v2_payload(ver_cmd, fam_proto, &payload)
+    }
+}
+
+fn parse_v2_fixed(fixed: &[u8]) -> io::Result<(u8, u8, usize)> {
+    if fixed[..12] != *V2_SIGNATURE || !matches!(fixed[12], 0x20 | 0x21) {
         return Err(invalid("invalid PROXY v2 signature or command"));
     }
-    let length = usize::from(u16::from_be_bytes([fixed[13], fixed[14]]));
+    let length = usize::from(u16::from_be_bytes([fixed[14], fixed[15]]));
     if length > V2_MAX_PAYLOAD {
         return Err(invalid("PROXY v2 header too long"));
     }
-    let mut payload = [0; V2_MAX_PAYLOAD];
-    let payload = &mut payload[..length];
-    stream.read_exact(payload).await?;
-    if fixed[11] == 0x20 || fixed[12] == 0 {
+    Ok((fixed[12], fixed[13], length))
+}
+
+fn parse_v2_payload(ver_cmd: u8, fam_proto: u8, payload: &[u8]) -> io::Result<Option<Addresses>> {
+    if ver_cmd == 0x20 || fam_proto == 0 {
         return Ok(None);
     }
     let port = |i| u16::from_be_bytes([payload[i], payload[i + 1]]);
-    let (source, destination) = match fixed[12] {
-        0x11 if length >= 12 => (
+    let (source, destination) = match fam_proto {
+        0x11 if payload.len() >= 12 => (
             SocketAddr::new(
                 Ipv4Addr::from(<[u8; 4]>::try_from(&payload[..4]).unwrap()).into(),
                 port(8),
@@ -148,7 +225,7 @@ async fn read_v2(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Add
                 port(10),
             ),
         ),
-        0x21 if length >= 36 => (
+        0x21 if payload.len() >= 36 => (
             SocketAddr::new(
                 Ipv6Addr::from(<[u8; 16]>::try_from(&payload[..16]).unwrap()).into(),
                 port(32),
@@ -169,60 +246,200 @@ async fn read_v2(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Add
     ))
 }
 
-pub(crate) async fn write(
-    stream: &mut (impl AsyncWrite + Unpin),
-    version: Version,
-    addresses: Option<Addresses>,
-) -> io::Result<()> {
+pub(crate) fn encode(version: Version, addresses: Option<Addresses>) -> EncodedHeader {
     let addresses = addresses
         .map(Addresses::canonical)
         .filter(|addr| addr.source.is_ipv4() == addr.destination.is_ipv4());
-    match (version, addresses) {
+    let mut buf = [0u8; V1_MAX];
+    let len = match (version, addresses) {
         (Version::V1, Some(addr)) => {
             let family = if addr.source.is_ipv4() {
                 "TCP4"
             } else {
                 "TCP6"
             };
-            let header = format!(
+            let mut cursor = io::Cursor::new(&mut buf[..]);
+            write!(
+                cursor,
                 "PROXY {family} {} {} {} {}\r\n",
                 addr.source.ip(),
                 addr.destination.ip(),
                 addr.source.port(),
                 addr.destination.port()
-            );
-            stream.write_all(header.as_bytes()).await
+            )
+            .expect("PROXY v1 header fits in 107 bytes");
+            cursor.position() as usize
         }
-        (Version::V1, None) => stream.write_all(b"PROXY UNKNOWN\r\n").await,
+        (Version::V1, None) => {
+            let unknown = b"PROXY UNKNOWN\r\n";
+            buf[..unknown.len()].copy_from_slice(unknown);
+            unknown.len()
+        }
         (Version::V2, addresses) => {
-            let mut header = [0; 52];
-            header[..12].copy_from_slice(V2_SIGNATURE);
-            header[12] = 0x21;
-            let length = match addresses.map(|addr| (addr.source.ip(), addr.destination.ip(), addr))
-            {
+            buf[..12].copy_from_slice(V2_SIGNATURE);
+            buf[12] = 0x21;
+            match addresses.map(|addr| (addr.source.ip(), addr.destination.ip(), addr)) {
                 Some((std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst), addr)) => {
-                    header[13..16].copy_from_slice(&[0x11, 0, 12]);
-                    header[16..20].copy_from_slice(&src.octets());
-                    header[20..24].copy_from_slice(&dst.octets());
-                    header[24..26].copy_from_slice(&addr.source.port().to_be_bytes());
-                    header[26..28].copy_from_slice(&addr.destination.port().to_be_bytes());
+                    buf[13..16].copy_from_slice(&[0x11, 0, 12]);
+                    buf[16..20].copy_from_slice(&src.octets());
+                    buf[20..24].copy_from_slice(&dst.octets());
+                    buf[24..26].copy_from_slice(&addr.source.port().to_be_bytes());
+                    buf[26..28].copy_from_slice(&addr.destination.port().to_be_bytes());
                     28
                 }
                 Some((std::net::IpAddr::V6(src), std::net::IpAddr::V6(dst), addr)) => {
-                    header[13..16].copy_from_slice(&[0x21, 0, 36]);
-                    header[16..32].copy_from_slice(&src.octets());
-                    header[32..48].copy_from_slice(&dst.octets());
-                    header[48..50].copy_from_slice(&addr.source.port().to_be_bytes());
-                    header[50..52].copy_from_slice(&addr.destination.port().to_be_bytes());
+                    buf[13..16].copy_from_slice(&[0x21, 0, 36]);
+                    buf[16..32].copy_from_slice(&src.octets());
+                    buf[32..48].copy_from_slice(&dst.octets());
+                    buf[48..50].copy_from_slice(&addr.source.port().to_be_bytes());
+                    buf[50..52].copy_from_slice(&addr.destination.port().to_be_bytes());
                     52
                 }
                 _ => 16,
-            };
-            stream.write_all(&header[..length]).await
+            }
         }
-    }
+    };
+    EncodedHeader { buf, len }
+}
+
+pub(crate) async fn write(
+    stream: &mut (impl AsyncWrite + Unpin),
+    version: Version,
+    addresses: Option<Addresses>,
+) -> io::Result<()> {
+    let header = encode(version, addresses);
+    stream.write_all(header.as_slice()).await
 }
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (client.unwrap(), server.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn v1_fast_path_preserves_following_payload() {
+        let (mut client, mut server) = socket_pair().await;
+        client
+            .write_all(b"PROXY TCP4 198.51.100.1 203.0.113.2 12345 443\r\nGET / HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        let parsed = read(&mut server).await.unwrap().unwrap();
+        assert_eq!(parsed.source, "198.51.100.1:12345".parse().unwrap());
+        assert_eq!(parsed.destination, "203.0.113.2:443".parse().unwrap());
+        let mut rest = [0u8; 16];
+        server.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"GET / HTTP/1.1\r\n");
+    }
+
+    #[tokio::test]
+    async fn v1_fragmented_header_parses_without_overreading() {
+        let (mut client, mut server) = socket_pair().await;
+        let writer = tokio::spawn(async move {
+            let data = b"PROXY TCP6 2001:db8::1 2001:db8::2 5000 8443\r\npayload";
+            for chunk in data.chunks(3) {
+                client.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let parsed = read(&mut server).await.unwrap().unwrap();
+        assert_eq!(parsed.source, "[2001:db8::1]:5000".parse().unwrap());
+        assert_eq!(parsed.destination, "[2001:db8::2]:8443".parse().unwrap());
+        let mut tail = [0u8; 7];
+        server.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"payload");
+        writer.await.unwrap();
+    }
+
+    #[test]
+    fn v1_rejects_leading_zero_ports_and_accepts_zero() {
+        assert!(parse_v1(b"PROXY TCP4 1.2.3.4 5.6.7.8 0 443\r\n").is_ok());
+        assert!(parse_v1(b"PROXY TCP4 1.2.3.4 5.6.7.8 00 443\r\n").is_err());
+        assert!(parse_v1(b"PROXY TCP4 1.2.3.4 5.6.7.8 080 443\r\n").is_err());
+        assert!(parse_v1(b"PROXY TCP4 1.2.3.4 5.6.7.8 1234 0443\r\n").is_err());
+        assert!(parse_v1(b"PROXY UNKNOWN\r\n").unwrap().is_none());
+        assert!(parse_v1(b"PROXY UNKNOWN extra data\r\n").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn v2_round_trip_and_large_tlv_payload() {
+        let (mut client, mut server) = socket_pair().await;
+        let addresses = Addresses {
+            source: "[::ffff:198.51.100.7]:5555".parse().unwrap(),
+            destination: "[::ffff:203.0.113.8]:443".parse().unwrap(),
+        };
+        write(&mut client, Version::V2, Some(addresses))
+            .await
+            .unwrap();
+        client.write_all(b"hi").await.unwrap();
+        let parsed = read(&mut server).await.unwrap().unwrap();
+        assert_eq!(parsed.source, "198.51.100.7:5555".parse().unwrap());
+        assert_eq!(parsed.destination, "203.0.113.8:443".parse().unwrap());
+        let mut tail = [0u8; 2];
+        server.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"hi");
+
+        // Test > 107-byte v2 payload (with TLVs) using heap path
+        let (mut client, mut server) = socket_pair().await;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(V2_SIGNATURE);
+        msg.push(0x21);
+        msg.push(0x11);
+        let tlv_len: u16 = 256;
+        msg.extend_from_slice(&(12 + tlv_len).to_be_bytes());
+        msg.extend_from_slice(&[198, 51, 100, 9, 203, 0, 113, 10]);
+        msg.extend_from_slice(&1234u16.to_be_bytes());
+        msg.extend_from_slice(&443u16.to_be_bytes());
+        msg.extend(std::iter::repeat_n(0xAA, usize::from(tlv_len)));
+        msg.extend_from_slice(b"after");
+        client.write_all(&msg).await.unwrap();
+        let parsed = read(&mut server).await.unwrap().unwrap();
+        assert_eq!(parsed.source, "198.51.100.9:1234".parse().unwrap());
+        assert_eq!(parsed.destination, "203.0.113.10:443".parse().unwrap());
+        let mut tail = [0u8; 5];
+        server.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"after");
+    }
+
+    #[tokio::test]
+    async fn v2_fragmented_header_and_local_command() {
+        let (mut client, mut server) = socket_pair().await;
+        let writer = tokio::spawn(async move {
+            let mut local = Vec::new();
+            local.extend_from_slice(V2_SIGNATURE);
+            local.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]);
+            local.extend_from_slice(b"ok");
+            for chunk in local.chunks(4) {
+                client.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(read(&mut server).await.unwrap().is_none());
+        let mut tail = [0u8; 2];
+        server.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"ok");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_future_is_small() {
+        let (_, mut server) = socket_pair().await;
+        let fut = read(&mut server);
+        assert!(
+            std::mem::size_of_val(&fut) < 512,
+            "proxy_protocol::read future too large: {} bytes",
+            std::mem::size_of_val(&fut)
+        );
+    }
 }

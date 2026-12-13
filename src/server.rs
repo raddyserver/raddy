@@ -24,7 +24,7 @@ use http::{
         SEC_WEBSOCKET_VERSION, UPGRADE,
     },
 };
-use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
+use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
 use hyper::{
     body::{Body as _, Frame, Incoming},
     service::service_fn,
@@ -53,27 +53,75 @@ use crate::{
 };
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub type Body = BoxBody<Bytes, BoxError>;
 type ProxyClient = Client<HttpsConnector<HttpConnector>, Body>;
 
-#[derive(Clone)]
-struct FixedOrigin<C> {
-    connector: C,
-    target: Uri,
+pub enum Body {
+    Empty,
+    Full(Option<Bytes>),
+    Upload(UploadBody),
+    Upstream(UpstreamBody),
+    Boxed(BoxBody<Bytes, BoxError>),
 }
 
-impl<C: Service<Uri>> Service<Uri> for FixedOrigin<C> {
-    type Response = C::Response;
-    type Error = C::Error;
-    type Future = C::Future;
+impl Body {
+    pub(crate) fn from_bytes(bytes: Bytes) -> Self {
+        if bytes.is_empty() {
+            Self::Empty
+        } else {
+            Self::Full(Some(bytes))
+        }
+    }
+}
 
-    fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
-        self.connector.poll_ready(cx)
+impl hyper::body::Body for Body {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        match self.get_mut() {
+            Self::Empty => Poll::Ready(None),
+            Self::Full(bytes) => Poll::Ready(bytes.take().map(|b| Ok(Frame::data(b)))),
+            Self::Upload(upload) => Pin::new(upload).poll_frame(cx),
+            Self::Upstream(upstream) => Pin::new(upstream).poll_frame(cx),
+            Self::Boxed(boxed) => Pin::new(boxed).poll_frame(cx),
+        }
     }
 
-    fn call(&mut self, _: Uri) -> Self::Future {
-        self.connector.call(self.target.clone())
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Full(bytes) => bytes.as_ref().is_none_or(Bytes::is_empty),
+            Self::Upload(upload) => upload.is_end_stream(),
+            Self::Upstream(upstream) => upstream.is_end_stream(),
+            Self::Boxed(boxed) => boxed.is_end_stream(),
+        }
     }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Empty => hyper::body::SizeHint::with_exact(0),
+            Self::Full(bytes) => {
+                hyper::body::SizeHint::with_exact(bytes.as_ref().map_or(0, Bytes::len) as u64)
+            }
+            Self::Upload(upload) => upload.size_hint(),
+            Self::Upstream(upstream) => upstream.size_hint(),
+            Self::Boxed(boxed) => boxed.size_hint(),
+        }
+    }
+}
+
+fn shared_upstream_tls_config() -> &'static rustls::ClientConfig {
+    use hyper_rustls::ConfigBuilderExt;
+
+    static TLS: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        rustls::ClientConfig::builder()
+            .with_webpki_roots()
+            .with_no_client_auth()
+    })
 }
 
 #[derive(Clone)]
@@ -121,22 +169,24 @@ struct ProxyClients {
     client: ProxyClient,
     websocket_client: ProxyClient,
     connector: HttpConnector,
+    tls: rustls::ClientConfig,
 }
 
 impl ProxyClients {
     fn new(connect_timeout: Duration) -> Self {
+        let tls = shared_upstream_tls_config().clone();
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(connect_timeout));
         let websocket_connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_tls_config(tls.clone())
             .https_or_http()
             .enable_http1()
             .wrap_connector(connector.clone());
         let proxy_connector = connector.clone();
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_tls_config(tls.clone())
             .https_or_http()
             .enable_http1()
             .enable_http2()
@@ -145,11 +195,20 @@ impl ProxyClients {
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(128)
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(1024 * 1024)
+            .http2_initial_connection_window_size(2 * 1024 * 1024)
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
             .build(connector);
+        let websocket_client = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .build(websocket_connector);
         Self {
             client,
-            websocket_client: Client::builder(TokioExecutor::new()).build(websocket_connector),
+            websocket_client,
             connector: proxy_connector,
+            tls,
         }
     }
 
@@ -162,7 +221,6 @@ impl ProxyClients {
         mut request: Request<Body>,
     ) -> Result<Response<Incoming>, BoxError> {
         if upstream.h2c {
-            let target = upstream.uri(http::uri::PathAndQuery::from_static("/"))?;
             if let Some(host) = request.headers_mut().remove(HOST) {
                 let authority = http::uri::Authority::try_from(host.as_bytes())?;
                 if authority.as_str().contains('@') {
@@ -173,30 +231,18 @@ impl ProxyClients {
                 *request.uri_mut() = Uri::from_parts(parts)?;
             }
             if let Some(version) = proxy_protocol {
-                let connector = ProxyConnector {
+                let mut connector = ProxyConnector {
                     inner: self.connector.clone(),
                     version,
                     addresses,
                 };
-                return Ok(Client::builder(TokioExecutor::new())
-                    .http2_only(true)
-                    .pool_max_idle_per_host(0)
-                    .build(FixedOrigin { connector, target })
-                    .request(request)
-                    .await?);
+                let socket = connector.call(upstream.origin_uri.clone()).await?;
+                return crate::h2c_pool::request_once(socket, request).await;
             }
-            let client = upstream.h2c_client.get_or_init(|| {
-                Client::builder(TokioExecutor::new())
-                    .http2_only(true)
-                    .pool_timer(TokioTimer::new())
-                    .pool_idle_timeout(Duration::from_secs(90))
-                    .pool_max_idle_per_host(1)
-                    .build(FixedOrigin {
-                        connector: self.connector.clone(),
-                        target,
-                    })
-            });
-            return Ok(client.request(request).await?);
+            let pool = upstream.h2c_pool.get_or_init(Default::default);
+            return pool
+                .request(&self.connector, upstream.origin_uri.clone(), request)
+                .await;
         }
         if let Some(version) = proxy_protocol {
             let connector = ProxyConnector {
@@ -207,20 +253,25 @@ impl ProxyClients {
             let mut builder = Client::builder(TokioExecutor::new());
             builder.pool_max_idle_per_host(0);
             if upstream.scheme == http::uri::Scheme::HTTP {
-                return Ok(builder
-                    .http2_only(upstream.h2c)
-                    .build(connector)
-                    .request(request)
-                    .await?);
+                return Ok(builder.build(connector).request(request).await?);
             }
-            let tls = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_webpki_roots()
-                .https_or_http()
-                .enable_http1();
             let connector = if websocket {
-                tls.wrap_connector(connector)
+                hyper_rustls::HttpsConnectorBuilder::new()
+                    .with_tls_config(self.tls.clone())
+                    .https_or_http()
+                    .enable_http1()
+                    .wrap_connector(connector)
             } else {
-                tls.enable_http2().wrap_connector(connector)
+                builder
+                    .http2_adaptive_window(true)
+                    .http2_initial_stream_window_size(1024 * 1024)
+                    .http2_initial_connection_window_size(2 * 1024 * 1024);
+                hyper_rustls::HttpsConnectorBuilder::new()
+                    .with_tls_config(self.tls.clone())
+                    .https_or_http()
+                    .enable_http1()
+                    .enable_http2()
+                    .wrap_connector(connector)
             };
             return Ok(builder.build(connector).request(request).await?);
         }
@@ -256,7 +307,11 @@ impl HostRoutes {
     fn matched(&self, host: &str) -> Option<usize> {
         self.exact.get(host).copied().or_else(|| {
             let (label, suffix) = host.split_once('.')?;
-            if label.is_empty() {
+            if label.is_empty()
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
                 return None;
             }
             self.wildcard.get(suffix).copied()
@@ -327,13 +382,28 @@ struct Match {
     expression: Option<crate::expression::Expression>,
 }
 
+type CaptureGroup = Arc<HashMap<String, String>>;
+
 #[derive(Default)]
 struct RouteCaptures {
-    latest: HashMap<String, String>,
-    named: HashMap<String, HashMap<String, String>>,
+    latest: Option<CaptureGroup>,
+    named: HashMap<String, CaptureGroup>,
 }
 
 impl RouteCaptures {
+    fn record(&mut self, name: &str, group: CaptureGroup) {
+        if !name.is_empty() {
+            self.named.insert(name.to_owned(), group.clone());
+        }
+        self.latest = Some(group);
+    }
+
+    fn commit(&mut self, staged: Vec<(String, CaptureGroup)>) {
+        for (name, group) in staged {
+            self.record(&name, group);
+        }
+    }
+
     fn value(&self, name: &str) -> Option<&str> {
         let name = name
             .strip_prefix("re.")
@@ -341,9 +411,40 @@ impl RouteCaptures {
         let value = if let Some((namespace, key)) = name.rsplit_once('.') {
             self.named.get(namespace).and_then(|values| values.get(key))
         } else {
-            self.latest.get(name)
+            self.latest.as_ref().and_then(|values| values.get(name))
         };
         value.map(String::as_str)
+    }
+
+    fn value_with_staged<'a>(
+        &'a self,
+        name: &str,
+        staged: &'a [(String, CaptureGroup)],
+    ) -> Option<&'a str> {
+        let key = name
+            .strip_prefix("re.")
+            .or_else(|| name.strip_prefix("http.regexp."))?;
+        if let Some((namespace, group_key)) = key.rsplit_once('.') {
+            for (staged_name, values) in staged.iter().rev() {
+                if staged_name == namespace {
+                    return values.get(group_key).map(String::as_str);
+                }
+            }
+            self.named
+                .get(namespace)
+                .and_then(|values| values.get(group_key))
+                .map(String::as_str)
+        } else {
+            if let Some((_, values)) = staged.last()
+                && let Some(v) = values.get(key)
+            {
+                return Some(v.as_str());
+            }
+            self.latest
+                .as_ref()
+                .and_then(|values| values.get(key))
+                .map(String::as_str)
+        }
     }
 }
 
@@ -368,7 +469,7 @@ impl RouteRegexp {
         })
     }
 
-    fn captures(&self, value: &str, context: &mut RouteCaptures) -> bool {
+    fn captures(&self, value: &str, staged: &mut Vec<(String, CaptureGroup)>) -> bool {
         let Some(captures) = self.regex.captures(value) else {
             return false;
         };
@@ -380,20 +481,13 @@ impl RouteRegexp {
                 current.insert(name.to_owned(), value.to_owned());
             }
         }
-        if !self.name.is_empty() {
-            context
-                .named
-                .entry(self.name.clone())
-                .or_default()
-                .extend(current.clone());
-        }
-        context.latest.extend(current);
+        staged.push((self.name.clone(), Arc::new(current)));
         true
     }
 }
 
 #[derive(PartialEq, Eq)]
-struct PathMatcher {
+pub(crate) struct PathMatcher {
     pattern: String,
     mode: PathMode,
     preserve_slashes: bool,
@@ -411,9 +505,10 @@ enum PathMode {
 }
 
 impl PathMatcher {
-    fn new(pattern: &str) -> Result<Self> {
+    pub(crate) fn new(pattern: &str) -> Result<Self> {
         let preserve_slashes = pattern.contains("//");
         let lowered = pattern.to_lowercase();
+        let has_glob_meta = lowered.contains(['?', '[', '\\']);
         let stars = lowered.bytes().filter(|byte| *byte == b'*').count();
         let (pattern, mode) = if lowered == "*" {
             ("", PathMode::Any)
@@ -424,13 +519,18 @@ impl PathMatcher {
                     &lowered.replace("%*", "*"),
                 )?),
             )
-        } else if let Some(prefix) = lowered.strip_suffix('*').filter(|_| stars == 1) {
+        } else if !has_glob_meta
+            && let Some(prefix) = lowered.strip_suffix('*').filter(|_| stars == 1)
+        {
             (prefix, PathMode::Prefix)
-        } else if let Some(suffix) = lowered.strip_prefix('*').filter(|_| stars == 1) {
+        } else if !has_glob_meta
+            && let Some(suffix) = lowered.strip_prefix('*').filter(|_| stars == 1)
+        {
             (suffix, PathMode::Suffix)
-        } else if stars == 2 && lowered.starts_with('*') && lowered.ends_with('*') {
+        } else if !has_glob_meta && stars == 2 && lowered.starts_with('*') && lowered.ends_with('*')
+        {
             (&lowered[1..lowered.len() - 1], PathMode::Contains)
-        } else if lowered.contains(['*', '?', '[', '\\']) {
+        } else if has_glob_meta || stars > 0 {
             (
                 lowered.as_str(),
                 PathMode::Glob(crate::routes::compile_path_glob(&lowered)?),
@@ -445,11 +545,17 @@ impl PathMatcher {
         })
     }
 
-    fn matches(&self, path: &str, raw: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str, raw: &str) -> bool {
         if let PathMode::Escaped(patterns) = &self.mode {
             let path = clean_path(raw, !self.preserve_slashes);
-            return escaped_match_input(&self.pattern, &path)
-                .is_some_and(|path| match_glob(patterns, &path, true));
+            let mut output = Vec::with_capacity(path.len());
+            return escaped_match_rec(
+                self.pattern.as_bytes(),
+                path.as_bytes(),
+                &mut output,
+                patterns,
+                0,
+            );
         }
         let preserved;
         let path = if self.preserve_slashes {
@@ -495,56 +601,108 @@ fn match_glob(patterns: &[glob::Pattern], path: &str, case_sensitive: bool) -> b
     }) && segments.next().is_none()
 }
 
-fn escaped_match_input(pattern: &str, path: &str) -> Option<String> {
-    let mut pattern = pattern.as_bytes().iter().copied().peekable();
-    let mut output = Vec::with_capacity(path.len());
-    let mut remaining = path.as_bytes();
-    while let Some(next) = pattern.next() {
-        if remaining.is_empty() {
-            break;
+fn hex_byte(a: u8, b: u8) -> Option<u8> {
+    let hi = char::from(a).to_digit(16)?;
+    let lo = char::from(b).to_digit(16)?;
+    Some((hi * 16 + lo) as u8)
+}
+
+fn escaped_match_rec(
+    pattern: &[u8],
+    remaining: &[u8],
+    output: &mut Vec<u8>,
+    glob_patterns: &[glob::Pattern],
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    if pattern.is_empty() {
+        if !remaining.is_empty() {
+            return false;
         }
-        if next == b'*' || next == b'%' && pattern.peek() == Some(&b'*') {
-            let preserve = next == b'%';
-            if preserve {
-                pattern.next();
+        return std::str::from_utf8(output)
+            .ok()
+            .is_some_and(|text| match_glob(glob_patterns, text, false));
+    }
+    let next = pattern[0];
+    if next == b'*' || (next == b'%' && pattern.get(1) == Some(&b'*')) {
+        let preserve = next == b'%';
+        let rest_pattern = if preserve {
+            &pattern[2..]
+        } else {
+            &pattern[1..]
+        };
+        let saved_len = output.len();
+        if let Some(&delimiter) = rest_pattern.first() {
+            for pos in 0..remaining.len() {
+                let can_match = if delimiter == b'%' {
+                    remaining[pos] == b'%'
+                } else if remaining[pos] == b'%' {
+                    remaining
+                        .get(pos..pos + 3)
+                        .and_then(|esc| hex_byte(esc[1], esc[2]))
+                        .is_some_and(|byte| byte.eq_ignore_ascii_case(&delimiter))
+                } else {
+                    remaining[pos].eq_ignore_ascii_case(&delimiter)
+                };
+                if !can_match {
+                    continue;
+                }
+                let (span, tail) = remaining.split_at(pos);
+                output.truncate(saved_len);
+                if preserve {
+                    output.extend_from_slice(span);
+                } else {
+                    output.extend(percent_encoding::percent_decode(span));
+                }
+                if escaped_match_rec(rest_pattern, tail, output, glob_patterns, depth + 1) {
+                    return true;
+                }
             }
-            let mut limit = remaining.len();
-            if let Some(delimiter) = pattern.peek() {
-                limit = remaining.iter().position(|byte| byte == delimiter)?;
-            }
-            let (span, tail) = remaining.split_at(limit);
-            if preserve {
-                output.extend_from_slice(span);
-            } else {
-                output.extend(percent_encoding::percent_decode(span));
-            }
-            remaining = tail;
-        } else if next == b'%' {
-            pattern.next();
-            pattern.next();
-            let escape = remaining.get(..3)?.strip_prefix(b"%")?;
-            if !escape.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
+            output.truncate(saved_len);
+            return false;
+        }
+        if preserve {
+            output.extend_from_slice(remaining);
+        } else {
+            output.extend(percent_encoding::percent_decode(remaining));
+        }
+        let matched = escaped_match_rec(&[], &[], output, glob_patterns, depth + 1);
+        output.truncate(saved_len);
+        return matched;
+    }
+    if remaining.is_empty() {
+        return false;
+    }
+    let saved_len = output.len();
+    let matched = if next == b'%' {
+        if pattern.len() < 3 {
+            false
+        } else if let Some(escape) = remaining.get(..3).and_then(|s| s.strip_prefix(b"%"))
+            && escape.iter().all(u8::is_ascii_hexdigit)
+        {
             output.push(b'%');
             output.extend(escape.iter().map(u8::to_ascii_lowercase));
-            remaining = &remaining[3..];
-        } else if remaining[0] == b'%' {
-            let escape = remaining.get(..3)?;
-            if !escape[1..].iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            output.extend(percent_encoding::percent_decode(escape));
-            remaining = &remaining[3..];
+            escaped_match_rec(&pattern[3..], &remaining[3..], output, glob_patterns, depth)
         } else {
-            output.push(remaining[0]);
-            remaining = &remaining[1..];
+            false
         }
-    }
-    if !remaining.is_empty() {
-        return None;
-    }
-    String::from_utf8(output).ok()
+    } else if remaining[0] == b'%' {
+        if let Some(escape) = remaining.get(..3)
+            && escape[1..].iter().all(u8::is_ascii_hexdigit)
+        {
+            output.extend(percent_encoding::percent_decode(escape));
+            escaped_match_rec(&pattern[1..], &remaining[3..], output, glob_patterns, depth)
+        } else {
+            false
+        }
+    } else {
+        output.push(remaining[0]);
+        escaped_match_rec(&pattern[1..], &remaining[1..], output, glob_patterns, depth)
+    };
+    output.truncate(saved_len);
+    matched
 }
 
 impl Match {
@@ -601,7 +759,7 @@ impl Match {
         &self,
         request: &Request<Option<Incoming>>,
         path: Option<&str>,
-        captures: &mut RouteCaptures,
+        staged: &mut Vec<(String, CaptureGroup)>,
     ) -> bool {
         if !self.methods.is_empty() && !self.methods.contains(request.method()) {
             return false;
@@ -643,9 +801,17 @@ impl Match {
             return false;
         }
         if let Some(regexp) = &self.path_regexp {
-            let path =
-                percent_encoding::percent_decode_str(request.uri().path()).decode_utf8_lossy();
-            if !regexp.captures(&clean_path(&path, true), captures) {
+            let decoded;
+            let cleaned;
+            let candidate = if let Some(path) = path.filter(|p| p.is_ascii()) {
+                path
+            } else {
+                decoded =
+                    percent_encoding::percent_decode_str(request.uri().path()).decode_utf8_lossy();
+                cleaned = clean_path(&decoded, true);
+                cleaned.as_ref()
+            };
+            if !regexp.captures(candidate, staged) {
                 return false;
             }
         }
@@ -653,13 +819,13 @@ impl Match {
             if name == HOST
                 && let Some(host) = request.uri().authority()
             {
-                return regexp.captures(host.as_str(), captures);
+                return regexp.captures(host.as_str(), staged);
             }
             request
                 .headers()
                 .get_all(name)
                 .iter()
-                .any(|value| regexp.captures(&String::from_utf8_lossy(value.as_bytes()), captures))
+                .any(|value| regexp.captures(&String::from_utf8_lossy(value.as_bytes()), staged))
         })
     }
 }
@@ -679,23 +845,27 @@ fn header_value_matches(pattern: &[u8], value: &[u8]) -> bool {
 fn query_matches(expected: &std::collections::BTreeMap<String, Vec<String>>, uri: &Uri) -> bool {
     let raw = uri.query().unwrap_or_default();
     if expected.is_empty() {
-        return raw
-            .split('&')
-            .filter(|pair| valid_query_pair(pair))
-            .all(str::is_empty);
+        return raw.split('&').all(str::is_empty);
     }
-    if !raw.split('&').all(valid_query_pair) {
+    if raw.is_empty() || !raw.split('&').all(valid_query_pair) {
         return false;
     }
     let pairs: Vec<_> = url::form_urlencoded::parse(raw.as_bytes()).collect();
     expected.iter().all(|(name, values)| {
-        let name = expand_request_values(name, uri);
-        pairs.iter().any(|(actual, value)| {
-            actual == &name
-                && values.iter().any(|candidate| {
-                    let candidate = expand_request_values(candidate, uri);
-                    candidate == "*" || &candidate == value
-                })
+        let name = if name.contains('{') {
+            expand_request_values(name, uri)
+        } else {
+            Cow::Borrowed(name.as_str())
+        };
+        values.iter().any(|candidate| {
+            let candidate = if candidate.contains('{') {
+                expand_request_values(candidate, uri)
+            } else {
+                Cow::Borrowed(candidate.as_str())
+            };
+            pairs
+                .iter()
+                .any(|(actual, value)| actual == &name && (candidate == "*" || &candidate == value))
         })
     })
 }
@@ -796,6 +966,7 @@ impl Route {
 
 struct RouteCursor<'a> {
     remaining: &'a [Route],
+    ordered: bool,
     handled: bool,
     rewrite_matcher: Option<&'a Match>,
     rewrite_chain_matched: bool,
@@ -803,9 +974,10 @@ struct RouteCursor<'a> {
 }
 
 impl<'a> RouteCursor<'a> {
-    fn new(remaining: &'a [Route]) -> Self {
+    fn new(remaining: &'a [Route], ordered: bool) -> Self {
         Self {
             remaining,
+            ordered,
             handled: false,
             rewrite_matcher: None,
             rewrite_chain_matched: false,
@@ -863,18 +1035,12 @@ impl RouteError {
     }
 }
 
-fn empty_body() -> Body {
-    Full::new(Bytes::new())
-        .map_err(|never| match never {})
-        .boxed()
+pub(crate) fn empty_body() -> Body {
+    Body::Empty
 }
 
 fn route_empty_response() -> Response<Body> {
-    Response::new(
-        Full::new(Bytes::new())
-            .map_err(|never| match never {})
-            .boxed(),
-    )
+    Response::new(Body::Empty)
 }
 
 const REWRITE_PATH_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
@@ -911,33 +1077,6 @@ fn replace_uri(uri: &mut Uri, target: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn expression_path(
-    context: &cel::FunctionContext<'_, '_>,
-    cel::extractors::Arguments(values): cel::extractors::Arguments,
-) -> std::result::Result<bool, cel::ExecutionError> {
-    let Some(raw) = context.ptx.get_variable("__raddy_path") else {
-        return Ok(false);
-    };
-    let Some(raw) = raw.downcast_ref::<cel::common::types::CelString>() else {
-        return Ok(false);
-    };
-    let raw = raw.inner();
-    let path = normalize_match_path(raw);
-    for value in values.iter() {
-        let cel::Value::String(pattern) = value else {
-            return Err(context.error("path expects string arguments"));
-        };
-        crate::routes::validate_match_path(pattern).map_err(|error| context.error(error))?;
-        if PathMatcher::new(pattern)
-            .map_err(|error| context.error(error))?
-            .matches(&path, raw)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn expression_value(
     name: &str,
     request: &Request<Option<Incoming>>,
@@ -945,6 +1084,7 @@ fn expression_value(
     secure: bool,
     error: Option<&RouteError>,
     captures: &RouteCaptures,
+    staged: &[(String, CaptureGroup)],
 ) -> cel::Value {
     match name {
         "http.request.uri.path.escaped" => request.uri().path().into(),
@@ -961,17 +1101,20 @@ fn expression_value(
             .map_or("/", |path| path.as_str())
             .into(),
         "method" | "http.request.method" => request.method().as_str().into(),
-        "host" | "http.request.host" => request_host(request).unwrap_or_default().into(),
+        "host" | "http.request.host" => request_host(request)
+            .map(Cow::into_owned)
+            .unwrap_or_default()
+            .into(),
         "scheme" | "http.request.scheme" => (if secure { "https" } else { "http" }).into(),
         "remote_host" | "http.request.remote.host" | "client_ip" | "http.vars.client_ip" => peer
             .map(|peer| cel::Value::from(peer.ip().to_string()))
-            .unwrap_or(cel::Value::Null),
+            .unwrap_or_else(|| cel::Value::from("")),
         "err.status_code" | "http.error.status_code" => error
             .map(|error| cel::Value::Int(i64::from(error.status.as_u16())))
-            .unwrap_or(cel::Value::Null),
+            .unwrap_or(cel::Value::Int(0)),
         "err.message" | "http.error.message" => error
             .map(|error| error.message.clone().into())
-            .unwrap_or(cel::Value::Null),
+            .unwrap_or_else(|| cel::Value::from("")),
         name if name.starts_with("header.") || name.starts_with("http.request.header.") => {
             let field = name
                 .strip_prefix("header.")
@@ -991,12 +1134,12 @@ fn expression_value(
                         .reduce(|left, right| Cow::Owned(format!("{left},{right}")))
                         .map(|value| value.into_owned().into())
                 })
-                .unwrap_or(cel::Value::Null)
+                .unwrap_or_else(|| cel::Value::from(""))
         }
         name => captures
-            .value(name)
+            .value_with_staged(name, staged)
             .map(cel::Value::from)
-            .unwrap_or(cel::Value::Null),
+            .unwrap_or_else(|| cel::Value::from("")),
     }
 }
 
@@ -1107,16 +1250,12 @@ fn select_try_file(
                 return Some(try_file_target(path, query));
             }
             let preferable = match (policy, &selected) {
-                (TryFilesPolicy::LargestSize, current) => {
-                    metadata.len() > current.as_ref().map_or(0, |(_, info)| info.len())
-                }
-                (TryFilesPolicy::SmallestSize, Some((_, info))) => {
-                    info.len() == 0 || metadata.len() < info.len()
-                }
+                (_, None) => true,
+                (TryFilesPolicy::LargestSize, Some((_, info))) => metadata.len() > info.len(),
+                (TryFilesPolicy::SmallestSize, Some((_, info))) => metadata.len() < info.len(),
                 (TryFilesPolicy::MostRecentlyModified, Some((_, info))) => {
                     metadata.modified().ok() > info.modified().ok()
                 }
-                (_, None) => true,
                 _ => false,
             };
             if preferable {
@@ -1137,54 +1276,54 @@ fn try_file_target(path: String, query: Option<String>) -> String {
     }
 }
 
-fn strip_route_prefix(uri: &mut Uri, prefix: &str) -> Result<()> {
-    if prefix.is_empty() {
-        return Ok(());
-    }
-    let raw = uri.path().as_bytes();
+fn strip_prefix_from_path<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let raw = path.as_bytes();
     let mut offset = 0;
     for expected in prefix.bytes() {
-        let Some(&first) = raw.get(offset) else {
-            return Ok(());
-        };
+        let &first = raw.get(offset)?;
         let decoded = if first == b'%' {
-            let Some(bytes) = raw.get(offset + 1..offset + 3) else {
-                return Ok(());
-            };
-            let (Some(a), Some(b)) = (
-                char::from(bytes[0]).to_digit(16),
-                char::from(bytes[1]).to_digit(16),
-            ) else {
-                return Ok(());
-            };
+            let bytes = raw.get(offset + 1..offset + 3)?;
+            let byte = hex_byte(bytes[0], bytes[1])?;
             offset += 3;
-            (a * 16 + b) as u8
+            byte
         } else {
             offset += 1;
             first
         };
         if !decoded.eq_ignore_ascii_case(&expected) {
-            return Ok(());
+            return None;
         }
     }
-    let Some(suffix) = uri.path().get(offset..) else {
+    path.get(offset..)
+}
+
+fn strip_route_prefix(uri: &mut Uri, prefix: &str) -> Result<()> {
+    if prefix.is_empty() {
         return Ok(());
-    };
-    let target = if suffix.starts_with('/') {
-        suffix.to_owned()
+    }
+    let cleaned;
+    let suffix = if let Some(suffix) = strip_prefix_from_path(uri.path(), prefix) {
+        suffix
     } else {
-        format!("/{suffix}")
+        cleaned = clean_path(uri.path(), true);
+        let Some(suffix) = strip_prefix_from_path(&cleaned, prefix) else {
+            return Ok(());
+        };
+        suffix
     };
+    let trimmed = suffix.trim_start_matches('/');
+    let target = format!("/{trimmed}");
     replace_uri(uri, &target)
 }
 
 struct Upstream {
     scheme: http::uri::Scheme,
     authority: http::uri::Authority,
+    origin_uri: Uri,
     host_header: HeaderValue,
     h2c: bool,
     healthy: AtomicBool,
-    h2c_client: std::sync::OnceLock<Client<FixedOrigin<HttpConnector>, Body>>,
+    h2c_pool: std::sync::OnceLock<crate::h2c_pool::Pool>,
     http1_pool: std::sync::OnceLock<Arc<crate::http1_pool::Pool>>,
 }
 
@@ -1192,14 +1331,22 @@ impl Upstream {
     fn new(url: &str) -> Result<Self> {
         let url = url::Url::parse(url)?;
         let h2c = url.scheme() == "h2c";
-        let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        let authority_str = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        let scheme: http::uri::Scheme = if h2c { "http" } else { url.scheme() }.parse()?;
+        let authority: http::uri::Authority = authority_str.parse()?;
+        let origin_uri = Uri::builder()
+            .scheme(scheme.clone())
+            .authority(authority.clone())
+            .path_and_query(http::uri::PathAndQuery::from_static("/"))
+            .build()?;
         Ok(Self {
-            scheme: if h2c { "http" } else { url.scheme() }.parse()?,
-            authority: authority.parse()?,
-            host_header: HeaderValue::from_str(authority)?,
+            scheme,
+            authority,
+            origin_uri,
+            host_header: HeaderValue::from_str(authority_str)?,
             h2c,
             healthy: AtomicBool::new(true),
-            h2c_client: Default::default(),
+            h2c_pool: Default::default(),
             http1_pool: Default::default(),
         })
     }
@@ -1260,16 +1407,48 @@ impl HeaderOperation {
     }
 }
 
+enum HeaderTemplate {
+    Static(HeaderValue),
+    Dynamic(String),
+}
+
+impl HeaderTemplate {
+    fn new(value: String) -> Self {
+        if !value.contains('{')
+            && let Ok(parsed) = HeaderValue::from_bytes(value.as_bytes())
+        {
+            Self::Static(parsed)
+        } else {
+            Self::Dynamic(value)
+        }
+    }
+
+    fn resolve(&self, expand: &impl Fn(&str) -> String) -> Option<HeaderValue> {
+        match self {
+            Self::Static(value) => Some(value.clone()),
+            Self::Dynamic(template) => HeaderValue::from_bytes(expand(template).as_bytes()).ok(),
+        }
+    }
+
+    fn resolve_string<'a>(&'a self, expand: &impl Fn(&str) -> String) -> Cow<'a, str> {
+        match self {
+            Self::Static(value) => Cow::Borrowed(value.to_str().unwrap_or("")),
+            Self::Dynamic(template) => Cow::Owned(expand(template)),
+        }
+    }
+}
+
 struct ResponseHeaders {
     operations: Vec<ResponseHeaderOp>,
+    fast_static: bool,
     defer: bool,
     statuses: Vec<u16>,
     conditions: Vec<(HeaderName, Vec<String>)>,
 }
 
 enum ResponseHeaderOp {
-    Set(HeaderName, String, bool),
-    Add(HeaderName, String),
+    Set(HeaderName, HeaderTemplate, bool),
+    Add(HeaderName, HeaderTemplate),
     Delete(String),
     Replace(Option<HeaderName>, regex::Regex, String),
 }
@@ -1280,43 +1459,53 @@ impl ResponseHeaders {
         defer: bool,
         condition: Option<&crate::routes::ResponseCondition>,
     ) -> Result<Self> {
+        let mut any_implicit_defer = false;
         let ops = operations
             .iter()
             .map(|op| {
-                let name = op
-                    .name
-                    .strip_prefix(['+', '-', '?', '>'])
-                    .unwrap_or(&op.name);
-                if op.name.starts_with('-') {
-                    return Ok(ResponseHeaderOp::Delete(name.to_ascii_lowercase()));
+                let (explicit_defer, kind, field) = op.parse_op();
+                if explicit_defer || op.replacement.is_some() || matches!(kind, Some('-' | '?')) {
+                    any_implicit_defer = true;
+                }
+                if kind == Some('-') {
+                    return Ok(ResponseHeaderOp::Delete(field.to_ascii_lowercase()));
                 }
                 let value = op.value.clone().unwrap_or_default();
                 if let Some(replacement) = &op.replacement {
-                    let field = (name != "*")
-                        .then(|| HeaderName::from_bytes(name.as_bytes()))
+                    let target = (field != "*")
+                        .then(|| HeaderName::from_bytes(field.as_bytes()))
                         .transpose()?;
                     let regex = crate::routes::RegexpMatcher {
                         name: String::new(),
                         pattern: value,
                     }
                     .compile()?;
-                    return Ok(ResponseHeaderOp::Replace(field, regex, replacement.clone()));
+                    return Ok(ResponseHeaderOp::Replace(
+                        target,
+                        regex,
+                        replacement.clone(),
+                    ));
                 }
-                let name = HeaderName::from_bytes(name.as_bytes())?;
-                Ok(if op.name.starts_with('+') {
-                    ResponseHeaderOp::Add(name, value)
-                } else {
-                    ResponseHeaderOp::Set(name, value, op.name.starts_with('?'))
+                let name = HeaderName::from_bytes(field.as_bytes())?;
+                let template = HeaderTemplate::new(value);
+                Ok(match kind {
+                    Some('+') => ResponseHeaderOp::Add(name, template),
+                    Some('?') => ResponseHeaderOp::Set(name, template, true),
+                    _ => ResponseHeaderOp::Set(name, template, false),
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        // Fast path when all ops are distinct static Set or Add operations.
+        let mut seen_sets = HashSet::new();
+        let fast_static = ops.iter().all(|op| match op {
+            ResponseHeaderOp::Set(name, HeaderTemplate::Static(_), false) => seen_sets.insert(name),
+            ResponseHeaderOp::Add(_, HeaderTemplate::Static(_)) => true,
+            _ => false,
+        });
         let mut compiled = Self {
             operations: ops,
-            defer: defer
-                || condition.is_some()
-                || operations
-                    .iter()
-                    .any(|op| op.replacement.is_some() || op.name.starts_with(['-', '>', '?'])),
+            fast_static,
+            defer: defer || condition.is_some() || any_implicit_defer,
             statuses: Vec::new(),
             conditions: Vec::new(),
         };
@@ -1362,6 +1551,23 @@ impl ResponseHeaders {
         mut replacements: Option<&mut HashSet<HeaderName>>,
         expand: impl Fn(&str) -> String,
     ) {
+        if self.fast_static {
+            for operation in &self.operations {
+                match operation {
+                    ResponseHeaderOp::Add(name, HeaderTemplate::Static(value)) => {
+                        headers.append(name, value.clone());
+                    }
+                    ResponseHeaderOp::Set(name, HeaderTemplate::Static(value), false) => {
+                        if let Some(replacements) = &mut replacements {
+                            replacements.insert(name.clone());
+                        }
+                        headers.insert(name, value.clone());
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self
             .operations
             .iter()
@@ -1373,13 +1579,14 @@ impl ResponseHeaders {
         for operation in &self.operations {
             match operation {
                 ResponseHeaderOp::Add(name, template) => {
-                    if let Ok(value) = HeaderValue::from_bytes(expand(template).as_bytes()) {
+                    if let Some(value) = template.resolve(&expand) {
                         headers.append(name, value);
                     }
                 }
-                ResponseHeaderOp::Set(name, template, false) => {
-                    set.entry(name).or_default().push(expand(template))
-                }
+                ResponseHeaderOp::Set(name, template, false) => set
+                    .entry(name)
+                    .or_default()
+                    .push(template.resolve_string(&expand).into_owned()),
                 _ => {}
             }
         }
@@ -1416,23 +1623,12 @@ impl ResponseHeaders {
                 _ => {}
             }
         }
-        let mut defaults = self
-            .operations
-            .iter()
-            .filter_map(|operation| match operation {
-                ResponseHeaderOp::Set(name, value, true) => Some((name, value)),
-                _ => None,
-            })
-            .peekable();
-        if defaults.peek().is_some()
-            && defaults
-                .clone()
-                .all(|(name, _)| !headers.contains_key(name))
-        {
-            for (name, template) in defaults {
-                if let Ok(value) = HeaderValue::from_bytes(expand(template).as_bytes()) {
-                    headers.insert(name, value);
-                }
+        for operation in &self.operations {
+            if let ResponseHeaderOp::Set(name, template, true) = operation
+                && !headers.contains_key(name)
+                && let Some(value) = template.resolve(&expand)
+            {
+                headers.insert(name, value);
             }
         }
     }
@@ -1459,6 +1655,10 @@ fn protected_response_header(name: &HeaderName) -> bool {
             | "transfer-encoding"
             | "trailer"
             | "connection"
+            | "keep-alive"
+            | "te"
+            | "proxy-authenticate"
+            | "proxy-authorization"
             | "upgrade"
             | "sec-websocket-accept"
     )
@@ -1542,8 +1742,12 @@ impl Respond {
         {
             headers.insert(CONNECTION, HeaderValue::from_static("close"));
         }
-        let body = if head { Bytes::new() } else { content };
-        let mut response = Response::new(Full::new(body).map_err(|never| match never {}).boxed());
+        let body = if head {
+            Body::Empty
+        } else {
+            Body::from_bytes(content)
+        };
+        let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
@@ -1572,7 +1776,7 @@ impl Site {
     }
 }
 
-fn normalize_match_path(path: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_match_path(path: &str) -> Cow<'_, str> {
     normalize_match_path_with(path, true)
 }
 
@@ -1589,7 +1793,7 @@ fn normalize_match_path_with(path: &str, merge_slashes: bool) -> Cow<'_, str> {
     }
 }
 
-fn clean_path(path: &str, merge_slashes: bool) -> Cow<'_, str> {
+pub(crate) fn clean_path(path: &str, merge_slashes: bool) -> Cow<'_, str> {
     if merge_slashes && path.contains("//")
         || path.split('/').any(|part| matches!(part, "." | ".."))
     {
@@ -1729,9 +1933,29 @@ impl Server {
                                 let request = Request::get(uri.clone())
                                     .header(HOST, upstream.authority.as_str())
                                     .version(if upstream.h2c { http::Version::HTTP_2 } else { http::Version::HTTP_11 })
-                                    .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed())?;
-                                let response = proxy.clients.as_deref().unwrap_or(&server.clients).request_upstream(upstream, false, proxy.settings.proxy_protocol, None, request).await?;
-                                Ok::<_, BoxError>(response.status() == StatusCode::OK)
+                                    .body(empty_body())?;
+                                let response = proxy
+                                    .clients
+                                    .as_deref()
+                                    .unwrap_or(&server.clients)
+                                    .request_upstream(upstream, false, proxy.settings.proxy_protocol, None, request)
+                                    .await?;
+                                let ok = response.status().is_success();
+                                // Drain a small response body so HTTP/1.1 keep-alive connections
+                                // can be reused and HTTP/2 streams close cleanly without RST_STREAM.
+                                let mut body = response.into_body();
+                                let mut drained = 0usize;
+                                while drained < 64 * 1024 {
+                                    match body.frame().await {
+                                        Some(Ok(frame)) => {
+                                            if let Some(data) = frame.data_ref() {
+                                                drained += data.len();
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                Ok::<_, BoxError>(ok)
                             }) => matches!(result, Ok(Ok(true))),
                         };
                         if upstream.healthy.swap(healthy, Ordering::Relaxed) != healthy {
@@ -1773,9 +1997,24 @@ impl Server {
         cloudflare: Option<Arc<crate::cloudflare::Cloudflare>>,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<Vec<(SocketAddr, Arc<Self>, TlsAcceptor)>> {
+        let (endpoints, store) = self.prepare_tls_endpoints(cloudflare, stop).await?;
+        if let Some(store) = store {
+            store.spawn_renewals(stop.clone());
+        }
+        Ok(endpoints)
+    }
+
+    pub(crate) async fn prepare_tls_endpoints(
+        self: &Arc<Self>,
+        cloudflare: Option<Arc<crate::cloudflare::Cloudflare>>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<(
+        Vec<(SocketAddr, Arc<Self>, TlsAcceptor)>,
+        Option<Arc<CertificateStore>>,
+    )> {
         let addresses = self.config.https_listeners();
         if addresses.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let store = CertificateStore::with_challenges(
             self.config.clone(),
@@ -1824,11 +2063,13 @@ impl Server {
                 .with_cert_resolver(store.resolver_for(address));
             tls.ignore_client_order = preferred_suite.is_some();
             tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            view.handshake_log.start(address, stop.clone());
+            tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
             endpoints.push((address, view, TlsAcceptor::from(Arc::new(tls))));
         }
-        store.spawn_renewals(stop.clone());
-        Ok(endpoints)
+        for (address, view, _) in &endpoints {
+            view.handshake_log.start(*address, stop.clone());
+        }
+        Ok((endpoints, Some(store)))
     }
 
     pub(crate) fn tls_sni_specificity(&self, sni: &str) -> Option<u8> {
@@ -1886,7 +2127,12 @@ impl Server {
         secure: bool,
         connections: &crate::runtime::Connections,
     ) -> Result<Response<Body>, Infallible> {
-        let host = request_host(&request).unwrap_or_default();
+        let host = match validate_request_host(&request) {
+            Ok(host) => host,
+            Err(message) => {
+                return Ok(text_response(StatusCode::BAD_REQUEST, message));
+            }
+        };
         if !secure
             && request.method() == Method::GET
             && let Some(token) = request
@@ -1904,13 +2150,21 @@ impl Server {
             ));
         };
         if !secure && site.config.tls && self.config.redirect_http {
+            if host.is_empty() {
+                return Ok(text_response(StatusCode::BAD_REQUEST, "missing Host\n"));
+            }
             let mut target = if self.config.https_addr.port() == 443 {
                 format!("https://{host}")
             } else {
                 format!("https://{host}:{}", self.config.https_addr.port())
             };
-            if let Some(path) = request.uri().path_and_query() {
-                target.push_str(path.as_str());
+            match request.uri().path_and_query().map(|pq| pq.as_str()) {
+                Some("*") | None => target.push('/'),
+                Some(path) if path.starts_with('/') => target.push_str(path),
+                Some(path) => {
+                    target.push('/');
+                    target.push_str(path);
+                }
             }
             let mut response = text_response(StatusCode::PERMANENT_REDIRECT, "");
             if let Ok(location) = HeaderValue::from_str(&target) {
@@ -1918,6 +2172,7 @@ impl Server {
             }
             return Ok(response);
         }
+        drop(host);
         if !site.routes.is_empty() || !site.error_routes.is_empty() {
             return Ok(self
                 .route_request(request, site, peer, secure, connections)
@@ -1962,6 +2217,12 @@ impl Server {
                 if let Some(uri) = original_uri {
                     *context.request.uri_mut() = uri;
                 }
+                context.immediate_headers.clear();
+                context.immediate_replacements.clear();
+                context.captures = RouteCaptures::default();
+                if context.request.body().is_none() {
+                    context.request.headers_mut().remove(header::CONTENT_LENGTH);
+                }
                 for (condition, routes) in &site.error_routes {
                     if condition.matches(error.status.as_u16()) {
                         return self
@@ -1984,7 +2245,9 @@ impl Server {
         let request = &mut *context.request;
         let mut response_headers = Vec::new();
         let mut stack = Vec::with_capacity(4);
-        stack.push(RouteCursor::new(routes));
+        stack.push(RouteCursor::new(routes, false));
+        let mut cached_path: Option<String> = None;
+        let mut staged_captures: Vec<(String, CaptureGroup)> = Vec::new();
         let mut response = loop {
             let Some(scope) = stack.last_mut() else {
                 break error.map_or_else(route_empty_response, |error| error.empty_response());
@@ -2002,15 +2265,18 @@ impl Server {
                 scope.rewrite_chain_matched = false;
             }
             scope.rewrite_matcher = rewrite.then_some(&route.matcher);
-            if rewrite && scope.rewritten && !scope.rewrite_chain_matched {
+            if !scope.ordered && rewrite && scope.rewritten && !scope.rewrite_chain_matched {
                 continue;
             }
-            let path = (!route.matcher.paths.is_empty())
-                .then(|| normalize_match_path(request.uri().path()));
+            let needs_path = !route.matcher.paths.is_empty() || route.matcher.path_regexp.is_some();
+            if needs_path && cached_path.is_none() {
+                cached_path = Some(normalize_match_path(request.uri().path()).into_owned());
+            }
             if !scope.rewrite_chain_matched {
+                staged_captures.clear();
                 if !route
                     .matcher
-                    .matches(request, path.as_deref(), &mut context.captures)
+                    .matches(request, cached_path.as_deref(), &mut staged_captures)
                 {
                     continue;
                 }
@@ -2023,6 +2289,7 @@ impl Server {
                             context.secure,
                             error,
                             &context.captures,
+                            &staged_captures,
                         )
                     }) {
                         Ok(true) => {}
@@ -2036,23 +2303,29 @@ impl Server {
                         }
                     }
                 }
+                if !staged_captures.is_empty() {
+                    context
+                        .captures
+                        .commit(std::mem::take(&mut staged_captures));
+                }
             }
             match &route.action {
-                Action::Route(routes) => stack.push(RouteCursor::new(routes)),
+                Action::Route(routes) => stack.push(RouteCursor::new(routes, true)),
                 Action::Handle {
                     routes,
                     strip_prefix,
                 } => {
                     scope.handled = true;
-                    if let Some(prefix) = strip_prefix
-                        && strip_route_prefix(request.uri_mut(), prefix).is_err()
-                    {
-                        return Err(RouteError::new(
-                            StatusCode::BAD_REQUEST,
-                            "invalid path after handle_path\n",
-                        ));
+                    if let Some(prefix) = strip_prefix {
+                        if strip_route_prefix(request.uri_mut(), prefix).is_err() {
+                            return Err(RouteError::new(
+                                StatusCode::BAD_REQUEST,
+                                "invalid path after handle_path\n",
+                            ));
+                        }
+                        cached_path = None;
                     }
-                    stack.push(RouteCursor::new(routes));
+                    stack.push(RouteCursor::new(routes, false));
                 }
                 Action::Error(status, message) => {
                     return Err(RouteError::new(
@@ -2090,6 +2363,7 @@ impl Server {
                             "invalid rewrite target\n",
                         ));
                     }
+                    cached_path = None;
                 }
                 Action::TryFiles {
                     root,
@@ -2143,6 +2417,7 @@ impl Server {
                                     "invalid try_files target\n",
                                 ));
                             }
+                            cached_path = None;
                         }
                         Ok(None) => {
                             if let Some(status) = status {
@@ -2250,14 +2525,20 @@ impl Server {
         secure: bool,
         connections: &crate::runtime::Connections,
     ) -> std::result::Result<Response<Body>, BoxError> {
-        let websocket = if header_has_token(request.headers(), UPGRADE, "websocket") {
+        let websocket = if header_has_token(request.headers(), CONNECTION, "upgrade")
+            && header_has_token(request.headers(), UPGRADE, "websocket")
+        {
             let Some(key) = websocket_key(request) else {
                 return Ok(text_response(
                     StatusCode::BAD_REQUEST,
                     "invalid WebSocket upgrade\n",
                 ));
             };
-            Some((websocket_accept(key), hyper::upgrade::on(&mut *request)))
+            Some((
+                websocket_accept(key),
+                HeaderValue::from_str(key)?,
+                hyper::upgrade::on(&mut *request),
+            ))
         } else {
             None
         };
@@ -2268,7 +2549,10 @@ impl Server {
             _ => 0,
         };
         let replayable = websocket.is_none()
-            && matches!(*request.method(), Method::GET | Method::HEAD)
+            && matches!(
+                *request.method(),
+                Method::GET | Method::HEAD | Method::OPTIONS
+            )
             && request
                 .body()
                 .as_ref()
@@ -2291,11 +2575,10 @@ impl Server {
             .map(|body| {
                 let (sender, receiver) = tokio::sync::watch::channel(start_time);
                 progress = Some(receiver);
-                UploadBody {
+                Body::Upload(UploadBody {
                     body,
                     progress: sender,
-                }
-                .boxed()
+                })
             });
         let trailers = prepare_proxy_headers(&mut parts.headers, &parts.uri, peer, secure)?;
         let mut parts = Some(parts);
@@ -2323,13 +2606,22 @@ impl Server {
                     .expect("request parts exist before a retry")
                     .clone()
             };
-            attempt.uri = upstream.uri(
-                attempt
-                    .uri
-                    .path_and_query()
-                    .cloned()
-                    .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
-            )?;
+            let use_http1_pool = proxy.settings.http1_pool
+                && upstream.scheme == http::uri::Scheme::HTTP
+                && !upstream.h2c
+                && websocket.is_none()
+                && proxy.settings.proxy_protocol.is_none()
+                && attempt.method != Method::CONNECT
+                && attempt.uri.path() != "*";
+            if !use_http1_pool {
+                attempt.uri = upstream.uri(
+                    attempt
+                        .uri
+                        .path_and_query()
+                        .cloned()
+                        .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
+                )?;
+            }
             if upstream.h2c {
                 attempt.version = http::Version::HTTP_2;
                 if trailers {
@@ -2339,38 +2631,35 @@ impl Server {
                 }
             } else {
                 attempt.version = http::Version::HTTP_11;
-            }
-            if upstream.scheme == http::uri::Scheme::HTTP
-                && !upstream.h2c
-                && body
-                    .as_ref()
-                    .is_some_and(|b| b.size_hint().exact().is_none())
-                && !attempt.headers.contains_key(header::CONTENT_LENGTH)
-                && websocket.is_none()
-            {
-                attempt
-                    .headers
-                    .insert(CONNECTION, HeaderValue::from_static("close"));
+                if trailers && upstream.scheme == http::uri::Scheme::HTTPS {
+                    attempt
+                        .headers
+                        .insert(header::TE, HeaderValue::from_static("trailers"));
+                }
             }
             upstream.apply_host(&mut attempt.headers);
             HeaderOperation::apply_all(&proxy.header_up, &mut attempt.headers);
-            if websocket.is_some() {
+            if let Some((_, ws_key, _)) = &websocket {
                 set_websocket_upgrade(&mut attempt.headers);
+                attempt.headers.insert(SEC_WEBSOCKET_KEY, ws_key.clone());
+                attempt
+                    .headers
+                    .insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
             }
             let request = Request::from_parts(attempt, body.take().unwrap_or_else(empty_body));
             let clients = proxy.clients.as_deref().unwrap_or(&self.clients);
             let result = response_deadline(
                 async {
-                    if proxy.settings.http1_pool
-                        && upstream.scheme == http::uri::Scheme::HTTP
-                        && !upstream.h2c
-                        && websocket.is_none()
-                        && proxy.settings.proxy_protocol.is_none()
-                        && request.method() != Method::CONNECT
-                        && request.uri().path() != "*"
-                    {
+                    if use_http1_pool {
                         let pool = upstream.http1_pool.get_or_init(Default::default);
-                        let (response, lease) = pool.request(&clients.connector, request).await?;
+                        let (response, lease) = pool
+                            .request(
+                                &clients.connector,
+                                &upstream.origin_uri,
+                                request,
+                                replayable,
+                            )
+                            .await?;
                         return Ok((response, Some(lease)));
                     }
                     let response = clients
@@ -2425,7 +2714,7 @@ impl Server {
             }
         };
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let Some((accept, downstream)) = websocket else {
+            let Some((accept, _, downstream)) = websocket else {
                 return Err("unexpected upstream protocol switch".into());
             };
             let headers = response.headers();
@@ -2435,7 +2724,9 @@ impl Server {
             {
                 return Err("invalid WebSocket upgrade from upstream".into());
             }
-            let upstream = hyper::upgrade::on(&mut response).await?;
+            let upstream = timeout(Duration::from_secs(10), hyper::upgrade::on(&mut response))
+                .await
+                .map_err(|_| UpstreamTimeout)??;
             let (mut parts, _) = response.into_parts();
             strip_hop_by_hop_headers(&mut parts.headers);
             site.apply_proxy_response_headers(&mut parts.headers);
@@ -2449,34 +2740,35 @@ impl Server {
             let peer = peer.map(|peer| peer.address);
             let force = connections.force.clone();
             let admission = connections.admission.clone();
+            let ws_idle_timeout = proxy
+                .settings
+                .stream_idle_timeout_secs
+                .map(Duration::from_secs);
             connections.tasks.spawn(async move {
                 let _admission = admission;
                 tokio::select! {
                     biased;
                     _ = force.cancelled() => {},
                     _ = async {
-                        match downstream.await {
-                            Ok(downstream) => {
+                        match timeout(Duration::from_secs(15), downstream).await {
+                            Ok(Ok(downstream)) => {
                                 if let Err(error) = relay_websocket(
                                     TokioIo::new(downstream),
                                     TokioIo::new(upstream),
+                                    ws_idle_timeout,
                                 )
                                 .await
                                 {
                                     tracing::debug!(?peer, %error, "WebSocket tunnel closed");
                                 }
                             }
-                            Err(error) => tracing::debug!(?peer, %error, "WebSocket client upgrade failed"),
+                            Ok(Err(error)) => tracing::debug!(?peer, %error, "WebSocket client upgrade failed"),
+                            Err(_) => tracing::debug!(?peer, "WebSocket client upgrade timed out"),
                         }
                     } => {},
                 }
             });
-            return Ok(Response::from_parts(
-                parts,
-                http_body_util::Empty::new()
-                    .map_err(|never| match never {})
-                    .boxed(),
-            ));
+            return Ok(Response::from_parts(parts, Body::Empty));
         }
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop_headers(&mut parts.headers);
@@ -2535,6 +2827,10 @@ impl Server {
         if let Err(error) = stream.set_nodelay(true) {
             warn!(%peer, %error, "failed to set TCP_NODELAY");
         }
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(60))
+            .with_interval(Duration::from_secs(15));
+        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
         let result = match tls {
             Some(acceptor) => {
                 self.serve_tls(stream, peer, acceptor, connections).await;
@@ -2575,10 +2871,15 @@ impl Server {
             result = timeout(Duration::from_secs(10), acceptor.accept(stream)) => result,
         };
         match handshake {
-            Ok(Ok(stream)) => log_connection_result(
-                peer,
-                serve_connection_with_drain(stream, self, peer, true, connections).await,
-            ),
+            Ok(Ok(stream)) => {
+                let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                let result = if is_h2 {
+                    serve_http2_with_drain(stream, self, peer, true, connections).await
+                } else {
+                    serve_http1_with_drain(stream, self, peer, true, connections).await
+                };
+                log_connection_result(peer, result);
+            }
             Ok(Err(error)) => self.handshake_log.failed(peer, error),
             Err(_) => self.handshake_log.timeout(peer),
         }
@@ -2612,12 +2913,30 @@ async fn accept_loop(
 ) -> Result<()> {
     let connections = crate::runtime::Connections::default();
     loop {
-        let (stream, peer) = listener.accept().await?;
-        tokio::spawn(
-            server
-                .clone()
-                .serve_socket(stream, peer, tls.clone(), connections.clone()),
-        );
+        let (stream, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                warn!(%error, "accept failed; backing off");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let mut conn = connections.clone();
+        if let Ok(destination) = stream.local_addr() {
+            conn.addresses = Some(Addresses {
+                source: peer,
+                destination,
+            });
+        }
+        tokio::spawn(server.clone().serve_socket(stream, peer, tls.clone(), conn));
     }
 }
 
@@ -2639,6 +2958,91 @@ where
         crate::runtime::Connections::default(),
     )
     .await
+}
+
+async fn serve_http1_with_drain<I>(
+    io: I,
+    server: Arc<Server>,
+    peer: SocketAddr,
+    secure: bool,
+    connections: crate::runtime::Connections,
+) -> std::result::Result<(), BoxError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(io);
+    let max_header_size = server.config.max_header_size;
+    let drain = connections.drain.clone();
+    let session = Arc::new((server, connections, Peer::new(peer)?));
+    let service = service_fn(move |request: Request<Incoming>| {
+        let session = session.clone();
+        async move {
+            session
+                .0
+                .handle(request.map(Some), Some(&session.2), secure, &session.1)
+                .await
+        }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(15))
+        .max_buf_size(max_header_size)
+        .writev(true);
+    let connection = builder.serve_connection(io, service).with_upgrades();
+    tokio::pin!(connection);
+    tokio::select! {
+        result = &mut connection => result?,
+        _ = drain.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await?;
+        }
+    }
+    Ok(())
+}
+
+async fn serve_http2_with_drain<I>(
+    io: I,
+    server: Arc<Server>,
+    peer: SocketAddr,
+    secure: bool,
+    connections: crate::runtime::Connections,
+) -> std::result::Result<(), BoxError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(io);
+    let max_header_size = server.config.max_header_size.min(u32::MAX as usize) as u32;
+    let drain = connections.drain.clone();
+    let session = Arc::new((server, connections, Peer::new(peer)?));
+    let service = service_fn(move |request: Request<Incoming>| {
+        let session = session.clone();
+        async move {
+            session
+                .0
+                .handle(request.map(Some), Some(&session.2), secure, &session.1)
+                .await
+        }
+    });
+    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .adaptive_window(true)
+        .initial_stream_window_size(1024 * 1024)
+        .initial_connection_window_size(2 * 1024 * 1024)
+        .keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .max_header_list_size(max_header_size);
+    let connection = builder.serve_connection(io, service);
+    tokio::pin!(connection);
+    tokio::select! {
+        result = &mut connection => result?,
+        _ = drain.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn serve_connection_with_drain<I>(
@@ -2669,7 +3073,17 @@ where
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(15))
-        .max_buf_size(max_header_size);
+        .max_buf_size(max_header_size)
+        .writev(true);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .adaptive_window(true)
+        .initial_stream_window_size(1024 * 1024)
+        .initial_connection_window_size(2 * 1024 * 1024)
+        .keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .max_header_list_size(max_header_size.min(u32::MAX as usize) as u32);
     let connection = builder.serve_connection_with_upgrades(io, service);
     tokio::pin!(connection);
     tokio::select! {
@@ -2713,7 +3127,7 @@ fn websocket_key(request: &Request<Option<Incoming>>) -> Option<&str> {
             .as_ref()
             .is_some_and(|body| !body.is_end_stream())
         || !header_has_token(headers, CONNECTION, "upgrade")
-        || !header_is(headers, UPGRADE, "websocket")
+        || !header_has_token(headers, UPGRADE, "websocket")
         || !header_is(headers, SEC_WEBSOCKET_VERSION, "13")
     {
         return None;
@@ -2726,6 +3140,7 @@ fn websocket_key(request: &Request<Option<Incoming>>) -> Option<&str> {
 async fn relay_websocket(
     downstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     upstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    idle_timeout: Option<Duration>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2733,31 +3148,71 @@ async fn relay_websocket(
         mut reader: impl tokio::io::AsyncRead + Unpin,
         mut writer: impl tokio::io::AsyncWrite + Unpin,
         eof: &tokio::sync::Notify,
+        idle_timeout: Option<Duration>,
+        last_activity: &std::sync::atomic::AtomicU64,
+        started: Instant,
     ) -> std::io::Result<()> {
         let mut buf = bytes::BytesMut::with_capacity(512);
         loop {
-            let size = reader.read_buf(&mut buf).await?;
+            let size = match idle_timeout {
+                Some(idle) => loop {
+                    match timeout(idle, reader.read_buf(&mut buf)).await {
+                        Ok(result) => break result?,
+                        Err(_) => {
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let last_ms = last_activity.load(Ordering::Relaxed);
+                            if elapsed_ms.saturating_sub(last_ms) >= idle.as_millis() as u64 {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "WebSocket tunnel idle timeout",
+                                ));
+                            }
+                        }
+                    }
+                },
+                None => reader.read_buf(&mut buf).await?,
+            };
             if size == 0 {
                 eof.notify_one();
                 return writer.shutdown().await;
             }
+            if idle_timeout.is_some() {
+                last_activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
             writer.write_all(&buf).await?;
             writer.flush().await?;
-            if size == buf.capacity() && size < 16 * 1024 {
-                buf.reserve(size);
-            }
+            let cap = buf.capacity();
             buf.clear();
+            if size == cap && cap < 16 * 1024 {
+                buf.reserve(cap * 2);
+            }
         }
     }
 
     const HALF_CLOSE_GRACE: Duration = Duration::from_secs(10);
     let eof = tokio::sync::Notify::new();
+    let started = Instant::now();
+    let last_activity = std::sync::atomic::AtomicU64::new(0);
     let (client_read, client_write) = tokio::io::split(downstream);
     let (origin_read, origin_write) = tokio::io::split(upstream);
     let copy = async {
         tokio::try_join!(
-            forward(client_read, origin_write, &eof),
-            forward(origin_read, client_write, &eof)
+            forward(
+                client_read,
+                origin_write,
+                &eof,
+                idle_timeout,
+                &last_activity,
+                started
+            ),
+            forward(
+                origin_read,
+                client_write,
+                &eof,
+                idle_timeout,
+                &last_activity,
+                started
+            )
         )
     };
     tokio::pin!(copy);
@@ -2784,7 +3239,7 @@ fn set_websocket_upgrade(headers: &mut HeaderMap) {
 #[error("timed out waiting for upstream response or upload progress")]
 struct UpstreamTimeout;
 
-struct UploadBody {
+pub struct UploadBody {
     body: Incoming,
     progress: tokio::sync::watch::Sender<Instant>,
 }
@@ -2857,47 +3312,124 @@ async fn with_idle_timeout<T>(
     }
 }
 
+pub struct UpstreamBody {
+    body: Incoming,
+    idle: Duration,
+    progress: Option<tokio::sync::watch::Receiver<Instant>>,
+    lease: Option<crate::http1_pool::Lease>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    last_activity: Option<Instant>,
+}
+
+impl hyper::body::Body for UpstreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.as_mut().get_mut();
+        match Pin::new(&mut this.body).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                this.last_activity = None;
+                if this.body.is_end_stream()
+                    && let Some(lease) = this.lease.take()
+                {
+                    lease.recycle();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.lease = None;
+                Poll::Ready(Some(Err(BoxError::from(error))))
+            }
+            Poll::Ready(None) => {
+                if let Some(lease) = this.lease.take() {
+                    lease.recycle();
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => loop {
+                let last = match this.last_activity {
+                    Some(last) => last,
+                    None => {
+                        let now = Instant::now();
+                        this.last_activity = Some(now);
+                        match now.checked_add(this.idle) {
+                            Some(deadline) => match &mut this.sleep {
+                                Some(sleep) => sleep.as_mut().reset(deadline),
+                                None => {
+                                    this.sleep = Some(Box::pin(tokio::time::sleep_until(deadline)))
+                                }
+                            },
+                            None => this.sleep = None,
+                        }
+                        now
+                    }
+                };
+                let Some(sleep) = this.sleep.as_mut() else {
+                    return Poll::Pending;
+                };
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        let updated = this.progress.as_ref().map(|receiver| *receiver.borrow());
+                        match updated {
+                            Some(updated) if updated > last && updated.elapsed() < this.idle => {
+                                this.last_activity = Some(updated);
+                                match updated.checked_add(this.idle) {
+                                    Some(deadline) => sleep.as_mut().reset(deadline),
+                                    None => {
+                                        this.sleep = None;
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
+                            _ => {
+                                this.lease = None;
+                                return Poll::Ready(Some(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "upstream response body timed out",
+                                )
+                                .into())));
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 fn upstream_body(
     body: Incoming,
     idle: Duration,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
     mut lease: Option<crate::http1_pool::Lease>,
 ) -> Body {
-    if body.is_end_stream()
-        && let Some(lease) = lease.take()
-    {
-        lease.recycle();
+    if body.is_end_stream() {
+        if let Some(lease) = lease.take() {
+            lease.recycle();
+        }
+        return Body::Empty;
     }
-    let stream =
-        futures_util::stream::unfold(Some((body, progress, lease)), move |state| async move {
-            let (mut body, progress, mut lease) = state?;
-            match with_idle_timeout(body.frame(), idle, Instant::now(), progress.as_ref()).await {
-                Ok(Some(Ok(frame))) => {
-                    if body.is_end_stream()
-                        && let Some(lease) = lease.take()
-                    {
-                        lease.recycle();
-                    }
-                    Some((Ok(frame), Some((body, progress, lease))))
-                }
-                Ok(Some(Err(error))) => Some((Err(BoxError::from(error)), None)),
-                Ok(None) => {
-                    if let Some(lease) = lease {
-                        lease.recycle();
-                    }
-                    None
-                }
-                Err(_) => Some((
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "upstream response body timed out",
-                    )
-                    .into()),
-                    None,
-                )),
-            }
-        });
-    BodyExt::boxed(StreamBody::new(stream))
+    Body::Upstream(UpstreamBody {
+        body,
+        idle,
+        progress,
+        lease,
+        sleep: None,
+        last_activity: None,
+    })
 }
 
 async fn file_response(
@@ -2920,7 +3452,7 @@ async fn file_response(
             }
             _ => Bytes::new(),
         };
-        Full::new(bytes).map_err(|never| match never {}).boxed()
+        Body::from_bytes(bytes)
     } else {
         let opened = {
             let files = files.clone();
@@ -2933,9 +3465,7 @@ async fn file_response(
         selected = current;
         reply = selected.evaluate(request.headers(), false);
         match &reply {
-            FileReply::Status(_) => Full::new(Bytes::new())
-                .map_err(|never| match never {})
-                .boxed(),
+            FileReply::Status(_) => Body::Empty,
             FileReply::Full | FileReply::Partial(_) => {
                 let mut opened = tokio::fs::File::from_std(opened);
                 let len = if let FileReply::Partial(range) = &reply {
@@ -2954,9 +3484,9 @@ async fn file_response(
                     selected.length
                 };
                 let stream = ReaderStream::with_capacity(opened.take(len), 128 * 1024);
-                BodyExt::boxed(StreamBody::new(
+                Body::Boxed(BodyExt::boxed(StreamBody::new(
                     stream.map(|chunk| chunk.map(Frame::data).map_err(BoxError::from)),
-                ))
+                )))
             }
         }
     };
@@ -2966,25 +3496,94 @@ async fn file_response(
     response
 }
 
-fn request_host(request: &Request<Option<Incoming>>) -> Option<String> {
+fn parse_authority_host(authority: &str) -> Option<Cow<'_, str>> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || matches!(b, b' ' | b'\t' | b'/' | b'\\' | b'?' | b'#'))
+    {
+        return None;
+    }
+    let _ = http::uri::Authority::try_from(authority.as_bytes()).ok()?;
+    let host = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let rest = &authority[end + 1..];
+        if !rest.is_empty() && !rest.starts_with(':') {
+            return None;
+        }
+        &authority[..=end]
+    } else {
+        authority.split(':').next()?.trim_end_matches('.')
+    };
+    if host.is_empty() {
+        return None;
+    }
+    if host.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Some(Cow::Borrowed(host))
+    } else {
+        Some(Cow::Owned(host.to_ascii_lowercase()))
+    }
+}
+
+fn authorities_match(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (
+        http::uri::Authority::try_from(a.as_bytes()),
+        http::uri::Authority::try_from(b.as_bytes()),
+    ) else {
+        return false;
+    };
+    a.port_u16() == b.port_u16()
+        && a.host()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(b.host().trim_end_matches('.'))
+}
+
+fn validate_request_host<B>(request: &Request<B>) -> Result<Cow<'_, str>, &'static str> {
+    let mut host_headers = request.headers().get_all(HOST).iter();
+    let host_header = match (host_headers.next(), host_headers.next()) {
+        (_, Some(_)) => return Err("duplicate Host header\n"),
+        (Some(value), None) => {
+            let text = value.to_str().map_err(|_| "invalid Host header\n")?;
+            if parse_authority_host(text).is_none() {
+                return Err("invalid Host header\n");
+            }
+            Some(text)
+        }
+        (None, None) => None,
+    };
+    let uri_authority = match request.uri().authority() {
+        Some(authority) => {
+            let text = authority.as_str();
+            if parse_authority_host(text).is_none() {
+                return Err("invalid request authority\n");
+            }
+            Some(text)
+        }
+        None => None,
+    };
+    if let (Some(uri_auth), Some(hdr_auth)) = (uri_authority, host_header)
+        && !authorities_match(uri_auth, hdr_auth)
+    {
+        return Err("mismatched Host and request authority\n");
+    }
+    match uri_authority.or(host_header) {
+        Some(authority) => parse_authority_host(authority).ok_or("invalid Host header\n"),
+        None if request.version() == http::Version::HTTP_11 => Err("missing Host header\n"),
+        None => Ok(Cow::Borrowed("")),
+    }
+}
+
+fn request_host(request: &Request<Option<Incoming>>) -> Option<Cow<'_, str>> {
     request_host_parts(request)
 }
 
-fn request_host_parts<B>(request: &Request<B>) -> Option<String> {
+fn request_host_parts<B>(request: &Request<B>) -> Option<Cow<'_, str>> {
     let authority = request.uri().authority().map_or_else(
         || request.headers().get(HOST)?.to_str().ok(),
         |authority| Some(authority.as_str()),
     )?;
-    if authority.starts_with('[') {
-        return authority.split(']').next().map(|host| format!("{}]", host));
-    }
-    Some(
-        authority
-            .split(':')
-            .next()?
-            .trim_end_matches('.')
-            .to_ascii_lowercase(),
-    )
+    parse_authority_host(authority)
 }
 
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
@@ -2997,15 +3596,19 @@ fn prepare_proxy_headers(
     peer: Option<&Peer>,
     secure: bool,
 ) -> Result<bool, header::InvalidHeaderValue> {
-    let host = uri
+    let uri_host = uri
         .authority()
         .map(|authority| HeaderValue::from_str(authority.as_str()))
-        .transpose()?
-        .or_else(|| headers.get(HOST).cloned());
+        .transpose()?;
+    let host = uri_host.clone().or_else(|| headers.get(HOST).cloned());
     let trailers = header_has_token(headers, header::TE, "trailers");
     let te_nominated = strip_hop_by_hop_headers(headers);
     if let Some(host) = host {
-        headers.entry(HOST).or_insert_with(|| host.clone());
+        if uri_host.is_some() {
+            headers.insert(HOST, host.clone());
+        } else {
+            headers.entry(HOST).or_insert_with(|| host.clone());
+        }
         headers.insert(X_FORWARDED_HOST, host);
     } else {
         headers.remove(X_FORWARDED_HOST);
@@ -3023,25 +3626,32 @@ fn prepare_proxy_headers(
 }
 
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap) -> bool {
-    let extra = headers
-        .get_all(CONNECTION)
-        .iter()
-        .skip(1)
-        .cloned()
-        .collect::<Vec<_>>();
-    let first = headers.remove(CONNECTION);
     let mut te_nominated = false;
-    for value in first.into_iter().chain(extra) {
-        if let Ok(value) = value.to_str() {
-            for name in value.split(',').map(str::trim) {
-                if name.eq_ignore_ascii_case("te") {
-                    te_nominated = true;
-                } else if name.eq_ignore_ascii_case("keep-alive") {
+    if headers.contains_key(CONNECTION) {
+        let extra = headers
+            .get_all(CONNECTION)
+            .iter()
+            .skip(1)
+            .cloned()
+            .collect::<Vec<_>>();
+        let first = headers.remove(CONNECTION);
+        for value in first.into_iter().chain(extra) {
+            if let Ok(value) = value.to_str() {
+                if value.eq_ignore_ascii_case("keep-alive") {
                     continue;
-                } else if name.eq_ignore_ascii_case("close") {
-                    headers.remove(HeaderName::from_static("close"));
-                } else if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
-                    headers.remove(name);
+                }
+                for name in value.split(',').map(str::trim) {
+                    if name.eq_ignore_ascii_case("te") {
+                        te_nominated = true;
+                    } else if name.eq_ignore_ascii_case("keep-alive")
+                        || name.eq_ignore_ascii_case("content-length")
+                    {
+                        continue;
+                    } else if name.eq_ignore_ascii_case("close") {
+                        headers.remove(HeaderName::from_static("close"));
+                    } else if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
+                        headers.remove(name);
+                    }
                 }
             }
         }
@@ -3075,11 +3685,7 @@ fn add_configured_headers(headers: &mut HeaderMap, config: &SiteConfig) {
 }
 
 pub fn text_response(status: StatusCode, text: &str) -> Response<Body> {
-    let mut response = Response::new(
-        Full::new(Bytes::copy_from_slice(text.as_bytes()))
-            .map_err(|never| match never {})
-            .boxed(),
-    );
+    let mut response = Response::new(Body::from_bytes(Bytes::copy_from_slice(text.as_bytes())));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -3093,7 +3699,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::static_files::safe_relative_path;
-    use http_body_util::Empty;
+    use http_body_util::{Empty, Full};
 
     use super::*;
 
@@ -3579,7 +4185,7 @@ mod tests {
         assert_eq!(headers[X_FORWARDED_HOST], "public.example:8080");
         let http = Upstream::new("http://origin.example").unwrap();
         http.apply_host(&mut headers);
-        assert_eq!(headers[HOST], "client.example");
+        assert_eq!(headers[HOST], "public.example:8080");
         Upstream::new("https://other.example:8443")
             .unwrap()
             .apply_host(&mut headers);
@@ -3679,8 +4285,8 @@ mod tests {
             .body(Empty::<Bytes>::new())
             .unwrap();
         assert_eq!(
-            request_host_parts(&request),
-            Some("www.example.com".to_owned())
+            request_host_parts(&request).as_deref(),
+            Some("www.example.com")
         );
         let request = Request::builder()
             .uri("/")
@@ -3688,8 +4294,8 @@ mod tests {
             .body(Empty::<Bytes>::new())
             .unwrap();
         assert_eq!(
-            request_host_parts(&request),
-            Some("www.example.com".to_owned())
+            request_host_parts(&request).as_deref(),
+            Some("www.example.com")
         );
     }
 
@@ -3718,6 +4324,273 @@ mod tests {
         assert_eq!(
             safe_relative_path("/a.txt"),
             Some(std::path::PathBuf::from("a.txt"))
+        );
+    }
+
+    #[test]
+    fn host_validation_blocks_spoofing_duplicates_and_wildcard_open_redirects() {
+        // Zero-allocation borrow for lowercase ASCII host.
+        let ok_req = Request::builder()
+            .uri("/")
+            .header(HOST, "api.example.com:8443")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let host = validate_request_host(&ok_req).unwrap();
+        assert!(matches!(host, Cow::Borrowed("api.example.com")));
+
+        // IPv6 bracketed host is lowercased; unclosed bracket is rejected.
+        let v6_req = Request::builder()
+            .uri("/")
+            .header(HOST, "[2001:DB8::1]:8443")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert_eq!(validate_request_host(&v6_req).unwrap(), "[2001:db8::1]");
+        let bad_v6 = Request::builder()
+            .uri("/")
+            .header(HOST, "[2001:db8::1")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert!(validate_request_host(&bad_v6).is_err());
+
+        // Missing Host on HTTP/1.1 is rejected; HTTP/1.0 allows empty host.
+        let missing_h11 = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("/")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert!(validate_request_host(&missing_h11).is_err());
+        let missing_h10 = Request::builder()
+            .version(http::Version::HTTP_10)
+            .uri("/")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert_eq!(validate_request_host(&missing_h10).unwrap(), "");
+
+        // Duplicate Host headers rejected.
+        let mut dup = Request::builder()
+            .uri("/")
+            .header(HOST, "a.example.com")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        dup.headers_mut()
+            .append(HOST, HeaderValue::from_static("b.example.com"));
+        assert!(validate_request_host(&dup).is_err());
+
+        // Mismatched URI authority and Host header rejected.
+        let mismatch = Request::builder()
+            .uri("http://a.example.com/path")
+            .header(HOST, "b.example.com")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert!(validate_request_host(&mismatch).is_err());
+
+        // Malicious wildcard-label payloads rejected both by host validation and HostRoutes.
+        let mut routes = HostRoutes::default();
+        routes.insert("*.example.com", 0);
+        for evil in [
+            "3627733489/.example.com",
+            "evil\\.example.com",
+            "attacker@a.example.com",
+            "bad host.example.com",
+        ] {
+            let req = Request::builder()
+                .uri("/login")
+                .header(HOST, evil)
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            assert!(validate_request_host(&req).is_err(), "{evil}");
+            assert_eq!(routes.matched(evil), None, "{evil}");
+        }
+        assert_eq!(routes.matched("sub-1.example.com"), Some(0));
+    }
+
+    #[test]
+    fn strip_route_prefix_normalizes_non_canonical_paths_and_double_slashes() {
+        for (input, expected) in [
+            ("/api/secret", "/secret"),
+            ("//api/secret", "/secret"),
+            ("/./api/secret", "/secret"),
+            ("/x/../api/secret", "/secret"),
+            ("/api//foo", "/foo"),
+            ("/api", "/"),
+            ("/%61pi/item%201", "/item%201"),
+        ] {
+            let mut uri: Uri = input.parse().unwrap();
+            strip_route_prefix(&mut uri, "/api").unwrap();
+            assert_eq!(uri.path(), expected, "input={input}");
+        }
+    }
+
+    #[test]
+    fn path_matcher_handles_escaped_case_backtracking_and_glob_with_stars() {
+        let escaped = PathMatcher::new("/API%2FTest").unwrap();
+        assert!(escaped.matches("/api/test", "/API%2FTest"));
+        assert!(escaped.matches("/api/test", "/api%2ftest"));
+        assert!(!escaped.matches("/api/test", "/API/Test"));
+
+        let backtrack = PathMatcher::new("/a/%*a/b").unwrap();
+        assert!(backtrack.matches("/a/banana/b", "/a/banana/b"));
+        assert!(backtrack.matches("/a/bananA/b", "/a/bananA/b"));
+
+        let glob_q = PathMatcher::new("/v?/*").unwrap();
+        assert!(glob_q.matches("/v1/items", "/v1/items"));
+        assert!(!glob_q.matches("/v10/items", "/v10/items"));
+
+        let glob_cls = PathMatcher::new("/v[12]/*").unwrap();
+        assert!(glob_cls.matches("/v2/items", "/v2/items"));
+        assert!(!glob_cls.matches("/v3/items", "/v3/items"));
+    }
+
+    #[test]
+    fn empty_query_matcher_rejects_malformed_queries() {
+        let empty = BTreeMap::new();
+        assert!(query_matches(&empty, &Uri::from_static("/path")));
+        assert!(query_matches(&empty, &Uri::from_static("/path?")));
+        assert!(!query_matches(&empty, &Uri::from_static("/path?a=1;b=2")));
+        assert!(!query_matches(&empty, &Uri::from_static("/path?a=%ZZ")));
+    }
+
+    #[test]
+    fn response_headers_supports_independent_defaults_and_compound_defer_prefixes() {
+        let ops = vec![
+            crate::routes::ResponseHeader {
+                name: "?X-A".into(),
+                value: Some("default-a".into()),
+                replacement: None,
+            },
+            crate::routes::ResponseHeader {
+                name: "?X-B".into(),
+                value: Some("default-b".into()),
+                replacement: None,
+            },
+            crate::routes::ResponseHeader {
+                name: ">+X-Added".into(),
+                value: Some("two".into()),
+                replacement: None,
+            },
+            crate::routes::ResponseHeader {
+                name: ">-X-Remove".into(),
+                value: None,
+                replacement: None,
+            },
+        ];
+        let compiled = ResponseHeaders::new(&ops, false, None).unwrap();
+        assert!(compiled.defer);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-a", HeaderValue::from_static("existing-a"));
+        headers.insert("x-added", HeaderValue::from_static("one"));
+        headers.insert("x-remove", HeaderValue::from_static("drop-me"));
+        compiled.apply(&mut headers, |s| s.to_owned());
+        assert_eq!(headers["x-a"], "existing-a");
+        assert_eq!(headers["x-b"], "default-b");
+        assert!(!headers.contains_key("x-remove"));
+        let added: Vec<_> = headers
+            .get_all("x-added")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(added, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn connection_header_cannot_strip_content_length() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONNECTION,
+            HeaderValue::from_static("content-length, x-custom-hop"),
+        );
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("42"));
+        headers.insert("x-custom-hop", HeaderValue::from_static("drop"));
+        strip_hop_by_hop_headers(&mut headers);
+        assert_eq!(headers[header::CONTENT_LENGTH], "42");
+        assert!(!headers.contains_key("x-custom-hop"));
+    }
+
+    #[tokio::test]
+    async fn cel_missing_header_does_not_500_and_rejected_regex_captures_do_not_leak() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = crate::caddyfile::parse(
+            r#"
+            http://cel.test {
+                @guarded {
+                    path_regexp cap ^/items/(\d+)$
+                    expression `{header.X-Auth}.startsWith("Bearer ")`
+                }
+                handle @guarded {
+                    respond "auth {re.cap.1}"
+                }
+                handle {
+                    respond "fallback:{re.cap.1}"
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let req = Request::builder()
+            .uri("/items/99")
+            .header(HOST, "cel.test")
+            .body(None)
+            .unwrap();
+        let resp = server
+            .handle(req, None, false, &crate::runtime::Connections::default())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        // Capture from rejected @guarded route must NOT leak into fallback route.
+        assert_eq!(body, "fallback:{re.cap.1}");
+    }
+
+    #[tokio::test]
+    async fn error_routes_do_not_inherit_immediate_headers_and_route_chains_rewrites() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = crate::caddyfile::parse(
+            r#"
+            http://routes.test {
+                route /chain/* {
+                    rewrite /chain/* /mid{path}
+                    rewrite /mid/chain/* /done
+                    respond /done ok
+                }
+                handle /boom {
+                    header Cache-Control "public, max-age=3600"
+                    error "failed" 502
+                }
+                handle_errors 502 {
+                    respond "err:{err.status_code}"
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let req1 = Request::builder()
+            .uri("/chain/x")
+            .header(HOST, "routes.test")
+            .body(None)
+            .unwrap();
+        let resp1 = server
+            .handle(req1, None, false, &crate::runtime::Connections::default())
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(resp1.into_body().collect().await.unwrap().to_bytes(), "ok");
+
+        let req2 = Request::builder()
+            .uri("/boom")
+            .header(HOST, "routes.test")
+            .body(None)
+            .unwrap();
+        let resp2 = server
+            .handle(req2, None, false, &crate::runtime::Connections::default())
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::BAD_GATEWAY);
+        assert!(!resp2.headers().contains_key(header::CACHE_CONTROL));
+        assert_eq!(
+            resp2.into_body().collect().await.unwrap().to_bytes(),
+            "err:502"
         );
     }
 }

@@ -26,6 +26,12 @@ fn automatic_tls_cipher_suite() -> Option<rustls::CipherSuite> {
     if !std::is_x86_feature_detected!("aes") || !std::is_x86_feature_detected!("pclmulqdq") {
         return Some(rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
     }
+    #[cfg(target_arch = "aarch64")]
+    if !std::arch::is_aarch64_feature_detected!("aes")
+        || !std::arch::is_aarch64_feature_detected!("pmull")
+    {
+        return Some(rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+    }
     None
 }
 
@@ -41,6 +47,7 @@ impl TlsCipherPreference {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(skip)]
     pub(crate) source_files: Vec<PathBuf>,
@@ -99,6 +106,7 @@ pub enum StreamMode {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StreamConfig {
     pub listen: SocketAddr,
     #[serde(rename = "type", default)]
@@ -115,6 +123,7 @@ pub struct StreamConfig {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StreamRouteConfig {
     #[serde(default)]
     pub sni: Option<String>,
@@ -123,7 +132,8 @@ pub struct StreamRouteConfig {
     pub proxy_protocol: Option<crate::proxy_protocol::Version>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CloudflareSettings {
     #[serde(default)]
     pub api_token: String,
@@ -137,7 +147,20 @@ pub struct CloudflareSettings {
     pub retries: usize,
 }
 
+impl Default for CloudflareSettings {
+    fn default() -> Self {
+        Self {
+            api_token: String::new(),
+            zone_token: None,
+            api_base: None,
+            timeout_secs: default_cloudflare_timeout(),
+            retries: default_cloudflare_retries(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SiteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<SocketAddr>,
@@ -186,7 +209,7 @@ impl Default for ProxySettings {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProxySettings {
     pub http1_pool: bool,
     pub lb_policy: ProxyPolicy,
@@ -214,6 +237,7 @@ pub enum ProxyPolicy {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyHeader {
     pub name: String,
     pub value: Option<String>,
@@ -255,6 +279,9 @@ impl ProxySettings {
 impl ProxyHeader {
     pub(crate) fn validate(&self, upstream: bool) -> Result<()> {
         let name = self.name.strip_prefix(['+', '-']).unwrap_or(&self.name);
+        if name.starts_with(['+', '-', '?', '>']) {
+            bail!("invalid proxy header operator in {:?}", self.name);
+        }
         let name =
             http::HeaderName::from_bytes(name.as_bytes()).context("invalid proxy header name")?;
         if matches!(
@@ -285,6 +312,7 @@ impl ProxyHeader {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RespondConfig {
     #[serde(default)]
     pub path: Option<String>,
@@ -322,11 +350,7 @@ impl Default for Config {
             data_dir: default_data_dir(),
             email: None,
             acme_ca: default_acme_ca(),
-            cloudflare: CloudflareSettings {
-                timeout_secs: default_cloudflare_timeout(),
-                retries: default_cloudflare_retries(),
-                ..CloudflareSettings::default()
-            },
+            cloudflare: CloudflareSettings::default(),
             tls_cipher_preference: TlsCipherPreference::default(),
             redirect_http: true,
             request_timeout_secs: default_request_timeout(),
@@ -353,8 +377,10 @@ impl Config {
         let text = tokio::fs::read_to_string(path)
             .await
             .with_context(|| format!("failed to read configuration {}", path.display()))?;
-        let expanded = expand_env_placeholders(&text)?;
-        let mut config: Self = serde_json::from_str(&expanded)
+        let mut value: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("invalid JSON configuration in {}", path.display()))?;
+        expand_json_env(&mut value, &mut 0)?;
+        let mut config: Self = serde_json::from_value(value)
             .with_context(|| format!("invalid JSON configuration in {}", path.display()))?;
         config
             .source_files
@@ -405,24 +431,26 @@ impl Config {
                 bail!("sites[{index}] must set both certificate_file and private_key_file");
             }
             if site.tls && site.certificate_file.is_none() {
-                if self.cloudflare.api_token.is_empty() && self.cloudflare.zone_token.is_none() {
-                    for host in &site.hosts {
-                        if host.contains('*') {
-                            bail!(
-                                "automatic wildcard certificate for {host} requires DNS-01: configure a Cloudflare token or provide a PEM certificate"
-                            );
-                        }
-                        validate_sni_pattern(host)?;
-                        if host
-                            .trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok()
-                        {
-                            bail!("automatic HTTP-01 issuance requires a DNS name, not {host}");
-                        }
-                    }
-                } else {
+                let uses_cloudflare =
+                    !self.cloudflare.api_token.is_empty() || self.cloudflare.zone_token.is_some();
+                if uses_cloudflare {
                     self.cloudflare_config()?.validate()?;
+                }
+                for host in &site.hosts {
+                    if !uses_cloudflare && host.contains('*') {
+                        bail!(
+                            "automatic wildcard certificate for {host} requires DNS-01: configure a Cloudflare token or provide a PEM certificate"
+                        );
+                    }
+                    validate_sni_pattern(host)?;
+                    if host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok()
+                    {
+                        let challenge = if uses_cloudflare { "DNS-01" } else { "HTTP-01" };
+                        bail!("automatic {challenge} issuance requires a DNS name, not {host}");
+                    }
                 }
             }
             for host in &site.hosts {
@@ -437,12 +465,12 @@ impl Config {
                 if normalized.is_empty()
                     || !site_names.insert((
                         site.tls.then(|| site.listen.unwrap_or(self.https_addr)),
-                        normalized,
+                        normalized.clone(),
                     ))
                 {
                     bail!("empty or duplicate site name {host:?} in sites[{index}]");
                 }
-                if host == "*" && site.tls {
+                if normalized == "*" && site.tls {
                     bail!(
                         "a wildcard-only host cannot receive an ACME certificate; list concrete names"
                     );
@@ -478,10 +506,10 @@ impl Config {
             if stream.connect_timeout_secs == 0
                 || stream.idle_timeout_secs == 0
                 || stream.handshake_timeout_secs == 0
-                || !(5..=16384).contains(&stream.max_handshake_bytes)
+                || !(5..=65536).contains(&stream.max_handshake_bytes)
             {
                 bail!(
-                    "streams[{index}] timeouts must be positive and max_handshake_bytes must be 5..16384"
+                    "streams[{index}] timeouts must be positive and max_handshake_bytes must be 5..=65536"
                 );
             }
             if stream.routes.is_empty() {
@@ -636,6 +664,19 @@ impl Config {
                             .with_context(|| {
                                 format!("invalid PROXY protocol trusted source {source:?}")
                             })?;
+                        let network = match network {
+                            ipnet::IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+                                if let Some(v4) = v6.network().to_ipv4_mapped() {
+                                    ipnet::IpNet::V4(
+                                        ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96)
+                                            .expect("v6 prefix_len >= 96 yields valid v4 prefix"),
+                                    )
+                                } else {
+                                    ipnet::IpNet::V6(v6)
+                                }
+                            }
+                            other => other,
+                        };
                         if network.prefix_len() == 0 {
                             bail!("proxy_protocol_accept cannot trust all addresses");
                         }
@@ -670,6 +711,9 @@ pub(crate) fn validate_http_upstreams(upstreams: &[String]) -> Result<()> {
         if !matches!(url.scheme(), "http" | "https" | "h2c") || url.host_str().is_none() {
             bail!("upstream must be an absolute http://, https:// or h2c:// URL: {upstream}");
         }
+        if url.port() == Some(0) {
+            bail!("upstream port must be in 1..65535: {upstream}");
+        }
         if !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -682,6 +726,10 @@ pub(crate) fn validate_http_upstreams(upstreams: &[String]) -> Result<()> {
                 "upstream paths are not supported; use an origin URL such as http://127.0.0.1:9000"
             );
         }
+        let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        authority
+            .parse::<http::uri::Authority>()
+            .with_context(|| format!("invalid upstream authority in {upstream:?}"))?;
     }
     Ok(())
 }
@@ -733,7 +781,10 @@ fn validate_sni_pattern(pattern: &str) -> Result<()> {
 }
 
 fn validate_tcp_upstream(upstream: &str) -> Result<()> {
-    if upstream.parse::<SocketAddr>().is_ok() {
+    if let Ok(addr) = upstream.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            bail!("invalid TCP upstream {upstream:?}; port must be 1..65535");
+        }
         return Ok(());
     }
     let (host, port) = upstream
@@ -742,20 +793,35 @@ fn validate_tcp_upstream(upstream: &str) -> Result<()> {
     if host.is_empty()
         || host.contains('/')
         || host.contains('@')
+        || host.chars().any(char::is_whitespace)
         || host.contains(':') && !(host.starts_with('[') && host.ends_with(']'))
     {
         bail!("invalid TCP upstream {upstream:?}; expected host:port");
     }
+    if host.starts_with('[')
+        && (!host.ends_with(']')
+            || host[1..host.len() - 1]
+                .parse::<std::net::Ipv6Addr>()
+                .is_err())
+    {
+        bail!("invalid TCP upstream {upstream:?}; malformed IPv6 address");
+    }
     if port.parse::<u16>().ok().filter(|port| *port > 0).is_none() {
         bail!("invalid TCP upstream {upstream:?}; port must be 1..65535");
-    }
-    if host.starts_with('[') && !host.ends_with(']') {
-        bail!("invalid TCP upstream {upstream:?}; malformed IPv6 address");
     }
     Ok(())
 }
 
+const MAX_ENV_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
+
 pub(crate) fn expand_env_placeholders(input: &str) -> Result<String> {
+    expand_env_placeholders_with(input, |name| env::var(name).ok())
+}
+
+pub(crate) fn expand_env_placeholders_with(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("{env.") {
@@ -773,12 +839,53 @@ pub(crate) fn expand_env_placeholders(input: &str) -> Result<String> {
             bail!("invalid environment variable name {name:?}");
         }
         let value =
-            env::var(name).with_context(|| format!("environment variable {name} is not set"))?;
+            lookup(name).ok_or_else(|| anyhow!("environment variable {name} is not set"))?;
+        if output.len().saturating_add(value.len()) > MAX_ENV_EXPANDED_BYTES {
+            bail!("expanded environment value exceeds {MAX_ENV_EXPANDED_BYTES} bytes");
+        }
         output.push_str(&value);
         rest = &after_start[end + 1..];
     }
+    if output.len().saturating_add(rest.len()) > MAX_ENV_EXPANDED_BYTES {
+        bail!("expanded environment value exceeds {MAX_ENV_EXPANDED_BYTES} bytes");
+    }
     output.push_str(rest);
     Ok(output)
+}
+
+fn expand_json_env(value: &mut serde_json::Value, total_bytes: &mut usize) -> Result<()> {
+    expand_json_env_with(value, total_bytes, &|name| env::var(name).ok())
+}
+
+fn expand_json_env_with(
+    value: &mut serde_json::Value,
+    total_bytes: &mut usize,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    match value {
+        serde_json::Value::String(text) => {
+            if text.contains("{env.") {
+                let expanded = expand_env_placeholders_with(text, lookup)?;
+                *total_bytes = total_bytes.saturating_add(expanded.len());
+                if *total_bytes > MAX_ENV_EXPANDED_BYTES {
+                    bail!("expanded JSON configuration exceeds {MAX_ENV_EXPANDED_BYTES} bytes");
+                }
+                *text = expanded;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                expand_json_env_with(item, total_bytes, lookup)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                expand_json_env_with(item, total_bytes, lookup)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn default_http_addr() -> SocketAddr {
@@ -940,5 +1047,109 @@ mod tests {
             ..Config::default()
         };
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn cloudflare_defaults_match_when_omitted_in_json() {
+        let cfg: Config = serde_json::from_str(r#"{"sites":[]}"#).unwrap();
+        assert_eq!(cfg.cloudflare.timeout_secs, 30);
+        assert_eq!(cfg.cloudflare.retries, 3);
+        let explicit: Config = serde_json::from_str(r#"{"cloudflare":{}}"#).unwrap();
+        assert_eq!(explicit.cloudflare.timeout_secs, 30);
+        assert_eq!(explicit.cloudflare.retries, 3);
+    }
+
+    #[test]
+    fn dns01_validates_hostnames_and_rejects_ips_and_bad_wildcards() {
+        let token = "a".repeat(40);
+        for bad_host in ["127.0.0.1", "[::1]", "foo.*.example.com", "*."] {
+            let config = Config {
+                cloudflare: CloudflareSettings {
+                    api_token: token.clone(),
+                    ..CloudflareSettings::default()
+                },
+                sites: vec![SiteConfig {
+                    hosts: vec![bad_host.to_owned()],
+                    tls: true,
+                    ..SiteConfig::default()
+                }],
+                ..Config::default()
+            };
+            assert!(config.validate().is_err(), "{bad_host}");
+        }
+    }
+
+    #[test]
+    fn proxy_protocol_canonicalizes_ipv4_mapped_ipv6_sources() {
+        let mut config = Config {
+            streams: vec![stream(9000)],
+            ..Config::default()
+        };
+        config.proxy_protocol_accept.insert(
+            9000,
+            ProxyAccept::Required(vec![
+                "::ffff:10.0.0.1".to_owned(),
+                "::ffff:10.0.0.0/120".to_owned(),
+            ]),
+        );
+        let nets = config.proxy_protocol_networks().unwrap();
+        assert_eq!(nets[&9000].networks[0].to_string(), "10.0.0.1/32");
+        assert_eq!(nets[&9000].networks[1].to_string(), "10.0.0.0/24");
+
+        config.proxy_protocol_accept.insert(
+            9000,
+            ProxyAccept::Required(vec!["::ffff:0:0/96".to_owned()]),
+        );
+        assert!(config.proxy_protocol_networks().is_err());
+    }
+
+    #[test]
+    fn max_handshake_bytes_allows_up_to_65536() {
+        let mut config = Config {
+            streams: vec![stream(9000)],
+            ..Config::default()
+        };
+        config.streams[0].max_handshake_bytes = 65536;
+        config.validate().unwrap();
+        config.streams[0].max_handshake_bytes = 65537;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn upstreams_reject_port_zero_and_invalid_h2c_authority() {
+        assert!(validate_tcp_upstream("127.0.0.1:0").is_err());
+        assert!(validate_tcp_upstream("[::1]:0").is_err());
+        assert!(validate_tcp_upstream("localhost:0").is_err());
+        assert!(validate_tcp_upstream("[not:ip]:443").is_err());
+        assert!(validate_tcp_upstream("127.0.0.1:443").is_ok());
+
+        assert!(validate_http_upstreams(&["http://127.0.0.1:0".to_owned()]).is_err());
+        assert!(validate_http_upstreams(&["h2c://foo%20bar:80".to_owned()]).is_err());
+        assert!(validate_http_upstreams(&["h2c://127.0.0.1:8080".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn json_config_rejects_unknown_fields_and_safely_expands_env() {
+        assert!(serde_json::from_str::<Config>(r#"{"unknown_option": true}"#).is_err());
+        assert!(serde_json::from_str::<ProxySettings>(r#"{"http_pool": false}"#).is_err());
+
+        let mut value: serde_json::Value = serde_json::json!({
+            "sites": [{
+                "hosts": ["example.test"],
+                "tls": false,
+                "responses": [{"body": "msg: {env.MSG}"}]
+            }]
+        });
+        expand_json_env_with(&mut value, &mut 0, &|name| match name {
+            "MSG" => Some(r#"quote" and \slash and "redirect_http": false"#.to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let config: Config = serde_json::from_value(value).unwrap();
+        assert!(config.redirect_http);
+        assert_eq!(
+            config.sites[0].responses[0].body,
+            r#"msg: quote" and \slash and "redirect_http": false"#
+        );
     }
 }

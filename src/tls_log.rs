@@ -5,10 +5,13 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio_util::sync::CancellationToken;
+
+const SUMMARY_INTERVAL_SECS: u64 = 60;
+const WARN_LIMIT_PER_WINDOW: u64 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandshakeNoise {
@@ -37,20 +40,54 @@ fn classify(error: &io::Error) -> Option<HandshakeNoise> {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct HandshakeLog {
     closed: AtomicU64,
     invalid_content_type: AtomicU64,
     timed_out: AtomicU64,
+    started_at: Instant,
+    warn_window: AtomicU64,
+    warn_count: AtomicU64,
+    suppressed_warnings: AtomicU64,
+}
+
+impl Default for HandshakeLog {
+    fn default() -> Self {
+        Self {
+            closed: AtomicU64::new(0),
+            invalid_content_type: AtomicU64::new(0),
+            timed_out: AtomicU64::new(0),
+            started_at: Instant::now(),
+            warn_window: AtomicU64::new(0),
+            warn_count: AtomicU64::new(0),
+            suppressed_warnings: AtomicU64::new(0),
+        }
+    }
 }
 
 impl HandshakeLog {
+    fn allow_warning(&self) -> bool {
+        let window = self.started_at.elapsed().as_secs() / SUMMARY_INTERVAL_SECS;
+        if self.warn_window.swap(window, Ordering::Relaxed) != window {
+            self.warn_count.store(0, Ordering::Relaxed);
+        }
+        if self.warn_count.fetch_add(1, Ordering::Relaxed) < WARN_LIMIT_PER_WINDOW {
+            true
+        } else {
+            self.suppressed_warnings.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
     pub(crate) fn failed(&self, peer: SocketAddr, error: io::Error) {
         let counter = match classify(&error) {
             Some(HandshakeNoise::Closed) => &self.closed,
             Some(HandshakeNoise::InvalidContentType) => &self.invalid_content_type,
             None => {
-                tracing::warn!(%peer, %error, "TLS handshake failed");
+                if self.allow_warning() {
+                    tracing::warn!(%peer, %error, "TLS handshake failed");
+                } else {
+                    tracing::debug!(%peer, %error, "TLS handshake failed (rate-limited)");
+                }
                 return;
             }
         };
@@ -68,6 +105,10 @@ impl HandshakeLog {
             .map(|n| n.swap(0, Ordering::Relaxed))
     }
 
+    fn take_suppressed_warnings(&self) -> u64 {
+        self.suppressed_warnings.swap(0, Ordering::Relaxed)
+    }
+
     pub(crate) fn start(self: &Arc<Self>, address: SocketAddr, stop: CancellationToken) {
         let log = self.clone();
         tokio::spawn(async move {
@@ -75,11 +116,15 @@ impl HandshakeLog {
                 let stopped = tokio::select! {
                     biased;
                     _ = stop.cancelled() => true,
-                    _ = tokio::time::sleep(Duration::from_secs(60)) => false,
+                    _ = tokio::time::sleep(Duration::from_secs(SUMMARY_INTERVAL_SECS)) => false,
                 };
                 let [closed, invalid_content_type, timed_out] = log.take_counts();
                 if closed != 0 || invalid_content_type != 0 || timed_out != 0 {
                     tracing::info!(%address, closed, invalid_content_type, timed_out, "TLS handshake summary");
+                }
+                let suppressed = log.take_suppressed_warnings();
+                if suppressed != 0 {
+                    tracing::warn!(%address, suppressed, "TLS handshake warnings suppressed");
                 }
                 if stopped {
                     return;
@@ -116,5 +161,20 @@ mod tests {
         ] {
             assert_eq!(classify(&error), None);
         }
+    }
+
+    #[test]
+    fn rate_limits_excess_malformed_handshake_warnings() {
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        let log = HandshakeLog::default();
+        for _ in 0..(WARN_LIMIT_PER_WINDOW + 15) {
+            log.failed(
+                peer,
+                io::Error::new(io::ErrorKind::InvalidData, rustls::Error::DecryptError),
+            );
+        }
+        assert_eq!(log.take_counts(), [0; 3]);
+        assert_eq!(log.take_suppressed_warnings(), 15);
+        assert_eq!(log.take_suppressed_warnings(), 0);
     }
 }

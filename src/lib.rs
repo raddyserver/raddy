@@ -3,6 +3,7 @@ pub mod caddyfile;
 pub mod cloudflare;
 pub mod config;
 mod expression;
+mod h2c_pool;
 mod http1_pool;
 pub mod proxy_protocol;
 pub mod routes;

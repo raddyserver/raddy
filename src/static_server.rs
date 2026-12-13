@@ -1,20 +1,37 @@
-use std::{io, net::SocketAddr, os::fd::AsRawFd, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    fs::File,
+    io,
+    net::SocketAddr,
+    ops::Range,
+    os::fd::AsRawFd,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use bytes::{Buf, BytesMut};
-use http::{HeaderMap, StatusCode, Uri};
+use http::{HeaderMap, StatusCode, Uri, uri::Authority};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, Interest},
     net::TcpStream,
     time::{Instant, timeout, timeout_at},
 };
 
 use crate::{
     server::{BoxError, Server},
-    static_files::{CachedFile, FileReply, REQUEST_CONDITIONS},
+    static_files::{CachedFile, FileReply, REQUEST_CONDITIONS, StaticError, StaticFiles},
     stream::BufferedStream,
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+const DRAIN_LIMIT: usize = 64 * 1024;
+const INITIAL_BUFFER_CAPACITY: usize = 4 * 1024;
+const SHRINK_BUFFER_THRESHOLD: usize = 16 * 1024;
+const SENDFILE_CHUNK: libc::off_t = 2 * 1024 * 1024;
+const MIN_TRANSFER_RATE_BPS: u64 = 4096;
 
 #[cfg(test)]
 async fn serve_connection(
@@ -32,8 +49,11 @@ pub async fn serve_connection_with_drain(
     connections: crate::runtime::Connections,
 ) -> Result<(), BoxError> {
     let mut stream = stream;
-    let mut buffer = BytesMut::with_capacity(16 * 1024);
+    let mut buffer = BytesMut::with_capacity(INITIAL_BUFFER_CAPACITY);
     loop {
+        if buffer.is_empty() && buffer.capacity() > SHRINK_BUFFER_THRESHOLD {
+            buffer = BytesMut::with_capacity(INITIAL_BUFFER_CAPACITY);
+        }
         let read = tokio::select! {
             biased;
             _ = connections.drain.cancelled() => return Ok(()),
@@ -43,8 +63,9 @@ pub async fn serve_connection_with_drain(
             ReadRequest::Closed => return Ok(()),
             ReadRequest::Delegate => (None, None),
             ReadRequest::Parsed(request) => {
-                let host = request.host.as_deref().unwrap_or_default();
-                let files = server.static_site(host, &request.path).cloned();
+                let host = request.host(&buffer);
+                let path = request.path(&buffer);
+                let files = server.static_site(host, path).cloned();
                 (Some(request), files)
             }
         };
@@ -59,58 +80,109 @@ pub async fn serve_connection_with_drain(
             )
             .await;
         };
-        buffer.advance(request.consumed);
+
         let close = request.close || request.has_body || connections.drain.is_cancelled();
-        if request.has_body {
-            write_error(
-                &mut stream,
-                StatusCode::BAD_REQUEST,
-                "request body is not supported for static files\n",
-                request.method == StaticMethod::Head,
-            )
-            .await?;
-            return Ok(());
-        }
         if request.method == StaticMethod::Other {
+            buffer.advance(request.consumed);
             write_error(
                 &mut stream,
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method not allowed\n",
                 false,
+                close,
+                Some("Allow: GET, HEAD\r\n"),
             )
             .await?;
+            if close {
+                if request.has_body {
+                    graceful_close_after_body(&mut stream, &mut buffer).await;
+                }
+                return Ok(());
+            }
+            continue;
+        }
+        if request.has_body {
+            buffer.advance(request.consumed);
+            write_error(
+                &mut stream,
+                StatusCode::BAD_REQUEST,
+                "request body is not supported for static files\n",
+                request.method == StaticMethod::Head,
+                true,
+                None,
+            )
+            .await?;
+            graceful_close_after_body(&mut stream, &mut buffer).await;
             return Ok(());
         }
-        match files.resolve(&request.path).await {
+
+        let head = request.method == StaticMethod::Head;
+        let resolved = files.resolve(request.path(&buffer)).await;
+        let query = if let Ok(ref file) = resolved
+            && file.redirect_location().is_some()
+        {
+            request.query(&buffer).map(str::to_owned)
+        } else {
+            None
+        };
+        buffer.advance(request.consumed);
+
+        match resolved {
             Ok(file) => {
-                let head = request.method == StaticMethod::Head;
-                let reply = request
-                    .conditions
-                    .as_ref()
-                    .map_or(FileReply::Full, |headers| file.evaluate(headers, head));
-                send_file(
-                    &mut stream,
-                    &file,
-                    &files.response_headers,
-                    reply,
-                    head,
-                    close,
-                )
-                .await?;
+                if let Some(location) = file.redirect_location() {
+                    send_redirect(
+                        &mut stream,
+                        location,
+                        query.as_deref(),
+                        &files.response_headers,
+                        close,
+                    )
+                    .await?;
+                } else {
+                    send_file(
+                        &mut stream,
+                        &files,
+                        &file,
+                        request.conditions.as_ref(),
+                        head,
+                        close,
+                    )
+                    .await?;
+                }
             }
             Err(error) => {
+                let keep_open =
+                    !close && matches!(error, StaticError::NotFound | StaticError::Forbidden);
                 write_error(
                     &mut stream,
                     error.status(),
                     error.message(),
-                    request.method == StaticMethod::Head,
+                    head,
+                    !keep_open,
+                    None,
                 )
                 .await?;
-                return Ok(());
+                if !keep_open {
+                    return Ok(());
+                }
             }
         }
         if close {
             return Ok(());
+        }
+    }
+}
+
+async fn graceful_close_after_body(stream: &mut TcpStream, buffer: &mut BytesMut) {
+    let _ = timeout(DRAIN_TIMEOUT, stream.shutdown()).await;
+    let mut drained = buffer.len();
+    buffer.clear();
+    let mut scratch = [0_u8; 4096];
+    let deadline = Instant::now() + DRAIN_TIMEOUT;
+    while drained < DRAIN_LIMIT {
+        match timeout_at(deadline, stream.read(&mut scratch)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(count)) => drained += count,
         }
     }
 }
@@ -122,14 +194,42 @@ enum StaticMethod {
     Other,
 }
 
+enum ParsedHost {
+    Slice(Range<usize>),
+    Owned(String),
+}
+
 struct RequestHead {
     method: StaticMethod,
-    path: String,
-    host: Option<String>,
+    path_range: Range<usize>,
+    query_range: Option<Range<usize>>,
+    host: Option<ParsedHost>,
     close: bool,
     has_body: bool,
     conditions: Option<HeaderMap>,
     consumed: usize,
+}
+
+impl RequestHead {
+    fn path<'a>(&self, buffer: &'a [u8]) -> &'a str {
+        std::str::from_utf8(&buffer[self.path_range.clone()]).unwrap_or("/")
+    }
+
+    fn query<'a>(&self, buffer: &'a [u8]) -> Option<&'a str> {
+        self.query_range
+            .as_ref()
+            .and_then(|range| std::str::from_utf8(&buffer[range.clone()]).ok())
+    }
+
+    fn host<'a>(&'a self, buffer: &'a [u8]) -> &'a str {
+        match self.host.as_ref() {
+            Some(ParsedHost::Slice(range)) => {
+                std::str::from_utf8(&buffer[range.clone()]).unwrap_or_default()
+            }
+            Some(ParsedHost::Owned(value)) => value.as_str(),
+            None => "",
+        }
+    }
 }
 
 enum ReadRequest {
@@ -143,8 +243,12 @@ async fn read_request(
     buffer: &mut BytesMut,
     max_size: usize,
 ) -> Result<ReadRequest, BoxError> {
-    if buffer.is_empty() && timeout(IDLE_TIMEOUT, stream.read_buf(buffer)).await?? == 0 {
-        return Ok(ReadRequest::Closed);
+    if buffer.is_empty() {
+        match timeout(IDLE_TIMEOUT, stream.read_buf(buffer)).await {
+            Ok(Ok(0)) | Err(_) => return Ok(ReadRequest::Closed),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(error.into()),
+        }
     }
     let mut deadline = None;
     loop {
@@ -154,20 +258,51 @@ async fn read_request(
             }
             Ok(None) if buffer.len() < max_size => {}
             Err(_) => return Ok(ReadRequest::Delegate),
-            _ => {
+            Ok(Some(request)) => {
                 write_error(
                     stream,
                     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                     "request headers too large\n",
-                    false,
+                    request.method == StaticMethod::Head,
+                    true,
+                    None,
                 )
                 .await?;
+                graceful_close_after_body(stream, buffer).await;
+                return Ok(ReadRequest::Closed);
+            }
+            Ok(None) => {
+                let head = buffer.starts_with(b"HEAD ");
+                write_error(
+                    stream,
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    "request headers too large\n",
+                    head,
+                    true,
+                    None,
+                )
+                .await?;
+                graceful_close_after_body(stream, buffer).await;
                 return Ok(ReadRequest::Closed);
             }
         }
-        let deadline = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(15));
-        if timeout_at(deadline, stream.read_buf(buffer)).await?? == 0 {
-            return Ok(ReadRequest::Closed);
+        let deadline = *deadline.get_or_insert_with(|| Instant::now() + HEADER_TIMEOUT);
+        match timeout_at(deadline, stream.read_buf(buffer)).await {
+            Ok(Ok(0)) => return Ok(ReadRequest::Closed),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => {
+                let _ = write_error(
+                    stream,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request timeout\n",
+                    buffer.starts_with(b"HEAD "),
+                    true,
+                    None,
+                )
+                .await;
+                return Ok(ReadRequest::Closed);
+            }
         }
     }
 }
@@ -181,20 +316,55 @@ fn parse_request(buffer: &[u8]) -> Result<Option<RequestHead>, BoxError> {
             let method = request
                 .method
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP method"))?;
-            let uri = request
+            let raw_target = request
                 .path
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP URI"))?
-                .parse::<Uri>()?;
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP URI"))?;
+            // Fast path only handles origin-form request targets starting with '/'.
+            // Absolute-form, authority-form, and asterisk-form delegate to Hyper for strict RFC handling.
+            if !raw_target.starts_with('/') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-origin-form request target",
+                )
+                .into());
+            }
+            let uri = raw_target.parse::<Uri>()?;
+            if uri.scheme().is_some() || uri.authority().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request target contains authority",
+                )
+                .into());
+            }
+            let base = buffer.as_ptr() as usize;
+            let target_start = (raw_target.as_ptr() as usize)
+                .checked_sub(base)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid target slice")
+                })?;
+            let (path_str, query_range) = match raw_target.find('?') {
+                Some(q) => {
+                    let q_start = target_start + q + 1;
+                    let q_end = target_start + raw_target.len();
+                    (&raw_target[..q], Some(q_start..q_end))
+                }
+                None => (raw_target, None),
+            };
+            if path_str != uri.path() {
+                return Err(
+                    io::Error::new(io::ErrorKind::InvalidData, "mismatched URI path").into(),
+                );
+            }
+            let path_range = target_start..(target_start + path_str.len());
+
             let minor = request.version.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing HTTP version")
             })?;
-            let mut host = uri
-                .authority()
-                .map(|authority| normalize_host(authority.as_str()))
-                .transpose()?;
+            let mut host: Option<ParsedHost> = None;
             let mut connection_close = false;
             let mut keep_alive = minor != 0;
             let mut has_body = false;
+            let mut seen_content_length = false;
             let mut conditions: Option<HeaderMap> = None;
             for header in request.headers {
                 if header.name.eq_ignore_ascii_case("host") {
@@ -205,7 +375,8 @@ fn parse_request(buffer: &[u8]) -> Result<Option<RequestHead>, BoxError> {
                         )
                         .into());
                     }
-                    host = Some(normalize_host(std::str::from_utf8(header.value)?)?);
+                    let raw = std::str::from_utf8(header.value)?;
+                    host = Some(parse_host_header(buffer, header.value, raw)?);
                 } else if header.name.eq_ignore_ascii_case("connection") {
                     for token in std::str::from_utf8(header.value)?.split(',').map(str::trim) {
                         if token.eq_ignore_ascii_case("close") {
@@ -216,6 +387,21 @@ fn parse_request(buffer: &[u8]) -> Result<Option<RequestHead>, BoxError> {
                         }
                     }
                 } else if header.name.eq_ignore_ascii_case("content-length") {
+                    if seen_content_length {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "duplicate Content-Length header",
+                        )
+                        .into());
+                    }
+                    seen_content_length = true;
+                    if header.value.is_empty() || !header.value.iter().all(u8::is_ascii_digit) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid Content-Length header",
+                        )
+                        .into());
+                    }
                     let length = std::str::from_utf8(header.value)?.parse::<u64>()?;
                     has_body |= length != 0;
                 } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
@@ -246,7 +432,8 @@ fn parse_request(buffer: &[u8]) -> Result<Option<RequestHead>, BoxError> {
                     "HEAD" => StaticMethod::Head,
                     _ => StaticMethod::Other,
                 },
-                path: uri.path().to_owned(),
+                path_range,
+                query_range,
                 host,
                 close: connection_close || !keep_alive,
                 has_body,
@@ -258,29 +445,194 @@ fn parse_request(buffer: &[u8]) -> Result<Option<RequestHead>, BoxError> {
     }
 }
 
-fn normalize_host(authority: &str) -> io::Result<String> {
-    let host = if authority.starts_with('[') {
-        let end = authority
-            .find(']')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid IPv6 Host"))?;
-        &authority[..=end]
-    } else {
-        authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, port)| {
-                if port.bytes().all(|byte| byte.is_ascii_digit()) {
-                    host
-                } else {
-                    authority
-                }
-            })
-    };
-    Ok(host.trim_end_matches('.').to_ascii_lowercase())
+fn parse_host_header(buffer: &[u8], raw_bytes: &[u8], raw: &str) -> io::Result<ParsedHost> {
+    let normalized = validate_host_authority(raw)?;
+    if normalized.len() == raw.len() && !normalized.bytes().any(|b| b.is_ascii_uppercase()) {
+        let base = buffer.as_ptr() as usize;
+        if let Some(start) = (raw_bytes.as_ptr() as usize).checked_sub(base)
+            && start + normalized.len() <= buffer.len()
+        {
+            return Ok(ParsedHost::Slice(start..start + normalized.len()));
+        }
+    }
+    Ok(ParsedHost::Owned(normalized.to_ascii_lowercase()))
 }
 
-#[cfg(target_os = "macos")]
-async fn writable(stream: &TcpStream) -> io::Result<()> {
-    timeout(Duration::from_secs(30), stream.writable()).await?
+fn validate_host_authority(raw: &str) -> io::Result<&str> {
+    if raw.is_empty()
+        || raw.contains('@')
+        || raw.ends_with(':')
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Host header",
+        ));
+    }
+    let authority: Authority = raw
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Host authority"))?;
+    // Ensure port (if present) is a valid u16 and no extra junk follows IPv6 closing bracket.
+    if let Some(after_bracket) = raw.strip_prefix('[') {
+        let Some((_, rest)) = after_bracket.split_once(']') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid IPv6 Host",
+            ));
+        };
+        if !rest.is_empty() {
+            let Some(port) = rest.strip_prefix(':') else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid characters after IPv6 Host",
+                ));
+            };
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Host port",
+                ));
+            }
+        }
+    } else if let Some((_, port)) = raw.rsplit_once(':')
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Host port",
+        ));
+    }
+    let host = authority.host().trim_end_matches('.');
+    if host.is_empty() || !raw.starts_with(host) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty Host"));
+    }
+    Ok(&raw[..host.len()])
+}
+
+fn current_http_date() -> [u8; 37] {
+    thread_local! {
+        static DATE_CACHE: Cell<(u64, [u8; 37])> = const { Cell::new((0, *b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n")) };
+    }
+    let now = SystemTime::now();
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    DATE_CACHE.with(|cache| {
+        let (cached_secs, cached_buf) = cache.get();
+        if cached_secs == secs && secs != 0 {
+            return cached_buf;
+        }
+        let mut buf = *b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n";
+        let formatted = httpdate::fmt_http_date(now);
+        if formatted.len() == 29 {
+            buf[6..35].copy_from_slice(formatted.as_bytes());
+        }
+        cache.set((secs, buf));
+        buf
+    })
+}
+
+fn transfer_timeout(len: u64) -> Duration {
+    Duration::from_secs((len / MIN_TRANSFER_RATE_BPS).saturating_add(WRITE_TIMEOUT.as_secs()))
+}
+
+async fn write_all_vectored(
+    stream: &mut TcpStream,
+    slices: &mut [&[u8]],
+    transfer_budget: Duration,
+) -> io::Result<()> {
+    let mut start_idx = 0;
+    while start_idx < slices.len() && slices[start_idx].is_empty() {
+        start_idx += 1;
+    }
+    if start_idx >= slices.len() {
+        return Ok(());
+    }
+    // Fast path: attempt a single non-blocking writev before touching Instant::now() or timers.
+    let mut iov = [io::IoSlice::new(&[]); 4];
+    let count = (slices.len() - start_idx).min(iov.len());
+    for i in 0..count {
+        iov[i] = io::IoSlice::new(slices[start_idx + i]);
+    }
+    match stream.try_write_vectored(&iov[..count]) {
+        Ok(0) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write response",
+            ));
+        }
+        Ok(mut remaining) => {
+            while remaining > 0 && start_idx < slices.len() {
+                let len = slices[start_idx].len();
+                if remaining >= len {
+                    remaining -= len;
+                    start_idx += 1;
+                } else {
+                    slices[start_idx] = &slices[start_idx][remaining..];
+                    remaining = 0;
+                }
+            }
+            while start_idx < slices.len() && slices[start_idx].is_empty() {
+                start_idx += 1;
+            }
+            if start_idx >= slices.len() {
+                return Ok(());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error) => return Err(error),
+    }
+
+    let deadline = Instant::now() + transfer_budget;
+    while start_idx < slices.len() {
+        while start_idx < slices.len() && slices[start_idx].is_empty() {
+            start_idx += 1;
+        }
+        if start_idx >= slices.len() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "response write timed out",
+            ));
+        }
+        let step_deadline = (now + WRITE_TIMEOUT).min(deadline);
+        let count = (slices.len() - start_idx).min(iov.len());
+        for i in 0..count {
+            iov[i] = io::IoSlice::new(slices[start_idx + i]);
+        }
+        let written = timeout_at(step_deadline, stream.write_vectored(&iov[..count]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "response write timed out"))??;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write response",
+            ));
+        }
+        let mut remaining = written;
+        while remaining > 0 && start_idx < slices.len() {
+            let len = slices[start_idx].len();
+            if remaining >= len {
+                remaining -= len;
+                start_idx += 1;
+            } else {
+                slices[start_idx] = &slices[start_idx][remaining..];
+                remaining = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn write_error(
@@ -288,51 +640,64 @@ async fn write_error(
     status: StatusCode,
     message: &str,
     head: bool,
+    close: bool,
+    extra_line: Option<&str>,
 ) -> Result<(), BoxError> {
+    let date = current_http_date();
     let header = response_header(
         status,
         message.len() as u64,
         Some("text/plain; charset=utf-8"),
         None,
-        true,
+        close,
+        &date,
+        extra_line,
     );
-    stream.write_all(header.as_bytes()).await?;
-    if !head {
-        stream.write_all(message.as_bytes()).await?;
+    if head || message.is_empty() {
+        let mut slices = [header.as_bytes()];
+        write_all_vectored(stream, &mut slices, WRITE_TIMEOUT).await?;
+    } else {
+        let mut slices = [header.as_bytes(), message.as_bytes()];
+        write_all_vectored(stream, &mut slices, WRITE_TIMEOUT).await?;
     }
     Ok(())
 }
 
-async fn send_file(
+async fn send_redirect(
     stream: &mut TcpStream,
-    file: &CachedFile,
+    location: &str,
+    query: Option<&str>,
     extra: &HeaderMap,
-    reply: FileReply,
-    head: bool,
     close: bool,
 ) -> Result<(), BoxError> {
-    if matches!(reply, FileReply::Full) {
-        let header = if close {
-            &file.response_header_close
-        } else {
-            &file.response_header
-        };
-        if head || file.length == 0 {
-            stream.write_all(header).await?;
-            return Ok(());
-        }
-        return sendfile(stream, file, header, 0, file.length).await;
-    }
-    let headers = file.response_headers(extra, &reply);
-    let status = reply.status();
-    let mut header = format!(
-        "HTTP/1.1 {} {}\r\n",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("Unknown")
-    );
     use std::fmt::Write;
-    for (name, value) in &headers {
-        if let Ok(value) = value.to_str() {
+    let date = current_http_date();
+    let mut header = String::with_capacity(256);
+    header.push_str("HTTP/1.1 301 Moved Permanently\r\n");
+    write!(header, "Location: {location}").expect("write to string");
+    if let Some(q) = query
+        && !q.is_empty()
+        && !q.bytes().any(|b| matches!(b, b'\r' | b'\n'))
+    {
+        write!(header, "?{q}").expect("write to string");
+    }
+    header.push_str("\r\nContent-Length: 0\r\n");
+    header.push_str(std::str::from_utf8(&date).unwrap_or_default());
+    for (name, value) in extra {
+        if !matches!(
+            name.as_str(),
+            "content-length"
+                | "connection"
+                | "transfer-encoding"
+                | "content-type"
+                | "location"
+                | "etag"
+                | "last-modified"
+                | "accept-ranges"
+                | "content-range"
+                | "date"
+        ) && let Ok(value) = value.to_str()
+        {
             write!(header, "{}: {value}\r\n", name.as_str()).expect("write to string");
         }
     }
@@ -340,19 +705,138 @@ async fn send_file(
         header.push_str("Connection: close\r\n");
     }
     header.push_str("\r\n");
+    let mut slices = [header.as_bytes()];
+    write_all_vectored(stream, &mut slices, WRITE_TIMEOUT).await?;
+    Ok(())
+}
+
+async fn send_file(
+    stream: &mut TcpStream,
+    files: &Arc<StaticFiles>,
+    file: &Arc<CachedFile>,
+    conditions: Option<&HeaderMap>,
+    head: bool,
+    close: bool,
+) -> Result<(), BoxError> {
+    let mut active_file = file.clone();
+    let mut reply = conditions.map_or(FileReply::Full, |headers| {
+        active_file.evaluate(headers, head)
+    });
+    let mut active_fd: Option<Arc<File>> = None;
+
+    // For uncached-body files being streamed (not HEAD, not 304/412/416, non-empty),
+    // verify FileIdentity before writing headers so in-place edits never mismatch ETag/Content-Length.
+    let needs_fd = active_file.body.is_none()
+        && !head
+        && match &reply {
+            FileReply::Full => active_file.length > 0,
+            FileReply::Partial(range) => range.end > range.start,
+            FileReply::Status(_) => false,
+        };
+    if needs_fd {
+        let valid_cached = active_file.file.as_ref().and_then(|f| {
+            let meta = f.metadata().ok()?;
+            active_file.matches_metadata(&meta).then(|| f.clone())
+        });
+        if let Some(f) = valid_cached {
+            active_fd = Some(f);
+        } else {
+            match files.open_for_streaming_async(&active_file).await {
+                Ok((fresh_fd, fresh_cached)) => {
+                    if !Arc::ptr_eq(&fresh_cached, &active_file) {
+                        active_file = fresh_cached;
+                        reply = conditions.map_or(FileReply::Full, |headers| {
+                            active_file.evaluate(headers, head)
+                        });
+                    }
+                    active_fd = Some(Arc::new(fresh_fd));
+                }
+                Err(_) => {
+                    write_error(
+                        stream,
+                        StatusCode::NOT_FOUND,
+                        "not found\n",
+                        head,
+                        close,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let date = current_http_date();
+    let suffix: &[u8] = if close {
+        b"Connection: close\r\n\r\n"
+    } else {
+        b"\r\n"
+    };
+
+    if matches!(reply, FileReply::Full) {
+        if head || active_file.length == 0 {
+            let mut slices = [&active_file.response_header_prefix[..], &date[..], suffix];
+            write_all_vectored(stream, &mut slices, WRITE_TIMEOUT).await?;
+            return Ok(());
+        }
+        if let Some(body) = &active_file.body {
+            let mut slices = [
+                &active_file.response_header_prefix[..],
+                &date[..],
+                suffix,
+                &body[..],
+            ];
+            write_all_vectored(stream, &mut slices, transfer_timeout(body.len() as u64)).await?;
+            return Ok(());
+        }
+        let fd = active_fd.ok_or_else(|| io::Error::other("missing file descriptor"))?;
+        return sendfile(
+            stream,
+            &fd,
+            [&active_file.response_header_prefix[..], &date[..], suffix],
+            0,
+            active_file.length,
+        )
+        .await;
+    }
+
+    let headers = active_file.response_headers(&files.response_headers, &reply);
+    let status = reply.status();
+    let mut header = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("Unknown")
+    );
+    header.push_str(std::str::from_utf8(&date).unwrap_or_default());
+    use std::fmt::Write;
+    for (name, value) in &headers {
+        if name.as_str() != "date"
+            && let Ok(value) = value.to_str()
+        {
+            write!(header, "{}: {value}\r\n", name.as_str()).expect("write to string");
+        }
+    }
+    if close {
+        header.push_str("Connection: close\r\n");
+    }
+    header.push_str("\r\n");
+
     match reply {
         FileReply::Partial(range) => {
-            sendfile(
-                stream,
-                file,
-                header.as_bytes(),
-                range.start,
-                range.end - range.start,
-            )
-            .await
+            let len = range.end - range.start;
+            if let Some(body) = &active_file.body {
+                let slice = &body[range.start as usize..range.end as usize];
+                let mut slices = [header.as_bytes(), slice];
+                write_all_vectored(stream, &mut slices, transfer_timeout(len)).await?;
+                return Ok(());
+            }
+            let fd = active_fd.ok_or_else(|| io::Error::other("missing file descriptor"))?;
+            sendfile(stream, &fd, [header.as_bytes(), &[], &[]], range.start, len).await
         }
         FileReply::Status(_) => {
-            stream.write_all(header.as_bytes()).await?;
+            let mut slices = [header.as_bytes()];
+            write_all_vectored(stream, &mut slices, WRITE_TIMEOUT).await?;
             Ok(())
         }
         FileReply::Full => unreachable!(),
@@ -365,6 +849,8 @@ fn response_header(
     content_type: Option<&str>,
     extra: Option<&HeaderMap>,
     close: bool,
+    date: &[u8; 37],
+    extra_line: Option<&str>,
 ) -> String {
     use std::fmt::Write;
     let mut output = String::with_capacity(256);
@@ -375,15 +861,18 @@ fn response_header(
         status.canonical_reason().unwrap_or("Unknown")
     )
     .expect("write to string");
+    output.push_str(std::str::from_utf8(date).unwrap_or_default());
     if let Some(content_type) = content_type {
         write!(output, "Content-Type: {content_type}\r\n").expect("write to string");
     }
-    output.push_str("Accept-Ranges: none\r\n");
+    if let Some(line) = extra_line {
+        output.push_str(line);
+    }
     if let Some(extra) = extra {
         for (name, value) in extra {
             if !matches!(
                 name.as_str(),
-                "content-length" | "connection" | "transfer-encoding"
+                "content-length" | "connection" | "transfer-encoding" | "date"
             ) && let Ok(value) = value.to_str()
             {
                 write!(output, "{}: {value}\r\n", name.as_str()).expect("write to string");
@@ -400,140 +889,216 @@ fn response_header(
 #[cfg(target_os = "macos")]
 async fn sendfile(
     stream: &mut TcpStream,
-    file: &CachedFile,
-    header: &[u8],
+    file: &File,
+    header_slices: [&[u8]; 3],
     start: u64,
     len: u64,
 ) -> Result<(), BoxError> {
-    let partial = start != 0 || len != file.length;
-    if partial {
-        stream.write_all(header).await?;
-    }
-    let header = if partial { &[][..] } else { header };
-    let total = header
-        .len()
-        .checked_add(usize::try_from(len)?)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file too large"))?;
-    let start = libc::off_t::try_from(start)?;
-    let end = start + libc::off_t::try_from(len)?;
-    let (result, sent) = {
-        let mut length = libc::off_t::try_from(total)?;
-        let mut iovec = libc::iovec {
-            iov_base: header.as_ptr().cast_mut().cast(),
-            iov_len: header.len(),
-        };
-        let mut headers = libc::sf_hdtr {
-            headers: &mut iovec,
-            hdr_cnt: 1,
-            trailers: std::ptr::null_mut(),
-            trl_cnt: 0,
-        };
-        let result = unsafe {
-            libc::sendfile(
-                file.file.as_raw_fd(),
-                stream.as_raw_fd(),
-                start,
-                &mut length,
-                if partial {
-                    std::ptr::null_mut()
-                } else {
-                    &mut headers
-                },
-                0,
-            )
-        };
-        (result, length)
-    };
-    let sent = usize::try_from(sent)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative sendfile byte count"))?;
-    if result < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::WouldBlock {
-            writable(stream).await?;
-        } else if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error.into());
+    let header_total: usize = header_slices.iter().map(|s| s.len()).sum();
+    let mut header_sent: usize = 0;
+    let mut offset = libc::off_t::try_from(start)?;
+    let end = offset
+        .checked_add(libc::off_t::try_from(len)?)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file range overflow"))?;
+    let transfer_deadline = Instant::now() + transfer_timeout(len);
+
+    while header_sent < header_total || offset < end {
+        if Instant::now() >= transfer_deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "sendfile timed out").into());
         }
-    }
-    if sent < header.len() {
-        stream.write_all(&header[sent..]).await?;
-    }
-    let mut offset = start + libc::off_t::try_from(sent.saturating_sub(header.len()))?;
-    while offset < end {
-        let mut remaining = end - offset;
-        let result = unsafe {
-            libc::sendfile(
-                file.file.as_raw_fd(),
-                stream.as_raw_fd(),
-                offset,
-                &mut remaining,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        let sent = usize::try_from(remaining).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "negative sendfile byte count")
-        })?;
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::WouldBlock => writable(stream).await?,
-                io::ErrorKind::Interrupted => {}
-                _ => return Err(error.into()),
-            }
-        }
-        offset = offset
-            .checked_add(libc::off_t::try_from(sent)?)
-            .ok_or_else(|| io::Error::other("sendfile offset overflow"))?;
-        if sent == 0 && result == 0 {
-            return Err(
-                io::Error::new(io::ErrorKind::WriteZero, "file truncated during sendfile").into(),
-            );
+        let step_deadline = (Instant::now() + WRITE_TIMEOUT).min(transfer_deadline);
+        timeout_at(
+            step_deadline,
+            stream.async_io(Interest::WRITABLE, || {
+                loop {
+                    if header_sent < header_total {
+                        let mut iovecs = [libc::iovec {
+                            iov_base: std::ptr::null_mut(),
+                            iov_len: 0,
+                        }; 3];
+                        let mut hdr_cnt = 0usize;
+                        let mut skip = header_sent;
+                        let mut remaining_header = 0usize;
+                        for slice in &header_slices {
+                            if skip >= slice.len() {
+                                skip -= slice.len();
+                                continue;
+                            }
+                            let part = &slice[skip..];
+                            skip = 0;
+                            if !part.is_empty() {
+                                iovecs[hdr_cnt] = libc::iovec {
+                                    iov_base: part.as_ptr().cast_mut().cast(),
+                                    iov_len: part.len(),
+                                };
+                                hdr_cnt += 1;
+                                remaining_header += part.len();
+                            }
+                        }
+                        let file_chunk = (end - offset).min(SENDFILE_CHUNK);
+                        let mut nbytes = libc::off_t::try_from(remaining_header)
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::InvalidInput, "header too large")
+                            })?
+                            .checked_add(file_chunk)
+                            .ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidInput, "sendfile overflow")
+                            })?;
+                        let mut hdtr = libc::sf_hdtr {
+                            headers: iovecs.as_mut_ptr(),
+                            hdr_cnt: hdr_cnt as libc::c_int,
+                            trailers: std::ptr::null_mut(),
+                            trl_cnt: 0,
+                        };
+                        let result = unsafe {
+                            libc::sendfile(
+                                file.as_raw_fd(),
+                                stream.as_raw_fd(),
+                                offset,
+                                &mut nbytes,
+                                &mut hdtr,
+                                0,
+                            )
+                        };
+                        let sent = usize::try_from(nbytes).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "negative sendfile byte count",
+                            )
+                        })?;
+                        let h_adv = sent.min(remaining_header);
+                        header_sent += h_adv;
+                        let f_adv = sent - h_adv;
+                        offset = offset
+                            .checked_add(
+                                libc::off_t::try_from(f_adv)
+                                    .map_err(|_| io::Error::other("sendfile offset overflow"))?,
+                            )
+                            .ok_or_else(|| io::Error::other("sendfile offset overflow"))?;
+                        if result == 0 {
+                            if sent == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "file truncated during sendfile",
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && header_sent == header_total
+                            && offset == end
+                        {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    } else {
+                        let mut nbytes = (end - offset).min(SENDFILE_CHUNK);
+                        let result = unsafe {
+                            libc::sendfile(
+                                file.as_raw_fd(),
+                                stream.as_raw_fd(),
+                                offset,
+                                &mut nbytes,
+                                std::ptr::null_mut(),
+                                0,
+                            )
+                        };
+                        if nbytes < 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "negative sendfile byte count",
+                            ));
+                        }
+                        offset = offset
+                            .checked_add(nbytes)
+                            .ok_or_else(|| io::Error::other("sendfile offset overflow"))?;
+                        if result == 0 {
+                            if nbytes == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "file truncated during sendfile",
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if error.kind() == io::ErrorKind::WouldBlock && offset == end {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                }
+            }),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sendfile timed out"))??;
+
+        if header_sent < header_total || offset < end {
+            tokio::task::consume_budget().await;
         }
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
+struct CorkGuard {
+    fd: std::os::fd::RawFd,
+    active: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl CorkGuard {
+    fn new(stream: &TcpStream) -> Self {
+        let fd = stream.as_raw_fd();
+        let active = set_cork_fd(fd, true);
+        Self { fd, active }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CorkGuard {
+    fn drop(&mut self) {
+        if self.active {
+            set_cork_fd(self.fd, false);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn sendfile(
     stream: &mut TcpStream,
-    file: &CachedFile,
-    header: &[u8],
+    file: &File,
+    mut header_slices: [&[u8]; 3],
     start: u64,
     len: u64,
 ) -> Result<(), BoxError> {
-    use std::os::unix::fs::FileExt;
-    use tokio::io::Interest;
-
-    if len < INLINE_LIMIT {
-        let mut response = Vec::with_capacity(header.len() + len as usize);
-        response.extend_from_slice(header);
-        if let Some(body) = &file.body {
-            response.extend_from_slice(&body[start as usize..(start + len) as usize]);
-        } else {
-            response.resize(header.len() + len as usize, 0);
-            file.file
-                .read_exact_at(&mut response[header.len()..], start)?;
-        }
-        timeout(WRITE_TIMEOUT, stream.write_all(&response)).await??;
-        return Ok(());
-    }
     let mut offset = libc::off_t::try_from(start)?;
-    let total = offset + libc::off_t::try_from(len)?;
-    let corked = set_cork(stream, true);
-    timeout(WRITE_TIMEOUT, stream.write_all(header)).await??;
+    let total = offset
+        .checked_add(libc::off_t::try_from(len)?)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file range overflow"))?;
+    let budget = transfer_timeout(len);
+    let transfer_deadline = Instant::now() + budget;
+    let _cork = CorkGuard::new(stream);
+    write_all_vectored(stream, &mut header_slices, budget).await?;
     while offset < total {
+        if Instant::now() >= transfer_deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "sendfile timed out").into());
+        }
+        let step_deadline = (Instant::now() + WRITE_TIMEOUT).min(transfer_deadline);
         let count = (total - offset).min(SENDFILE_CHUNK) as usize;
-        timeout(
-            WRITE_TIMEOUT,
+        timeout_at(
+            step_deadline,
             stream.async_io(Interest::WRITABLE, || {
                 loop {
                     let sent = unsafe {
-                        libc::sendfile(
-                            stream.as_raw_fd(),
-                            file.file.as_raw_fd(),
-                            &mut offset,
-                            count,
-                        )
+                        libc::sendfile(stream.as_raw_fd(), file.as_raw_fd(), &mut offset, count)
                     };
                     if sent > 0 {
                         return Ok(());
@@ -551,23 +1116,21 @@ async fn sendfile(
                 }
             }),
         )
-        .await??;
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sendfile timed out"))??;
         if offset < total {
             tokio::task::consume_budget().await;
         }
-    }
-    if corked {
-        set_cork(stream, false);
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn set_cork(stream: &TcpStream, enabled: bool) -> bool {
+fn set_cork_fd(fd: std::os::fd::RawFd, enabled: bool) -> bool {
     let value = libc::c_int::from(enabled);
     let result = unsafe {
         libc::setsockopt(
-            stream.as_raw_fd(),
+            fd,
             libc::IPPROTO_TCP,
             libc::TCP_CORK,
             (&value as *const libc::c_int).cast(),
@@ -576,15 +1139,6 @@ fn set_cork(stream: &TcpStream, enabled: bool) -> bool {
     };
     result == 0
 }
-
-#[cfg(target_os = "linux")]
-const SENDFILE_CHUNK: libc::off_t = 2 * 1024 * 1024;
-
-#[cfg(target_os = "linux")]
-const INLINE_LIMIT: u64 = 128 * 1024;
-
-#[cfg(target_os = "linux")]
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 mod tests {
@@ -608,7 +1162,9 @@ mod tests {
                 stream.set_nodelay(true).unwrap();
                 let socket: std::net::TcpStream = stream.into_std().unwrap();
                 let probe = socket.try_clone().unwrap();
-                serve_connection(TcpStream::from_std(socket).unwrap(), server, peer).await.unwrap();
+                serve_connection(TcpStream::from_std(socket).unwrap(), server, peer)
+                    .await
+                    .unwrap();
                 assert!(probe.nodelay().unwrap());
             };
             let backend = async {
@@ -624,7 +1180,9 @@ mod tests {
                 assert!(request.starts_with("post /path?q=1 http/1.1\r\n"));
                 assert!(request.contains("\r\nhost: proxy.test:8080\r\n"));
                 stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                    )
                     .await
                     .unwrap();
             };
@@ -642,72 +1200,316 @@ mod tests {
         .expect("proxy request timed out");
     }
 
-    async fn two_request_exchange() -> io::Result<Vec<u8>> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await?;
-            let mut input = vec![0_u8; 4096];
-            let mut received = 0;
-            while !input[..received]
+    #[tokio::test]
+    async fn static_fast_path_serves_small_large_redirect_404_keepalive_and_405() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("raddy-static-srv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("small.txt"), "hello").unwrap();
+        let large_data = vec![b'A'; 128 * 1024 + 37];
+        std::fs::write(root.join("large.bin"), &large_data).unwrap();
+        std::fs::write(root.join("dir/index.html"), "dir-ok").unwrap();
+
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "http_addr": "127.0.0.1:0",
+            "static_cache_ttl_secs": 30,
+            "sites": [{"hosts": ["static.local"], "tls": false, "root": root}]
+        }))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            let srv = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                serve_connection(stream, server, peer).await.unwrap();
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+
+            // 1. Small cached-body file + Date header + keep-alive
+            client
+                .write_all(b"GET /small.txt HTTP/1.1\r\nHost: static.local\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = client.read(&mut buf).await.unwrap();
+            let resp1 = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(resp1.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(resp1.contains("\r\nDate: "));
+            assert!(resp1.ends_with("\r\n\r\nhello"));
+
+            // 2. 404 on SAME keep-alive connection must NOT close it!
+            client
+                .write_all(b"GET /missing.txt HTTP/1.1\r\nHost: static.local\r\n\r\n")
+                .await
+                .unwrap();
+            let n = client.read(&mut buf).await.unwrap();
+            let resp2 = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(resp2.starts_with("HTTP/1.1 404 Not Found\r\n"));
+            assert!(!resp2.contains("Connection: close"));
+
+            // 3. Directory redirect preserves query string on same keep-alive connection
+            client
+                .write_all(b"GET /dir?foo=1 HTTP/1.1\r\nHost: static.local\r\n\r\n")
+                .await
+                .unwrap();
+            let n = client.read(&mut buf).await.unwrap();
+            let resp3 = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(resp3.starts_with("HTTP/1.1 301 Moved Permanently\r\n"));
+            assert!(resp3.contains("\r\nLocation: /dir/?foo=1\r\n"));
+
+            // 4. Large file via sendfile on same keep-alive connection
+            client
+                .write_all(b"GET /large.bin HTTP/1.1\r\nHost: static.local\r\n\r\n")
+                .await
+                .unwrap();
+            let mut large_resp = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while !large_resp
                 .windows(4)
-                .any(|window| window == b"\r\n\r\n")
+                .any(|w| w == b"\r\n\r\n")
             {
-                let count = stream.read(&mut input[received..]).await?;
-                if count == 0 {
-                    break;
-                }
-                received += count;
+                let c = client.read(&mut chunk).await.unwrap();
+                assert_ne!(c, 0);
+                large_resp.extend_from_slice(&chunk[..c]);
             }
-            let first = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none";
-            let second = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo";
-            stream.write_all(first).await?;
-            stream.write_all(second).await?;
-            stream.shutdown().await?;
-            Ok::<_, io::Error>(())
-        });
-        let mut stream = TcpStream::connect(address).await?;
-        stream.write_all(b"GET /one HTTP/1.1\r\nHost: static.local\r\n\r\nGET /two HTTP/1.1\r\nHost: static.local\r\nConnection: close\r\n\r\n").await?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await?;
-        server.await??;
-        Ok(response)
+            let header_end = large_resp
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let header_str = std::str::from_utf8(&large_resp[..header_end]).unwrap();
+            assert!(header_str.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(header_str.contains("\r\nDate: "));
+            while large_resp.len() - header_end < large_data.len() {
+                let c = client.read(&mut chunk).await.unwrap();
+                assert_ne!(c, 0);
+                large_resp.extend_from_slice(&chunk[..c]);
+            }
+            assert_eq!(&large_resp[header_end..], large_data.as_slice());
+
+            // 5. POST with body returns 405 Method Not Allowed with Allow: GET, HEAD
+            client
+                .write_all(b"POST /small.txt HTTP/1.1\r\nHost: static.local\r\nContent-Length: 4\r\n\r\nbody")
+                .await
+                .unwrap();
+            let mut resp5 = Vec::new();
+            client.read_to_end(&mut resp5).await.unwrap();
+            let resp5_str = std::str::from_utf8(&resp5).unwrap();
+            assert!(resp5_str.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+            assert!(resp5_str.contains("\r\nAllow: GET, HEAD\r\n"));
+
+            srv.await.unwrap();
+        })
+        .await
+        .expect("static fast-path test timed out");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
-    async fn two_requests_reuse_a_connection() {
-        let response = two_request_exchange().await.unwrap();
-        let text = String::from_utf8(response).unwrap();
-        assert_eq!(text.matches("200 OK").count(), 2);
-        assert_eq!(text.matches("Content-Length: 3").count(), 2);
-        assert!(text.contains("one"));
-        assert!(text.ends_with("two"));
+    async fn large_file_in_place_edit_refreshes_headers_before_sendfile() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("raddy-static-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let initial = vec![b'X'; 32 * 1024];
+        std::fs::write(root.join("big.bin"), &initial).unwrap();
+
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "http_addr": "127.0.0.1:0",
+            "static_cache_ttl_secs": 30,
+            "sites": [{"hosts": ["static.local"], "tls": false, "root": root}]
+        }))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            let srv = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                serve_connection(stream, server, peer).await.unwrap();
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+
+            // Prime cache with initial 32 KiB file
+            client
+                .write_all(b"GET /big.bin HTTP/1.1\r\nHost: static.local\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp1 = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let c = client.read(&mut chunk).await.unwrap();
+                resp1.extend_from_slice(&chunk[..c]);
+                if let Some(pos) = resp1.windows(4).position(|w| w == b"\r\n\r\n")
+                    && resp1.len() >= pos + 4 + initial.len()
+                {
+                    break;
+                }
+            }
+
+            // Truncate / overwrite file in-place to 20 KiB while still inside TTL!
+            let updated = vec![b'Y'; 20 * 1024];
+            std::fs::write(root.join("big.bin"), &updated).unwrap();
+
+            client
+                .write_all(
+                    b"GET /big.bin HTTP/1.1\r\nHost: static.local\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut resp2 = Vec::new();
+            client.read_to_end(&mut resp2).await.unwrap();
+            let pos = resp2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let header = std::str::from_utf8(&resp2[..pos]).unwrap();
+            assert!(header.contains("Content-Length: 20480\r\n"));
+            assert_eq!(&resp2[pos + 4..], updated.as_slice());
+
+            srv.await.unwrap();
+        })
+        .await
+        .expect("in-place edit test timed out");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn parses_keepalive_and_queries() {
         let buffer = b"GET /file.txt?q=test HTTP/1.1\r\nHost: Static.local:8080\r\n\r\n";
         let request = parse_request(buffer).unwrap().unwrap();
-        assert_eq!(request.path, "/file.txt");
-        assert_eq!(request.host.as_deref(), Some("static.local"));
+        assert_eq!(request.path(buffer), "/file.txt");
+        assert_eq!(request.query(buffer), Some("q=test"));
+        assert_eq!(request.host(buffer), "static.local");
         assert!(!request.close);
         assert!(!request.has_body);
         assert_eq!(request.consumed, buffer.len());
     }
 
     #[test]
-    fn rejects_body_and_multiple_hosts() {
+    fn strict_http1_validation_rejects_malformed_requests_for_delegation() {
+        // Valid body request
         let buffer = b"POST / HTTP/1.1\r\nHost: static.local\r\nContent-Length: 1\r\n\r\nx";
         let request = parse_request(buffer).unwrap().unwrap();
         assert!(request.has_body);
         assert_eq!(&buffer[request.consumed..], b"x");
+
+        // Multiple Host headers
         assert!(parse_request(b"GET / HTTP/1.1\r\nHost: one\r\nHost: two\r\n\r\n").is_err());
+        // Missing Host with absolute-form URI
+        assert!(parse_request(b"GET http://static.local/ HTTP/1.1\r\n\r\n").is_err());
+        // Authority-form URI on GET
+        assert!(parse_request(b"GET static.local HTTP/1.1\r\n\r\n").is_err());
+        // Asterisk-form URI on GET
+        assert!(parse_request(b"GET * HTTP/1.1\r\nHost: static.local\r\n\r\n").is_err());
+        // Empty Host header
+        assert!(parse_request(b"GET / HTTP/1.1\r\nHost:\r\n\r\n").is_err());
+        // Trailing junk after IPv6 bracket
+        assert!(parse_request(b"GET / HTTP/1.1\r\nHost: [::1]junk\r\n\r\n").is_err());
+        // Empty port
+        assert!(parse_request(b"GET / HTTP/1.1\r\nHost: static.local:\r\n\r\n").is_err());
+        // Plus sign in Content-Length
+        assert!(
+            parse_request(b"GET / HTTP/1.1\r\nHost: static.local\r\nContent-Length: +0\r\n\r\n")
+                .is_err()
+        );
+        // Duplicate Content-Length
+        assert!(parse_request(b"GET / HTTP/1.1\r\nHost: static.local\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n").is_err());
+        // Valid IPv6 Host with port
+        let ipv6 = b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
+        let parsed = parse_request(ipv6).unwrap().unwrap();
+        assert_eq!(parsed.host(ipv6), "[::1]");
     }
 
     #[test]
     fn builds_head_and_error_headers() {
-        let header = response_header(StatusCode::OK, 13, Some("text/plain"), None, false);
-        assert!(header.starts_with("HTTP/1.1 200 OK\r\nContent-Length: 13\r\n"));
+        let date = current_http_date();
+        let header = response_header(
+            StatusCode::OK,
+            13,
+            Some("text/plain"),
+            None,
+            false,
+            &date,
+            None,
+        );
+        assert!(header.starts_with("HTTP/1.1 200 OK\r\nContent-Length: 13\r\nDate: "));
         assert!(header.ends_with("\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn backpressured_sendfile_and_head_431_without_body() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("raddy-static-bp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(root.join("huge.bin"), &payload).unwrap();
+
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "http_addr": "127.0.0.1:0",
+            "max_header_size": 8192,
+            "static_cache_ttl_secs": 30,
+            "sites": [{"hosts": ["static.local"], "tls": false, "root": root}]
+        }))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+
+        timeout(Duration::from_secs(10), async {
+            // 1. 4 MiB+ transfer with throttled reader to trigger EAGAIN / backpressure
+            let srv_server = server.clone();
+            let l1 = listener.clone();
+            let srv1 = tokio::spawn(async move {
+                let (stream, peer) = l1.accept().await.unwrap();
+                serve_connection(stream, srv_server, peer).await.unwrap();
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(
+                    b"GET /huge.bin HTTP/1.1\r\nHost: static.local\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // Sleep briefly so kernel send buffer fills and sendfile hits EAGAIN.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut resp = Vec::with_capacity(payload.len() + 512);
+            client.read_to_end(&mut resp).await.unwrap();
+            let pos = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            assert_eq!(&resp[pos + 4..], payload.as_slice());
+            srv1.await.unwrap();
+
+            // 2. Oversized HEAD request -> 431 with NO body
+            let srv2 = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                serve_connection(stream, server, peer).await.unwrap();
+            });
+            let mut client2 = TcpStream::connect(addr).await.unwrap();
+            let big_hdr = "a".repeat(9000);
+            let req = format!(
+                "HEAD /huge.bin HTTP/1.1\r\nHost: static.local\r\nX-Big: {big_hdr}\r\n\r\n"
+            );
+            client2.write_all(req.as_bytes()).await.unwrap();
+            let mut resp2 = Vec::new();
+            client2.read_to_end(&mut resp2).await.unwrap();
+            let pos2 = resp2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr2 = std::str::from_utf8(&resp2[..pos2]).unwrap();
+            assert!(hdr2.starts_with("HTTP/1.1 431 "));
+            assert!(
+                resp2[pos2 + 4..].is_empty(),
+                "HEAD 431 must have empty body"
+            );
+            srv2.await.unwrap();
+        })
+        .await
+        .expect("backpressure / HEAD 431 test timed out");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

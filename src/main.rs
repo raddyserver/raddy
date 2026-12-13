@@ -121,9 +121,10 @@ async fn run(cli: Cli) -> Result<()> {
         let mut settings = match Config::load(&config_path).await {
             Ok(config) => config.cloudflare_config()?,
             Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                if cli.config.is_none()
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                     && !config_path.try_exists()? =>
             {
                 let mut settings =
@@ -247,25 +248,28 @@ fn default_config() -> PathBuf {
 async fn run_server(path: &Path, config: Config, grace: Duration) -> Result<()> {
     let mut runtime = Runtime::new();
     #[cfg(unix)]
-    let (mut terminate, mut reload) = {
+    let (mut interrupt, mut terminate, mut reload) = {
         use tokio::signal::unix::{SignalKind, signal};
         (
+            signal(SignalKind::interrupt())?,
             signal(SignalKind::terminate())?,
             signal(SignalKind::user_defined1())?,
         )
     };
-    let shutdown = async {
-        #[cfg(unix)]
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-        #[cfg(not(unix))]
-        tokio::signal::ctrl_c().await
-    };
-    tokio::pin!(shutdown);
     let result = tokio::select! {
-        result = &mut shutdown => result.map_err(Into::into),
+        result = async {
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    _ = interrupt.recv() => Ok(()),
+                    _ = terminate.recv() => Ok(()),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await.map_err(anyhow::Error::from)
+            }
+        } => result,
         result = async {
             runtime.apply(config).await?;
             #[cfg(unix)]
@@ -286,6 +290,15 @@ async fn run_server(path: &Path, config: Config, grace: Duration) -> Result<()> 
         } => result,
     };
     tracing::info!(grace_secs = grace.as_secs(), "shutting down listeners");
-    runtime.shutdown(grace).await;
+    let force_signal = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    runtime.shutdown_with_force(grace, force_signal).await;
     result
 }

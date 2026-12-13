@@ -4,13 +4,19 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use cel::{Context, Env, FunctionContext, Program, RuntimeOptions, Value, extractors::Arguments};
-use regex::Regex;
+use cel::{
+    Context, Env, FunctionContext, Program, RuntimeOptions, Value,
+    common::ast::{EntryExpr, Expr, LiteralValue},
+    extractors::Arguments,
+};
 
 pub(crate) struct Expression {
     source: String,
     program: Program,
     placeholders: Vec<(String, String)>,
+    uses_method: bool,
+    uses_path: bool,
+    compiled_paths: Arc<HashMap<String, crate::server::PathMatcher>>,
 }
 
 impl PartialEq for Expression {
@@ -26,25 +32,7 @@ impl Expression {
         if source.len() > 8192 || source.is_empty() {
             bail!("CEL matcher requires 1 to 8192 bytes");
         }
-        static PLACEHOLDER: OnceLock<Regex> = OnceLock::new();
-        let pattern = PLACEHOLDER.get_or_init(|| {
-            Regex::new(r"\\?\{([A-Za-z][A-Za-z0-9_.-]+)\}").expect("valid placeholder pattern")
-        });
-        let mut placeholders = Vec::new();
-        let mut names = HashMap::new();
-        let expanded = pattern.replace_all(source, |capture: &regex::Captures<'_>| {
-            if let Some(literal) = capture[0].strip_prefix('\\') {
-                return literal.to_owned();
-            }
-            let name = &capture[1];
-            if let Some(variable) = names.get(name) {
-                return String::clone(variable);
-            }
-            let variable = format!("__raddy_placeholder_{}", placeholders.len());
-            placeholders.push((variable.clone(), name.to_owned()));
-            names.insert(name.to_owned(), variable.clone());
-            variable
-        });
+        let (expanded, placeholders) = expand_placeholders(source);
         let program = environment().compile(&expanded)?;
         let refs = program.references();
         for name in refs.variables() {
@@ -66,15 +54,22 @@ impl Expression {
                 bail!("unknown CEL variable {name:?}");
             }
         }
-        if let cel::common::ast::Expr::Literal(literal) = &program.expression().expr
-            && !matches!(literal, cel::common::ast::LiteralValue::Boolean(_))
+        let mut compiled_paths = HashMap::new();
+        validate_ast(&program.expression().expr, &mut compiled_paths)?;
+        if let Expr::Literal(literal) = &program.expression().expr
+            && !matches!(literal, LiteralValue::Boolean(_))
         {
             bail!("CEL matcher must return bool");
         }
+        let uses_method = refs.has_function("method");
+        let uses_path = refs.has_function("path");
         Ok(Self {
             source: source.to_owned(),
             program,
             placeholders,
+            uses_method,
+            uses_path,
+            compiled_paths: Arc::new(compiled_paths),
         })
     }
 
@@ -83,21 +78,271 @@ impl Expression {
         for (variable, name) in &self.placeholders {
             context.add_variable_from_value(variable.as_str(), resolve(name));
         }
-        let references = self.program.references();
-        if references.has_function("method") {
+        if self.uses_method {
             context.add_variable_from_value("__raddy_method", resolve("method"));
             context.add_function("method", method)?;
         }
-        if references.has_function("path") {
+        if self.uses_path {
             context
                 .add_variable_from_value("__raddy_path", resolve("http.request.uri.path.escaped"));
-            context.add_function("path", crate::server::expression_path)?;
+            let compiled = Arc::clone(&self.compiled_paths);
+            context.add_function(
+                "path",
+                move |ctx: &FunctionContext<'_, '_>, Arguments(values): Arguments| {
+                    let Some(raw) = ctx.ptx.get_variable("__raddy_path") else {
+                        return Ok(false);
+                    };
+                    let Some(raw) = raw.downcast_ref::<cel::common::types::CelString>() else {
+                        return Ok(false);
+                    };
+                    let raw = raw.inner();
+                    let path = crate::server::normalize_match_path(raw);
+                    for value in values.iter() {
+                        let Value::String(pattern) = value else {
+                            return Err(ctx.error("path expects string arguments"));
+                        };
+                        if let Some(matcher) = compiled.get(pattern.as_str()) {
+                            if matcher.matches(&path, raw) {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
+                        crate::routes::validate_match_path(pattern)
+                            .map_err(|error| ctx.error(error))?;
+                        if crate::server::PathMatcher::new(pattern)
+                            .map_err(|error| ctx.error(error))?
+                            .matches(&path, raw)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                },
+            )?;
         }
         match self.program.execute(&context)? {
             Value::Bool(matched) => Ok(matched),
             _ => bail!("CEL matcher must return bool"),
         }
     }
+}
+
+fn expand_placeholders(source: &str) -> (String, Vec<(String, String)>) {
+    let mut expanded = String::with_capacity(source.len());
+    let mut placeholders = Vec::new();
+    let mut names: HashMap<String, String> = HashMap::new();
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((prefix_len, raw, quote, triple)) = detect_cel_string(bytes, i) {
+            let start = i;
+            i += prefix_len + if triple { 3 } else { 1 };
+            while i < bytes.len() {
+                if !raw && bytes[i] == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        let ch = source[i..].chars().next().expect("valid UTF-8");
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if triple {
+                    if bytes.get(i..i + 3) == Some(&[quote, quote, quote]) {
+                        i += 3;
+                        break;
+                    }
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                let ch = source[i..].chars().next().expect("valid UTF-8");
+                i += ch.len_utf8();
+            }
+            expanded.push_str(&source[start..i]);
+            continue;
+        }
+        let escaped = bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'{');
+        let brace_pos = if escaped { i + 1 } else { i };
+        if bytes[brace_pos] == b'{'
+            && let Some((name, close_pos)) = parse_placeholder(source, brace_pos)
+        {
+            if escaped {
+                expanded.push_str(&source[brace_pos..=close_pos]);
+            } else if let Some(variable) = names.get(name) {
+                expanded.push_str(variable);
+            } else {
+                let variable = format!("__raddy_placeholder_{}", placeholders.len());
+                placeholders.push((variable.clone(), name.to_owned()));
+                names.insert(name.to_owned(), variable.clone());
+                expanded.push_str(&variable);
+            }
+            i = close_pos + 1;
+            continue;
+        }
+        let ch = source[i..].chars().next().expect("valid UTF-8");
+        expanded.push(ch);
+        i += ch.len_utf8();
+    }
+    (expanded, placeholders)
+}
+
+fn detect_cel_string(bytes: &[u8], i: usize) -> Option<(usize, bool, u8, bool)> {
+    let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    let (prefix_len, raw) = match bytes[i] {
+        b'"' | b'\'' => (0, false),
+        b'r' | b'R' if !prev_ident => match bytes.get(i + 1) {
+            Some(b'b' | b'B') => (2, true),
+            _ => (1, true),
+        },
+        b'b' | b'B' if !prev_ident => match bytes.get(i + 1) {
+            Some(b'r' | b'R') => (2, true),
+            _ => (1, false),
+        },
+        _ => return None,
+    };
+    let quote = *bytes.get(i + prefix_len)?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    let triple = bytes.get(i + prefix_len..i + prefix_len + 3) == Some(&[quote, quote, quote]);
+    Some((prefix_len, raw, quote, triple))
+}
+
+fn parse_placeholder(source: &str, brace_pos: usize) -> Option<(&str, usize)> {
+    let bytes = source.as_bytes();
+    let start = brace_pos + 1;
+    let first = *bytes.get(start)?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut end = start + 1;
+    while let Some(&b) = bytes.get(end) {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if end > start + 1 && bytes.get(end) == Some(&b'}') {
+        Some((&source[start..end], end))
+    } else {
+        None
+    }
+}
+
+fn validate_ast(
+    expr: &Expr,
+    compiled_paths: &mut HashMap<String, crate::server::PathMatcher>,
+) -> Result<()> {
+    match expr {
+        Expr::Call(call) => {
+            if let Some(target) = &call.target {
+                validate_ast(&target.expr, compiled_paths)?;
+            } else {
+                let func = call.func_name.as_str();
+                if !func.starts_with(['_', '@', '!']) && !is_supported_free_function(func) {
+                    bail!("unsupported CEL function {func:?}");
+                }
+                match func {
+                    "method" => {
+                        if call.args.is_empty() {
+                            bail!("CEL method() requires at least one argument");
+                        }
+                        for arg in &call.args {
+                            if let Expr::Literal(lit) = &arg.expr
+                                && !matches!(lit, LiteralValue::String(_))
+                            {
+                                bail!("CEL method() expects string arguments");
+                            }
+                        }
+                    }
+                    "path" => {
+                        if call.args.is_empty() {
+                            bail!("CEL path() requires at least one argument");
+                        }
+                        for arg in &call.args {
+                            match &arg.expr {
+                                Expr::Literal(LiteralValue::String(pattern)) => {
+                                    let pattern: &str = pattern;
+                                    crate::routes::validate_match_path(pattern)?;
+                                    if !compiled_paths.contains_key(pattern) {
+                                        compiled_paths.insert(
+                                            pattern.to_owned(),
+                                            crate::server::PathMatcher::new(pattern)?,
+                                        );
+                                    }
+                                }
+                                Expr::Literal(_) => {
+                                    bail!("CEL path() expects string arguments");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for arg in &call.args {
+                validate_ast(&arg.expr, compiled_paths)?;
+            }
+        }
+        Expr::Select(select) => validate_ast(&select.operand.expr, compiled_paths)?,
+        Expr::List(list) => {
+            for elem in &list.elements {
+                validate_ast(&elem.expr, compiled_paths)?;
+            }
+        }
+        Expr::Map(map) => {
+            for entry in &map.entries {
+                if let EntryExpr::MapEntry(e) = &entry.expr {
+                    validate_ast(&e.key.expr, compiled_paths)?;
+                    validate_ast(&e.value.expr, compiled_paths)?;
+                }
+            }
+        }
+        Expr::Struct(s) => {
+            for entry in &s.entries {
+                if let EntryExpr::StructField(f) = &entry.expr {
+                    validate_ast(&f.value.expr, compiled_paths)?;
+                }
+            }
+        }
+        Expr::Comprehension(comp) => {
+            validate_ast(&comp.iter_range.expr, compiled_paths)?;
+            validate_ast(&comp.accu_init.expr, compiled_paths)?;
+            validate_ast(&comp.loop_cond.expr, compiled_paths)?;
+            validate_ast(&comp.loop_step.expr, compiled_paths)?;
+            validate_ast(&comp.result.expr, compiled_paths)?;
+        }
+        Expr::Literal(_) | Expr::Ident(_) | Expr::Unspecified => {}
+    }
+    Ok(())
+}
+
+fn is_supported_free_function(name: &str) -> bool {
+    matches!(
+        name,
+        "method"
+            | "path"
+            | "bool"
+            | "bytes"
+            | "double"
+            | "dyn"
+            | "int"
+            | "list"
+            | "map"
+            | "null_type"
+            | "string"
+            | "type"
+            | "uint"
+            | "size"
+            | "has"
+            | "matches"
+            | "duration"
+            | "timestamp"
+            | "max"
+            | "min"
+    )
 }
 
 fn method(
@@ -114,7 +359,7 @@ fn method(
         let Value::String(candidate) = value else {
             return Err(context.error("method expects string arguments"));
         };
-        if candidate.as_str() == current.inner() {
+        if candidate.as_str().eq_ignore_ascii_case(current.inner()) {
             return Ok(true);
         }
     }
@@ -128,4 +373,112 @@ fn environment() -> &'static Arc<Env> {
         env.set_options(RuntimeOptions::default().with_max_iterations(4096));
         Arc::new(env)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_scanner_skips_cel_string_literals() {
+        let expr = Expression::new(r#"{path} == "/users/{id}" || {path} == r'/raw/{name}' || {path} == """/triple/{key}""" || {path} == "\"{escaped}\"""#).unwrap();
+        assert_eq!(expr.placeholders.len(), 1);
+        assert_eq!(expr.placeholders[0].1, "path");
+        assert!(
+            expr.matches(|name| match name {
+                "path" => Value::from("/users/{id}"),
+                _ => Value::from(""),
+            })
+            .unwrap()
+        );
+        assert!(
+            expr.matches(|name| match name {
+                "path" => Value::from("/raw/{name}"),
+                _ => Value::from(""),
+            })
+            .unwrap()
+        );
+        assert!(
+            expr.matches(|name| match name {
+                "path" => Value::from("/triple/{key}"),
+                _ => Value::from(""),
+            })
+            .unwrap()
+        );
+        assert!(
+            expr.matches(|name| match name {
+                "path" => Value::from("\"{escaped}\""),
+                _ => Value::from(""),
+            })
+            .unwrap()
+        );
+        assert!(
+            !expr
+                .matches(|name| match name {
+                    "path" => Value::from("/other"),
+                    _ => Value::from(""),
+                })
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn compile_time_validates_functions_and_path_arguments() {
+        for invalid in [
+            r#"unknown_fn("a")"#,
+            r#"header("X-Auth", "1")"#,
+            r#"query("a=1")"#,
+            r#"method()"#,
+            r#"method(123)"#,
+            r#"path()"#,
+            r#"path(123)"#,
+            r#"path("/bad/[")"#,
+            r#"path("/invalid%")"#,
+        ] {
+            assert!(Expression::new(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn method_and_precompiled_path_work_at_runtime() {
+        let expr =
+            Expression::new(r#"method("get", "HEAD") && path("/api/*", "/v[12]/*")"#).unwrap();
+        assert!(expr.uses_method);
+        assert!(expr.uses_path);
+        assert_eq!(expr.compiled_paths.len(), 2);
+        assert!(
+            expr.matches(|name| match name {
+                "method" => Value::from("GET"),
+                "http.request.uri.path.escaped" => Value::from("/v1/items"),
+                _ => Value::from(""),
+            })
+            .unwrap()
+        );
+        assert!(
+            expr.matches(|name| match name {
+                "method" => Value::from("HEAD"),
+                "http.request.uri.path.escaped" => Value::from("/api/health"),
+                _ => Value::from(""),
+            })
+            .unwrap()
+        );
+        assert!(
+            !expr
+                .matches(|name| match name {
+                    "method" => Value::from("POST"),
+                    "http.request.uri.path.escaped" => Value::from("/api/health"),
+                    _ => Value::from(""),
+                })
+                .unwrap()
+        );
+        assert!(
+            !expr
+                .matches(|name| match name {
+                    "method" => Value::from("GET"),
+                    "http.request.uri.path.escaped" => Value::from("/v3/items"),
+                    _ => Value::from(""),
+                })
+                .unwrap()
+        );
+    }
 }

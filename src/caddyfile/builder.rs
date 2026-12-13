@@ -99,12 +99,11 @@ impl Builder {
                 one_arg(directive)?;
                 let port = parse_port(args[0], &directive.args[0])?;
                 let https = directive.name.text == "https_port";
+                self.set_port(port, https, &directive.args[0])?;
                 if https {
                     self.default_https_port = port;
-                    self.config.https_addr.set_port(port);
                 } else {
                     self.default_http_port = port;
-                    self.config.http_addr.set_port(port);
                 }
             }
             "http_addr" | "https_addr" => {
@@ -251,8 +250,11 @@ impl Builder {
                 merge_cloudflare(&mut self.config.cloudflare, settings, &directive.name)?;
             }
             "layer4" => {
-                if !args.is_empty() {
-                    return Err(at(&directive.name, "layer4 does not accept arguments"));
+                if !args.is_empty() || !directive.has_block {
+                    return Err(at(
+                        &directive.name,
+                        "layer4 requires a block and does not accept arguments",
+                    ));
                 }
                 for listener in &directive.children {
                     self.layer4_listener(listener)?;
@@ -269,6 +271,9 @@ impl Builder {
     }
 
     fn site(&mut self, directive: &Directive) -> Result<()> {
+        if !directive.has_block {
+            return Err(at(&directive.name, "site block requires braces '{ ... }'"));
+        }
         let mut parsed = Vec::new();
         for token in std::iter::once(&directive.name).chain(&directive.args) {
             for address in token.text.split(',').filter(|address| !address.is_empty()) {
@@ -332,10 +337,19 @@ impl Builder {
                         self.site_directive(child, &mut site, &mut false)?;
                     }
                 }
+                let mut site_root = PathBuf::from(".");
+                let mut site_root_set = false;
+                for child in directive
+                    .children
+                    .iter()
+                    .filter(|child| child.name.text == "root")
+                {
+                    route_root(child, &mut site_root, &mut site_root_set)?;
+                }
                 site.routes = self.http_routes(
                     &directive.children,
                     &BTreeMap::new(),
-                    &PathBuf::from("."),
+                    &site_root,
                     false,
                     true,
                 )?;
@@ -372,7 +386,7 @@ impl Builder {
                         routes: self.http_routes(
                             &handler.children,
                             &matchers,
-                            &PathBuf::from("."),
+                            &site_root,
                             false,
                             false,
                         )?,
@@ -682,7 +696,8 @@ impl Builder {
                     no_children(directive)?;
                     let (status, message) = match args {
                         [status]
-                            if status.text.len() == 3
+                            if !status.quoted
+                                && status.text.len() == 3
                                 && status.text.bytes().all(|byte| byte.is_ascii_digit()) =>
                         {
                             (parse_number(&status.text, status)?, String::new())
@@ -744,23 +759,30 @@ impl Builder {
                         .count();
                 let group = &mut routes[start..end];
                 group.sort_by_key(|route| matcher_order(&route.matcher).0 == 2);
-                let mut i = 0;
-                while i < group.len() {
-                    let run = group[i..]
-                        .iter()
-                        .take_while(|route| matcher_order(&route.matcher).0 == 0)
-                        .count();
-                    if run == 0 {
-                        i += 1;
-                        continue;
-                    }
-                    group[i..i + run].sort_by(|a, b| {
-                        matcher_order(&b.matcher)
+                let single_slots: Vec<usize> = group
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, route)| {
+                        (matcher_order(&route.matcher).0 == 0).then_some(idx)
+                    })
+                    .collect();
+                if single_slots.len() > 1 {
+                    let mut single_order = single_slots.clone();
+                    single_order.sort_by(|&a, &b| {
+                        matcher_order(&group[b].matcher)
                             .1
-                            .cmp(&matcher_order(&a.matcher).1)
-                            .then_with(|| a.matcher.paths[0].cmp(&b.matcher.paths[0]))
+                            .cmp(&matcher_order(&group[a].matcher).1)
+                            .then_with(|| group[a].matcher.paths[0].cmp(&group[b].matcher.paths[0]))
                     });
-                    i += run;
+                    let mut extracted: BTreeMap<usize, HttpRoute> = BTreeMap::new();
+                    let snapshot: Vec<HttpRoute> =
+                        single_order.iter().map(|&idx| group[idx].clone()).collect();
+                    for (slot, route) in single_slots.into_iter().zip(snapshot) {
+                        extracted.insert(slot, route);
+                    }
+                    for (slot, route) in extracted {
+                        group[slot] = route;
+                    }
                 }
                 start = end;
             }
@@ -974,7 +996,12 @@ impl Builder {
                     [] if !directive.children.is_empty() => {}
                     ["off"] if directive.children.is_empty() => site.tls = false,
                     ["force_automate"] if directive.children.is_empty() => {}
-                    [email] if directive.children.is_empty() && email.contains('@') => {
+                    [email]
+                        if directive.children.is_empty()
+                            && email.contains('@')
+                            && !email.contains('/')
+                            && !email.contains('\\') =>
+                    {
                         set_email(&mut self.config, email, &directive.args[0])?;
                     }
                     [certificate, key] => {
@@ -1316,7 +1343,15 @@ fn set_proxy_protocol(
     Ok(())
 }
 
-fn cloudflare(directive: &Directive) -> Result<CloudflareSettings> {
+struct ParsedCloudflare {
+    api_token: String,
+    zone_token: Option<String>,
+    api_base: Option<String>,
+    timeout_secs: Option<u64>,
+    retries: Option<usize>,
+}
+
+fn cloudflare(directive: &Directive) -> Result<ParsedCloudflare> {
     let mut args = strings(&directive.args);
     if directive.name.text == "dns" {
         if args.first() != Some(&"cloudflare") {
@@ -1327,10 +1362,12 @@ fn cloudflare(directive: &Directive) -> Result<CloudflareSettings> {
         }
         args.remove(0);
     }
-    let mut settings = CloudflareSettings {
-        timeout_secs: 30,
-        retries: 3,
-        ..CloudflareSettings::default()
+    let mut settings = ParsedCloudflare {
+        api_token: String::new(),
+        zone_token: None,
+        api_base: None,
+        timeout_secs: None,
+        retries: None,
     };
     if let [token] = args.as_slice() {
         if !directive.children.is_empty() {
@@ -1356,8 +1393,14 @@ fn cloudflare(directive: &Directive) -> Result<CloudflareSettings> {
             "api_token" => settings.api_token = value.to_owned(),
             "zone_token" => settings.zone_token = Some(value.to_owned()),
             "api_base" => settings.api_base = Some(value.to_owned()),
-            "timeout" => settings.timeout_secs = duration_arg(child)?,
-            "retries" => settings.retries = parse_number(value, &child.args[0])?,
+            "timeout" => {
+                let secs = duration_arg(child)?;
+                if secs == 0 {
+                    return Err(at(&child.args[0], "cloudflare timeout must be positive"));
+                }
+                settings.timeout_secs = Some(secs);
+            }
+            "retries" => settings.retries = Some(parse_number(value, &child.args[0])?),
             option => {
                 return Err(at(
                     &child.name,
@@ -1374,7 +1417,7 @@ fn cloudflare(directive: &Directive) -> Result<CloudflareSettings> {
 
 fn merge_cloudflare(
     target: &mut CloudflareSettings,
-    source: CloudflareSettings,
+    source: ParsedCloudflare,
     token: &Token,
 ) -> Result<()> {
     if !target.api_token.is_empty() && target.api_token != source.api_token {
@@ -1383,22 +1426,36 @@ fn merge_cloudflare(
             "all sites must use the same Cloudflare API token",
         ));
     }
-    if target.zone_token.is_some() && target.zone_token != source.zone_token {
-        return Err(at(
-            token,
-            "all sites must use the same Cloudflare zone token",
-        ));
+    if let Some(zone_token) = source.zone_token {
+        if target
+            .zone_token
+            .as_deref()
+            .is_some_and(|existing| existing != zone_token)
+        {
+            return Err(at(
+                token,
+                "all sites must use the same Cloudflare zone token",
+            ));
+        }
+        target.zone_token = Some(zone_token);
     }
     target.api_token = source.api_token;
-    target.zone_token = source.zone_token;
-    if source.api_base.is_some() {
-        if target.api_base.is_some() && target.api_base != source.api_base {
+    if let Some(api_base) = source.api_base {
+        if target
+            .api_base
+            .as_deref()
+            .is_some_and(|existing| existing != api_base)
+        {
             return Err(at(token, "all sites must use the same Cloudflare API URL"));
         }
-        target.api_base = source.api_base;
+        target.api_base = Some(api_base);
     }
-    target.timeout_secs = source.timeout_secs;
-    target.retries = source.retries;
+    if let Some(timeout_secs) = source.timeout_secs {
+        target.timeout_secs = timeout_secs;
+    }
+    if let Some(retries) = source.retries {
+        target.retries = retries;
+    }
     Ok(())
 }
 
@@ -1748,7 +1805,9 @@ fn needs_http_routes(directive: &Directive) -> bool {
                 }))
         || matches!(name, "reverse_proxy" | "file_server" | "header" | "respond")
             && directive.args.first().is_some_and(|token| {
-                token.text.starts_with('@') || name != "respond" && token.text.starts_with('/')
+                !token.quoted
+                    && (token.text.starts_with('@')
+                        || name != "respond" && token.text.starts_with('/'))
             })
 }
 
@@ -1781,7 +1840,9 @@ fn take_matcher<'a>(
         return Ok((RequestMatcher::default(), args));
     }
     let mut matcher = RequestMatcher::default();
-    if let Some((first, rest)) = args.split_first() {
+    if let Some((first, rest)) = args.split_first()
+        && !first.quoted
+    {
         let value = &first.text;
         if value.starts_with('@') {
             matcher = named
@@ -1974,12 +2035,19 @@ fn route_headers(directive: &Directive, args: &[Token]) -> Result<HttpAction> {
                     match rule.name.text.as_str() {
                         "status" if !rule.args.is_empty() => {
                             for code in &rule.args {
-                                let value = code
-                                    .text
-                                    .strip_suffix("xx")
-                                    .filter(|part| part.len() == 1)
-                                    .unwrap_or(&code.text);
-                                response.statuses.push(parse_number(value, code)?);
+                                let status = if let Some(class) =
+                                    code.text.strip_suffix("xx").filter(|part| part.len() == 1)
+                                {
+                                    parse_number(class, code)?
+                                } else if code.text.len() == 3 {
+                                    parse_number(&code.text, code)?
+                                } else {
+                                    return Err(at(
+                                        code,
+                                        "expected status code or class, e.g. 404 or 5xx",
+                                    ));
+                                };
+                                response.statuses.push(status);
                             }
                         }
                         "header" => {
@@ -2039,29 +2107,29 @@ fn route_order(action: &HttpAction) -> u8 {
     }
 }
 
-fn matcher_order(matcher: &RequestMatcher) -> (u8, (usize, bool)) {
+fn matcher_order(matcher: &RequestMatcher) -> (u8, (usize, bool, usize)) {
+    let extra = usize::from(!matcher.methods.is_empty())
+        + matcher.headers.len()
+        + usize::from(matcher.query.is_some())
+        + usize::from(matcher.path_regexp.is_some())
+        + matcher.header_regexp.len()
+        + usize::from(matcher.expression.is_some());
     match matcher.paths.as_slice() {
-        [] if matcher.methods.is_empty()
-            && matcher.headers.is_empty()
-            && matcher.query.is_none()
-            && matcher.path_regexp.is_none()
-            && matcher.header_regexp.is_empty()
-            && matcher.expression.is_none() =>
-        {
-            (2, (0, false))
-        }
+        [] if extra == 0 => (2, (0, false, 0)),
         [path] => {
             let prefix = path.strip_suffix('*');
-            (0, (prefix.unwrap_or(path).len(), prefix.is_none()))
+            (0, (prefix.unwrap_or(path).len(), prefix.is_none(), extra))
         }
-        _ => (1, (0, false)),
+        _ => (1, (0, false, extra)),
     }
 }
 
 fn respond(directive: &Directive) -> Result<RespondConfig> {
     let mut args = directive.args.as_slice();
     let mut path = None;
-    if let Some((first, remaining)) = args.split_first() {
+    if let Some((first, remaining)) = args.split_first()
+        && !first.quoted
+    {
         if first.text.starts_with('@') {
             return Err(at(first, "respond does not support named request matchers"));
         }
@@ -2080,12 +2148,13 @@ fn respond_body(
     path: Option<String>,
     args: &[Token],
 ) -> Result<RespondConfig> {
+    let is_status_only = |value: &Token| {
+        !value.quoted
+            && value.text.len() == 3
+            && value.text.bytes().all(|byte| byte.is_ascii_digit())
+    };
     let (mut body, status) = match args {
-        [value]
-            if value.text.len() == 3 && value.text.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            (None, parse_number(&value.text, value)?)
-        }
+        [value] if is_status_only(value) => (None, parse_number(&value.text, value)?),
         [body] => (Some(body.text.clone()), 200),
         [body, status] => (Some(body.text.clone()), parse_number(&status.text, status)?),
         _ => {
@@ -2122,7 +2191,7 @@ fn respond_body(
     let response = RespondConfig {
         path,
         status,
-        implicit_status: matches!(args, [value] if value.text.len() != 3 || !value.text.bytes().all(|byte| byte.is_ascii_digit())),
+        implicit_status: matches!(args, [value] if !is_status_only(value)),
         body: body.unwrap_or_default(),
         close,
     };

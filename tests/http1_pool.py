@@ -15,6 +15,10 @@ from pathlib import Path
 from benchmark import distinct_ports, stop
 
 
+class OriginServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
 class Origin(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -28,6 +32,13 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == '/stale-retry':
+            with self.server.lock:
+                drop = self.server.drop_next_get
+                self.server.drop_next_get = False
+            if drop:
+                self.close_connection = True
+                return
         self.serve(b'expected')
 
     def do_POST(self):
@@ -60,9 +71,10 @@ class Origin(BaseHTTPRequestHandler):
 def main(binary):
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        origin = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Origin))
+        origin = stack.enter_context(OriginServer(('127.0.0.1', 0), Origin))
         origin.lock = threading.Lock()
         origin.count, origin.posts, origin.release = 0, [], threading.Event()
+        origin.drop_next_get = False
         threading.Thread(target=origin.serve_forever, daemon=True).start()
         stack.callback(origin.shutdown)
         port, tls = distinct_ports(origin.server_port)
@@ -130,6 +142,15 @@ def main(binary):
         assert c.getresponse().status == 502
         c.close()
         assert sorted(origin.posts) == sorted([*payloads, b'side-effect'])
+        # Simulate a stale keep-alive socket closing mid-GET: pool must transparently retry on a fresh socket.
+        get()
+        with origin.lock:
+            origin.drop_next_get = True
+        assert get('/stale-retry') != first
+        # High-concurrency GET burst with larger backlog must succeed cleanly.
+        with concurrent.futures.ThreadPoolExecutor(16) as workers:
+            burst = list(workers.map(lambda _: get(), range(80)))
+        assert len(burst) == 80
         print('HTTP/1 pool reuse, stale connection, held/aborted/truncated responses and POST replay checks passed')
 
 

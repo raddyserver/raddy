@@ -84,7 +84,9 @@ fn fixed_argument_count(directive: &Directive) -> Option<usize> {
     match directive.name.text.as_str() {
         "tls" => match directive.args.first().map(|token| token.text.as_str()) {
             Some("off" | "force_automate" | "internal") => Some(1),
-            Some(value) if value.contains('@') => Some(1),
+            Some(value) if value.contains('@') && !value.contains('/') && !value.contains('\\') => {
+                Some(1)
+            }
             Some(_) => Some(2),
             None => None,
         },

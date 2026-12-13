@@ -942,3 +942,254 @@ fn inline_header_and_default_port_keep_their_meaning() {
         );
     }
 }
+
+#[test]
+fn handle_errors_inherits_site_root_and_supports_error_placeholders() {
+    use crate::routes::HttpAction;
+
+    let config = parse(
+        r#"
+:8080 {
+    root * /srv/www
+    file_server
+    handle_errors 404 {
+        rewrite /{err.status_code}.html
+        file_server
+    }
+    handle_errors 5xx {
+        root * /srv/err
+        try_files /{err.status_code}.html /500.html
+        file_server
+    }
+}
+"#,
+    )
+    .unwrap();
+    let errors = &config.sites[0].error_routes;
+    assert_eq!(errors.len(), 2);
+    assert!(matches!(
+        &errors[0].routes[1].action,
+        HttpAction::FileServer { root, .. } if root == std::path::Path::new("/srv/www")
+    ));
+    assert!(matches!(
+        &errors[1].routes[0].action,
+        HttpAction::TryFiles { root, .. } if root == std::path::Path::new("/srv/err")
+    ));
+    assert!(matches!(
+        &errors[1].routes[1].action,
+        HttpAction::FileServer { root, .. } if root == std::path::Path::new("/srv/err")
+    ));
+}
+
+#[test]
+fn snippet_args_with_colons_empty_slices_and_single_line_imports() {
+    let config = parse(
+        r#"
+(upstream_pair) {
+    reverse_proxy {args[0]}:{args[1]}
+    respond /info "{args[0]}:{args[1]}"
+}
+(empty_slice_line) {
+    header X-One first
+    {args[1:]} respond /after "{args[0]}"
+}
+(inline_snip) {
+    respond /inline ok
+}
+:8080 {
+    import upstream_pair 127.0.0.1 9001
+    import empty_slice_line done
+}
+http://single.test:8080 { import inline_snip }
+"#,
+    )
+    .unwrap();
+    let site = &config.sites[0];
+    assert_eq!(site.upstreams, ["http://127.0.0.1:9001"]);
+    assert_eq!(site.response_headers["X-One"], "first");
+    assert!(
+        site.responses
+            .iter()
+            .any(|r| r.path.as_deref() == Some("/info") && r.body == "127.0.0.1:9001")
+    );
+    assert!(
+        site.responses
+            .iter()
+            .any(|r| r.path.as_deref() == Some("/after") && r.body == "done")
+    );
+    assert_eq!(config.sites[1].responses[0].body, "ok");
+}
+
+#[test]
+fn comments_skip_env_expansion_and_dollar_env_does_not_double_expand() {
+    use super::imports::expand_env_with_ranges;
+    use super::lexer::tokenize_with_substituted;
+
+    let input =
+        "# comment with {$BAD-NAME} and {$UNCLOSED\n:8080 {\n    respond \"{$PAYLOAD}\"\n}\n";
+    let (expanded, ranges) = expand_env_with_ranges(input, |name| match name {
+        "PAYLOAD" => Some("{env.DEFINITELY_UNSET_SECRET_9876}".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let tokens = tokenize_with_substituted(&expanded, &ranges).unwrap();
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.text == "{env.DEFINITELY_UNSET_SECRET_9876}")
+    );
+}
+
+#[test]
+fn glob_imports_skip_subdirectories_and_deduplicate_source_files() {
+    let work = std::env::temp_dir().join(format!("raddy-caddyfile-globdir-{}", std::process::id()));
+    std::fs::create_dir_all(work.join("sites/subdir")).unwrap();
+    let result = (|| -> anyhow::Result<()> {
+        std::fs::write(work.join("common.caddy"), "header X-Common yes\n")?;
+        std::fs::write(
+            work.join("sites/a.caddy"),
+            "http://a.test:8080 {\nimport ../common.caddy\nrespond a\n}\n",
+        )?;
+        std::fs::write(
+            work.join("sites/b.caddy"),
+            "http://b.test:8080 {\nimport ../common.caddy\nrespond b\n}\n",
+        )?;
+        std::fs::write(work.join("Caddyfile"), "import sites/*\n")?;
+        let config = super::parse_file(&work.join("Caddyfile"))?;
+        assert_eq!(config.sites.len(), 2);
+        let common = std::fs::canonicalize(work.join("common.caddy"))?;
+        assert_eq!(
+            config.source_files.iter().filter(|p| **p == common).count(),
+            1
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(work);
+    result.unwrap();
+}
+
+#[test]
+fn quoted_respond_and_error_arguments_are_bodies_not_matchers() {
+    let config = parse(
+        r#"
+:8080 {
+    respond "/hello" 200
+    respond "/slash"
+    respond "@user"
+    respond "*"
+    respond "503"
+}
+"#,
+    )
+    .unwrap();
+    let responses = &config.sites[0].responses;
+    assert_eq!(responses[0].path, None);
+    assert_eq!(responses[0].body, "/hello");
+    assert_eq!(responses[0].status, 200);
+    assert_eq!(responses[1].body, "/slash");
+    assert_eq!(responses[2].body, "@user");
+    assert_eq!(responses[3].body, "*");
+    assert_eq!(responses[4].body, "503");
+    assert_eq!(responses[4].status, 200);
+
+    let err_cfg = parse(":8080 {\n    error \"404\"\n}").unwrap();
+    assert!(matches!(
+        &err_cfg.sites[0].routes[0].action,
+        crate::routes::HttpAction::Error { status: 500, message } if message == "404"
+    ));
+}
+
+#[test]
+fn route_sorting_orders_non_contiguous_paths_and_predicate_specificity() {
+    let config = parse(
+        r#"
+:8080 {
+    @post method POST
+    @post_api {
+        path /api/*
+        method POST
+    }
+    handle /api/* {
+        respond any_api
+    }
+    handle @post {
+        respond post
+    }
+    handle /api/v1/* {
+        respond v1
+    }
+    handle @post_api {
+        respond post_api
+    }
+}
+"#,
+    )
+    .unwrap();
+    let routes = &config.sites[0].routes;
+    assert_eq!(routes[0].matcher.paths, ["/api/v1/*"]);
+    assert_eq!(routes[1].matcher.methods, ["POST"]);
+    assert!(routes[1].matcher.paths.is_empty());
+    assert_eq!(routes[2].matcher.paths, ["/api/*"]);
+    assert_eq!(routes[2].matcher.methods, ["POST"]);
+    assert_eq!(routes[3].matcher.paths, ["/api/*"]);
+    assert!(routes[3].matcher.methods.is_empty());
+}
+
+#[test]
+fn rejects_braceless_sites_port_conflicts_and_preserves_cloudflare_merge() {
+    assert!(parse("example.com\nrespond ok").is_err());
+    assert!(parse("{ http_port 8080 }\nhttp://a.test:9090 { respond ok }").is_err());
+    assert!(
+        parse("{ http_port 8080\nhttp_addr 127.0.0.1:9090 }\nhttp://a.test { respond ok }")
+            .is_err()
+    );
+
+    let merged = parse(&format!(
+        r#"
+{{
+    cloudflare {{
+        api_token {TOKEN}
+        zone_token {TOKEN}
+        timeout 45s
+        retries 5
+    }}
+}}
+example.com {{
+    tls {{
+        dns cloudflare {TOKEN}
+    }}
+    respond ok
+}}
+"#
+    ))
+    .unwrap();
+    assert_eq!(merged.cloudflare.timeout_secs, 45);
+    assert_eq!(merged.cloudflare.retries, 5);
+    assert_eq!(merged.cloudflare.zone_token.as_deref(), Some(TOKEN));
+}
+
+#[test]
+fn lexer_and_directives_handle_crlf_quantifiers_at_paths_and_status_match() {
+    let tokens = tokenize("\"hello\\\r\nworld\"").unwrap();
+    assert_eq!(tokens[0].text, "helloworld");
+
+    let cfg = parse(
+        r#"
+example.com {
+    tls /etc/certs/user@host/cert.pem /etc/certs/key.pem
+    @id path_regexp ^/items/[0-9]{2,4}$
+    respond @id ok
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.sites[0].certificate_file.as_deref(),
+        Some(PathBuf::from("/etc/certs/user@host/cert.pem").as_path())
+    );
+    assert_eq!(
+        cfg.sites[0].private_key_file.as_deref(),
+        Some(PathBuf::from("/etc/certs/key.pem").as_path())
+    );
+    assert!(parse(":8080 {\nheader {\nmatch {\nstatus 4\n}\nX-A 1\n}\nrespond ok\n}").is_err());
+}

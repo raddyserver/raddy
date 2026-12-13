@@ -1,6 +1,5 @@
 use std::{
-    collections::HashMap,
-    io,
+    collections::{BTreeMap, HashMap},
     net::SocketAddr,
     sync::{
         Arc,
@@ -10,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
@@ -22,12 +21,17 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
+    acme::CertificateStore,
     cloudflare::Cloudflare,
     config::{Config, StreamMode},
     proxy_protocol::{self, Addresses},
     server::Server,
-    stream::{BufferedStream, StreamProxy, read_sni},
+    stream::{
+        BufferedStream, StreamProxy, is_resource_accept_error, is_transient_accept_error, read_sni,
+    },
 };
+
+const INITIAL_TLS_PREFIX_CAP: usize = 2048;
 
 #[derive(Clone, Default)]
 pub(crate) struct Connections {
@@ -35,7 +39,7 @@ pub(crate) struct Connections {
     pub force: CancellationToken,
     pub tasks: TaskTracker,
     pub(crate) addresses: Option<Addresses>,
-    pub(crate) admission: Option<Arc<Admission>>,
+    pub(crate) admission: Option<Admission>,
 }
 
 #[derive(Default)]
@@ -44,6 +48,13 @@ struct ConnectionLimit {
 }
 
 pub(crate) struct Admission(Arc<ConnectionLimit>);
+
+impl Clone for Admission {
+    fn clone(&self) -> Self {
+        self.0.active.fetch_add(1, Ordering::Relaxed);
+        Self(self.0.clone())
+    }
+}
 
 impl Drop for Admission {
     fn drop(&mut self) {
@@ -55,7 +66,7 @@ impl ConnectionLimit {
     fn admit(self: &Arc<Self>, max: usize) -> Option<Admission> {
         self.active
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                (max == 0 || active < max).then(|| active + 1)
+                (active < max).then(|| active + 1)
             })
             .ok()?;
         Some(Admission(self.clone()))
@@ -64,7 +75,7 @@ impl ConnectionLimit {
 
 #[derive(Clone)]
 enum Endpoint {
-    Http(Arc<Server>, CancellationToken),
+    Http(Arc<Server>),
     Tls(Arc<TlsEndpoint>),
     Stream(Arc<StreamProxy>),
 }
@@ -79,7 +90,6 @@ struct TlsEndpoint {
 struct HttpsEndpoint {
     server: Arc<Server>,
     acceptor: TlsAcceptor,
-    drain: CancellationToken,
 }
 
 enum Inspection {
@@ -101,8 +111,6 @@ impl TlsEndpoint {
             && tcp.is_none()
             && let Some(https) = &self.https
         {
-            let mut connections = connections;
-            connections.drain = https.drain.clone();
             https
                 .server
                 .clone()
@@ -113,6 +121,7 @@ impl TlsEndpoint {
         let (handshake_timeout, limit) = self
             .passthrough
             .as_ref()
+            .or(self.tcp.as_ref())
             .map_or((Duration::from_secs(10), 16384), |proxy| {
                 proxy.handshake_settings()
             });
@@ -127,14 +136,18 @@ impl TlsEndpoint {
             if first[0] != 22 {
                 return Ok(Inspection::Tcp);
             }
-            started_tls = true;
-            let mut header = [0; 3];
-            socket.read_exact(&mut header).await?;
-            prefix.extend_from_slice(&header);
-            if header[1] != 3 || header[2] > 4 {
+            prefix.reserve(limit.min(INITIAL_TLS_PREFIX_CAP));
+            while prefix.len() < 3 {
+                let remaining = 3 - prefix.len();
+                let read = socket.read_buf(&mut (&mut prefix).limit(remaining)).await?;
+                if read == 0 {
+                    return Ok(Inspection::Tcp);
+                }
+            }
+            if prefix[1] != 3 || prefix[2] > 4 {
                 return Ok(Inspection::Tcp);
             }
-            prefix.reserve(limit - header.len());
+            started_tls = true;
             Ok(Inspection::Tls(
                 read_sni(&mut socket, &mut prefix, limit).await?,
             ))
@@ -143,11 +156,11 @@ impl TlsEndpoint {
         {
             Ok(Ok(Inspection::Closed)) => return Ok(()),
             Ok(Ok(Inspection::Tcp)) => {
-                return Self::tcp_fallback(tcp, socket, &prefix, connections.addresses).await;
+                return Self::tcp_fallback(tcp, socket, prefix, connections.addresses).await;
             }
             Ok(Ok(Inspection::Tls(sni))) => sni,
             Err(_) if !started_tls => {
-                return Self::tcp_fallback(tcp, socket, &[], connections.addresses).await;
+                return Self::tcp_fallback(tcp, socket, prefix, connections.addresses).await;
             }
             Err(error) => return Err(error).context("timed out reading TLS ClientHello"),
             Ok(Err(error)) => return Err(error),
@@ -157,19 +170,20 @@ impl TlsEndpoint {
             .passthrough
             .as_ref()
             .and_then(|proxy| proxy.route(name).map(|route| (proxy, route)));
-        let https = self.https.as_ref().and_then(|https| {
-            https
+        let https = self.https.as_ref().and_then(|https| match name {
+            Some(sni) => https
                 .server
-                .tls_sni_specificity(name?)
-                .map(|priority| (https, priority))
+                .tls_sni_specificity(sni)
+                .map(|priority| (https, priority)),
+            // Allow SNI-less TLS clients (e.g., IP-literal certificates) to reach HTTPS
+            // unless an explicit TLS passthrough `*` fallback takes precedence.
+            None => Some((https, 0)),
         });
         match (https, passthrough) {
             (Some((https, priority)), route)
                 if route.is_none_or(|(_, route)| priority > route.specificity()) =>
             {
                 socket.set_nodelay(true)?;
-                let mut connections = connections;
-                connections.drain = https.drain.clone();
                 https
                     .server
                     .clone()
@@ -184,17 +198,17 @@ impl TlsEndpoint {
             }
             (_, Some((proxy, route))) => {
                 proxy
-                    .relay(socket, route, &prefix, name, connections.addresses)
+                    .relay(socket, route, prefix, name, connections.addresses)
                     .await
             }
-            _ => Self::tcp_fallback(tcp, socket, &prefix, connections.addresses).await,
+            _ => Self::tcp_fallback(tcp, socket, prefix, connections.addresses).await,
         }
     }
 
     async fn tcp_fallback(
         tcp: Option<&StreamProxy>,
         socket: TcpStream,
-        prefix: &[u8],
+        prefix: BytesMut,
         addresses: Option<Addresses>,
     ) -> Result<()> {
         if let Some(proxy) = tcp
@@ -215,11 +229,19 @@ struct ListenerEndpoint {
 
 type Endpoints = HashMap<SocketAddr, ListenerEndpoint>;
 
+struct ListenerGroup {
+    stop: CancellationToken,
+    tracker: TaskTracker,
+    stream: bool,
+}
+
 pub struct Runtime {
     endpoints: watch::Sender<Endpoints>,
-    listeners: HashMap<SocketAddr, CancellationToken>,
+    listeners: HashMap<SocketAddr, ListenerGroup>,
     workers: JoinSet<Result<()>>,
-    drain: CancellationToken,
+    generation: CancellationToken,
+    renewals: CancellationToken,
+    cert_store: Option<Arc<CertificateStore>>,
     connections: Connections,
     limit: Arc<ConnectionLimit>,
 }
@@ -230,7 +252,9 @@ impl Runtime {
             endpoints: watch::channel(HashMap::new()).0,
             listeners: HashMap::new(),
             workers: JoinSet::new(),
-            drain: CancellationToken::new(),
+            generation: CancellationToken::new(),
+            renewals: CancellationToken::new(),
+            cert_store: None,
             connections: Connections::default(),
             limit: Arc::default(),
         }
@@ -240,39 +264,15 @@ impl Runtime {
         config.validate()?;
         let max_connections = config.max_connections;
         let http = (!config.sites.is_empty()).then_some(config.http_addr);
-        let mut addresses = std::collections::BTreeMap::new();
+        let https_listeners = config.https_listeners();
+        let mut addresses = BTreeMap::new();
         for address in config.streams.iter().map(|stream| stream.listen) {
             addresses.insert(address, true);
         }
-        for address in http.into_iter().chain(config.https_listeners()) {
-            addresses.insert(address, false);
+        for address in http.into_iter().chain(https_listeners.iter().copied()) {
+            addresses.entry(address).or_insert(false);
         }
-        let mut new_listeners = Vec::new();
-        for (address, stream) in addresses {
-            if self.listeners.contains_key(&address) {
-                continue;
-            }
-            let mut sockets = Vec::new();
-            if stream {
-                for _ in 0..crate::stream::listener_workers() {
-                    sockets.push(
-                        crate::stream::bind_listener(address)
-                            .await
-                            .with_context(|| {
-                                format!("could not bind stream listener on {address}")
-                            })?,
-                    );
-                }
-            } else {
-                sockets.push(
-                    TcpListener::bind(address)
-                        .await
-                        .with_context(|| format!("could not bind HTTP(S) listener on {address}"))?,
-                );
-            }
-            new_listeners.push((address, sockets));
-        }
-        let mut endpoints = HashMap::new();
+
         let trusted: HashMap<_, _> = config
             .proxy_protocol_networks()?
             .into_iter()
@@ -287,8 +287,17 @@ impl Runtime {
                 StreamMode::TlsPassthrough => endpoint.passthrough = Some(proxy),
             }
         }
-        let drain = CancellationToken::new();
+
+        // Guard the new generation token so any error or cancellation during provisioning
+        // automatically cancels background tasks (such as HandshakeLog) started on it.
+        let generation = CancellationToken::new();
+        let generation_guard = generation.clone().drop_guard();
+
+        let mut endpoints = HashMap::new();
         let mut health = None;
+        let mut new_cert_store = None;
+        let mut renewals_paused = false;
+
         if let Some(http) = http {
             let cloudflare = (!config.cloudflare.api_token.is_empty()
                 && config
@@ -298,16 +307,31 @@ impl Runtime {
             .then(|| -> Result<_> { Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?)) })
             .transpose()?;
             let server = Arc::new(tokio::task::spawn_blocking(move || Server::new(config)).await??);
-            for (https, view, acceptor) in server.tls_endpoints(cloudflare, &drain).await? {
+            if !https_listeners.is_empty() && self.cert_store.is_some() {
+                // Stop previous generation's ACME renewal loop before provisioning so we do
+                // not block on its `acme.lock` or race DNS-01 cleanup.
+                self.renewals.cancel();
+                renewals_paused = true;
+            }
+            let (tls_endpoints, cert_store) =
+                match server.prepare_tls_endpoints(cloudflare, &generation).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.restart_renewals_if_needed(renewals_paused);
+                        return Err(error);
+                    }
+                };
+            for (https, view, acceptor) in tls_endpoints {
                 stream_ports.entry(https).or_default().https = Some(HttpsEndpoint {
                     server: view,
                     acceptor,
-                    drain: drain.clone(),
                 });
             }
+            new_cert_store = cert_store;
             health = Some(server.clone());
-            endpoints.insert(http, Endpoint::Http(server, drain.clone()));
+            endpoints.insert(http, Endpoint::Http(server));
         }
+
         for (address, mut endpoint) in stream_ports {
             let endpoint = if endpoint.https.is_none()
                 && (endpoint.tcp.is_none() || endpoint.passthrough.is_none())
@@ -324,14 +348,79 @@ impl Runtime {
             };
             endpoints.insert(address, endpoint);
         }
-        self.listeners.retain(|address, stop| {
-            if endpoints.contains_key(address) {
-                true
-            } else {
-                stop.cancel();
-                false
+
+        // Defer listener binding until after TLS provisioning succeeds so we never leave
+        // unbound listening sockets hanging clients during slow ACME issuance.
+        let removed_ports: HashMap<u16, SocketAddr> = self
+            .listeners
+            .keys()
+            .copied()
+            .filter(|addr| !addresses.contains_key(addr))
+            .map(|addr| (addr.port(), addr))
+            .collect();
+
+        let mut bound_non_conflicting = Vec::new();
+        let mut conflicting_to_bind = Vec::new();
+        for (&address, &stream) in &addresses {
+            if self.listeners.contains_key(&address) {
+                continue;
             }
-        });
+            if removed_ports.contains_key(&address.port()) {
+                conflicting_to_bind.push((address, stream));
+            } else {
+                match bind_sockets(address, stream).await {
+                    Ok(sockets) => bound_non_conflicting.push((address, stream, sockets)),
+                    Err(error) => {
+                        self.restart_renewals_if_needed(renewals_paused);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        // For bind-IP changes on the same port (e.g. 0.0.0.0:443 -> 127.0.0.1:443), stop and
+        // await the conflicting old listener first so its fd is closed before rebinding.
+        let mut stopped_conflicting = Vec::new();
+        let mut bound_conflicting = Vec::new();
+        for (new_addr, new_stream) in conflicting_to_bind {
+            if let Some(&old_addr) = removed_ports.get(&new_addr.port())
+                && let Some(group) = self.listeners.remove(&old_addr)
+            {
+                group.stop.cancel();
+                group.tracker.wait().await;
+                stopped_conflicting.push((old_addr, group.stream));
+            }
+            match bind_sockets(new_addr, new_stream).await {
+                Ok(sockets) => bound_conflicting.push((new_addr, new_stream, sockets)),
+                Err(error) => {
+                    drop(bound_conflicting);
+                    drop(bound_non_conflicting);
+                    for (old_addr, old_stream) in stopped_conflicting {
+                        if let Ok(sockets) = bind_sockets(old_addr, old_stream).await {
+                            self.spawn_listener(old_addr, old_stream, sockets);
+                        }
+                    }
+                    self.reap_finished_workers();
+                    self.restart_renewals_if_needed(renewals_paused);
+                    return Err(error);
+                }
+            }
+        }
+
+        // Commit phase: stop remaining removed listeners and await socket teardown.
+        let removed_groups: Vec<ListenerGroup> = self
+            .listeners
+            .extract_if(|address, _| !endpoints.contains_key(address))
+            .map(|(_, group)| group)
+            .collect();
+        for group in &removed_groups {
+            group.stop.cancel();
+        }
+        for group in removed_groups {
+            group.tracker.wait().await;
+        }
+        self.reap_finished_workers();
+
         self.endpoints.send_replace(
             endpoints
                 .into_iter()
@@ -347,26 +436,75 @@ impl Runtime {
                 })
                 .collect(),
         );
-        if let Some(server) = health {
-            server.spawn_health_checks(&drain);
+
+        for (address, stream, sockets) in bound_non_conflicting
+            .into_iter()
+            .chain(bound_conflicting.into_iter())
+        {
+            self.spawn_listener(address, stream, sockets);
         }
-        std::mem::replace(&mut self.drain, drain).cancel();
-        for (address, sockets) in new_listeners {
-            let stop = CancellationToken::new();
-            tracing::info!(%address, workers = sockets.len(), "listener ready");
-            self.listeners.insert(address, stop.clone());
-            for socket in sockets {
-                self.workers.spawn(accept(
-                    address,
-                    socket,
-                    self.endpoints.subscribe(),
-                    stop.clone(),
-                    self.connections.clone(),
-                    self.limit.clone(),
-                ));
+
+        if let Some(server) = health {
+            server.spawn_health_checks(&generation);
+        }
+
+        // Cancel old generation background tasks only (NOT active client connections).
+        generation_guard.disarm();
+        std::mem::replace(&mut self.generation, generation).cancel();
+
+        // Start ACME renewals ONLY AFTER the new HTTP/HTTPS endpoints and listeners are live.
+        let next_renewals = CancellationToken::new();
+        std::mem::replace(&mut self.renewals, next_renewals.clone()).cancel();
+        self.cert_store = new_cert_store;
+        if let Some(store) = &self.cert_store {
+            store.spawn_renewals(next_renewals);
+        }
+
+        Ok(())
+    }
+
+    fn spawn_listener(&mut self, address: SocketAddr, stream: bool, sockets: Vec<TcpListener>) {
+        let stop = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        tracing::info!(%address, workers = sockets.len(), "listener ready");
+        for socket in sockets {
+            let token = tracker.token();
+            let endpoints = self.endpoints.subscribe();
+            let stop = stop.clone();
+            let connections = self.connections.clone();
+            let limit = self.limit.clone();
+            self.workers.spawn(async move {
+                let _token = token;
+                accept(address, socket, endpoints, stop, connections, limit).await
+            });
+        }
+        tracker.close();
+        self.listeners.insert(
+            address,
+            ListenerGroup {
+                stop,
+                tracker,
+                stream,
+            },
+        );
+    }
+
+    fn reap_finished_workers(&mut self) {
+        while let Some(result) = self.workers.try_join_next() {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "listener worker exited with error"),
+                Err(error) => tracing::warn!(%error, "listener worker failed"),
             }
         }
-        Ok(())
+    }
+
+    fn restart_renewals_if_needed(&mut self, renewals_paused: bool) {
+        if renewals_paused && let Some(store) = &self.cert_store {
+            let renewals = CancellationToken::new();
+            self.renewals = renewals.clone();
+            store.spawn_renewals(renewals);
+        }
     }
 
     pub async fn wait(&mut self) -> Result<()> {
@@ -376,11 +514,22 @@ impl Runtime {
         anyhow::bail!("no listeners running")
     }
 
-    pub async fn shutdown(mut self, grace: Duration) {
-        for stop in self.listeners.values() {
-            stop.cancel();
+    pub async fn shutdown(self, grace: Duration) {
+        self.shutdown_with_force(grace, std::future::pending())
+            .await;
+    }
+
+    pub async fn shutdown_with_force(
+        mut self,
+        grace: Duration,
+        force_signal: impl std::future::Future<Output = ()>,
+    ) {
+        for group in self.listeners.values() {
+            group.stop.cancel();
         }
-        self.drain.cancel();
+        self.renewals.cancel();
+        self.generation.cancel();
+        self.connections.drain.cancel();
         while let Some(result) = self.workers.join_next().await {
             match result {
                 Ok(Ok(())) => {}
@@ -389,13 +538,27 @@ impl Runtime {
             }
         }
         self.connections.tasks.close();
-        if timeout(grace, self.connections.tasks.wait()).await.is_err() {
-            tracing::warn!(
-                remaining = self.connections.tasks.len(),
-                "shutdown grace period elapsed"
-            );
+        let forced = tokio::select! {
+            biased;
+            _ = self.connections.tasks.wait() => false,
+            _ = force_signal => {
+                tracing::warn!(
+                    remaining = self.connections.tasks.len(),
+                    "second shutdown signal received; forcing immediate shutdown"
+                );
+                true
+            }
+            _ = sleep(grace) => {
+                tracing::warn!(
+                    remaining = self.connections.tasks.len(),
+                    "shutdown grace period elapsed"
+                );
+                true
+            }
+        };
+        if forced {
             self.connections.force.cancel();
-            self.connections.tasks.wait().await;
+            let _ = timeout(Duration::from_secs(5), self.connections.tasks.wait()).await;
         }
     }
 }
@@ -406,15 +569,34 @@ impl Default for Runtime {
     }
 }
 
+async fn bind_sockets(address: SocketAddr, stream: bool) -> Result<Vec<TcpListener>> {
+    let workers = if stream {
+        crate::stream::listener_workers_for(address)
+    } else {
+        1
+    };
+    let label = if stream { "stream" } else { "HTTP(S)" };
+    let mut sockets = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        sockets.push(
+            crate::stream::bind_listener(address, stream)
+                .await
+                .with_context(|| format!("could not bind {label} listener on {address}"))?,
+        );
+    }
+    Ok(sockets)
+}
+
 async fn accept(
     address: SocketAddr,
     listener: TcpListener,
-    endpoints: watch::Receiver<Endpoints>,
+    mut endpoints: watch::Receiver<Endpoints>,
     stop: CancellationToken,
     connections: Connections,
     limit: Arc<ConnectionLimit>,
 ) -> Result<()> {
-    let mut last_warning = None;
+    let mut last_warning: Option<Instant> = None;
+    let mut cached_endpoint = endpoints.borrow_and_update().get(&address).cloned();
     loop {
         let result = tokio::select! {
             biased;
@@ -423,22 +605,15 @@ async fn accept(
         };
         let (socket, peer) = match result {
             Ok(pair) => pair,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                continue;
-            }
-            Err(error) if accept_resource_error(&error) => {
-                if last_warning
-                    .is_none_or(|previous: Instant| previous.elapsed() >= Duration::from_secs(5))
+            Err(error) if is_transient_accept_error(&error) => continue,
+            Err(error) if is_resource_accept_error(&error) => {
+                if last_warning.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
                 {
                     tracing::warn!(%address, %error, "accept resource limit; backing off");
                     last_warning = Some(Instant::now());
                 }
                 tokio::select! {
+                    biased;
                     _ = stop.cancelled() => return Ok(()),
                     _ = sleep(Duration::from_millis(100)) => continue,
                 }
@@ -447,48 +622,60 @@ async fn accept(
                 return Err(error).with_context(|| format!("failed to accept on {address}"));
             }
         };
-        let endpoint = endpoints.borrow().get(&address).cloned();
-        if let Some(endpoint) = endpoint {
-            let Some(admission) = limit.admit(endpoint.max_connections) else {
-                if last_warning.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
-                {
-                    tracing::warn!(%address, max_connections = endpoint.max_connections, "connection limit reached");
-                    last_warning = Some(Instant::now());
-                }
-                continue;
+        if endpoints.has_changed().unwrap_or(false) {
+            cached_endpoint = endpoints.borrow_and_update().get(&address).cloned();
+        }
+        if let Some(endpoint) = cached_endpoint.clone() {
+            let admission = if endpoint.max_connections == 0 {
+                None
+            } else {
+                let Some(admission) = limit.admit(endpoint.max_connections) else {
+                    if last_warning
+                        .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
+                    {
+                        tracing::warn!(
+                            %address,
+                            max_connections = endpoint.max_connections,
+                            "connection limit reached"
+                        );
+                        last_warning = Some(Instant::now());
+                    }
+                    drop(socket);
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Ok(()),
+                        _ = sleep(Duration::from_millis(5)) => continue,
+                    }
+                };
+                Some(admission)
             };
             let mut connections = connections.clone();
-            connections.admission = Some(Arc::new(admission));
+            connections.admission = admission;
             let force = connections.force.clone();
             connections.tasks.clone().spawn(async move {
                 tokio::select! {
                     biased;
                     _ = force.cancelled() => {},
-                    _ = serve(endpoint, socket, peer, connections) => {},
+                    _ = serve(address, endpoint, socket, peer, connections) => {},
                 }
             });
         }
     }
 }
 
-fn accept_resource_error(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-    ) {
-        return true;
-    }
-    error.kind() == io::ErrorKind::OutOfMemory
-}
-
 async fn serve(
+    address: SocketAddr,
     endpoint: ListenerEndpoint,
     mut socket: TcpStream,
     mut peer: SocketAddr,
     mut connections: Connections,
 ) {
-    if let Ok(destination) = socket.local_addr() {
+    let destination = if address.ip().is_unspecified() || address.port() == 0 {
+        socket.local_addr().ok()
+    } else {
+        Some(address)
+    };
+    if let Some(destination) = destination {
         connections.addresses = Some(Addresses {
             source: peer,
             destination,
@@ -504,7 +691,7 @@ async fn serve(
         {
             match timeout(
                 proxy_protocol::HEADER_TIMEOUT,
-                proxy_protocol::read(&mut socket),
+                Box::pin(proxy_protocol::read(&mut socket)),
             )
             .await
             {
@@ -530,8 +717,7 @@ async fn serve(
         }
     }
     match endpoint.handler {
-        Endpoint::Http(server, drain) => {
-            connections.drain = drain;
+        Endpoint::Http(server) => {
             server.serve_socket(socket, peer, None, connections).await;
         }
         Endpoint::Tls(endpoint) => {
@@ -550,5 +736,202 @@ async fn serve(
                 tracing::debug!(%peer, %error, "stream connection closed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::config::{StreamConfig, StreamRouteConfig};
+
+    fn tcp_stream_config(
+        listen: SocketAddr,
+        upstream: SocketAddr,
+        handshake_timeout_secs: u64,
+    ) -> StreamConfig {
+        StreamConfig {
+            listen,
+            mode: StreamMode::Tcp,
+            routes: vec![StreamRouteConfig {
+                sni: None,
+                upstreams: vec![upstream.to_string()],
+                proxy_protocol: None,
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs,
+            max_handshake_bytes: 16384,
+        }
+    }
+
+    async fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn connection_limit_admission_counts_clones_and_drops() {
+        let limit = Arc::new(ConnectionLimit::default());
+        let a = limit.admit(2).unwrap();
+        let b = limit.admit(2).unwrap();
+        assert!(limit.admit(2).is_none());
+        let b_clone = b.clone();
+        assert_eq!(limit.active.load(Ordering::Relaxed), 3);
+        drop(b);
+        assert_eq!(limit.active.load(Ordering::Relaxed), 2);
+        drop(a);
+        assert_eq!(limit.active.load(Ordering::Relaxed), 1);
+        let c = limit.admit(2).unwrap();
+        drop(b_clone);
+        drop(c);
+        assert_eq!(limit.active.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn reload_changes_bind_ip_on_same_port_and_closes_removed_listeners() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let port = free_port().await;
+        let port_b = free_port().await;
+
+        let mut runtime = Runtime::new();
+        let cfg = Config {
+            streams: vec![
+                tcp_stream_config(SocketAddr::from(([0, 0, 0, 0], port)), backend_addr, 2),
+                tcp_stream_config(SocketAddr::from(([127, 0, 0, 1], port_b)), backend_addr, 2),
+            ],
+            ..Default::default()
+        };
+        runtime.apply(cfg).await.unwrap();
+        assert!(!runtime.connections.drain.is_cancelled());
+
+        // Reload: change port from 0.0.0.0 -> 127.0.0.1 on the same port and remove port_b.
+        let cfg2 = Config {
+            streams: vec![tcp_stream_config(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                backend_addr,
+                2,
+            )],
+            ..Default::default()
+        };
+        runtime.apply(cfg2).await.unwrap();
+
+        // Reload must NOT cancel active connection shutdown drain token.
+        assert!(!runtime.connections.drain.is_cancelled());
+
+        // Removed listener on port_b must already be closed before apply() returns.
+        assert!(
+            TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port_b)))
+                .await
+                .is_err()
+        );
+
+        // Re-adding port_b immediately must succeed without EADDRINUSE.
+        let cfg3 = Config {
+            streams: vec![
+                tcp_stream_config(SocketAddr::from(([127, 0, 0, 1], port)), backend_addr, 2),
+                tcp_stream_config(SocketAddr::from(([127, 0, 0, 1], port_b)), backend_addr, 2),
+            ],
+            ..Default::default()
+        };
+        runtime.apply(cfg3).await.unwrap();
+        assert!(
+            TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port_b)))
+                .await
+                .is_ok()
+        );
+
+        runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn tls_endpoint_falls_back_to_tcp_on_short_0x16_prefix_and_uses_tcp_timeout() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = backend.accept().await.unwrap();
+                let mut data = Vec::new();
+                sock.read_to_end(&mut data).await.unwrap();
+                sock.write_all(&data).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+
+        let endpoint = Arc::new(TlsEndpoint {
+            https: None,
+            passthrough: None,
+            tcp: Some(Arc::new(StreamProxy::new(tcp_stream_config(
+                "127.0.0.1:9443".parse().unwrap(),
+                backend_addr,
+                1,
+            )))),
+        });
+
+        // Case 1: client sends 2 bytes starting with 0x16 and half-closes.
+        let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = frontend.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(front_addr), frontend.accept());
+        let (mut client, (downstream, peer)) = (client.unwrap(), accepted.unwrap());
+        let ep = endpoint.clone();
+        let task = tokio::spawn(async move {
+            ep.serve(downstream, peer, Connections::default(), true)
+                .await
+        });
+        client.write_all(&[0x16, 0x00]).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, vec![0x16, 0x00]);
+        task.await.unwrap().unwrap();
+
+        // Case 2: client sends 1 byte 0x16 and waits -> tcp handshake_timeout (1s) triggers fallback!
+        let (client, accepted) = tokio::join!(TcpStream::connect(front_addr), frontend.accept());
+        let (mut client, (downstream, peer)) = (client.unwrap(), accepted.unwrap());
+        let ep = endpoint.clone();
+        let task = tokio::spawn(async move {
+            ep.serve(downstream, peer, Connections::default(), true)
+                .await
+        });
+        let started = Instant::now();
+        client.write_all(&[0x16]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, vec![0x16]);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "expected tcp handshake_timeout (1s), not 10s default"
+        );
+        task.await.unwrap().unwrap();
+        echo.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_force_interrupts_long_grace_period() {
+        let runtime = Runtime::new();
+        let force = runtime.connections.force.clone();
+        runtime.connections.tasks.spawn(async move {
+            force.cancelled().await;
+        });
+        let trigger = tokio::sync::Notify::new();
+        let started = Instant::now();
+        let (_, ()) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                trigger.notify_one();
+            },
+            runtime.shutdown_with_force(Duration::from_secs(30), trigger.notified()),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "second shutdown signal did not interrupt 30s grace period"
+        );
     }
 }

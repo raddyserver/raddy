@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ProxySettings, RespondConfig, validate_http_upstreams};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RequestMatcher {
     pub paths: Vec<String>,
     pub methods: Vec<String>,
@@ -19,6 +19,7 @@ pub struct RequestMatcher {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegexpMatcher {
     #[serde(default)]
     pub name: String,
@@ -31,7 +32,7 @@ impl RegexpMatcher {
             && !self
                 .name
                 .bytes()
-                .any(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         {
             bail!("invalid regexp name: {:?}", self.name);
         }
@@ -43,15 +44,19 @@ impl RegexpMatcher {
 
 fn normalize_regexp(pattern: &str) -> String {
     let mut normalized = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    let mut in_class = false;
+    let mut chars = pattern.chars().peekable();
+    let mut class_depth: usize = 0;
     while let Some(ch) = chars.next() {
-        match (ch, in_class) {
-            ('\\', _) => {
+        let in_class = class_depth > 0;
+        match ch {
+            '\\' => {
                 let replacement = match chars.next() {
-                    Some('d') => "0-9",
-                    Some('w') => "0-9A-Za-z_",
-                    Some('s') => r"\t\n\x0c\r ",
+                    Some('d') => (false, "0-9"),
+                    Some('w') => (false, "0-9A-Za-z_"),
+                    Some('s') => (false, r"\t\n\x0c\r\x20"),
+                    Some('D') => (true, "0-9"),
+                    Some('W') => (true, "0-9A-Za-z_"),
+                    Some('S') => (true, r"\t\n\x0c\r\x20"),
                     Some(ch) => {
                         normalized.push('\\');
                         normalized.push(ch);
@@ -62,20 +67,30 @@ fn normalize_regexp(pattern: &str) -> String {
                         break;
                     }
                 };
-                if !in_class {
-                    normalized.push('[');
-                }
-                normalized.push_str(replacement);
-                if !in_class {
+                if replacement.0 {
+                    normalized.push_str("[^");
+                    normalized.push_str(replacement.1);
                     normalized.push(']');
+                } else {
+                    if !in_class {
+                        normalized.push('[');
+                    }
+                    normalized.push_str(replacement.1);
+                    if !in_class {
+                        normalized.push(']');
+                    }
                 }
             }
-            ('[', false) => {
-                in_class = true;
+            '[' if !in_class => {
+                class_depth = 1;
                 normalized.push(ch);
             }
-            (']', true) => {
-                in_class = false;
+            '[' if in_class && matches!(chars.peek(), Some(':' | '[')) => {
+                class_depth += 1;
+                normalized.push(ch);
+            }
+            ']' if in_class => {
+                class_depth -= 1;
                 normalized.push(ch);
             }
             _ => normalized.push(ch),
@@ -147,6 +162,9 @@ pub(crate) fn validate_match_path(path: &str) -> Result<()> {
 }
 
 pub(crate) fn simple_path_pattern(pattern: &str) -> bool {
+    if pattern.contains(['?', '[', '\\']) {
+        return false;
+    }
     match pattern.bytes().filter(|byte| *byte == b'*').count() {
         1 => pattern.starts_with('*') || pattern.ends_with('*'),
         2 => pattern.starts_with('*') && pattern.ends_with('*'),
@@ -193,6 +211,7 @@ pub(crate) fn compile_path_glob(pattern: &str) -> Result<Vec<glob::Pattern>> {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorRoute {
     pub statuses: Vec<u16>,
     pub routes: Vec<HttpRoute>,
@@ -285,6 +304,7 @@ pub enum TryFilesPolicy {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResponseHeader {
     pub name: String,
     pub value: Option<String>,
@@ -293,37 +313,49 @@ pub struct ResponseHeader {
 }
 
 impl ResponseHeader {
+    pub(crate) fn parse_op(&self) -> (bool, Option<char>, &str) {
+        let (explicit_defer, rest) = match self.name.strip_prefix('>') {
+            Some(rest) => (true, rest),
+            None => (false, self.name.as_str()),
+        };
+        match rest.as_bytes().first() {
+            Some(b'+') => (explicit_defer, Some('+'), &rest[1..]),
+            Some(b'-') => (explicit_defer, Some('-'), &rest[1..]),
+            Some(b'?') => (explicit_defer, Some('?'), &rest[1..]),
+            _ => (explicit_defer, None, rest),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
-        let name = self
-            .name
-            .strip_prefix(['+', '-', '?', '>'])
-            .unwrap_or(&self.name);
-        let glob = name.trim_start_matches('*').trim_end_matches('*');
-        if self.name.starts_with('-') && name.contains('*') {
+        let (_explicit_defer, op, field) = self.parse_op();
+        if field.is_empty() || field.starts_with(['+', '-', '?', '>']) {
+            bail!("invalid header operator in {:?}", self.name);
+        }
+        if op == Some('-') && field.contains('*') {
+            let glob = field.trim_start_matches('*').trim_end_matches('*');
+            if glob.contains('*') {
+                bail!(
+                    "wildcard header deletion supports only '*', 'prefix*', '*suffix', or '*contains*'"
+                );
+            }
             if !glob.is_empty() {
                 HeaderName::from_bytes(glob.as_bytes())?;
             }
             if self.value.is_some() || self.replacement.is_some() {
                 bail!("header deletion takes no value");
             }
-        } else if name == "*"
-            && self.replacement.is_some()
-            && !self.name.starts_with(['+', '-', '?'])
-        {
-        } else {
-            crate::config::ProxyHeader {
-                name: self
-                    .name
-                    .strip_prefix(['?', '>'])
-                    .unwrap_or(&self.name)
-                    .to_owned(),
-                value: self.value.clone(),
-            }
-            .validate(false)?;
+            return Ok(());
         }
         if let Some(replacement) = &self.replacement {
-            if self.name.starts_with(['+', '-', '?']) {
+            if op.is_some() {
                 bail!("regexp header replacement expects an unmodified field name or '>'");
+            }
+            if field != "*" {
+                crate::config::ProxyHeader {
+                    name: field.to_owned(),
+                    value: Some(String::new()),
+                }
+                .validate(false)?;
             }
             HeaderValue::from_str(replacement)?;
             let pattern = self
@@ -335,13 +367,24 @@ impl ResponseHeader {
                 pattern: pattern.to_owned(),
             }
             .compile()?;
+            return Ok(());
         }
+        let proxy_name = match op {
+            Some('+') => format!("+{field}"),
+            Some('-') => format!("-{field}"),
+            _ => field.to_owned(),
+        };
+        crate::config::ProxyHeader {
+            name: proxy_name,
+            value: self.value.clone(),
+        }
+        .validate(false)?;
         Ok(())
     }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ResponseCondition {
     pub statuses: Vec<u16>,
     pub headers: BTreeMap<String, Vec<String>>,
@@ -445,7 +488,13 @@ fn validate_target(target: &str, file: bool) -> Result<()> {
     let mut template = target
         .replace("{path}", "/path")
         .replace("{uri}", "/path")
-        .replace("{query}", "query");
+        .replace("{query}", "query")
+        .replace("{err.status_code}", "500")
+        .replace("{http.error.status_code}", "500")
+        .replace("{err.status_text}", "error")
+        .replace("{http.error.status_text}", "error")
+        .replace("{err.message}", "error")
+        .replace("{http.error.message}", "error");
     while let Some(start) = template
         .find("{re.")
         .or_else(|| template.find("{http.regexp."))
@@ -473,4 +522,151 @@ fn validate_target(target: &str, file: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regexp_name_requires_all_characters_valid() {
+        assert!(
+            RegexpMatcher {
+                name: "item_1".to_owned(),
+                pattern: r"^\d+$".to_owned(),
+            }
+            .compile()
+            .is_ok()
+        );
+        for invalid in ["foo.bar", "a{b}", "a b", "a/b"] {
+            assert!(
+                RegexpMatcher {
+                    name: invalid.to_owned(),
+                    pattern: r"^\d+$".to_owned(),
+                }
+                .compile()
+                .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_regexp_handles_extended_mode_and_negated_classes() {
+        let re = RegexpMatcher {
+            name: String::new(),
+            pattern: r"(?x) ^ /a \s+ b $".to_owned(),
+        }
+        .compile()
+        .unwrap();
+        assert!(re.is_match("/a   b"));
+
+        let posix = RegexpMatcher {
+            name: String::new(),
+            pattern: r"^[[:digit:]\d]+$".to_owned(),
+        }
+        .compile()
+        .unwrap();
+        assert!(posix.is_match("123"));
+
+        let non_digit = RegexpMatcher {
+            name: String::new(),
+            pattern: r"^\D+$".to_owned(),
+        }
+        .compile()
+        .unwrap();
+        assert!(non_digit.is_match("abc"));
+        assert!(!non_digit.is_match("5"));
+        assert!(non_digit.is_match("٠١٢"));
+    }
+
+    #[test]
+    fn simple_path_pattern_rejects_glob_metacharacters() {
+        assert!(simple_path_pattern("/api/*"));
+        assert!(simple_path_pattern("*.js"));
+        assert!(simple_path_pattern("*mid*"));
+        assert!(!simple_path_pattern("/v?/*"));
+        assert!(!simple_path_pattern("/v[12]/*"));
+        assert!(validate_match_path("/api/[unclosed*").is_err());
+        assert!(validate_match_path("/v[12]/*").is_ok());
+    }
+
+    #[test]
+    fn response_header_validates_compound_operators_and_regex_patterns() {
+        let deferred_add = ResponseHeader {
+            name: ">+X-Trace".to_owned(),
+            value: Some("1".to_owned()),
+            replacement: None,
+        };
+        assert_eq!(deferred_add.parse_op(), (true, Some('+'), "X-Trace"));
+        deferred_add.validate().unwrap();
+
+        let deferred_del = ResponseHeader {
+            name: ">-X-Temp*".to_owned(),
+            value: None,
+            replacement: None,
+        };
+        assert_eq!(deferred_del.parse_op(), (true, Some('-'), "X-Temp*"));
+        deferred_del.validate().unwrap();
+
+        let deferred_default = ResponseHeader {
+            name: ">?X-Default".to_owned(),
+            value: Some("ok".to_owned()),
+            replacement: None,
+        };
+        assert_eq!(deferred_default.parse_op(), (true, Some('?'), "X-Default"));
+        deferred_default.validate().unwrap();
+
+        for invalid in [
+            ResponseHeader {
+                name: "?-X-Foo".to_owned(),
+                value: None,
+                replacement: None,
+            },
+            ResponseHeader {
+                name: "?+X-Foo".to_owned(),
+                value: Some("1".to_owned()),
+                replacement: None,
+            },
+            ResponseHeader {
+                name: "++X-Foo".to_owned(),
+                value: Some("1".to_owned()),
+                replacement: None,
+            },
+            ResponseHeader {
+                name: "--X-Foo".to_owned(),
+                value: None,
+                replacement: None,
+            },
+            ResponseHeader {
+                name: ">>X-Foo".to_owned(),
+                value: Some("1".to_owned()),
+                replacement: None,
+            },
+            ResponseHeader {
+                name: "-x*y".to_owned(),
+                value: None,
+                replacement: None,
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
+
+        ResponseHeader {
+            name: "X-Result".to_owned(),
+            value: Some("café\nbar".to_owned()),
+            replacement: Some("ok".to_owned()),
+        }
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn validate_target_allows_error_placeholders() {
+        validate_target("/{err.status_code}.html", false).unwrap();
+        validate_target("/{http.error.status_code}.html", false).unwrap();
+        validate_target("/{err.status_code}.html", true).unwrap();
+        validate_target("/err?msg={err.status_text}", false).unwrap();
+        assert!(validate_target("/{unknown}.html", false).is_err());
+    }
 }

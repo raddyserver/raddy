@@ -2,13 +2,14 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::Read,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
 
-use super::lexer::{Token, tokenize};
+use super::lexer::{Token, tokenize_with_substituted};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOKENS: usize = 131_072;
@@ -81,15 +82,28 @@ impl Expander {
 
     fn expand(&mut self, tokens: &[Token], mut depth: usize, args: Option<&[Token]>) -> Result<()> {
         let mut i = 0;
+        let mut pending_new_line = false;
+        let mut after_brace = true;
         while let Some(token) = tokens.get(i) {
+            let starts_line = pending_new_line || token.new_line;
             if token.structural {
                 if token.text == "{" {
                     depth += 1;
                 } else {
                     depth = depth.saturating_sub(1);
                 }
-            } else if token.new_line && !token.quoted {
+                pending_new_line = false;
+                after_brace = true;
+                let mut cloned = token.clone();
+                cloned.new_line = starts_line;
+                self.push(cloned)?;
+                i += 1;
+                continue;
+            }
+            if (starts_line || after_brace) && !token.quoted {
                 if token.text == "import" {
+                    pending_new_line = false;
+                    after_brace = false;
                     let end = i
                         + 1
                         + tokens[i + 1..]
@@ -153,19 +167,33 @@ impl Expander {
                         return Err(token.error(format!("duplicate snippet {name:?}")));
                     }
                     self.snippets.insert(name.to_owned(), body.into());
+                    pending_new_line = false;
+                    after_brace = true;
                     i = closing + 1;
                     continue;
                 }
             }
             if let Some(args) = args
-                && !token.structural
                 && token.text.contains("{args[")
             {
-                for token in substitute(std::slice::from_ref(token), args)? {
-                    self.push(token)?;
+                let mut current = token.clone();
+                current.new_line = starts_line;
+                let expanded = substitute(std::slice::from_ref(&current), args)?;
+                if expanded.is_empty() {
+                    pending_new_line = starts_line;
+                } else {
+                    pending_new_line = false;
+                    after_brace = false;
+                    for token in expanded {
+                        self.push(token)?;
+                    }
                 }
             } else {
-                self.push(token.clone())?;
+                let mut cloned = token.clone();
+                cloned.new_line = starts_line;
+                pending_new_line = false;
+                after_brace = false;
+                self.push(cloned)?;
             }
             i += 1;
         }
@@ -203,7 +231,9 @@ impl Expander {
             let canonical = fs::canonicalize(&path).with_context(|| {
                 token.error(format!("could not resolve import {}", path.display()))
             })?;
-            self.files.push(canonical.clone());
+            if !self.files.contains(&canonical) {
+                self.files.push(canonical.clone());
+            }
             self.enter(Import::File(canonical), token)?;
             let file = self.read(&Arc::new(path))?;
             self.expand(&file, depth, Some(args))?;
@@ -254,6 +284,9 @@ fn import_paths(parent: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         {
             continue;
         }
+        if matched.is_dir() {
+            continue;
+        }
         if paths.len() >= MAX_IMPORTS {
             bail!("import glob has too many matches");
         }
@@ -275,6 +308,8 @@ fn substitute(tokens: &[Token], args: &[Token]) -> Result<Vec<Token>> {
                 .text
                 .strip_prefix("{args[")
                 .and_then(|text| text.strip_suffix("]}"))
+            && !range.contains("]}")
+            && !range.contains(['{', '}'])
             && let Some((start, end)) = range.split_once(':')
         {
             if token.quoted {
@@ -348,8 +383,9 @@ fn substitute(tokens: &[Token], args: &[Token]) -> Result<Vec<Token>> {
 }
 
 fn lex(input: &str, source: Option<Arc<PathBuf>>) -> Result<Vec<Token>> {
-    let input = expand_env(input, |name| std::env::var(name).ok())?;
-    let mut tokens = tokenize(&input)?;
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let (expanded, substituted) = expand_env_with_ranges(input, |name| std::env::var(name).ok())?;
+    let mut tokens = tokenize_with_substituted(&expanded, &substituted)?;
     if tokens.len() > MAX_TOKENS {
         bail!("Caddyfile has too many tokens");
     }
@@ -359,36 +395,101 @@ fn lex(input: &str, source: Option<Arc<PathBuf>>) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+#[cfg(test)]
 pub(super) fn expand_env(input: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+    expand_env_with_ranges(input, lookup).map(|(expanded, _)| expanded)
+}
+
+pub(super) fn expand_env_with_ranges(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(String, Vec<Range<usize>>)> {
     if input.len() > MAX_BYTES {
         bail!("Caddyfile exceeds {MAX_BYTES} bytes");
     }
-    let mut expanded = String::new();
-    let mut rest = input;
-    while let Some((prefix, after)) = rest.split_once("{$") {
-        expanded.push_str(prefix);
-        let Some((expression, next)) = after.split_once('}') else {
-            bail!("unterminated Caddyfile environment variable");
-        };
-        let (name, fallback) = expression.split_once(':').unwrap_or((expression, ""));
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            bail!("invalid Caddyfile environment variable name {name:?}");
+    let mut expanded = String::with_capacity(input.len());
+    let mut substituted = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_raw = false;
+    let mut in_comment = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_comment {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+                in_comment = false;
+            }
+            if expanded.len().saturating_add(i - start) > MAX_BYTES {
+                bail!("expanded Caddyfile exceeds {MAX_BYTES} bytes");
+            }
+            expanded.push_str(&input[start..i]);
+            continue;
         }
-        let value = lookup(name);
-        let value = value.as_deref().unwrap_or(fallback);
-        if expanded.len() + value.len() > MAX_BYTES {
+        if !in_double && !in_raw && byte == b'#' {
+            in_comment = true;
+            continue;
+        }
+        if byte == b'\\' && in_double {
+            expanded.push('\\');
+            i += 1;
+            if i < bytes.len() {
+                let ch = input[i..].chars().next().expect("valid UTF-8");
+                expanded.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if byte == b'"' && !in_raw {
+            in_double = !in_double;
+            expanded.push('"');
+            i += 1;
+            continue;
+        }
+        if byte == b'`' && !in_double {
+            in_raw = !in_raw;
+            expanded.push('`');
+            i += 1;
+            continue;
+        }
+        if byte == b'{' && bytes.get(i + 1) == Some(&b'$') {
+            let after = &input[i + 2..];
+            let Some((expression, _)) = after.split_once('}') else {
+                bail!("unterminated Caddyfile environment variable");
+            };
+            let (name, fallback) = expression.split_once(':').unwrap_or((expression, ""));
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                bail!("invalid Caddyfile environment variable name {name:?}");
+            }
+            let value = lookup(name);
+            let value = value.as_deref().unwrap_or(fallback);
+            if expanded.len().saturating_add(value.len()) > MAX_BYTES {
+                bail!("expanded Caddyfile exceeds {MAX_BYTES} bytes");
+            }
+            let start = expanded.len();
+            expanded.push_str(value);
+            let end = expanded.len();
+            if start < end {
+                substituted.push(start..end);
+            }
+            i += 2 + expression.len() + 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid UTF-8");
+        expanded.push(ch);
+        i += ch.len_utf8();
+        if expanded.len() > MAX_BYTES {
             bail!("expanded Caddyfile exceeds {MAX_BYTES} bytes");
         }
-        expanded.push_str(value);
-        rest = next;
     }
-    expanded.push_str(rest);
-    if expanded.len() > MAX_BYTES {
-        bail!("expanded Caddyfile exceeds {MAX_BYTES} bytes");
-    }
-    Ok(expanded)
+    Ok((expanded, substituted))
 }
