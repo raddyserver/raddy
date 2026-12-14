@@ -160,6 +160,8 @@ fn load_cidr_file_into(
     let content = String::from_utf8(bytes)
         .with_context(|| format!("CIDR file is not valid UTF-8: {}", path.display()))?;
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let mut seen_cloudflare = false;
+    let mut seen_private_ranges = false;
     for (index, raw_line) in content.lines().enumerate() {
         let line_no = index + 1;
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -167,6 +169,17 @@ fn load_cidr_file_into(
             continue;
         }
         for token in line.split_whitespace() {
+            if token.eq_ignore_ascii_case("cloudflare") {
+                if seen_cloudflare {
+                    continue;
+                }
+                seen_cloudflare = true;
+            } else if token.eq_ignore_ascii_case("private_ranges") {
+                if seen_private_ranges {
+                    continue;
+                }
+                seen_private_ranges = true;
+            }
             insert_spec(v4, v6, token).map_err(|error| {
                 anyhow!(
                     "{}:{line_no}: invalid IP or CIDR {token:?}: {error}",
@@ -448,6 +461,33 @@ mod tests {
         let err = load_cidr_file(&oversized).unwrap_err().to_string();
         assert!(err.contains("exceeds"), "{err}");
         assert!(err.contains(&MAX_CIDR_FILE_BYTES.to_string()), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_presets_in_cidr_file_are_deduplicated_during_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-ipset-preset-dedup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("presets.cidr");
+        let repeated = "cloudflare private_ranges\n".repeat(10_000);
+        std::fs::write(&path, repeated).unwrap();
+
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        load_cidr_file_into(&path, &mut v4, &mut v6).unwrap();
+        assert_eq!(
+            v4.len() + v6.len(),
+            CLOUDFLARE_CIDRS.len() + PRIVATE_RANGE_CIDRS.len(),
+            "repeated presets must expand at most once"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

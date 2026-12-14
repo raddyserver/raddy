@@ -154,9 +154,11 @@ impl Metrics {
         }
     }
 
-    /// Replaces the current certificate expiry map with `(host, not_after_unix_secs)` pairs.
+    /// Replaces the current certificate expiry map with deduplicated `(host, not_after_unix_secs)`
+    /// pairs (retaining the earliest expiry when a host appears multiple times).
     pub fn set_cert_expiries(&self, mut entries: Vec<(String, i64)>) {
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        entries.dedup_by(|later, earlier| later.0 == earlier.0);
         let mut guard = self
             .cert_expiries
             .write()
@@ -461,12 +463,14 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
     let mut len = 0usize;
     let header_end = loop {
         if len >= buf.len() {
+            let head_hint = buf[..len].starts_with(b"HEAD ");
             let _ = write_http_response(
                 &mut stream,
                 "431 Request Header Fields Too Large",
                 "text/plain; charset=utf-8",
+                "",
                 b"request header too large\n",
-                false,
+                head_hint,
             )
             .await;
             return;
@@ -481,40 +485,57 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
         }
     };
 
+    let head_hint = buf[..header_end].starts_with(b"HEAD ");
     let Ok(head) = std::str::from_utf8(&buf[..header_end]) else {
         let _ = write_http_response(
             &mut stream,
             "400 Bad Request",
             "text/plain; charset=utf-8",
+            "",
             b"bad request\n",
-            false,
+            head_hint,
         )
         .await;
         return;
     };
-    let Some(first_line) = head.lines().next() else {
+    let Some(first_line) = head.lines().next().filter(|line| !line.is_empty()) else {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "",
+            b"bad request\n",
+            head_hint,
+        )
+        .await;
         return;
     };
-    let mut parts = first_line.split_whitespace();
+    let mut parts = first_line.split(' ');
     let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
     else {
         let _ = write_http_response(
             &mut stream,
             "400 Bad Request",
             "text/plain; charset=utf-8",
+            "",
             b"bad request\n",
-            false,
+            head_hint,
         )
         .await;
         return;
     };
-    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+    if method.is_empty()
+        || target.is_empty()
+        || parts.next().is_some()
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    {
         let _ = write_http_response(
             &mut stream,
             "400 Bad Request",
             "text/plain; charset=utf-8",
+            "",
             b"bad request\n",
-            false,
+            head_hint,
         )
         .await;
         return;
@@ -527,6 +548,7 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
                 &mut stream,
                 "405 Method Not Allowed",
                 "text/plain; charset=utf-8",
+                "Allow: GET, HEAD\r\n",
                 b"method not allowed\n",
                 false,
             )
@@ -552,6 +574,7 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
                     &mut stream,
                     "500 Internal Server Error",
                     "text/plain; charset=utf-8",
+                    "",
                     b"metrics render error\n",
                     head_only,
                 )
@@ -567,6 +590,7 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
                 &mut stream,
                 "200 OK",
                 content_type,
+                "",
                 body.as_bytes(),
                 head_only,
             )
@@ -577,6 +601,7 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
                 &mut stream,
                 "200 OK",
                 "text/plain; charset=utf-8",
+                "",
                 b"ok\n",
                 head_only,
             )
@@ -587,6 +612,7 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
                 &mut stream,
                 "404 Not Found",
                 "text/plain; charset=utf-8",
+                "",
                 b"not found\n",
                 head_only,
             )
@@ -596,20 +622,27 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .or_else(|| buf.windows(2).position(|window| window == b"\n\n"))
+    match (
+        buf.windows(4).position(|window| window == b"\r\n\r\n"),
+        buf.windows(2).position(|window| window == b"\n\n"),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 async fn write_http_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
+    extra_headers: &str,
     body: &[u8],
     head_only: bool,
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -634,7 +667,7 @@ fn escape_prom_label(value: &str) -> String {
             '\\' => escaped.push_str("\\\\"),
             '"' => escaped.push_str("\\\""),
             '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
+            '\r' => {}
             _ => escaped.push(ch),
         }
     }
@@ -693,9 +726,20 @@ mod tests {
         metrics.total_reloads_err.fetch_add(1, Ordering::Relaxed);
         let future = current_unix_secs() + 3600;
         metrics.set_cert_expiries(vec![
+            ("b.example.com".to_owned(), future + 500),
             ("b.example.com".to_owned(), future),
             ("a\"quoted\r\nline\\x.example.com".to_owned(), future),
         ]);
+        assert_eq!(metrics.cert_expiries().len(), 2);
+        assert_eq!(
+            metrics
+                .cert_expiries()
+                .iter()
+                .find(|(h, _)| h == "b.example.com")
+                .unwrap()
+                .1,
+            future
+        );
 
         let prom = metrics.render_prometheus();
         assert!(prom.contains("raddy_active_connections{kind=\"http\"} 3\n"));
@@ -720,9 +764,12 @@ mod tests {
         assert!(prom.contains("raddy_stream_bytes_out_total 2048\n"));
         assert!(prom.contains("raddy_reloads_total{status=\"ok\"} 2\n"));
         assert!(prom.contains("raddy_reloads_total{status=\"error\"} 1\n"));
-        assert!(prom.contains(
-            "raddy_cert_expiry_seconds{host=\"a\\\"quoted\\r\\nline\\\\x.example.com\"}"
-        ));
+        assert!(
+            prom.contains(
+                "raddy_cert_expiry_seconds{host=\"a\\\"quoted\\nline\\\\x.example.com\"}"
+            )
+        );
+        assert!(!prom.contains("\\r"));
         assert!(!prom.contains('\r'));
         assert!(prom.contains("raddy_cert_expiry_seconds{host=\"b.example.com\"}"));
 
@@ -780,6 +827,25 @@ mod tests {
 
         let post = fetch(addr, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(post.contains("Allow: GET, HEAD\r\n"));
+
+        let empty_head = fetch(addr, "\r\n\r\n").await;
+        assert!(empty_head.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        let tab_req = fetch(addr, "GET\t/metrics\tHTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(tab_req.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        let head_bad = fetch(addr, "HEAD /bad HTTP/9.9\r\nHost: localhost\r\n\r\n").await;
+        assert!(head_bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert!(
+            head_bad.ends_with("\r\n\r\n"),
+            "HEAD 400 must suppress body: {head_bad:?}"
+        );
+
+        assert_eq!(
+            find_header_end(b"GET / HTTP/1.1\n\nGET / HTTP/1.1\r\n\r\n"),
+            Some(14)
+        );
 
         stop.cancel();
         server.await.unwrap();

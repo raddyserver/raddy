@@ -953,9 +953,16 @@ impl StaticFiles {
                     let files = self.clone();
                     let open_key = key.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        let file = files.open(&open_key.path, open_key.trailing_slash)?;
-                        files.insert(open_key, file.clone());
-                        Ok(file)
+                        match files.open(&open_key.path, open_key.trailing_slash) {
+                            Ok(file) => {
+                                files.insert(open_key, file.clone());
+                                Ok(file)
+                            }
+                            Err(error) => {
+                                files.evict(&open_key);
+                                Err(error)
+                            }
+                        }
                     })
                     .await
                     .map_err(|error| StaticError::Io(io::Error::other(error.to_string())))
@@ -1241,6 +1248,15 @@ impl StaticFiles {
     }
 
     fn evict(&self, key: &CacheKey) {
+        if !self
+            .cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .contains_key(key)
+        {
+            return;
+        }
         let mut cache = self
             .cache
             .write()
@@ -1338,16 +1354,19 @@ impl ProtectedPaths {
             if cached == Some(pair) {
                 return true;
             }
-            if cached.is_none()
+            if (cached.is_none() || _metadata.is_dir())
                 && let Some(data_abs) = &self.data_dir_abs
-                && let Ok(meta) = std::fs::metadata(data_abs)
             {
-                let id = (meta.dev(), meta.ino());
-                *self
-                    .data_dir_identity
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id);
-                return id == pair;
+                let refreshed = std::fs::metadata(data_abs)
+                    .ok()
+                    .map(|meta| (meta.dev(), meta.ino()));
+                if refreshed != cached {
+                    *self
+                        .data_dir_identity
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = refreshed;
+                }
+                return refreshed == Some(pair);
             }
             false
         }
@@ -1572,7 +1591,7 @@ impl FileLookup {
                 relative.pop();
             }
             LookupPattern::Glob(pattern) => {
-                let Ok(dir) = open_at(&self.0, relative, false, &self.1) else {
+                let Ok(dir) = open_at(&self.0, relative, true, &self.1) else {
                     return;
                 };
                 if let Ok(names) = lookup_entries(&dir, budget) {
@@ -2684,6 +2703,50 @@ mod tests {
         assert!(
             metrics.total_static_hits.load(Ordering::Relaxed) >= hits_before + 2,
             "cached resolves must increment total_static_hits"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_deleted_file_evicts_cached_fd_and_recreated_data_dir_stays_protected() {
+        let root =
+            std::env::temp_dir().join(format!("raddy-static-evict-datadir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("raddy-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let big_path = root.join("big.bin");
+        std::fs::write(&big_path, vec![b'X'; MAX_CACHED_BODY + 128]).unwrap();
+
+        let mut cfg = config(root.clone(), 0);
+        cfg.data_dir = data_dir.clone();
+        cfg.static_cache_ttl_secs = 1;
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+
+        // 1. Prime large file FD in cache, then unlink it and wait for TTL expiry.
+        let _ = files.resolve("/big.bin").await.unwrap();
+        assert_eq!(files.cache.read().unwrap().entries.len(), 1);
+        std::fs::remove_file(&big_path).unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(matches!(
+            files.resolve("/big.bin").await,
+            Err(StaticError::NotFound)
+        ));
+        assert!(
+            files.cache.read().unwrap().entries.is_empty(),
+            "expired deleted file must be evicted on open() failure so its FD is released"
+        );
+
+        // 2. Recreate data_dir with a new inode and verify ProtectedPaths::contains_metadata refreshes.
+        let old_meta = std::fs::metadata(&data_dir).unwrap();
+        assert!(files.protected.contains_metadata(&old_meta));
+        std::fs::remove_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let new_meta = std::fs::metadata(&data_dir).unwrap();
+        assert!(
+            files.protected.contains_metadata(&new_meta),
+            "recreated data_dir must still match contains_metadata after inode change"
         );
 
         std::fs::remove_dir_all(&root).unwrap();

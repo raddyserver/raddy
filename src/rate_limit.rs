@@ -10,6 +10,8 @@ use std::{
 
 const SHARDS: usize = 64;
 const MAX_ENTRIES_PER_SHARD: usize = 1024;
+const EVICT_BATCH: usize = 16;
+const EVICT_SAMPLE: usize = 64;
 
 static JITTER_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
@@ -40,11 +42,12 @@ fn hash_str_key(key: &str) -> ([u8; 16], usize) {
     (out, shard)
 }
 
-/// Masks a canonicalized IP address to an optional IPv4 (`1..=32`) or IPv6 (`1..=128`) prefix.
+/// Masks a canonicalized IP address to an optional IPv4 (`0..=32`) or IPv6 (`0..=128`) prefix.
 #[inline]
 pub fn mask_ip(ip: IpAddr, ipv4_prefix: Option<u8>, ipv6_prefix: Option<u8>) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => match ipv4_prefix {
+            Some(0) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             Some(bits) if (1..32).contains(&bits) => {
                 let mask = !0u32 << (32 - bits);
                 IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
@@ -52,6 +55,7 @@ pub fn mask_ip(ip: IpAddr, ipv4_prefix: Option<u8>, ipv6_prefix: Option<u8>) -> 
             _ => IpAddr::V4(v4),
         },
         IpAddr::V6(v6) => match ipv6_prefix {
+            Some(0) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             Some(bits) if (1..128).contains(&bits) => {
                 let mask = !0u128 << (128 - bits);
                 IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
@@ -62,12 +66,12 @@ pub fn mask_ip(ip: IpAddr, ipv4_prefix: Option<u8>, ipv6_prefix: Option<u8>) -> 
 }
 
 /// Applies deterministic fast multiplicative jitter (`0.0..=1.0`) to a `Retry-After` duration,
-/// clamped to at least 1 second.
+/// clamping the base to at least 1 second before applying jitter.
 pub fn apply_retry_after_jitter(retry_after: Duration, jitter: f64) -> Duration {
-    let base_secs = retry_after.as_secs_f64();
     if !jitter.is_finite() || jitter <= 0.0 {
         return retry_after.max(Duration::from_secs(1));
     }
+    let base_secs = retry_after.as_secs_f64().max(1.0);
     let clamped_jitter = jitter.min(1.0);
     // Lock-free SplitMix64 step for fast uniform [0.0, 1.0) factor.
     let mut z = JITTER_SEED
@@ -78,7 +82,7 @@ pub fn apply_retry_after_jitter(retry_after: Duration, jitter: f64) -> Duration 
     z ^= z >> 31;
     let unit = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
     let jittered = base_secs * (1.0 + clamped_jitter * unit);
-    Duration::from_secs_f64(jittered.max(1.0))
+    Duration::try_from_secs_f64(jittered).unwrap_or(Duration::MAX)
 }
 
 /// Typed rate-limit bucket key specification.
@@ -255,14 +259,21 @@ impl SlidingEntry {
         } else {
             (window_secs - elapsed_secs).max(0.0)
         };
-        Err(Duration::from_secs_f64(retry_secs.max(0.0)))
+        Err(Duration::try_from_secs_f64(retry_secs.max(0.0)).unwrap_or(window))
     }
+}
+
+#[derive(Clone, Copy)]
+enum EvictKey {
+    Ip(IpAddr),
+    Text([u8; 16]),
 }
 
 #[derive(Debug, Default)]
 struct ZoneShard {
     ip_entries: HashMap<IpAddr, SlidingEntry>,
     text_entries: HashMap<[u8; 16], SlidingEntry>,
+    last_sweep: Option<Instant>,
 }
 
 impl ZoneShard {
@@ -275,36 +286,52 @@ impl ZoneShard {
         if self.len() < MAX_ENTRIES_PER_SHARD {
             return;
         }
-        self.ip_entries.retain(|_, e| !e.is_expired(now, window));
-        self.text_entries.retain(|_, e| !e.is_expired(now, window));
-        if self.len() < MAX_ENTRIES_PER_SHARD {
+        let sweep_interval = (window / 4).max(Duration::from_millis(100));
+        let should_sweep = self
+            .last_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= sweep_interval);
+        if should_sweep {
+            self.last_sweep = Some(now);
+            self.ip_entries.retain(|_, e| !e.is_expired(now, window));
+            self.text_entries.retain(|_, e| !e.is_expired(now, window));
+            if self.len() < MAX_ENTRIES_PER_SHARD {
+                return;
+            }
+        }
+
+        let mut candidates: Vec<(u32, Instant, EvictKey)> = Vec::with_capacity(EVICT_SAMPLE * 2);
+        for (&ip, e) in self.ip_entries.iter().take(EVICT_SAMPLE) {
+            candidates.push((
+                e.prev_count.saturating_add(e.curr_count),
+                e.window_start,
+                EvictKey::Ip(ip),
+            ));
+        }
+        for (&k, e) in self.text_entries.iter().take(EVICT_SAMPLE) {
+            candidates.push((
+                e.prev_count.saturating_add(e.curr_count),
+                e.window_start,
+                EvictKey::Text(k),
+            ));
+        }
+        let evict_count = EVICT_BATCH.min(candidates.len());
+        if evict_count == 0 {
             return;
         }
-        let oldest_ip = self
-            .ip_entries
-            .iter()
-            .min_by_key(|(_, e)| e.window_start)
-            .map(|(&ip, e)| (ip, e.window_start));
-        let oldest_text = self
-            .text_entries
-            .iter()
-            .min_by_key(|(_, e)| e.window_start)
-            .map(|(&k, e)| (k, e.window_start));
-        match (oldest_ip, oldest_text) {
-            (Some((ip, t_ip)), Some((text, t_text))) => {
-                if t_ip <= t_text {
+        if evict_count < candidates.len() {
+            candidates.select_nth_unstable_by(evict_count - 1, |a, b| {
+                a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            });
+        }
+        for &(_, _, key) in &candidates[..evict_count] {
+            match key {
+                EvictKey::Ip(ip) => {
                     self.ip_entries.remove(&ip);
-                } else {
-                    self.text_entries.remove(&text);
+                }
+                EvictKey::Text(k) => {
+                    self.text_entries.remove(&k);
                 }
             }
-            (Some((ip, _)), None) => {
-                self.ip_entries.remove(&ip);
-            }
-            (None, Some((text, _))) => {
-                self.text_entries.remove(&text);
-            }
-            (None, None) => {}
         }
     }
 }
@@ -654,7 +681,24 @@ mod tests {
             n += 1;
         }
         let shard_len = limiter.inner.shards[target_shard].lock().unwrap().len();
-        assert_eq!(shard_len, MAX_ENTRIES_PER_SHARD);
+        assert!(
+            shard_len <= MAX_ENTRIES_PER_SHARD && shard_len > MAX_ENTRIES_PER_SHARD - EVICT_BATCH,
+            "unexpected shard len {shard_len}"
+        );
+
+        // Fill back up to MAX_ENTRIES_PER_SHARD so the next insert at t0 + 200s triggers sweep.
+        while limiter.inner.shards[target_shard].lock().unwrap().len() < MAX_ENTRIES_PER_SHARD {
+            let ip = IpAddr::V4(Ipv4Addr::from(n));
+            if shard_index(ip) == target_shard {
+                assert!(
+                    limiter
+                        .check_at(ip, t0 + Duration::from_millis(inserted as u64))
+                        .is_ok()
+                );
+                inserted += 1;
+            }
+            n += 1;
+        }
 
         // Once 2 windows elapse, expired entries are swept cleanly on the next insert.
         let mut next_ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -672,6 +716,85 @@ mod tests {
         );
         let after_sweep = limiter.inner.shards[target_shard].lock().unwrap().len();
         assert_eq!(after_sweep, 1);
+    }
+
+    #[test]
+    fn eviction_prefers_low_pressure_flood_keys_over_throttled_offender() {
+        let limiter = RateLimiter::new(5, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let target_shard = 0usize;
+
+        // Pick an offender in target_shard and exhaust its quota at t0 (oldest window_start).
+        let mut offender = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for candidate in 1u32.. {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0b00_0000 + candidate));
+            if shard_index(ip) == target_shard {
+                offender = ip;
+                break;
+            }
+        }
+        for _ in 0..5 {
+            assert!(limiter.check_at(offender, t0).is_ok());
+        }
+        assert!(limiter.check_at(offender, t0).is_err());
+
+        // Flood the same shard with single-hit keys at later timestamps.
+        let mut inserted = 0usize;
+        let mut n = 1u32;
+        while inserted < MAX_ENTRIES_PER_SHARD + 128 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0c00_0000 + n));
+            if shard_index(ip) == target_shard {
+                assert!(
+                    limiter
+                        .check_at(ip, t0 + Duration::from_millis(100 + inserted as u64))
+                        .is_ok()
+                );
+                inserted += 1;
+            }
+            n += 1;
+        }
+
+        // The actively throttled offender must NOT have been evicted by single-hit flood keys.
+        assert!(
+            limiter
+                .check_at(offender, t0 + Duration::from_secs(1))
+                .is_err(),
+            "throttled offender should remain rate-limited under single-hit key flood"
+        );
+    }
+
+    #[test]
+    fn mask_ip_zero_prefix_and_jitter_and_extreme_durations_do_not_panic() {
+        assert_eq!(
+            mask_ip("203.0.113.42".parse().unwrap(), Some(0), None),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            mask_ip("2001:db8::1".parse().unwrap(), None, Some(0)),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        );
+
+        // Sub-second retry_after still receives jitter above 1.0s.
+        let mut saw_above_one = false;
+        for _ in 0..32 {
+            let d = apply_retry_after_jitter(Duration::from_millis(100), 0.5);
+            assert!(d >= Duration::from_secs(1) && d <= Duration::from_millis(1501));
+            if d > Duration::from_secs(1) {
+                saw_above_one = true;
+            }
+        }
+        assert!(
+            saw_above_one,
+            "expected sub-second retry_after to get jitter"
+        );
+
+        // Huge durations never panic in Duration::try_from_secs_f64.
+        let huge = apply_retry_after_jitter(Duration::MAX, 0.5);
+        assert!(huge >= Duration::from_secs(1));
+        let zone = ZoneLimiter::new(1, Duration::from_secs(u64::MAX), None, None);
+        let t0 = Instant::now();
+        assert!(zone.check_static_at(t0).is_ok());
+        assert!(zone.check_static_at(t0).is_err());
     }
 
     #[test]

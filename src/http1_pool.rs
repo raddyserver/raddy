@@ -47,52 +47,104 @@ impl Drop for Pool {
 
 impl Pool {
     fn take(&self) -> Option<Sender> {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        while let Some((since, tx)) = idle.pop_back() {
-            if now.saturating_duration_since(since) < IDLE_TIMEOUT && !tx.is_closed() {
-                return Some(tx);
+        let mut evicted = Vec::new();
+        let chosen = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            // Prune expired/closed entries from the oldest front first.
+            while idle.front().is_some_and(|(since, conn)| {
+                now.saturating_duration_since(*since) >= IDLE_TIMEOUT || conn.is_closed()
+            }) {
+                if let Some((_, conn)) = idle.pop_front() {
+                    evicted.push(conn);
+                }
             }
-        }
-        None
+            // Prefer the most recent entry that is already `is_ready()` (LIFO hot end).
+            let ready_idx = idle
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(idx, (since, tx))| {
+                    (now.saturating_duration_since(*since) < IDLE_TIMEOUT
+                        && !tx.is_closed()
+                        && tx.is_ready())
+                    .then_some(idx)
+                });
+            if let Some(idx) = ready_idx {
+                idle.remove(idx).map(|(_, tx)| tx)
+            } else {
+                let mut fallback = None;
+                while let Some((since, tx)) = idle.pop_back() {
+                    if now.saturating_duration_since(since) < IDLE_TIMEOUT && !tx.is_closed() {
+                        fallback = Some(tx);
+                        break;
+                    }
+                    evicted.push(tx);
+                }
+                fallback
+            }
+        };
+        drop(evicted);
+        chosen
     }
 
     fn put(self: &Arc<Self>, tx: Sender) {
         if tx.is_closed() {
             return;
         }
+        let mut evicted = Vec::new();
         {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             while idle.front().is_some_and(|(since, conn)| {
                 now.saturating_duration_since(*since) >= IDLE_TIMEOUT || conn.is_closed()
             }) {
-                idle.pop_front();
+                if let Some((_, conn)) = idle.pop_front() {
+                    evicted.push(conn);
+                }
             }
             if idle.len() >= MAX_IDLE {
-                idle.retain(|(since, conn)| {
-                    now.saturating_duration_since(*since) < IDLE_TIMEOUT && !conn.is_closed()
-                });
-                if idle.len() >= MAX_IDLE {
-                    idle.pop_front();
+                let mut kept = VecDeque::with_capacity(idle.len());
+                while let Some((since, conn)) = idle.pop_front() {
+                    if now.saturating_duration_since(since) < IDLE_TIMEOUT && !conn.is_closed() {
+                        kept.push_back((since, conn));
+                    } else {
+                        evicted.push(conn);
+                    }
+                }
+                *idle = kept;
+                if idle.len() >= MAX_IDLE
+                    && let Some((_, conn)) = idle.pop_front()
+                {
+                    evicted.push(conn);
                 }
             }
             idle.push_back((now, tx));
         }
+        drop(evicted);
         self.sweeper.get_or_init(|| {
             let pool = Arc::downgrade(self);
             tokio::spawn(async move {
                 loop {
                     let Some(pool) = pool.upgrade() else { break };
+                    let mut evicted = Vec::new();
                     let next = {
                         let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
                         let now = Instant::now();
-                        idle.retain(|(since, conn)| {
-                            now.saturating_duration_since(*since) < IDLE_TIMEOUT
+                        let mut kept = VecDeque::with_capacity(idle.len());
+                        while let Some((since, conn)) = idle.pop_front() {
+                            if now.saturating_duration_since(since) < IDLE_TIMEOUT
                                 && !conn.is_closed()
-                        });
+                            {
+                                kept.push_back((since, conn));
+                            } else {
+                                evicted.push(conn);
+                            }
+                        }
+                        *idle = kept;
                         idle.front().map_or(now, |(since, _)| *since) + IDLE_TIMEOUT
                     };
+                    drop(evicted);
                     drop(pool);
                     tokio::time::sleep_until(next).await;
                 }
@@ -109,7 +161,7 @@ impl Pool {
         if !request.headers().contains_key(HOST) {
             match target {
                 Http1Target::Tcp(_, origin) => {
-                    let authority = origin.authority().expect("configured HTTP origin");
+                    let authority = origin.authority().ok_or("missing upstream authority")?;
                     let host = if authority.port_u16() == Some(80) {
                         authority.host()
                     } else {
@@ -499,5 +551,23 @@ mod tests {
         assert_eq!(accepts.load(Ordering::Relaxed), 1);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn missing_upstream_authority_returns_error_without_panicking() {
+        let pool = Arc::new(Pool::default());
+        let connector = HttpConnector::new();
+        let bad_origin = Uri::from_static("/no-authority");
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/test")
+            .body(empty_body())
+            .unwrap();
+        let err = pool
+            .request(Http1Target::Tcp(&connector, &bad_origin), req, true)
+            .await
+            .err()
+            .expect("must return Err instead of panicking");
+        assert!(err.to_string().contains("missing upstream authority"));
     }
 }

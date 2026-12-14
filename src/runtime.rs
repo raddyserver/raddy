@@ -318,6 +318,7 @@ impl Runtime {
             https_listeners,
             addresses,
             trusted,
+            global_trusted_proxies,
             mut stream_ports,
             http_build,
         ) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -350,7 +351,7 @@ impl Runtime {
                 }
             }
 
-            let http_build = if http.is_some() {
+            let (http_build, global_trusted_proxies) = if http.is_some() {
                 let cloudflare = (!config.cloudflare.api_token.is_empty()
                     && config
                         .sites
@@ -361,9 +362,17 @@ impl Runtime {
                 })
                 .transpose()?;
                 let server = Arc::new(Server::new(config)?);
-                Some((server, cloudflare))
+                let trusted_proxies = (max_connections_per_ip > 0)
+                    .then(|| server.trusted_proxies())
+                    .flatten();
+                (Some((server, cloudflare)), trusted_proxies)
             } else {
-                None
+                let trusted_proxies = (max_connections_per_ip > 0)
+                    .then(|| config.compile_trusted_proxies())
+                    .transpose()?
+                    .flatten()
+                    .map(Arc::new);
+                (None, trusted_proxies)
             };
 
             Ok((
@@ -374,6 +383,7 @@ impl Runtime {
                 https_listeners,
                 addresses,
                 trusted,
+                global_trusted_proxies,
                 stream_ports,
                 http_build,
             ))
@@ -451,13 +461,14 @@ impl Runtime {
                 self.metrics_listener
                     .as_ref()
                     .map(|group| group.address.port())
+                    .filter(|&port| port != 0)
             })
             .flatten();
         let removed_ports: HashMap<u16, SocketAddr> = self
             .listeners
             .keys()
             .copied()
-            .filter(|addr| !addresses.contains_key(addr))
+            .filter(|addr| addr.port() != 0 && !addresses.contains_key(addr))
             .map(|addr| (addr.port(), addr))
             .collect();
 
@@ -475,8 +486,9 @@ impl Runtime {
                 }
                 continue;
             }
-            if removed_ports.contains_key(&address.port())
-                || removed_metrics_port == Some(address.port())
+            if address.port() != 0
+                && (removed_ports.contains_key(&address.port())
+                    || removed_metrics_port == Some(address.port()))
             {
                 conflicting_to_bind.push((address, stream));
             } else {
@@ -489,6 +501,32 @@ impl Runtime {
                 }
             }
         }
+
+        // Bind a non-conflicting metrics listener before stopping any conflicting live listeners,
+        // so an invalid or occupied metrics_addr fails fast without disrupting live traffic.
+        let metrics_is_conflicting = !keep_metrics
+            && metrics_addr.is_some_and(|addr| {
+                addr.port() != 0
+                    && (removed_ports.contains_key(&addr.port())
+                        || removed_metrics_port == Some(addr.port()))
+            });
+        let mut bound_metrics = if !keep_metrics
+            && !metrics_is_conflicting
+            && let Some(new_metrics_addr) = metrics_addr
+        {
+            match crate::stream::bind_listener(new_metrics_addr, false)
+                .await
+                .with_context(|| format!("could not bind metrics listener on {new_metrics_addr}"))
+            {
+                Ok(listener) => Some((new_metrics_addr, listener)),
+                Err(error) => {
+                    self.restart_renewals_if_needed(renewals_paused);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
 
         // For bind-IP changes or port swaps between regular and metrics listeners on the same
         // port, stop and await the conflicting old listener first so its fd is closed before rebinding.
@@ -515,6 +553,7 @@ impl Runtime {
             match bind_sockets(new_addr, new_stream).await {
                 Ok(sockets) => bound_conflicting.push((new_addr, new_stream, sockets)),
                 Err(error) => {
+                    drop(bound_metrics);
                     drop(bound_conflicting);
                     drop(bound_non_conflicting);
                     for (old_addr, old_stream) in stopped_conflicting {
@@ -544,10 +583,9 @@ impl Runtime {
             }
         }
 
-        // Bind new metrics listener before committing so bind errors preserve the active config.
-        let bound_metrics = if keep_metrics {
-            None
-        } else if let Some(new_metrics_addr) = metrics_addr {
+        // Bind a conflicting metrics listener after stopping the old conflicting listener so bind
+        // errors preserve the active config via rollback.
+        if metrics_is_conflicting && let Some(new_metrics_addr) = metrics_addr {
             if let Some(&old_addr) = removed_ports.get(&new_metrics_addr.port())
                 && let Some(group) = self.listeners.remove(&old_addr)
             {
@@ -567,7 +605,7 @@ impl Runtime {
                 .await
                 .with_context(|| format!("could not bind metrics listener on {new_metrics_addr}"))
             {
-                Ok(listener) => Some((new_metrics_addr, listener)),
+                Ok(listener) => bound_metrics = Some((new_metrics_addr, listener)),
                 Err(error) => {
                     drop(bound_conflicting);
                     drop(bound_non_conflicting);
@@ -596,9 +634,7 @@ impl Runtime {
                     return Err(error);
                 }
             }
-        } else {
-            None
-        };
+        }
 
         // Commit phase: stop remaining removed listeners and await socket teardown.
         let removed_groups: Vec<ListenerGroup> = self
@@ -622,22 +658,12 @@ impl Runtime {
             endpoints
                 .into_iter()
                 .map(|(address, handler)| {
-                    let trusted_proxies = (max_connections_per_ip > 0)
-                        .then(|| match &handler {
-                            Endpoint::Http(server) => server.trusted_proxies(),
-                            Endpoint::Tls(tls) => tls
-                                .https
-                                .as_ref()
-                                .and_then(|https| https.server.trusted_proxies()),
-                            Endpoint::Stream(_) => None,
-                        })
-                        .flatten();
                     (
                         address,
                         ListenerEndpoint {
                             handler,
                             trusted: trusted.get(&address.port()).cloned(),
-                            trusted_proxies,
+                            trusted_proxies: global_trusted_proxies.clone(),
                             max_connections,
                             max_connections_per_ip,
                         },
@@ -847,7 +873,9 @@ async fn accept(
     limit: Arc<ConnectionLimit>,
     per_ip_limit: Arc<PerIpLimit>,
 ) -> Result<()> {
-    let mut last_warning: Option<Instant> = None;
+    let mut last_resource_warning: Option<Instant> = None;
+    let mut last_conn_limit_warning: Option<Instant> = None;
+    let mut last_per_ip_warning: Option<Instant> = None;
     let mut cached_endpoint = endpoints.borrow_and_update().get(&address).cloned();
     loop {
         let result = tokio::select! {
@@ -866,10 +894,11 @@ async fn accept(
             Ok(pair) => pair,
             Err(error) if is_transient_accept_error(&error) => continue,
             Err(error) if is_resource_accept_error(&error) => {
-                if last_warning.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
+                if last_resource_warning
+                    .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
                 {
                     tracing::warn!(%address, %error, "accept resource limit; backing off");
-                    last_warning = Some(Instant::now());
+                    last_resource_warning = Some(Instant::now());
                 }
                 tokio::select! {
                     biased;
@@ -886,7 +915,7 @@ async fn accept(
                 None
             } else {
                 let Some(admission) = limit.admit(endpoint.max_connections) else {
-                    if last_warning
+                    if last_conn_limit_warning
                         .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
                     {
                         tracing::warn!(
@@ -894,7 +923,7 @@ async fn accept(
                             max_connections = endpoint.max_connections,
                             "connection limit reached"
                         );
-                        last_warning = Some(Instant::now());
+                        last_conn_limit_warning = Some(Instant::now());
                     }
                     drop(socket);
                     tokio::select! {
@@ -919,7 +948,7 @@ async fn accept(
                             metrics::global()
                                 .total_per_ip_rejected
                                 .fetch_add(1, Ordering::Relaxed);
-                            if last_warning
+                            if last_per_ip_warning
                                 .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
                             {
                                 tracing::warn!(
@@ -928,7 +957,7 @@ async fn accept(
                                     max_connections_per_ip = endpoint.max_connections_per_ip,
                                     "per-IP connection limit reached"
                                 );
-                                last_warning = Some(Instant::now());
+                                last_per_ip_warning = Some(Instant::now());
                             }
                             drop(socket);
                             continue;
@@ -2475,5 +2504,188 @@ mod tests {
         );
 
         runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn trusted_proxies_exempt_layer4_stream_and_non_https_shared_tls_from_per_ip_limit() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = backend.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = sock.write_all(b"ok").await;
+                    let mut buf = [0u8; 16];
+                    while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+                });
+            }
+        });
+
+        // 1. Standalone Layer 4 Endpoint::Stream (sites is empty!) with max_connections_per_ip = 1
+        //    and trusted_proxies = ["127.0.0.1/32"]: 3 concurrent connections from 127.0.0.1 succeed.
+        let stream_port = free_port().await;
+        let stream_addr = SocketAddr::from(([127, 0, 0, 1], stream_port));
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                max_connections_per_ip: 1,
+                trusted_proxies: vec!["127.0.0.1/32".to_owned()],
+                streams: vec![tcp_stream_config(stream_addr, backend_addr, 2)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut s1 = TcpStream::connect(stream_addr).await.unwrap();
+        let mut s2 = TcpStream::connect(stream_addr).await.unwrap();
+        let mut s3 = TcpStream::connect(stream_addr).await.unwrap();
+        let mut ack = [0u8; 2];
+        s1.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+        s2.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+        s3.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+        drop((s1, s2, s3));
+
+        // 2. Non-HTTPS shared Endpoint::Tls (TlsPassthrough + Tcp on same port, sites is empty!)
+        //    with PROXY protocol: Cloudflare trusted proxy IP is exempt, untrusted client IP is capped.
+        let shared_port = free_port().await;
+        let shared_addr = SocketAddr::from(([127, 0, 0, 1], shared_port));
+        let mut proxy_protocol_accept = BTreeMap::new();
+        proxy_protocol_accept.insert(
+            shared_port,
+            crate::config::ProxyAccept::Required(vec!["127.0.0.1/32".to_owned()]),
+        );
+        runtime
+            .apply(Config {
+                max_connections_per_ip: 1,
+                trusted_proxies: vec!["cloudflare".to_owned()],
+                proxy_protocol_accept,
+                streams: vec![
+                    StreamConfig {
+                        listen: shared_addr,
+                        mode: StreamMode::TlsPassthrough,
+                        routes: vec![StreamRouteConfig {
+                            sni: Some("app.example.com".to_owned()),
+                            upstreams: vec![backend_addr.to_string()],
+                            ..Default::default()
+                        }],
+                        connect_timeout_secs: 2,
+                        idle_timeout_secs: 5,
+                        handshake_timeout_secs: 2,
+                        max_handshake_bytes: 16384,
+                    },
+                    tcp_stream_config(shared_addr, backend_addr, 2),
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let connect_pp_tcp = |src: &'static str| async move {
+            let header = proxy_protocol::encode(
+                proxy_protocol::Version::V2,
+                Some(Addresses {
+                    source: src.parse().unwrap(),
+                    destination: shared_addr,
+                }),
+            );
+            let mut client = TcpStream::connect(shared_addr).await.unwrap();
+            client.write_all(header.as_slice()).await.unwrap();
+            // Send non-TLS first byte so TlsEndpoint routes immediately to the TCP fallback backend.
+            client.write_all(b"X").await.unwrap();
+            client
+        };
+
+        let mut cf1 = connect_pp_tcp("173.245.48.20:43001").await;
+        let mut cf2 = connect_pp_tcp("173.245.48.20:43002").await;
+        cf1.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+        cf2.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+        drop((cf1, cf2));
+
+        let mut u1 = connect_pp_tcp("198.51.100.55:44001").await;
+        u1.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+
+        let mut u2 = connect_pp_tcp("198.51.100.55:44002").await;
+        let mut buf = [0u8; 2];
+        assert!(
+            timeout(Duration::from_secs(2), u2.read_exact(&mut buf))
+                .await
+                .unwrap()
+                .is_err(),
+            "second concurrent connection from untrusted IP must be rejected on non-HTTPS Endpoint::Tls"
+        );
+
+        drop((u1, u2));
+        runtime.shutdown(Duration::from_secs(1)).await;
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn non_conflicting_metrics_addr_bind_failure_preserves_live_listeners_without_teardown() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = backend.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if sock.read_exact(&mut buf).await.is_ok() {
+                        let _ = sock.write_all(b"pong").await;
+                    }
+                });
+            }
+        });
+
+        let port = free_port().await;
+        let initial_addr = SocketAddr::from(([0, 0, 0, 0], port));
+        let rebound_addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                streams: vec![tcp_stream_config(initial_addr, backend_addr, 2)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Hold an occupied non-conflicting port so the reload fails on metrics_addr.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+
+        // Reload attempts a conflicting bind-IP change on `port` PLUS an occupied non-conflicting
+        // `metrics_addr`. Because non-conflicting `metrics_addr` is bound BEFORE stopping
+        // conflicting listeners, the original `initial_addr` listener must remain untouched.
+        let err = runtime
+            .apply(Config {
+                metrics_addr: Some(occupied_addr),
+                streams: vec![tcp_stream_config(rebound_addr, backend_addr, 2)],
+                ..Default::default()
+            })
+            .await;
+        assert!(err.is_err());
+        assert!(
+            runtime.listeners.contains_key(&initial_addr),
+            "original listener must not have been removed before non-conflicting metrics bind failed"
+        );
+
+        let mut client = TcpStream::connect(rebound_addr).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut out = [0u8; 4];
+        client.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"pong");
+
+        drop(occupied);
+        runtime.shutdown(Duration::from_secs(1)).await;
+        echo.abort();
     }
 }

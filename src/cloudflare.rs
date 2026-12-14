@@ -5,6 +5,7 @@ use std::{
 };
 
 use futures_util::{StreamExt, TryStreamExt, stream};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::{Method, StatusCode, header::AUTHORIZATION};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -12,13 +13,29 @@ use tokio::sync::{Mutex, OnceCell};
 
 const DEFAULT_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const PAGE_SIZE: u32 = 100;
+const MAX_PAGES: u32 = 1000;
+const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const CONCURRENT_RECORD_REQUESTS: usize = 8;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 const NEGATIVE_ZONE_TTL: Duration = Duration::from_secs(300);
+const MAX_ZONE_CACHE: usize = 1024;
 const MAX_NEGATIVE_ZONES: usize = 1024;
 const CF_ERR_RECORD_ALREADY_EXISTS: i64 = 81058;
 const CF_ERR_RECORD_NOT_FOUND: i64 = 81044;
+
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
 
 #[derive(Debug, Error)]
 pub enum CloudflareError {
@@ -26,6 +43,8 @@ pub enum CloudflareError {
     InvalidToken,
     #[error("Cloudflare API token is missing (set CF_API_TOKEN or cloudflare.api_token)")]
     MissingToken,
+    #[error("invalid Cloudflare API base URL: {0}")]
+    InvalidApiBase(String),
     #[error("expected one Cloudflare zone for {zone}, found {count}")]
     ZoneNotUnique { zone: String, count: usize },
     #[error("no Cloudflare zone found for DNS name {0}")]
@@ -108,6 +127,18 @@ impl CloudflareConfig {
             && !valid_cloudflare_token(token)
         {
             return Err(CloudflareError::InvalidToken);
+        }
+        let base = self.api_base.trim();
+        let parsed =
+            url::Url::parse(base).map_err(|_| CloudflareError::InvalidApiBase(base.to_owned()))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(CloudflareError::InvalidApiBase(base.to_owned()));
         }
         Ok(())
     }
@@ -230,6 +261,7 @@ impl Cloudflare {
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(32)
             .tcp_keepalive(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("raddy/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
@@ -276,6 +308,11 @@ impl Cloudflare {
             if last_page(response.info.as_ref(), page, count) {
                 break;
             }
+            if page >= MAX_PAGES {
+                return Err(CloudflareError::InvalidResponse(format!(
+                    "zone listing exceeded {MAX_PAGES} pages"
+                )));
+            }
             page += 1;
         }
         Ok(zones)
@@ -284,7 +321,7 @@ impl Cloudflare {
     pub async fn get_records(&self, zone: &str) -> Result<Vec<DnsRecord>> {
         let zone = normalize_zone(zone);
         let zone_info = self.zone(&zone).await?;
-        let path = format!("/zones/{}/dns_records", zone_info.id);
+        let path = zone_records_path(&zone_info.id)?;
         let mut records = Vec::new();
         let mut page = 1;
         loop {
@@ -309,6 +346,11 @@ impl Cloudflare {
             );
             if last_page(response.info.as_ref(), page, count) {
                 break;
+            }
+            if page >= MAX_PAGES {
+                return Err(CloudflareError::InvalidResponse(format!(
+                    "DNS record listing exceeded {MAX_PAGES} pages"
+                )));
             }
             page += 1;
         }
@@ -353,7 +395,7 @@ impl Cloudflare {
     ) -> Result<Vec<DnsRecord>> {
         let zone = normalize_zone(zone);
         let zone_info = self.zone(&zone).await?;
-        let path = format!("/zones/{}/dns_records", zone_info.id);
+        let path = zone_records_path(&zone_info.id)?;
         stream::iter(records.into_iter().map(|record| {
             let path = &path;
             let zone = &zone;
@@ -371,7 +413,7 @@ impl Cloudflare {
     pub async fn set_records(&self, zone: &str, records: Vec<DnsRecord>) -> Result<Vec<DnsRecord>> {
         let zone = normalize_zone(zone);
         let zone_info = self.zone(&zone).await?;
-        let path = format!("/zones/{}/dns_records", zone_info.id);
+        let path = zone_records_path(&zone_info.id)?;
         stream::iter(records.into_iter().map(|record| {
             let path = &path;
             let zone = &zone;
@@ -385,8 +427,13 @@ impl Cloudflare {
                     });
                 }
                 if let Some(existing) = matches.first() {
+                    if existing.id.trim().is_empty() {
+                        return Err(CloudflareError::InvalidResponse(
+                            "existing DNS record missing id".to_owned(),
+                        ));
+                    }
                     let payload = api_record(record, zone);
-                    let update_path = format!("{path}/{}", existing.id);
+                    let update_path = format!("{path}/{}", encode_path_segment(&existing.id));
                     let result: ApiResult<DnsRecord> = self
                         .request(Method::PATCH, &update_path, None, Some(payload), false)
                         .await?;
@@ -409,7 +456,7 @@ impl Cloudflare {
     ) -> Result<Vec<DnsRecord>> {
         let zone = normalize_zone(zone);
         let zone_info = self.zone(&zone).await?;
-        let base_path = format!("/zones/{}/dns_records", zone_info.id);
+        let base_path = zone_records_path(&zone_info.id)?;
         let matched: Vec<Vec<DnsRecord>> = stream::iter(records.into_iter().map(|record| {
             let zone_info = &zone_info;
             async move { self.find_records(zone_info, &record, true).await }
@@ -430,7 +477,7 @@ impl Cloudflare {
                 let zone = &zone;
                 let base_path = &base_path;
                 async move {
-                    let path = format!("{base_path}/{}", existing.id);
+                    let path = format!("{base_path}/{}", encode_path_segment(&existing.id));
                     match self
                         .send_request::<serde_json::Value, ()>(
                             Method::DELETE,
@@ -504,6 +551,12 @@ impl Cloudflare {
         }
         let cell = {
             let mut zones = self.zones.lock().await;
+            if !zones.contains_key(&zone) && zones.len() >= MAX_ZONE_CACHE {
+                zones.retain(|_, existing| existing.get().is_some());
+                if zones.len() >= MAX_ZONE_CACHE {
+                    zones.clear();
+                }
+            }
             zones
                 .entry(zone.clone())
                 .or_insert_with(|| Arc::new(OnceCell::new()))
@@ -529,7 +582,13 @@ impl Cloudflare {
                         count: active.len(),
                     });
                 }
-                Ok(active.into_iter().next().expect("length checked"))
+                let found = active.into_iter().next().expect("length checked");
+                if found.id.trim().is_empty() {
+                    return Err(CloudflareError::InvalidResponse(format!(
+                        "Cloudflare zone {zone} has an empty id"
+                    )));
+                }
+                Ok(found)
             })
             .await
             .cloned();
@@ -587,7 +646,7 @@ impl Cloudflare {
                 api_record(record.clone(), &zone.name).content,
             ));
         }
-        let path = format!("/zones/{}/dns_records", zone.id);
+        let path = zone_records_path(&zone.id)?;
         let mut records = Vec::new();
         let mut page = 1;
         loop {
@@ -629,6 +688,11 @@ impl Cloudflare {
             }
             if done {
                 return Ok(records);
+            }
+            if page >= MAX_PAGES {
+                return Err(CloudflareError::InvalidResponse(format!(
+                    "DNS record search exceeded {MAX_PAGES} pages"
+                )));
             }
             page += 1;
         }
@@ -708,9 +772,16 @@ impl Cloudflare {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    let bytes = match response.bytes().await {
+                    let bytes = match read_bounded_body(response, MAX_API_RESPONSE_BYTES).await {
                         Ok(bytes) => bytes,
-                        Err(error) => {
+                        Err(ReadBodyError::TooLarge) => {
+                            return Err(RequestError::Other(CloudflareError::InvalidResponse(
+                                format!(
+                                    "HTTP {status}: response body exceeded {MAX_API_RESPONSE_BYTES} bytes"
+                                ),
+                            )));
+                        }
+                        Err(ReadBodyError::Transport(error)) => {
                             if attempt < self.config.retries
                                 && idempotent
                                 && (error.is_timeout()
@@ -774,6 +845,52 @@ impl Cloudflare {
             last_transport_error.expect("retry loop always executes"),
         )))
     }
+}
+
+enum ReadBodyError {
+    TooLarge,
+    Transport(reqwest::Error),
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, ReadBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(ReadBodyError::TooLarge);
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await.map_err(ReadBodyError::Transport)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ReadBodyError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
+}
+
+fn zone_records_path(zone_id: &str) -> Result<String> {
+    if zone_id.trim().is_empty() {
+        return Err(CloudflareError::InvalidResponse(
+            "Cloudflare zone has an empty id".to_owned(),
+        ));
+    }
+    Ok(format!(
+        "/zones/{}/dns_records",
+        encode_path_segment(zone_id)
+    ))
 }
 
 fn is_idempotent_method(method: &Method) -> bool {
@@ -1791,6 +1908,236 @@ mod tests {
         ] {
             let _ = decode_txt(sample);
         }
+
+        server.abort();
+    }
+
+    #[test]
+    fn api_base_validation_rejects_malformed_query_fragment_and_userinfo() {
+        let valid_token = "a".repeat(40);
+        for bad_base in [
+            "",
+            "ftp://api.cloudflare.com/client/v4",
+            "https://",
+            "https://bad host/client/v4",
+            "https://api.cloudflare.com/client/v4?debug=1",
+            "https://api.cloudflare.com/client/v4#frag",
+            "https://user:pass@api.cloudflare.com/client/v4",
+            "https://user@api.cloudflare.com/client/v4",
+        ] {
+            let mut cfg = CloudflareConfig::new(valid_token.clone());
+            cfg.api_base = bad_base.to_owned();
+            assert!(
+                matches!(cfg.validate(), Err(CloudflareError::InvalidApiBase(_))),
+                "expected InvalidApiBase for {bad_base:?}"
+            );
+        }
+        assert!(CloudflareConfig::new(valid_token).validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn bounded_response_no_redirects_path_escaping_and_pagination_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths_bg = seen_paths.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let paths = paths_bg.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: hyper::Request<Incoming>| {
+                        let paths = paths.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let query = req.uri().query().unwrap_or("").to_owned();
+                            paths.lock().await.push(path.clone());
+                            // 1) Oversized Content-Length rejected before buffering.
+                            if path == "/oversized/zones" {
+                                let resp = hyper::Response::builder()
+                                    .status(200)
+                                    .header(
+                                        "content-length",
+                                        (MAX_API_RESPONSE_BYTES + 1).to_string(),
+                                    )
+                                    .body(http_body_util::Full::new(bytes::Bytes::new()))
+                                    .unwrap();
+                                return Ok::<_, Infallible>(resp);
+                            }
+                            // 2) Redirect is NOT followed.
+                            if path == "/redirect/zones" {
+                                let resp = hyper::Response::builder()
+                                    .status(302)
+                                    .header("location", "http://127.0.0.1:1/steal-token")
+                                    .body(http_body_util::Full::new(bytes::Bytes::from(
+                                        r#"{"success":false,"errors":[{"code":302,"message":"redirected"}]}"#,
+                                    )))
+                                    .unwrap();
+                                return Ok::<_, Infallible>(resp);
+                            }
+                            // 3) Empty zone id rejected.
+                            if path == "/empty-id/zones" {
+                                return Ok(hyper::Response::new(http_body_util::Full::new(
+                                    bytes::Bytes::from(
+                                        json!({"success": true, "errors": [], "result": [{"id": "", "name": "empty.test", "status": "active"}]}).to_string(),
+                                    ),
+                                )));
+                            }
+                            // 4) Special characters in zone/record ids are percent-encoded.
+                            if path == "/escape/zones" {
+                                return Ok(hyper::Response::new(http_body_util::Full::new(
+                                    bytes::Bytes::from(
+                                        json!({"success": true, "errors": [], "result": [{"id": "z/1?a", "name": "esc.test", "status": "active"}]}).to_string(),
+                                    ),
+                                )));
+                            }
+                            if path == "/escape/zones/z%2F1%3Fa/dns_records" {
+                                return Ok(hyper::Response::new(http_body_util::Full::new(
+                                    bytes::Bytes::from(
+                                        json!({"success": true, "errors": [], "result": [{"id": "r/2#b", "type": "TXT", "name": "_acme-challenge.esc.test", "content": "\"tok\""}], "result_info": {"page": 1, "per_page": 100, "total_count": 1}}).to_string(),
+                                    ),
+                                )));
+                            }
+                            if path == "/escape/zones/z%2F1%3Fa/dns_records/r%2F2%23b" {
+                                return Ok(hyper::Response::new(http_body_util::Full::new(
+                                    bytes::Bytes::from(
+                                        json!({"success": true, "errors": [], "result": {"id": "r/2#b"}}).to_string(),
+                                    ),
+                                )));
+                            }
+                            // 5) Infinite pagination capped at MAX_PAGES.
+                            if path == "/infinite/zones" {
+                                let _ = query;
+                                return Ok(hyper::Response::new(http_body_util::Full::new(
+                                    bytes::Bytes::from(
+                                        json!({
+                                            "success": true,
+                                            "errors": [],
+                                            "result": [{"id": "z1", "name": "inf.test", "status": "active"}],
+                                            "result_info": {"page": 1, "per_page": 1, "total_count": u64::MAX}
+                                        })
+                                        .to_string(),
+                                    ),
+                                )));
+                            }
+                            Ok(hyper::Response::builder()
+                                .status(404)
+                                .body(http_body_util::Full::new(bytes::Bytes::from(
+                                    r#"{"success":false,"errors":[{"code":404,"message":"not found"}]}"#,
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let make_client = |prefix: &str| {
+            let mut cfg = CloudflareConfig::new("a".repeat(40));
+            cfg.api_base = format!("http://{addr}/{prefix}");
+            cfg.retries = 0;
+            Cloudflare::new(cfg).unwrap()
+        };
+
+        // 1) Oversized Content-Length rejected before buffering (raw HTTP response so Hyper does not rewrite Content-Length).
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let raw_addr = raw_listener.local_addr().unwrap();
+            let raw_server = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = raw_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MAX_API_RESPONSE_BYTES + 1
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                }
+            });
+            let mut cfg = CloudflareConfig::new("a".repeat(40));
+            cfg.api_base = format!("http://{raw_addr}");
+            cfg.retries = 0;
+            let err = Cloudflare::new(cfg)
+                .unwrap()
+                .list_zones()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CloudflareError::InvalidResponse(ref m) if m.contains("exceeded")),
+                "{err}"
+            );
+            raw_server.abort();
+        }
+
+        // 1b) Streaming chunked body exceeding bound is rejected by read_bounded_body.
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let raw_addr = raw_listener.local_addr().unwrap();
+            let raw_server = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = raw_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "x".repeat(128);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            let resp = reqwest::Client::new()
+                .get(format!("http://{raw_addr}/chunked"))
+                .send()
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_bounded_body(resp, 64).await,
+                Err(ReadBodyError::TooLarge)
+            ));
+            raw_server.abort();
+        }
+
+        // 2) Redirect not followed -> Api(302).
+        let err = make_client("redirect").list_zones().await.unwrap_err();
+        assert!(
+            matches!(err, CloudflareError::Api { status, .. } if status == StatusCode::FOUND),
+            "{err}"
+        );
+
+        // 3) Empty zone id rejected.
+        let err = make_client("empty-id")
+            .get_records("empty.test")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CloudflareError::InvalidResponse(ref m) if m.contains("empty id")),
+            "{err}"
+        );
+
+        // 4) Zone & record IDs percent-encoded in URL paths.
+        let deleted = make_client("escape")
+            .delete_records("esc.test", vec![DnsRecord::txt("_acme-challenge", "tok")])
+            .await
+            .unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert!(
+            seen_paths
+                .lock()
+                .await
+                .iter()
+                .any(|p| p == "/escape/zones/z%2F1%3Fa/dns_records/r%2F2%23b")
+        );
+
+        // 5) Infinite pagination capped cleanly at MAX_PAGES.
+        let err = make_client("infinite").list_zones().await.unwrap_err();
+        assert!(
+            matches!(err, CloudflareError::InvalidResponse(ref m) if m.contains("exceeded 1000 pages")),
+            "{err}"
+        );
 
         server.abort();
     }

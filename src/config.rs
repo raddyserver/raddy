@@ -531,6 +531,8 @@ pub fn validate_proxy_header_placeholders(value: &str) -> Result<()> {
             name,
             "client_ip"
                 | "http.vars.client_ip"
+                | "remote_ip"
+                | "http.request.remote.ip"
                 | "remote_host"
                 | "http.request.remote.host"
                 | "host"
@@ -698,6 +700,16 @@ impl Config {
         }
         resolve_list(&mut self.trusted_proxies_file, base_dir);
         for site in &mut self.sites {
+            if let Some(cert) = &mut site.certificate_file
+                && !cert.is_absolute()
+            {
+                *cert = base_dir.join(&*cert);
+            }
+            if let Some(key) = &mut site.private_key_file
+                && !key.is_absolute()
+            {
+                *key = base_dir.join(&*key);
+            }
             resolve_http_routes(&mut site.routes, base_dir);
             for err_route in &mut site.error_routes {
                 resolve_http_routes(&mut err_route.routes, base_dir);
@@ -867,6 +879,13 @@ impl Config {
             if site.certificate_file.is_some() != site.private_key_file.is_some() {
                 bail!("sites[{index}] must set both certificate_file and private_key_file");
             }
+            if !site.tls && site.certificate_file.is_some() {
+                bail!(
+                    "sites[{index}] cannot configure certificate_file/private_key_file when tls is false"
+                );
+            }
+            crate::routes::validate_index_files(&site.index)
+                .with_context(|| format!("invalid sites[{index}].index"))?;
             if site.tls && site.certificate_file.is_none() {
                 let dns_provider = self.effective_dns_provider(site);
                 match dns_provider {
@@ -885,7 +904,6 @@ impl Config {
                             "automatic wildcard certificate for {host} requires DNS-01: configure a DNS provider (Cloudflare or HostUp) or provide a PEM certificate"
                         );
                     }
-                    validate_sni_pattern(host)?;
                     if host
                         .trim_matches(['[', ']'])
                         .parse::<std::net::IpAddr>()
@@ -908,7 +926,14 @@ impl Config {
                 {
                     bail!("invalid host name {host:?} in sites[{index}]");
                 }
-                let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+                let is_ip = host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok();
+                if !is_ip {
+                    validate_sni_pattern(host)?;
+                }
+                let normalized = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
                 if normalized.is_empty()
                     || !site_names.insert((
                         site.tls.then(|| site.listen.unwrap_or(self.https_addr)),
@@ -917,7 +942,7 @@ impl Config {
                 {
                     bail!("empty or duplicate site name {host:?} in sites[{index}]");
                 }
-                if normalized == "*" && site.tls {
+                if normalized == "*" && site.tls && site.certificate_file.is_none() {
                     bail!(
                         "a wildcard-only host cannot receive an ACME certificate; list concrete names"
                     );
@@ -1090,10 +1115,11 @@ impl Config {
                 );
             }
         }
-        if let Some(metrics_addr) = self.metrics_addr
-            && metrics_addr.port() != 0
-        {
+        if let Some(metrics_addr) = self.metrics_addr {
             let port = metrics_addr.port();
+            if port == 0 {
+                bail!("metrics_addr port must be in 1..65535");
+            }
             if (!self.sites.is_empty() && port == self.http_addr.port())
                 || by_port.contains_key(&port)
                 || streams.contains_key(&port)
@@ -1182,12 +1208,28 @@ impl Config {
     }
 
     pub fn cloudflare_config(&self) -> Result<CloudflareConfig> {
+        if self.cloudflare.timeout_secs == 0 {
+            bail!("cloudflare.timeout_secs must be greater than zero");
+        }
         let mut config = CloudflareConfig::new(self.cloudflare.api_token.clone());
         config.zone_token = self.cloudflare.zone_token.clone();
         if let Some(base) = &self.cloudflare.api_base {
+            let url = url::Url::parse(base)
+                .with_context(|| format!("invalid cloudflare.api_base URL {base:?}"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                bail!(
+                    "cloudflare.api_base must be an http:// or https:// URL without credentials, query, or fragment: {base:?}"
+                );
+            }
             config.api_base = base.clone();
         }
-        config.timeout = Duration::from_secs(self.cloudflare.timeout_secs.max(1));
+        config.timeout = Duration::from_secs(self.cloudflare.timeout_secs);
         config.retries = self.cloudflare.retries;
         Ok(config)
     }
@@ -1334,7 +1376,10 @@ impl SiteConfig {
 }
 
 fn validate_sni_pattern(pattern: &str) -> Result<()> {
-    let name = pattern.trim_end_matches('.').to_ascii_lowercase();
+    let name = pattern
+        .strip_suffix('.')
+        .unwrap_or(pattern)
+        .to_ascii_lowercase();
     if name == "*" {
         return Ok(());
     }
@@ -2506,5 +2551,112 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_validates_certs_hosts_index_metrics_port_cloudflare_and_remote_ip_placeholders() {
+        // remote_ip and http.request.remote.ip are valid proxy header placeholders.
+        validate_proxy_header_placeholders("{remote_ip}").unwrap();
+        validate_proxy_header_placeholders("{http.request.remote.ip}").unwrap();
+
+        // Relative cert/key paths resolve against base_dir.
+        let mut cert_cfg = Config {
+            sites: vec![SiteConfig {
+                hosts: vec!["*".to_owned()],
+                tls: true,
+                certificate_file: Some(PathBuf::from("certs/site.pem")),
+                private_key_file: Some(PathBuf::from("certs/site.key")),
+                upstreams: vec!["http://127.0.0.1:8080".to_owned()],
+                ..SiteConfig::default()
+            }],
+            ..Config::default()
+        };
+        cert_cfg.resolve_ip_set_paths(Path::new("/etc/raddy"));
+        assert_eq!(
+            cert_cfg.sites[0].certificate_file.as_deref(),
+            Some(Path::new("/etc/raddy/certs/site.pem"))
+        );
+        assert_eq!(
+            cert_cfg.sites[0].private_key_file.as_deref(),
+            Some(Path::new("/etc/raddy/certs/site.key"))
+        );
+        // Wildcard `*` is allowed on manual PEM TLS sites.
+        cert_cfg.validate().unwrap();
+
+        // Reject tls: false with certificate_file set.
+        cert_cfg.sites[0].tls = false;
+        assert!(cert_cfg.validate().is_err());
+
+        // Reject invalid hostnames on HTTP-only sites (including multi-trailing dots).
+        for bad_host in [
+            "foo.*.com",
+            "example.com:8080",
+            "-bad.com",
+            "example.com...",
+        ] {
+            let cfg = Config {
+                sites: vec![SiteConfig {
+                    hosts: vec![bad_host.to_owned()],
+                    tls: false,
+                    ..SiteConfig::default()
+                }],
+                ..Config::default()
+            };
+            assert!(cfg.validate().is_err(), "expected {bad_host:?} to fail");
+        }
+
+        // Reject traversal in SiteConfig.index.
+        let bad_index = Config {
+            sites: vec![SiteConfig {
+                hosts: vec!["example.com".to_owned()],
+                tls: false,
+                index: vec!["../secret".to_owned()],
+                ..SiteConfig::default()
+            }],
+            ..Config::default()
+        };
+        assert!(bad_index.validate().is_err());
+
+        // Reject JSON metrics_addr port 0.
+        let bad_metrics = Config {
+            metrics_addr: Some("127.0.0.1:0".parse().unwrap()),
+            sites: vec![SiteConfig {
+                hosts: vec!["example.com".to_owned()],
+                tls: false,
+                ..SiteConfig::default()
+            }],
+            ..Config::default()
+        };
+        assert!(bad_metrics.validate().is_err());
+
+        // Reject cloudflare.timeout_secs == 0 and malformed cloudflare.api_base.
+        let mut cf_cfg = Config {
+            email: Some("ops@example.com".to_owned()),
+            cloudflare: CloudflareSettings {
+                api_token: "cf-scoped-token-0123456789abcdef01234567".to_owned(),
+                timeout_secs: 0,
+                ..CloudflareSettings::default()
+            },
+            sites: vec![SiteConfig {
+                hosts: vec!["example.com".to_owned()],
+                tls: true,
+                ..SiteConfig::default()
+            }],
+            ..Config::default()
+        };
+        assert!(cf_cfg.validate().is_err());
+        cf_cfg.cloudflare.timeout_secs = 30;
+        for bad_base in [
+            "ftp://api.cloudflare.com/client/v4",
+            "https://bad host/v4",
+            "https://user:pass@api.cloudflare.com/v4",
+            "https://api.cloudflare.com/v4?x=1",
+            "https://api.cloudflare.com/v4#frag",
+        ] {
+            cf_cfg.cloudflare.api_base = Some(bad_base.to_owned());
+            assert!(cf_cfg.validate().is_err(), "expected {bad_base:?} to fail");
+        }
+        cf_cfg.cloudflare.api_base = Some("https://api.cloudflare.com/client/v4".to_owned());
+        cf_cfg.validate().unwrap();
     }
 }

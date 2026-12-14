@@ -148,23 +148,32 @@ impl DnsCache {
         );
     }
 
-    fn invalidate(&self, host: &str) {
+    fn invalidate(&self, host: &str, expected_ips: Option<&Arc<[IpAddr]>>) {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if host.bytes().any(|b| b.is_ascii_uppercase()) {
-            guard.remove(&host.to_ascii_lowercase());
+        let key: std::borrow::Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(host.to_ascii_lowercase())
         } else {
-            guard.remove(host);
+            std::borrow::Cow::Borrowed(host)
+        };
+        let should_remove = match expected_ips {
+            Some(expected) => guard
+                .get(key.as_ref())
+                .is_some_and(|entry| Arc::ptr_eq(&entry.ips, expected)),
+            None => true,
+        };
+        if should_remove {
+            guard.remove(key.as_ref());
         }
     }
 
     async fn resolve_fresh(&self, host: &str, port: u16) -> io::Result<Arc<[IpAddr]>> {
         let dns = self.resolver.get_or_init(|| {
-            let mut options = hickory_resolver::config::ResolverOpts::default();
-            // Disable Hickory's internal LRU cache so DnsCache::invalidate always fetches fresh DNS.
-            options.cache_size = 0;
-            Resolver::builder_tokio()
-                .ok()
-                .and_then(|b| b.with_options(options).build().ok())
+            Resolver::builder_tokio().ok().and_then(|mut builder| {
+                // Disable Hickory's internal LRU cache so DnsCache::invalidate always fetches fresh
+                // DNS, while preserving /etc/resolv.conf options (ndots, timeout, attempts, rotate).
+                builder.options_mut().cache_size = 0;
+                builder.build().ok()
+            })
         });
         if let Some(dns) = dns
             && let Ok(lookup) = dns.lookup_ip(host).await
@@ -208,8 +217,9 @@ impl DnsCache {
                 Ok(stream) => return Ok(stream),
                 Err(err) if !can_refresh => return Err(err),
                 Err(_) => {
-                    // Cached IP failed (refused or timed out) after >= 1s; invalidate and refresh once.
-                    self.invalidate(host);
+                    // Cached IP failed (refused or timed out) after >= 1s; invalidate only if
+                    // another concurrent task has not already refreshed the entry.
+                    self.invalidate(host, Some(&ips));
                 }
             }
         }
@@ -900,7 +910,7 @@ impl StreamProxy {
                         anyhow!("timed out connecting to upstream {}", upstream.target)
                     }));
                 }
-                let left = (total_attempts - attempt).max(1) as u32;
+                let left = total_attempts.saturating_sub(attempt).max(1) as u32;
                 let per_attempt = remaining / left;
                 attempt += 1;
                 match upstream.target.connect(&self.dns_cache, per_attempt).await {
@@ -2119,6 +2129,8 @@ fn finish_bicopy_poll(
         }
         if let Some(next_deadline) = Instant::now().checked_add(tick) {
             sleep.as_mut().reset(next_deadline);
+        } else {
+            break;
         }
     }
 
@@ -2262,6 +2274,7 @@ pub async fn run_all(configs: Vec<StreamConfig>) -> Result<()> {
 
 async fn run_proxies(proxies: impl IntoIterator<Item = StreamProxy>) -> Result<()> {
     let mut listeners = Vec::new();
+    let mut active_proxies = Vec::new();
     let mut addresses = std::collections::HashSet::new();
     for proxy in proxies {
         let address = proxy.listener.listen;
@@ -2276,7 +2289,13 @@ async fn run_proxies(proxies: impl IntoIterator<Item = StreamProxy>) -> Result<(
                 .with_context(|| format!("could not bind stream listener on {address}"))?;
             listeners.push((proxy.clone(), listener));
         }
+        active_proxies.push(proxy.clone());
         info!(%address, mode = ?proxy.listener.mode, workers, "TCP stream listening");
+    }
+    let health_cancel = CancellationToken::new();
+    let _health_guard = health_cancel.clone().drop_guard();
+    for proxy in &active_proxies {
+        proxy.spawn_health_checks(&health_cancel);
     }
     let mut tasks = JoinSet::new();
     for (proxy, listener) in listeners {
@@ -2661,7 +2680,7 @@ mod tests {
         assert!(accepted.is_ok());
 
         // Invalidation clears entry (case-insensitively).
-        cache.invalidate("ORIGIN.RADDY.TEST.");
+        cache.invalidate("ORIGIN.RADDY.TEST.", None);
         assert!(cache.get_cached("origin.raddy.test.").is_none());
 
         // Expired entry is not returned.
@@ -3841,5 +3860,100 @@ mod tests {
             "expected immediate IP rejection, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn dns_cache_conditional_invalidate_preserves_freshly_refreshed_entry() {
+        let cache = DnsCache::default();
+        let old_ips: Arc<[IpAddr]> = Arc::from([IpAddr::from([198, 51, 100, 1])]);
+        let fresh_ips: Arc<[IpAddr]> = Arc::from([IpAddr::from([198, 51, 100, 2])]);
+
+        cache.insert(
+            "origin.raddy.test",
+            old_ips.clone(),
+            Duration::from_secs(60),
+        );
+        cache.insert(
+            "origin.raddy.test",
+            fresh_ips.clone(),
+            Duration::from_secs(60),
+        );
+
+        // Stale task failing on old_ips must NOT evict fresh_ips.
+        cache.invalidate("ORIGIN.RADDY.TEST", Some(&old_ips));
+        let (cached, _) = cache
+            .get_cached("origin.raddy.test")
+            .expect("fresh entry must remain cached");
+        assert!(Arc::ptr_eq(&cached, &fresh_ips));
+
+        // Invalidating with the matching Arc evicts it cleanly.
+        cache.invalidate("origin.raddy.test", Some(&fresh_ips));
+        assert!(cache.get_cached("origin.raddy.test").is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_upstream_handles_concurrent_health_recovery_without_underflow() {
+        let dead1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead1_addr = dead1.local_addr().unwrap();
+        drop(dead1);
+        let dead2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead2_addr = dead2.local_addr().unwrap();
+        drop(dead2);
+        let dead3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead3_addr = dead3.local_addr().unwrap();
+        drop(dead3);
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let live_task =
+            tokio::spawn(async move { while let Ok((_sock, _)) = live.accept().await {} });
+
+        let proxy = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                mode: StreamMode::Tcp,
+                routes: vec![crate::config::StreamRouteConfig {
+                    upstreams: vec![
+                        dead1_addr.to_string(),
+                        dead2_addr.to_string(),
+                        dead3_addr.to_string(),
+                        live_addr.to_string(),
+                    ],
+                    max_fails: 1,
+                    fail_duration_secs: Some(60),
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 5,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap(),
+        );
+
+        let flipper_proxy = proxy.clone();
+        let stop = CancellationToken::new();
+        let flipper_stop = stop.clone();
+        let flipper = tokio::spawn(async move {
+            while !flipper_stop.is_cancelled() {
+                for upstream in &flipper_proxy.routes[0].upstreams[1..] {
+                    upstream.record_success();
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for _ in 0..32 {
+            let now_ms = proxy.elapsed_ms();
+            for upstream in &proxy.routes[0].upstreams[1..] {
+                upstream.record_failure(1, Some(Duration::from_secs(60)), now_ms);
+            }
+            let route = &proxy.routes[0];
+            let (_stream, target) = proxy.connect_upstream(route).await.unwrap();
+            assert_eq!(target.to_string(), live_addr.to_string());
+        }
+
+        stop.cancel();
+        flipper.await.unwrap();
+        live_task.abort();
     }
 }

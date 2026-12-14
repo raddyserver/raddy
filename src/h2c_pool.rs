@@ -37,6 +37,15 @@ const MAX_H2C_CONNS: usize = 256;
 const INITIAL_MAX_STREAMS: usize = 100;
 const DEFAULT_UNBOUNDED_MAX_STREAMS: usize = 256;
 const FIRST_SETTINGS_WAIT: Duration = Duration::from_millis(10);
+const IDLE_EVICT_MS: u64 = 90_000;
+
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(tokio::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
 
 const H2_FRAME_SETTINGS: u8 = 0x04;
 const H2_FRAME_GOAWAY: u8 = 0x07;
@@ -120,9 +129,26 @@ struct ConnState {
     in_flight: AtomicUsize,
     max_streams: AtomicUsize,
     goaway_received: AtomicBool,
+    last_used_ms: AtomicU64,
+    waiters: Arc<AtomicUsize>,
     slot_freed: Arc<Notify>,
     first_settings_seen: AtomicBool,
     first_settings_notify: Arc<Notify>,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// RAII stream-slot permit for a single HTTP/2 stream on a pooled h2c connection.
@@ -137,8 +163,13 @@ pub(crate) struct H2StreamPermit {
 
 impl Drop for H2StreamPermit {
     fn drop(&mut self) {
-        let prev = self.state.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if prev >= self.state.max_streams.load(Ordering::Acquire) {
+        self.state
+            .last_used_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+        let prev = self.state.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if prev >= self.state.max_streams.load(Ordering::Acquire)
+            || self.state.waiters.load(Ordering::SeqCst) > 0
+        {
             self.state.slot_freed.notify_waiters();
         }
     }
@@ -223,12 +254,8 @@ impl<S> H2FrameSnooper<S> {
                 .state
                 .max_streams
                 .swap(DEFAULT_UNBOUNDED_MAX_STREAMS, Ordering::AcqRel);
-            let _ = self.last_peer_max_streams.compare_exchange(
-                0,
-                DEFAULT_UNBOUNDED_MAX_STREAMS,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            self.last_peer_max_streams
+                .store(DEFAULT_UNBOUNDED_MAX_STREAMS, Ordering::Release);
             if DEFAULT_UNBOUNDED_MAX_STREAMS > prev {
                 self.state.slot_freed.notify_waiters();
             }
@@ -415,7 +442,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2FrameSnooper<S> {
 }
 
 fn try_acquire_slot(state: &Arc<ConnState>) -> Option<Arc<H2StreamPermit>> {
-    let mut cur = state.in_flight.load(Ordering::Acquire);
+    let mut cur = state.in_flight.load(Ordering::SeqCst);
     loop {
         if state.goaway_received.load(Ordering::Acquire) {
             return None;
@@ -433,9 +460,10 @@ fn try_acquire_slot(state: &Arc<ConnState>) -> Option<Arc<H2StreamPermit>> {
             Ok(_) => {
                 if state.goaway_received.load(Ordering::Acquire) {
                     state.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    state.slot_freed.notify_one();
+                    state.slot_freed.notify_waiters();
                     return None;
                 }
+                state.last_used_ms.store(monotonic_ms(), Ordering::Relaxed);
                 return Some(Arc::new(H2StreamPermit {
                     state: state.clone(),
                 }));
@@ -470,6 +498,7 @@ pub(crate) struct Pool {
     active: Mutex<Vec<Active>>,
     next_generation: AtomicU64,
     last_peer_max_streams: Arc<AtomicUsize>,
+    waiters: Arc<AtomicUsize>,
     slot_freed: Arc<Notify>,
     dial: tokio::sync::Mutex<()>,
 }
@@ -480,6 +509,7 @@ impl Default for Pool {
             active: Mutex::new(Vec::new()),
             next_generation: AtomicU64::new(0),
             last_peer_max_streams: Arc::new(AtomicUsize::new(0)),
+            waiters: Arc::new(AtomicUsize::new(0)),
             slot_freed: Arc::new(Notify::new()),
             dial: tokio::sync::Mutex::new(()),
         }
@@ -525,33 +555,91 @@ type AcquiredConn = (
     Arc<H2StreamPermit>,
 );
 
+enum AcquireResult {
+    Ready(AcquiredConn),
+    Pending(SendRequest<PermitBody>),
+    None,
+}
+
+fn prune_active(guard: &mut Vec<Active>, now_ms: u64, evicted: &mut Vec<Active>) {
+    // First remove unusable (closed / GOAWAY) entries.
+    let mut i = 0;
+    while i < guard.len() {
+        if !guard[i].is_usable() {
+            evicted.push(guard.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    // Evict excess idle connections (keeping at least 1 warm connection).
+    if guard.len() > 1 {
+        let mut idx = guard.len();
+        while idx > 0 && guard.len() > 1 {
+            idx -= 1;
+            let active = &guard[idx];
+            if active.state.in_flight.load(Ordering::Acquire) == 0
+                && now_ms.saturating_sub(active.state.last_used_ms.load(Ordering::Relaxed))
+                    >= IDLE_EVICT_MS
+            {
+                evicted.push(guard.remove(idx));
+            }
+        }
+    }
+}
+
 impl Pool {
     fn live_count(&self) -> usize {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(Active::is_usable);
-        guard.len()
+        let mut evicted = Vec::new();
+        let len = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            prune_active(&mut guard, monotonic_ms(), &mut evicted);
+            guard.len()
+        };
+        drop(evicted);
+        len
     }
 
-    fn has_unskipped_zero_limit_conn(&self, skip_generations: &[u64]) -> bool {
+    fn all_unskipped_live_zero_limit(&self, skip_generations: &[u64]) -> bool {
         let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().any(|active| {
-            active.is_usable()
-                && !skip_generations.contains(&active.generation)
-                && active.state.max_streams.load(Ordering::Acquire) == 0
-        })
+        let mut count = 0usize;
+        for active in guard.iter() {
+            if active.is_usable() && !skip_generations.contains(&active.generation) {
+                count += 1;
+                if active.state.max_streams.load(Ordering::Acquire) > 0 {
+                    return false;
+                }
+            }
+        }
+        count > 0
     }
 
     fn has_unskipped_live(&self, skip_generations: &[u64]) -> bool {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(Active::is_usable);
-        guard
-            .iter()
-            .any(|active| !skip_generations.contains(&active.generation))
+        let mut evicted = Vec::new();
+        let found = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            prune_active(&mut guard, monotonic_ms(), &mut evicted);
+            guard
+                .iter()
+                .any(|active| !skip_generations.contains(&active.generation))
+        };
+        drop(evicted);
+        found
     }
 
     fn evict(&self, generation: u64) {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|active| active.generation != generation && active.is_usable());
+        let mut evicted = Vec::new();
+        {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].generation == generation || !guard[i].is_usable() {
+                    evicted.push(guard.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        drop(evicted);
     }
 
     #[cfg(test)]
@@ -571,41 +659,57 @@ impl Pool {
 
     /// Probes active h2c connections non-blockingly and returns the first handle that
     /// immediately has both a free stream-limit permit and `Poll::Ready(Ok(()))`, evicting
-    /// closed/GOAWAY connections along the way and skipping saturated ones with zero heap
-    /// allocations on the fast path.
-    async fn try_acquire_ready(&self, skip_generations: &[u64]) -> Option<AcquiredConn> {
+    /// closed/GOAWAY/stale-idle connections along the way and skipping saturated ones with
+    /// zero heap allocations on the fast path.
+    async fn try_acquire_ready(&self, skip_generations: &[u64]) -> AcquireResult {
         let mut local_skip: Option<Vec<u64>> = None;
+        let mut first_pending: Option<SendRequest<PermitBody>> = None;
         loop {
             let candidate = {
-                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-                guard.retain(Active::is_usable);
-                guard.iter().find_map(|active| {
-                    if skip_generations.contains(&active.generation)
-                        || local_skip
-                            .as_ref()
-                            .is_some_and(|s| s.contains(&active.generation))
-                    {
-                        return None;
-                    }
-                    let permit = try_acquire_slot(&active.state)?;
-                    Some((
-                        active.generation,
-                        active.tx.clone(),
-                        active.state.clone(),
-                        permit,
-                    ))
-                })
+                let mut evicted = Vec::new();
+                let picked = {
+                    let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                    prune_active(&mut guard, monotonic_ms(), &mut evicted);
+                    guard.iter().find_map(|active| {
+                        if skip_generations.contains(&active.generation)
+                            || local_skip
+                                .as_ref()
+                                .is_some_and(|s| s.contains(&active.generation))
+                        {
+                            return None;
+                        }
+                        let permit = try_acquire_slot(&active.state)?;
+                        Some((
+                            active.generation,
+                            active.tx.clone(),
+                            active.state.clone(),
+                            permit,
+                        ))
+                    })
+                };
+                drop(evicted);
+                picked
             };
-            let (generation, mut tx, state, permit) = candidate?;
+            let Some((generation, mut tx, state, permit)) = candidate else {
+                return match first_pending {
+                    Some(pending_tx) => AcquireResult::Pending(pending_tx),
+                    None => AcquireResult::None,
+                };
+            };
             let status = poll_fn(|cx| Poll::Ready(tx.poll_ready(cx))).await;
             match status {
-                Poll::Ready(Ok(())) => return Some((generation, tx, state, permit)),
+                Poll::Ready(Ok(())) => {
+                    return AcquireResult::Ready((generation, tx, state, permit));
+                }
                 Poll::Ready(Err(_)) => {
                     drop(permit);
                     self.evict(generation);
                 }
                 Poll::Pending => {
                     drop(permit);
+                    if first_pending.is_none() {
+                        first_pending = Some(tx);
+                    }
                     local_skip.get_or_insert_with(Vec::new).push(generation);
                 }
             }
@@ -616,7 +720,15 @@ impl Pool {
         &self,
         target: H2cTarget<'_>,
         h2_config: H2Config,
-    ) -> Result<(u64, SendRequest<PermitBody>, Arc<ConnState>), BoxError> {
+    ) -> Result<
+        (
+            u64,
+            SendRequest<PermitBody>,
+            Arc<ConnState>,
+            Option<Arc<H2StreamPermit>>,
+        ),
+        BoxError,
+    > {
         let is_unix = target.is_unix();
         crate::metrics::global()
             .total_pool_dials
@@ -632,6 +744,8 @@ impl Pool {
             in_flight: AtomicUsize::new(0),
             max_streams: AtomicUsize::new(initial_limit),
             goaway_received: AtomicBool::new(false),
+            last_used_ms: AtomicU64::new(monotonic_ms()),
+            waiters: self.waiters.clone(),
             slot_freed: self.slot_freed.clone(),
             first_settings_seen: AtomicBool::new(false),
             first_settings_notify: Arc::new(Notify::new()),
@@ -666,18 +780,26 @@ impl Pool {
             .next_generation
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
+        // Acquire the dialer's own permit BEFORE publishing to `self.active` so concurrent
+        // lock-free callers cannot steal all slots on low-limit upstreams.
+        let dialer_permit = try_acquire_slot(&state);
         if !tx.is_closed() && !state.goaway_received.load(Ordering::Acquire) {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(Active::is_usable);
-            if guard.len() < MAX_H2C_CONNS {
-                guard.push(Active {
-                    generation,
-                    tx: tx.clone(),
-                    state: state.clone(),
-                });
+            let mut evicted = Vec::new();
+            {
+                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                prune_active(&mut guard, monotonic_ms(), &mut evicted);
+                if guard.len() < MAX_H2C_CONNS {
+                    guard.push(Active {
+                        generation,
+                        tx: tx.clone(),
+                        state: state.clone(),
+                    });
+                }
             }
+            drop(evicted);
+            self.slot_freed.notify_waiters();
         }
-        Ok((generation, tx, state))
+        Ok((generation, tx, state, dialer_permit))
     }
 
     async fn connect(
@@ -687,41 +809,84 @@ impl Pool {
         skip_generations: &[u64],
     ) -> Result<(AcquiredConn, bool), BoxError> {
         loop {
-            if let Some(acquired) = self.try_acquire_ready(skip_generations).await {
-                return Ok((acquired, true));
+            let _waiter = WaiterGuard::new(&self.waiters);
+            let slot_notified = self.slot_freed.notified();
+            tokio::pin!(slot_notified);
+            slot_notified.as_mut().enable();
+
+            match self.try_acquire_ready(skip_generations).await {
+                AcquireResult::Ready(acquired) => return Ok((acquired, true)),
+                AcquireResult::Pending(mut pending_tx) => {
+                    drop(_waiter);
+                    tokio::select! {
+                        _ = pending_tx.ready() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    }
+                    continue;
+                }
+                AcquireResult::None => {}
             }
 
+            // Race `dial.lock()` against `slot_freed` so callers waiting behind a slow
+            // upstream dial wake immediately when an existing connection frees a slot.
+            let dial_guard = tokio::select! {
+                biased;
+                guard = self.dial.lock() => Some(guard),
+                _ = &mut slot_notified => None,
+            };
+            let Some(_dial) = dial_guard else {
+                continue;
+            };
+
+            match self.try_acquire_ready(skip_generations).await {
+                AcquireResult::Ready(acquired) => return Ok((acquired, true)),
+                AcquireResult::Pending(mut pending_tx) => {
+                    drop(_dial);
+                    drop(_waiter);
+                    tokio::select! {
+                        _ = pending_tx.ready() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    }
+                    continue;
+                }
+                AcquireResult::None => {}
+            }
+
+            if (self.live_count() < MAX_H2C_CONNS || !self.has_unskipped_live(skip_generations))
+                && !self.all_unskipped_live_zero_limit(skip_generations)
             {
-                let _dial = self.dial.lock().await;
-                if let Some(acquired) = self.try_acquire_ready(skip_generations).await {
-                    return Ok((acquired, true));
+                let (generation, tx, state, dialer_permit) =
+                    self.dial_new(target, h2_config).await?;
+                if let Some(permit) = dialer_permit {
+                    return Ok(((generation, tx, state, permit), false));
                 }
-                if (self.live_count() < MAX_H2C_CONNS || !self.has_unskipped_live(skip_generations))
-                    && !self.has_unskipped_zero_limit_conn(skip_generations)
-                {
-                    let (generation, tx, state) = self.dial_new(target, h2_config).await?;
-                    if let Some(permit) = try_acquire_slot(&state) {
-                        return Ok(((generation, tx, state, permit), false));
-                    }
-                    if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
-                        self.evict(generation);
-                        return Err("h2c upstream closed or sent GOAWAY during handshake".into());
-                    }
-                    // Server advertised SETTINGS_MAX_CONCURRENT_STREAMS = 0; wait for update.
+                if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
+                    self.evict(generation);
+                    return Err("h2c upstream closed or sent GOAWAY during handshake".into());
                 }
+                // Server advertised SETTINGS_MAX_CONCURRENT_STREAMS = 0; fall through and wait.
             }
+            drop(_dial);
 
-            // Pool is at MAX_H2C_CONNS (or peer advertised max_streams=0) and all usable
-            // connections are currently saturated; wait for a stream slot, SETTINGS update,
-            // GOAWAY, or connection close instead of blindly queuing inside hyper's h2.
+            // Pool is at MAX_H2C_CONNS (or all usable connections advertised max_streams=0);
+            // wait for a stream slot, SETTINGS update, GOAWAY, or connection close.
             let notified = self.slot_freed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(acquired) = self.try_acquire_ready(skip_generations).await {
-                return Ok((acquired, true));
+            match self.try_acquire_ready(skip_generations).await {
+                AcquireResult::Ready(acquired) => return Ok((acquired, true)),
+                AcquireResult::Pending(mut pending_tx) => {
+                    drop(_waiter);
+                    tokio::select! {
+                        _ = pending_tx.ready() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    }
+                    continue;
+                }
+                AcquireResult::None => {}
             }
             if (self.live_count() < MAX_H2C_CONNS || !self.has_unskipped_live(skip_generations))
-                && !self.has_unskipped_zero_limit_conn(skip_generations)
+                && !self.all_unskipped_live_zero_limit(skip_generations)
             {
                 continue;
             }
@@ -738,76 +903,17 @@ impl Pool {
         let mut skip_generations: Vec<u64> = Vec::new();
         let replay_parts = clone_empty_request_parts(&request);
 
-        if let Some((generation, mut tx, state, permit)) =
-            self.try_acquire_ready(&skip_generations).await
-        {
-            let wrapped = wrap_request(request, &permit);
-            match tx.try_send_request(wrapped).await {
-                Ok(response) => {
-                    crate::metrics::global()
-                        .total_pool_hits
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok((response, permit));
-                }
-                Err(mut error) => match error.take_message() {
-                    Some(unsent) => {
-                        request = unwrap_request(unsent);
-                        drop(permit);
-                        let ready_state = poll_fn(|cx| Poll::Ready(tx.poll_ready(cx))).await;
-                        if !tx.is_closed()
-                            && !state.goaway_received.load(Ordering::Acquire)
-                            && matches!(ready_state, Poll::Ready(Ok(())))
-                            && let Some(retry_permit) = try_acquire_slot(&state)
-                        {
-                            let wrapped = wrap_request(request, &retry_permit);
-                            return match tx.send_request(wrapped).await {
-                                Ok(response) => {
-                                    crate::metrics::global()
-                                        .total_pool_hits
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    Ok((response, retry_permit))
-                                }
-                                Err(err) => {
-                                    drop(retry_permit);
-                                    if tx.is_closed() {
-                                        self.evict(generation);
-                                    }
-                                    Err(err.into())
-                                }
-                            };
-                        }
-                        if tx.is_closed()
-                            || state.goaway_received.load(Ordering::Acquire)
-                            || matches!(ready_state, Poll::Ready(Err(_)))
-                        {
-                            self.evict(generation);
-                        }
-                        skip_generations.push(generation);
-                    }
-                    None => {
-                        drop(permit);
-                        let err = error.into_error();
-                        if tx.is_closed() {
-                            self.evict(generation);
-                        }
-                        if is_refused_stream(&err)
-                            && let Some(parts) = replay_parts.clone()
-                        {
-                            // RFC 9113 §8.1.4: REFUSED_STREAM guarantees zero server processing;
-                            // retry on another or newly dialed connection.
-                            skip_generations.push(generation);
-                            request = Request::from_parts(parts, empty_body());
-                        } else {
-                            return Err(err.into());
-                        }
-                    }
-                },
-            }
-        }
-
         for attempt in 0..4 {
-            let ((generation, mut tx, state, permit), reused) =
-                self.connect(target, h2_config, &skip_generations).await?;
+            let ((generation, mut tx, state, permit), reused) = if attempt == 0 {
+                match self.try_acquire_ready(&skip_generations).await {
+                    AcquireResult::Ready(acquired) => (acquired, true),
+                    AcquireResult::Pending(_) | AcquireResult::None => {
+                        self.connect(target, h2_config, &skip_generations).await?
+                    }
+                }
+            } else {
+                self.connect(target, h2_config, &skip_generations).await?
+            };
             let wrapped = wrap_request(request, &permit);
             match tx.try_send_request(wrapped).await {
                 Ok(response) => {
@@ -822,40 +928,16 @@ impl Pool {
                     Some(unsent) if attempt < 3 => {
                         request = unwrap_request(unsent);
                         drop(permit);
-                        if tx.is_closed()
-                            || state.goaway_received.load(Ordering::Acquire)
-                            || tx.ready().await.is_err()
-                        {
+                        if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
                             self.evict(generation);
-                            skip_generations.push(generation);
-                        } else if let Some(retry_permit) = try_acquire_slot(&state) {
-                            let wrapped = wrap_request(request, &retry_permit);
-                            return match tx.send_request(wrapped).await {
-                                Ok(response) => {
-                                    if reused {
-                                        crate::metrics::global()
-                                            .total_pool_hits
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    Ok((response, retry_permit))
-                                }
-                                Err(err) => {
-                                    drop(retry_permit);
-                                    if tx.is_closed() {
-                                        self.evict(generation);
-                                    }
-                                    Err(err.into())
-                                }
-                            };
-                        } else {
-                            skip_generations.push(generation);
                         }
+                        skip_generations.push(generation);
                     }
                     Some(unsent) => {
                         drop(unsent);
                         drop(permit);
                         let err = error.into_error();
-                        if tx.is_closed() {
+                        if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
                             self.evict(generation);
                         }
                         return Err(err.into());
@@ -863,13 +945,15 @@ impl Pool {
                     None => {
                         drop(permit);
                         let err = error.into_error();
-                        if tx.is_closed() {
+                        if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
                             self.evict(generation);
                         }
                         if attempt < 3
                             && is_refused_stream(&err)
                             && let Some(parts) = replay_parts.clone()
                         {
+                            // RFC 9113 §8.1.4: REFUSED_STREAM guarantees zero server processing;
+                            // retry on another or newly dialed connection.
                             skip_generations.push(generation);
                             request = Request::from_parts(parts, empty_body());
                             continue;
@@ -1366,6 +1450,8 @@ mod tests {
             in_flight: AtomicUsize::new(0),
             max_streams: AtomicUsize::new(initial),
             goaway_received: AtomicBool::new(false),
+            last_used_ms: AtomicU64::new(monotonic_ms()),
+            waiters: Arc::new(AtomicUsize::new(0)),
             slot_freed: Arc::new(Notify::new()),
             first_settings_seen: AtomicBool::new(false),
             first_settings_notify: Arc::new(Notify::new()),
@@ -1896,5 +1982,95 @@ mod tests {
             assert_eq!(in_fl, 0, "conn gen={generation} leaked in_flight={in_fl}");
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_eviction_keeps_warm_conn_and_empty_settings_resets_cached_peer_max() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Empty first SETTINGS frame resets a previously cached lower `last_peer_max_streams`
+        //    to DEFAULT_UNBOUNDED_MAX_STREAMS (256).
+        let (state, last_peer) = new_test_conn_state(INITIAL_MAX_STREAMS);
+        last_peer.store(16, Ordering::Release);
+        let (mut w, r) = tokio::io::duplex(256);
+        let mut snooper = H2FrameSnooper::new(r, state.clone(), last_peer.clone());
+        let empty = make_h2_frame(H2_FRAME_SETTINGS, 0x00, 0, &[]);
+        w.write_all(&empty).await.unwrap();
+        let mut buf = vec![0u8; empty.len()];
+        snooper.read_exact(&mut buf).await.unwrap();
+        assert_eq!(
+            last_peer.load(Ordering::Acquire),
+            DEFAULT_UNBOUNDED_MAX_STREAMS
+        );
+
+        // 2. WaiterGuard + H2StreamPermit::drop notifies waiters even when prev < max_streams
+        let pool = Pool::default();
+        let s1 = Arc::new(ConnState {
+            in_flight: AtomicUsize::new(0),
+            max_streams: AtomicUsize::new(10),
+            goaway_received: AtomicBool::new(false),
+            last_used_ms: AtomicU64::new(0),
+            waiters: pool.waiters.clone(),
+            slot_freed: pool.slot_freed.clone(),
+            first_settings_seen: AtomicBool::new(true),
+            first_settings_notify: Arc::new(Notify::new()),
+        });
+        let permit = try_acquire_slot(&s1).unwrap();
+        let _w = WaiterGuard::new(&pool.waiters);
+        let notified = pool.slot_freed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("drop must wake parked waiter even when prev < max_streams");
+
+        // 3. prune_active evicts excess idle connections past IDLE_EVICT_MS while keeping 1 warm conn
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = h2_server::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(sock),
+                            service_fn(|_| async {
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                                    b"ok",
+                                ))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+        let (g1, tx1, st1, p1) = pool
+            .dial_new(H2cTarget::Tcp(&connector, &target), H2Config::default())
+            .await
+            .unwrap();
+        let (g2, tx2, st2, p2) = pool
+            .dial_new(H2cTarget::Tcp(&connector, &target), H2Config::default())
+            .await
+            .unwrap();
+        drop((g1, g2, tx1, tx2, p1, p2));
+        // Single SETTINGS(0) conn alongside a non-zero conn must NOT block scale-out
+        st1.max_streams.store(0, Ordering::Release);
+        st2.max_streams.store(100, Ordering::Release);
+        assert!(!pool.all_unskipped_live_zero_limit(&[]));
+        // Advance synthetic clock beyond IDLE_EVICT_MS -> prune_active keeps exactly 1 warm conn
+        let future_ms = monotonic_ms().saturating_add(IDLE_EVICT_MS + 1000);
+        let mut evicted = Vec::new();
+        {
+            let mut guard = pool.active.lock().unwrap();
+            prune_active(&mut guard, future_ms, &mut evicted);
+            assert_eq!(guard.len(), 1);
+        }
+        assert_eq!(evicted.len(), 1);
+        drop(evicted);
+        srv.abort();
     }
 }

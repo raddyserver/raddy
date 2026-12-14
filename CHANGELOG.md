@@ -4,6 +4,36 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **HTTP proxy header & routing hardening (`src/server.rs`)**:
+  - Rebuilt `X-Forwarded-For` cleanly when any incoming value contains `obs-text` (`0x80..=0xFF`) and switched `Connection`-nominated hop-by-hop header stripping (`strip_hop_by_hop_headers` / `header_has_token`) to byte-level comma splitting so non-ASCII bytes cannot smuggle hop-by-hop headers.
+  - Hardened `handle_path` prefix stripping (`strip_route_prefix`) against dot-segments, double slashes, and encoded traversal without double-decoding.
+  - Added 15-second pre-handshake timeouts on initial protocol detection (`serve_connection_with_drain`) and the initial 24-byte HTTP/2 client preface (`serve_http2_with_drain`) while keeping `h2_keepalive_interval` defaulting to `off` after handshake.
+- **WAF bypass & false-positive hardening (`src/waf.rs`, `src/server.rs`)**:
+  - Removed unconditional `Upgrade` header bypass on `POST`/`PUT`/`PATCH` body inspection (keeping `GET` WebSocket upgrades unbuffered), gated Phase 2 body reading on `!decision.blocked && !decision.passed`, and ensured `WafBodyRead::Exceeded` retains prefixes cleanly on error recovery.
+  - Fixed negated `Pass`/`Deny` evaluation across raw/decoded and multi-value headers/cookies; prevented external `rules_files` from overriding explicit caller `mode`/`inspect_body`/`max_body_bytes`/`body_limit_action` settings and prevented user JSON from spoofing internal fields.
+  - Eliminated false positives across OWASP rules (`920_200`, `920_300`, `930_100`, `932_110`, `941_110`, `942_110`), added 4-pass percent decoding, handled empty/omitted/comma-split `Content-Type` headers, excluded `text/event-stream`, restricted `+`-to-space decoding strictly to queries and `application/x-www-form-urlencoded`, and tightened SecLang `t:none` / `REQUEST_URI` / continuation / include cycle checks.
+- **ACME, Cloudflare & HostUp API hardening (`src/acme.rs`, `src/cloudflare.rs`, `src/hostup.rs`)**:
+  - Bounded DNS provider HTTP response bodies to 16 MiB (`content_length()` + streaming `chunk().await`), disabled HTTP redirects (`Policy::none()`), enforced `MAX_PAGES = 1000` on Cloudflare pagination loops, percent-encoded `zone_id` / `record_id` path segments (rejecting empty IDs), validated `api_base` URLs (rejecting query strings, fragments, and userinfo), capped Cloudflare positive zone cache at 1,024 entries, and restricted `HostupClient::zone_lock()` eviction strictly to idle locks.
+  - Created Unix ACME lock files with `0600` permissions, set `ndots = 0` with trailing-`.` FQDNs on ACME DNS-01 propagation queries, and treated cert parse errors in `any_automatic_cert_needs_renewal()` as requiring renewal.
+
+### Fixed
+
+- **`h2c`, `http1_pool`, and `http1_proxy_fast` hardening (`src/h2c_pool.rs`, `src/http1_pool.rs`, `src/http1_proxy_fast.rs`, `src/server.rs`)**:
+  - Acquired the dialer's `H2StreamPermit` inside `dial_new` before publishing, added RAII `WaiterGuard` wakeup tracking, raced `dial.lock()` against `slot_freed.notified()` to eliminate dial head-of-line starvation, unified unsent/`REFUSED_STREAM` retries through the main `try_send_request` loop, pruned idle excess connections after 90s outside the mutex, and refined `SETTINGS(0)` dial suppression.
+  - Always validated `is_socket_clean_idle` before reusing sticky `http1_proxy_fast` sockets, called `stream.shutdown()` on clean closes (sending TLS `close_notify`), strictly validated and canonicalized chunked transfer framing and trailers, rejected bare `\n` and malformed `1xx`/`204`/HTTP/1.0 framing, capped interim `1xx` responses (16) and response headers (128 KiB), dropped pooled connections outside mutexes, and replaced `.expect()` on missing authority in `http1_pool`.
+  - Discarded `http1_pool::Lease` on upstream `Connection: close` or incomplete `UploadBody`, added HTTP/1.1 TLS fallback when `header_up Host` overrides `https://` authority, reset retry deadlines per attempt, routed `503`/`400` proxy errors through `handle_errors`, fixed `OPTIONS *` proxying, and threaded `CancellationToken` through `CertificateStore::provision` with fast-path lock-skipping concurrent `retry_cleanup`.
+- **Layer 4, runtime, static serving, rate limiting, metrics & config hardening (`src/runtime.rs`, `src/stream.rs`, `src/tls_log.rs`, `src/static_files.rs`, `src/static_server.rs`, `src/rate_limit.rs`, `src/metrics.rs`, `src/ip_set.rs`, `src/expression.rs`, `src/routes.rs`, `src/config.rs`, `src/caddyfile/*`)**:
+  - Fixed potential integer underflow in `StreamProxy::connect_upstream` on concurrent health recovery, extended `trusted_proxies` `max_connections_per_ip` exemption to Layer 4 `Stream` and non-HTTPS `Tls` endpoints, preserved `/etc/resolv.conf` `ResolverOpts` in `DnsCache`, bound non-conflicting `metrics_addr` before stopping live listeners on reload, made `DnsCache::invalidate` pointer-conditional, fixed `finish_bicopy_poll` overflow and `HandshakeLog` monotonic window CAS, excluded port `0` from reload conflict checks, split accept warning throttles, and spawned health checks in standalone `run_proxies`.
+  - Fixed macOS `sendfile(2)` `EINTR` EOF completion, revalidated cached large files on conditional `GET`, evicted expired cache entries on open errors, refreshed `ProtectedPaths::data_dir_identity`, clamped `transfer_timeout`, deduplicated CIDR file presets in `IpSet`, and hardened `/metrics` Prometheus label escaping (`\r` stripping), `405 Allow`, `HEAD`, and expiry deduplication.
+  - Added rate-limited shard sweeps and pressure-aware O(1) batch eviction in `ZoneLimiter` plus panic-free `Duration::try_from_secs_f64` jitter/clamping.
+  - Precompiled CEL `path(...)`/`matches(...)` regexes with 1 MiB limits and added AST/paren depth caps; hardened `RateLimitConfig`, `FileServer` root/index, relative PEM paths, `tls` with `auto_https off`, `{ order ... }` route ordering, raw backtick `{$VAR}` handling, and hostname/URL validation.
+- **Packaging, CI & sample config (`Dockerfile`, `.github/workflows/release.yml`, `Cargo.toml`, `Raddyfile`, `docs/CONFIGURATION*.md`)**:
+  - Installed, ran `setcap`, and purged `libcap2-bin` in a single Docker layer; added `tests/tunnel_churn.py` to `release.yml`; updated `Cargo.toml` package description; and made the sample `Raddyfile` pass `raddy --config Raddyfile validate` out of the box.
+
 ## [0.6.0-rc.4] - 2026-12-15
 
 ### Fixed
@@ -178,6 +208,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[Unreleased]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.4...HEAD
 [0.6.0-rc.4]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.3...v0.6.0-rc.4
 [0.6.0-rc.3]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.2...v0.6.0-rc.3
 [0.6.0-rc.2]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.1...v0.6.0-rc.2

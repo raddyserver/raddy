@@ -18,6 +18,7 @@ pub const DEFAULT_API_BASE: &str = "https://cloud.hostup.se/api/v2";
 
 const ZONE_PAGE_LIMIT: u32 = 1000;
 const MAX_ZONE_PAGES: usize = 100;
+const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_TTL: u32 = 60;
 const MAX_TTL: u32 = 86_400;
 const DEFAULT_TTL: u32 = 60;
@@ -112,7 +113,13 @@ impl HostupConfig {
         let base = self.api_base.trim();
         let parsed =
             url::Url::parse(base).map_err(|_| HostupError::InvalidApiBase(base.to_owned()))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
             return Err(HostupError::InvalidApiBase(base.to_owned()));
         }
         Ok(())
@@ -253,6 +260,7 @@ impl HostupClient {
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(32)
             .tcp_keepalive(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("raddy/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
@@ -400,10 +408,8 @@ impl HostupClient {
             return lock.clone();
         }
         if locks.len() >= MAX_ZONE_LOCKS {
+            // Only evict idle locks; never clear active locks or mutual exclusion breaks.
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            if locks.len() >= MAX_ZONE_LOCKS {
-                locks.clear();
-            }
         }
         locks
             .entry(zone_id.to_owned())
@@ -591,9 +597,14 @@ impl HostupClient {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    let bytes = match response.bytes().await {
+                    let bytes = match read_bounded_body(response, MAX_API_RESPONSE_BYTES).await {
                         Ok(bytes) => bytes,
-                        Err(error) => {
+                        Err(ReadBodyError::TooLarge) => {
+                            return Err(RawError::Other(HostupError::InvalidResponse(format!(
+                                "HTTP {status}: response body exceeded {MAX_API_RESPONSE_BYTES} bytes"
+                            ))));
+                        }
+                        Err(ReadBodyError::Transport(error)) => {
                             if attempt < self.config.retries
                                 && idempotent
                                 && (error.is_timeout()
@@ -614,7 +625,7 @@ impl HostupClient {
                             detail: format_problem_details(status, &bytes),
                         });
                     }
-                    return Ok(bytes.to_vec());
+                    return Ok(bytes);
                 }
                 Err(error) => {
                     if attempt >= self.config.retries
@@ -632,6 +643,36 @@ impl HostupClient {
             last_transport_error.expect("retry loop always executes"),
         )))
     }
+}
+
+enum ReadBodyError {
+    TooLarge,
+    Transport(reqwest::Error),
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, ReadBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(ReadBodyError::TooLarge);
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await.map_err(ReadBodyError::Transport)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ReadBodyError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn format_problem_details(status: StatusCode, body: &[u8]) -> String {
@@ -909,7 +950,16 @@ mod tests {
             HostupConfig::new("token with\r\nnewline").validate(),
             Err(HostupError::InvalidToken)
         ));
-        for bad_base in ["", "ftp://example.com", "https://", "https://bad host/v2"] {
+        for bad_base in [
+            "",
+            "ftp://example.com",
+            "https://",
+            "https://bad host/v2",
+            "https://cloud.hostup.se/api/v2?debug=1",
+            "https://cloud.hostup.se/api/v2#frag",
+            "https://user:pass@cloud.hostup.se/api/v2",
+            "https://user@cloud.hostup.se/api/v2",
+        ] {
             let mut cfg = HostupConfig::new("valid-token-123");
             cfg.api_base = bad_base.to_owned();
             assert!(
@@ -1179,5 +1229,117 @@ mod tests {
         let http_date = httpdate::fmt_http_date(future);
         let parsed = parse_retry_after(&http_date).unwrap();
         assert!(parsed >= Duration::from_secs(5) && parsed <= Duration::from_secs(12));
+    }
+
+    #[tokio::test]
+    async fn bounded_response_no_redirects_and_zone_lock_preserves_active_locks() {
+        let base = spawn_mock_hostup(Arc::new(move |_, path, _, _, _| {
+            if path == "/api/v2/dns-zones/big/records" {
+                return (
+                    StatusCode::OK,
+                    vec![("content-length", (MAX_API_RESPONSE_BYTES + 1).to_string())],
+                    String::new(),
+                );
+            }
+            if path == "/api/v2/dns-zones/redir/records" {
+                return (
+                    StatusCode::FOUND,
+                    vec![("location", "http://127.0.0.1:1/steal-token".to_owned())],
+                    r#"{"status":302,"title":"Found"}"#.to_owned(),
+                );
+            }
+            (StatusCode::NOT_FOUND, vec![], "{}".to_owned())
+        }))
+        .await;
+
+        let mut cfg = HostupConfig::new("hu-hardening-token");
+        cfg.api_base = base;
+        cfg.retries = 0;
+        let client = HostupClient::new(cfg).unwrap();
+
+        // 1) Oversized Content-Length rejected cleanly (raw HTTP response so Hyper does not rewrite Content-Length).
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let raw_addr = raw_listener.local_addr().unwrap();
+            let raw_server = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = raw_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MAX_API_RESPONSE_BYTES + 1
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                }
+            });
+            let mut raw_cfg = HostupConfig::new("hu-hardening-token");
+            raw_cfg.api_base = format!("http://{raw_addr}/api/v2");
+            raw_cfg.retries = 0;
+            let err = HostupClient::new(raw_cfg)
+                .unwrap()
+                .list_records("big")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, HostupError::InvalidResponse(ref m) if m.contains("exceeded")),
+                "{err}"
+            );
+            raw_server.abort();
+        }
+
+        // 1b) Streaming chunked body exceeding bound is rejected by read_bounded_body.
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let raw_addr = raw_listener.local_addr().unwrap();
+            let raw_server = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = raw_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "y".repeat(128);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            let resp = reqwest::Client::new()
+                .get(format!("http://{raw_addr}/chunked"))
+                .send()
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_bounded_body(resp, 64).await,
+                Err(ReadBodyError::TooLarge)
+            ));
+            raw_server.abort();
+        }
+
+        // 2) Redirects are not followed.
+        let err = client.list_records("redir").await.unwrap_err();
+        assert!(
+            matches!(err, HostupError::Api { status, .. } if status == StatusCode::FOUND),
+            "{err}"
+        );
+
+        // 3) zone_lock never clears active locks even above MAX_ZONE_LOCKS.
+        let mut active_locks = Vec::with_capacity(MAX_ZONE_LOCKS);
+        for i in 0..MAX_ZONE_LOCKS {
+            active_locks.push(client.zone_lock(&format!("zone-{i}")).await);
+        }
+        let extra = client.zone_lock("zone-extra").await;
+        let same_first = client.zone_lock("zone-0").await;
+        assert!(
+            Arc::ptr_eq(&active_locks[0], &same_first),
+            "active zone lock must never be evicted/cleared"
+        );
+        drop(extra);
+        drop(same_first);
+        drop(active_locks);
+        // Idle locks are now evicted on the next insertion.
+        let _ = client.zone_lock("zone-after-idle").await;
+        assert!(client.zone_locks.lock().await.len() <= 2);
     }
 }

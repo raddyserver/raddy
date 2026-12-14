@@ -66,16 +66,25 @@ impl Default for HandshakeLog {
 impl HandshakeLog {
     fn allow_warning(&self) -> bool {
         let window = self.started_at.elapsed().as_secs() / SUMMARY_INTERVAL_SECS;
+        self.allow_warning_in_window(window)
+    }
+
+    fn allow_warning_in_window(&self, window: u64) -> bool {
         let mut current = self.warn_state.load(Ordering::Relaxed);
         loop {
             let cur_window = current >> 16;
             let cur_count = current & 0xffff;
-            let next_count = if cur_window == window { cur_count } else { 0 };
+            let effective_window = window.max(cur_window);
+            let next_count = if cur_window == effective_window {
+                cur_count
+            } else {
+                0
+            };
             if next_count >= WARN_LIMIT_PER_WINDOW {
                 self.suppressed_warnings.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            let next = (window << 16) | (next_count + 1);
+            let next = (effective_window << 16) | (next_count + 1);
             match self.warn_state.compare_exchange_weak(
                 current,
                 next,
@@ -186,5 +195,26 @@ mod tests {
         assert_eq!(log.take_counts(), [0; 3]);
         assert_eq!(log.take_suppressed_warnings(), 15);
         assert_eq!(log.take_suppressed_warnings(), 0);
+    }
+
+    #[test]
+    fn allow_warning_window_is_monotonic_against_delayed_threads() {
+        let log = HandshakeLog::default();
+        for _ in 0..WARN_LIMIT_PER_WINDOW {
+            assert!(log.allow_warning_in_window(5));
+        }
+        assert!(!log.allow_warning_in_window(5));
+        assert_eq!(log.warn_state.load(Ordering::Relaxed) >> 16, 5);
+
+        // A delayed thread from an earlier window (4) must NOT rewind cur_window back to 4
+        // or reset the count in window 5.
+        assert!(!log.allow_warning_in_window(4));
+        assert_eq!(log.warn_state.load(Ordering::Relaxed) >> 16, 5);
+        assert_eq!(log.take_suppressed_warnings(), 2);
+
+        // Advancing to window 6 cleanly resets the per-window budget.
+        assert!(log.allow_warning_in_window(6));
+        assert_eq!(log.warn_state.load(Ordering::Relaxed) >> 16, 6);
+        assert_eq!(log.warn_state.load(Ordering::Relaxed) & 0xffff, 1);
     }
 }

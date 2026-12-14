@@ -107,31 +107,34 @@ pub struct WafRuleConfig {
     pub msg: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct SecLangOverrides {
-    #[serde(default, skip_serializing_if = "is_false")]
+#[derive(Clone, Copy, Debug, Default)]
+struct ExplicitOverrides {
     mode: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
     inspect_body: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
     max_body_bytes: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
     body_limit_action: bool,
 }
 
-impl SecLangOverrides {
-    fn is_empty(&self) -> bool {
-        !self.mode && !self.inspect_body && !self.max_body_bytes && !self.body_limit_action
+impl PartialEq for ExplicitOverrides {
+    fn eq(&self, _other: &Self) -> bool {
+        true
     }
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
+impl Eq for ExplicitOverrides {}
+
+#[derive(Clone, Debug, Default)]
+struct IncludedFiles(Vec<PathBuf>);
+
+impl PartialEq for IncludedFiles {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+impl Eq for IncludedFiles {}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct WafConfig {
     #[serde(default)]
     pub mode: WafMode,
@@ -148,8 +151,8 @@ pub struct WafConfig {
     #[serde(default)]
     pub body_limit_action: WafBodyLimitAction,
     /// Path exclusions. Prefer segment-bounded trailing `/*` (e.g. `/xhttp/*`) over raw prefix
-    /// globs like `/api*` (which also match `/apifoo`). Requests containing raw or percent-decoded
-    /// `..` segments, `\`, or `\0` are never excluded.
+    /// globs like `/api*` (which also match `/apifoo`). Mid-path `*` wildcards are rejected.
+    /// Requests containing raw or percent-decoded `..` segments, `\`, or `\0` are never excluded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -163,14 +166,75 @@ pub struct WafConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules_files: Vec<PathBuf>,
     /// Files already parsed inline by `parse_seclang_directives` via `Include`.
-    /// Serialized so `referenced_files()` retains them across JSON round-trips without
-    /// causing `WafEngine::compile` to re-load them and overwrite caller settings.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    included_files: Vec<PathBuf>,
-    /// Tracks scalar settings explicitly configured via `parse_seclang_directives` so external
-    /// `rules_files` do not overwrite explicit caller overrides.
-    #[serde(default, skip_serializing_if = "SecLangOverrides::is_empty")]
-    seclang_overrides: SecLangOverrides,
+    /// Not deserializable from user-authored JSON so callers cannot suppress `rules_files`.
+    #[serde(skip)]
+    included_files: IncludedFiles,
+    /// Tracks scalar settings explicitly configured by caller (Caddyfile, JSON, or SecLang
+    /// directives) so external `rules_files` never downgrade or overwrite explicit overrides.
+    #[serde(skip)]
+    explicit_overrides: ExplicitOverrides,
+}
+
+impl<'de> Deserialize<'de> for WafConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WafConfigWire {
+            #[serde(default)]
+            mode: Option<WafMode>,
+            #[serde(default)]
+            preset_owasp: bool,
+            #[serde(default = "default_anomaly_threshold")]
+            anomaly_threshold: u32,
+            #[serde(default = "default_waf_status")]
+            status: u16,
+            #[serde(default)]
+            inspect_body: Option<bool>,
+            #[serde(default)]
+            max_body_bytes: Option<usize>,
+            #[serde(default)]
+            body_limit_action: Option<WafBodyLimitAction>,
+            #[serde(default)]
+            exclude_paths: Vec<String>,
+            #[serde(default)]
+            exclude_rules: Vec<u32>,
+            #[serde(default)]
+            exclude_categories: Vec<String>,
+            #[serde(default)]
+            exclude_ips: Vec<String>,
+            #[serde(default)]
+            rules: Vec<WafRuleConfig>,
+            #[serde(default)]
+            rules_files: Vec<PathBuf>,
+        }
+
+        let wire = WafConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            mode: wire.mode.unwrap_or_default(),
+            preset_owasp: wire.preset_owasp,
+            anomaly_threshold: wire.anomaly_threshold,
+            status: wire.status,
+            inspect_body: wire.inspect_body.unwrap_or(false),
+            max_body_bytes: wire.max_body_bytes.unwrap_or_else(default_max_body_bytes),
+            body_limit_action: wire.body_limit_action.unwrap_or_default(),
+            exclude_paths: wire.exclude_paths,
+            exclude_rules: wire.exclude_rules,
+            exclude_categories: wire.exclude_categories,
+            exclude_ips: wire.exclude_ips,
+            rules: wire.rules,
+            rules_files: wire.rules_files,
+            included_files: IncludedFiles::default(),
+            explicit_overrides: ExplicitOverrides {
+                mode: wire.mode.is_some(),
+                inspect_body: wire.inspect_body.is_some(),
+                max_body_bytes: wire.max_body_bytes.is_some(),
+                body_limit_action: wire.body_limit_action.is_some(),
+            },
+        })
+    }
 }
 
 impl Default for WafConfig {
@@ -189,8 +253,8 @@ impl Default for WafConfig {
             exclude_ips: Vec::new(),
             rules: Vec::new(),
             rules_files: Vec::new(),
-            included_files: Vec::new(),
-            seclang_overrides: SecLangOverrides::default(),
+            included_files: IncludedFiles::default(),
+            explicit_overrides: ExplicitOverrides::default(),
         }
     }
 }
@@ -212,12 +276,28 @@ fn default_rule_score() -> u32 {
 }
 
 impl WafConfig {
+    pub(crate) fn mark_explicit_mode(&mut self) {
+        self.explicit_overrides.mode = true;
+    }
+
+    pub(crate) fn mark_explicit_inspect_body(&mut self) {
+        self.explicit_overrides.inspect_body = true;
+    }
+
+    pub(crate) fn mark_explicit_max_body_bytes(&mut self) {
+        self.explicit_overrides.max_body_bytes = true;
+    }
+
+    pub(crate) fn mark_explicit_body_limit_action(&mut self) {
+        self.explicit_overrides.body_limit_action = true;
+    }
+
     /// Resolves relative `rules_files` and `included_files` entries against `base_dir`.
     pub fn resolve_relative_paths(&mut self, base_dir: &Path) {
         for path in self
             .rules_files
             .iter_mut()
-            .chain(self.included_files.iter_mut())
+            .chain(self.included_files.0.iter_mut())
         {
             if path.is_relative() {
                 *path = base_dir.join(&*path);
@@ -247,6 +327,11 @@ impl WafConfig {
             if path.is_empty() || !path.starts_with('/') || path.contains('\0') {
                 bail!("invalid waf exclude_path {path:?}; must start with '/' and contain no NUL");
             }
+            if path.strip_suffix('*').unwrap_or(path).contains('*') {
+                bail!(
+                    "invalid waf exclude_path {path:?}; wildcard '*' is only supported as a trailing prefix glob"
+                );
+            }
         }
         if !self.exclude_ips.is_empty() {
             IpSet::from_specs(&self.exclude_ips).context("invalid waf exclude_ips")?;
@@ -265,7 +350,7 @@ impl WafConfig {
         let mut out = Vec::new();
         let mut seen_out: HashSet<PathBuf> = HashSet::new();
         let mut visited_stack: HashSet<PathBuf> = HashSet::new();
-        for path in self.rules_files.iter().chain(self.included_files.iter()) {
+        for path in self.rules_files.iter().chain(self.included_files.0.iter()) {
             collect_referenced_files(path, 0, &mut visited_stack, &mut seen_out, &mut out);
         }
         out
@@ -437,7 +522,7 @@ fn parse_seclang_inner(
                         );
                     }
                 };
-                cfg.seclang_overrides.mode = true;
+                cfg.explicit_overrides.mode = true;
             }
             "secrequestbodyaccess" => {
                 let [flag] = args else {
@@ -452,7 +537,7 @@ fn parse_seclang_inner(
                         );
                     }
                 };
-                cfg.seclang_overrides.inspect_body = true;
+                cfg.explicit_overrides.inspect_body = true;
             }
             "secrequestbodylimit" => {
                 let [limit] = args else {
@@ -467,7 +552,7 @@ fn parse_seclang_inner(
                     );
                 }
                 cfg.max_body_bytes = parsed;
-                cfg.seclang_overrides.max_body_bytes = true;
+                cfg.explicit_overrides.max_body_bytes = true;
             }
             "secrequestbodylimitaction" => {
                 let [action] = args else {
@@ -484,7 +569,7 @@ fn parse_seclang_inner(
                         );
                     }
                 };
-                cfg.seclang_overrides.body_limit_action = true;
+                cfg.explicit_overrides.body_limit_action = true;
             }
             "secruleremovebyid" => {
                 if args.is_empty() {
@@ -532,8 +617,6 @@ fn parse_seclang_inner(
                     );
                 }
                 let path = resolve_include_path(raw_path, base_dir);
-                let content = read_rules_file_bounded(&path)
-                    .with_context(|| format!("line {line_no}: failed to Include {raw_path:?}"))?;
                 let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
                 if !active_includes.insert(canon.clone()) {
                     bail!(
@@ -541,8 +624,17 @@ fn parse_seclang_inner(
                         path.display()
                     );
                 }
-                if !cfg.included_files.contains(&path) {
-                    cfg.included_files.push(path.clone());
+                let content = match read_rules_file_bounded(&path) {
+                    Ok(content) => content,
+                    Err(err) => {
+                        active_includes.remove(&canon);
+                        return Err(err).with_context(|| {
+                            format!("line {line_no}: failed to Include {raw_path:?}")
+                        });
+                    }
+                };
+                if !cfg.included_files.0.contains(&path) {
+                    cfg.included_files.0.push(path.clone());
                 }
                 let res =
                     parse_seclang_inner(&content, path.parent(), cfg, depth + 1, active_includes);
@@ -582,13 +674,19 @@ fn join_seclang_lines(input: &str) -> Vec<(usize, String)> {
         let line_no = idx + 1;
         let trimmed_end = raw.trim_end_matches('\r');
         let trimmed = trimmed_end.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
         if current.is_empty() {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
             start_line = line_no;
         }
-        if let Some(without_bs) = trimmed_end.strip_suffix('\\') {
+        let trailing_backslashes = trimmed_end
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if trailing_backslashes % 2 == 1 {
+            let without_bs = &trimmed_end[..trimmed_end.len() - 1];
             if !current.is_empty() {
                 current.push(' ');
             }
@@ -693,7 +791,11 @@ fn parse_secrule(vars_str: &str, op_str: &str, actions_str: &str) -> Result<WafR
             continue;
         }
         match upper.as_str() {
-            "REQUEST_URI" | "REQUEST_URI_RAW" | "REQUEST_FILENAME" => push_target(WafTarget::Uri),
+            "REQUEST_URI" | "REQUEST_URI_RAW" => {
+                push_target(WafTarget::Uri);
+                push_target(WafTarget::Query);
+            }
+            "REQUEST_FILENAME" => push_target(WafTarget::Uri),
             "QUERY_STRING" | "ARGS_GET" | "ARGS_GET_NAMES" => push_target(WafTarget::Query),
             "ARGS" | "ARGS_NAMES" => {
                 push_target(WafTarget::Query);
@@ -843,9 +945,24 @@ fn parse_secrule(vars_str: &str, op_str: &str, actions_str: &str) -> Result<WafR
             "t" => {
                 let v = val.ok_or_else(|| anyhow!("SecRule transform t: requires a value"))?;
                 match v.to_ascii_lowercase().as_str() {
+                    "none" => case_insensitive = false,
                     "lowercase" => case_insensitive = true,
-                    "none" | "urldecode" | "urldecodeuni" | "normalisepath" | "normalizepath"
-                    | "compresswhitespace" | "removewhitespace" | "htmlentitydecode" => {}
+                    "urldecode" | "urldecodeuni" => {
+                        let all_decoded = targets.iter().all(|t| {
+                            matches!(
+                                t,
+                                WafTarget::Uri
+                                    | WafTarget::Query
+                                    | WafTarget::Cookies
+                                    | WafTarget::Body
+                            )
+                        });
+                        if !all_decoded {
+                            bail!(
+                                "SecRule transform t:{v} is only supported on URI/Query/Cookies/Body targets"
+                            );
+                        }
+                    }
                     other => bail!("unsupported SecRule transform t:{other}"),
                 }
             }
@@ -945,14 +1062,14 @@ pub fn builtin_owasp_rules() -> Vec<WafRuleConfig> {
         WafRuleConfig {
             id: 920_200,
             targets: vec![Uri, Query],
-            pattern: r"%25(?:2e|2f|5c|00)".to_owned(),
+            pattern: r"%25(?:25|2e|2f|5c|00)".to_owned(),
             case_insensitive: true,
             negate: false,
             action: WafAction::Deny,
             status: None,
             score: 5,
             category: Some("protocol".to_owned()),
-            msg: "Double-encoded path/NUL evasion detected".to_owned(),
+            msg: "Double- or triple-encoded evasion sequence detected".to_owned(),
         },
         WafRuleConfig {
             id: 920_300,
@@ -970,7 +1087,7 @@ pub fn builtin_owasp_rules() -> Vec<WafRuleConfig> {
         WafRuleConfig {
             id: 930_100,
             targets: vec![Uri, Query, Body],
-            pattern: r"(?:^|[/\\])\.\.(?:[/\\]|$)".to_owned(),
+            pattern: r"(?:^|[/\\])\.\.(?:[/\\;]|$)".to_owned(),
             case_insensitive: false,
             negate: false,
             action: WafAction::Deny,
@@ -1031,7 +1148,7 @@ pub fn builtin_owasp_rules() -> Vec<WafRuleConfig> {
         WafRuleConfig {
             id: 932_110,
             targets: vec![Uri, Query, Body],
-            pattern: r"(?:(?:;|&&|\|\|?)\s*(?:/bin/|/usr/bin/)?(?:sh|bash|dash|zsh|cat|id|whoami|uname|wget|curl|nc|ncat|python[23]?|perl|ruby|php|chmod|chown|rm\s+-rf)(?:\s|$|[;|&<>])|\$\(\s*(?:cat|id|whoami|uname|wget|curl|sh|bash)(?:\s|\)|$)|`\s*(?:cat|id|whoami|uname|wget|curl|sh|bash)(?:\s|`|$))".to_owned(),
+            pattern: r"(?:(?:;|&&|\|\|?)\s*(?:/bin/|/usr/bin/|/usr/local/bin/)(?:sh|bash|dash|zsh|cat|id|whoami|uname|wget|curl|nc|ncat|python[23]?|perl|ruby|php|chmod|chown|rm)\b|(?:;|&&|\|\|)\s*(?:whoami(?:\s|$|[;&|])|uname\s+-[a-z]|rm\s+-[rf]{1,2}\s|chmod\s+[0-7+uogax]{2,}|chown\s+\S|ncat\s+-|nc\s+-[a-z]*e\b|(?:wget|curl)\s+(?:-[a-zA-Z]+\s+)*https?://|(?:bash|sh|dash|zsh)\s+-[ic]\b|python[23]?\s+-c\b|(?:perl|ruby)\s+-e\b|php\s+-r\b|cat\s+/(?:etc|proc|var|tmp|home|root)/)|\|\s*(?:(?:bash|sh|dash|zsh)(?:\s+-[ic]\b|$)|cat\s+/(?:etc|proc|var|tmp|home|root)/|(?:wget|curl)\s+(?:-[a-zA-Z]+\s+)*https?://|whoami(?:\s|$|[;&|])|uname\s+-[a-z]|rm\s+-[rf]{1,2}\s|nc\s+-[a-z]*e\b)|\$\(\s*(?:/bin/|/usr/bin/)?(?:whoami|uname|id\s*\)|(?:cat|wget|curl|sh|bash)\s+[^)\s])|`\s*(?:/bin/|/usr/bin/)?(?:whoami|uname(?:\s+-[a-z]+)?|id|cat\s+/(?:etc|proc)/)\s*`)".to_owned(),
             case_insensitive: true,
             negate: false,
             action: WafAction::Deny,
@@ -1080,7 +1197,7 @@ pub fn builtin_owasp_rules() -> Vec<WafRuleConfig> {
         WafRuleConfig {
             id: 942_110,
             targets: vec![Query, Cookies, Body],
-            pattern: r"(?:['\x22]\s*(?:or|and)\s+(?:'?\d+'?\s*=\s*'?\d+'?|'[^']{1,32}'\s*=\s*'[^']{1,32}'|true\b)|\bor\s+1\s*=\s*1\b)".to_owned(),
+            pattern: r"(?:['\x22]\s*(?:or|and)\s+(?:'?\d+'?\s*=\s*'?\d+'?|'[^']{1,32}'\s*=\s*'[^']{1,32}'|true\s*(?:--|/\*|#|;|$))|\bor\s+1\s*=\s*1\b)".to_owned(),
             case_insensitive: true,
             negate: false,
             action: WafAction::Deny,
@@ -1141,7 +1258,7 @@ pub fn builtin_owasp_rules() -> Vec<WafRuleConfig> {
         WafRuleConfig {
             id: 941_110,
             targets: vec![Uri, Query, Cookies, Body],
-            pattern: r"\b(?:javascript|vbscript)\s*:".to_owned(),
+            pattern: r"\b(?:javascript|vbscript):(?:[^\s+]|(?:\s|\+)*(?:alert|prompt|confirm|eval|Function|void|document|window|location|fetch|import|setTimeout|setInterval)\s*[.(])".to_owned(),
             case_insensitive: true,
             negate: false,
             action: WafAction::Deny,
@@ -1218,6 +1335,7 @@ pub struct WafDecision {
     pub status: u16,
     pub total_score: u32,
     pub matched_rules: Vec<WafMatch>,
+    body_is_form_urlencoded: bool,
 }
 
 impl WafDecision {
@@ -1229,6 +1347,7 @@ impl WafDecision {
             status: default_status,
             total_score: 0,
             matched_rules: Vec::new(),
+            body_is_form_urlencoded: false,
         }
     }
 }
@@ -1247,13 +1366,15 @@ struct CompiledRule {
 struct TargetMatcher {
     positive_set: Option<RegexSet>,
     positive_rule_indices: Vec<usize>,
+    raw_only_set: Option<RegexSet>,
+    raw_only_rule_indices: Vec<usize>,
     negated_rules: Vec<(Regex, usize)>,
     has_pass: bool,
 }
 
 impl TargetMatcher {
     fn is_empty(&self) -> bool {
-        self.positive_set.is_none() && self.negated_rules.is_empty()
+        self.positive_set.is_none() && self.raw_only_set.is_none() && self.negated_rules.is_empty()
     }
 }
 
@@ -1359,6 +1480,7 @@ impl WafEngine {
         };
         let included_canon: HashSet<PathBuf> = effective
             .included_files
+            .0
             .iter()
             .map(|p| {
                 let resolved = resolve_path(p);
@@ -1377,41 +1499,49 @@ impl WafEngine {
             if included_canon.contains(&canon) {
                 continue;
             }
-            let content = read_rules_file_bounded(&path)?;
-            active_includes.insert(canon.clone());
-            parse_seclang_inner(
+            if !active_includes.insert(canon.clone()) {
+                continue;
+            }
+            let content = match read_rules_file_bounded(&path) {
+                Ok(content) => content,
+                Err(err) => {
+                    active_includes.remove(&canon);
+                    return Err(err);
+                }
+            };
+            let res = parse_seclang_inner(
                 &content,
                 path.parent(),
                 &mut files_cfg,
-                1,
+                0,
                 &mut active_includes,
-            )
-            .with_context(|| format!("in WAF rules file {}", path.display()))?;
+            );
             active_includes.remove(&canon);
+            res.with_context(|| format!("in WAF rules file {}", path.display()))?;
         }
 
         // Apply scalar directives from external rules_files only when the caller did not
-        // explicitly override them.
-        if files_cfg.seclang_overrides.mode
-            && !effective.seclang_overrides.mode
+        // explicitly override them (via Caddyfile, JSON, or inline SecLang directives).
+        if files_cfg.explicit_overrides.mode
+            && !effective.explicit_overrides.mode
             && effective.mode == WafMode::On
         {
             effective.mode = files_cfg.mode;
         }
-        if files_cfg.seclang_overrides.inspect_body
-            && !effective.seclang_overrides.inspect_body
+        if files_cfg.explicit_overrides.inspect_body
+            && !effective.explicit_overrides.inspect_body
             && !effective.inspect_body
         {
             effective.inspect_body = files_cfg.inspect_body;
         }
-        if files_cfg.seclang_overrides.max_body_bytes
-            && !effective.seclang_overrides.max_body_bytes
+        if files_cfg.explicit_overrides.max_body_bytes
+            && !effective.explicit_overrides.max_body_bytes
             && effective.max_body_bytes == DEFAULT_MAX_BODY_BYTES
         {
             effective.max_body_bytes = files_cfg.max_body_bytes;
         }
-        if files_cfg.seclang_overrides.body_limit_action
-            && !effective.seclang_overrides.body_limit_action
+        if files_cfg.explicit_overrides.body_limit_action
+            && !effective.explicit_overrides.body_limit_action
             && effective.body_limit_action == WafBodyLimitAction::Skip
         {
             effective.body_limit_action = files_cfg.body_limit_action;
@@ -1468,6 +1598,8 @@ impl WafEngine {
         let mut has_pass_rules = false;
         let mut pos_patterns: [Vec<String>; WafTarget::STATIC_COUNT] = Default::default();
         let mut pos_indices: [Vec<usize>; WafTarget::STATIC_COUNT] = Default::default();
+        let mut raw_only_patterns: [Vec<String>; WafTarget::STATIC_COUNT] = Default::default();
+        let mut raw_only_indices: [Vec<usize>; WafTarget::STATIC_COUNT] = Default::default();
         let mut neg_rules: [Vec<(Regex, usize)>; WafTarget::STATIC_COUNT] = Default::default();
         let mut target_has_pass = [false; WafTarget::STATIC_COUNT];
 
@@ -1491,6 +1623,9 @@ impl WafEngine {
             if is_pass {
                 has_pass_rules = true;
             }
+            // Built-in CRLF rule 920_300 must inspect raw URI/Query only (never percent-decoded
+            // `%0A` newlines such as legitimate GraphQL-over-GET queries).
+            let raw_only_uri_query = rule.id == 920_300 && !rule.negate;
             let rule_idx = compiled_rules.len();
             let eff_pat =
                 build_effective_pattern(&rule.pattern, rule.case_insensitive).into_owned();
@@ -1520,6 +1655,11 @@ impl WafEngine {
                                 format!("failed to compile negated waf rule {}", rule.id)
                             })?;
                         neg_rules[tidx].push((re, rule_idx));
+                    } else if raw_only_uri_query
+                        && matches!(target, WafTarget::Uri | WafTarget::Query)
+                    {
+                        raw_only_patterns[tidx].push(eff_pat.clone());
+                        raw_only_indices[tidx].push(rule_idx);
                     } else {
                         pos_patterns[tidx].push(eff_pat.clone());
                         pos_indices[tidx].push(rule_idx);
@@ -1560,9 +1700,22 @@ impl WafEngine {
                         .context("failed to compile WAF target RegexSet")?,
                 )
             };
+            let raw_only_set = if raw_only_patterns[tidx].is_empty() {
+                None
+            } else {
+                Some(
+                    RegexSetBuilder::new(&raw_only_patterns[tidx])
+                        .size_limit(REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                        .build()
+                        .context("failed to compile WAF raw-only target RegexSet")?,
+                )
+            };
             targets[tidx] = TargetMatcher {
                 positive_set,
                 positive_rule_indices: std::mem::take(&mut pos_indices[tidx]),
+                raw_only_set,
+                raw_only_rule_indices: std::mem::take(&mut raw_only_indices[tidx]),
                 negated_rules: std::mem::take(&mut neg_rules[tidx]),
                 has_pass: target_has_pass[tidx],
             };
@@ -1590,6 +1743,8 @@ impl WafEngine {
                 TargetMatcher {
                     positive_set,
                     positive_rule_indices: indices,
+                    raw_only_set: None,
+                    raw_only_rule_indices: Vec::new(),
                     negated_rules: negs,
                     has_pass: hdr_has_pass,
                 },
@@ -1652,8 +1807,9 @@ impl WafEngine {
     }
 
     /// Returns `true` only when body inspection is enabled, the request is not excluded,
-    /// has a body-bearing HTTP method, is NOT a protocol upgrade (`Upgrade`), and has an
-    /// inspectable text/JSON/form/XML/multipart `Content-Type`.
+    /// has a body-bearing HTTP method, is NOT a WebSocket upgrade (`GET` is already excluded),
+    /// and either has an inspectable text/JSON/form/XML/multipart `Content-Type` or omits
+    /// `Content-Type` on a body-bearing `POST`/`PUT`/`PATCH` request.
     pub fn should_inspect_body(
         &self,
         method: &Method,
@@ -1667,30 +1823,55 @@ impl WafEngine {
         if self.static_matcher(&WafTarget::Body).is_empty() {
             return false;
         }
+        // WebSocket upgrades (RFC 6455) always use GET and are excluded here; arbitrary `Upgrade`
+        // headers on POST/PUT/PATCH must NOT bypass Phase 2 WAF body inspection.
         if matches!(
             *method,
             Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE | Method::CONNECT
         ) {
             return false;
         }
-        if headers.contains_key(header::UPGRADE) {
-            return false;
-        }
         if self.is_excluded(path, client_ip) {
             return false;
         }
-        headers.get_all(header::CONTENT_TYPE).iter().any(|ct_val| {
+        let mut saw_nonempty_content_type = false;
+        for ct_val in headers.get_all(header::CONTENT_TYPE) {
             let Ok(ct_str) = ct_val.to_str() else {
-                return false;
+                continue;
             };
-            let mime = ct_str
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            is_inspectable_content_type(&mime)
-        })
+            for part in ct_str.split(',') {
+                let mime = part
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !mime.is_empty() {
+                    saw_nonempty_content_type = true;
+                }
+                if is_inspectable_content_type(&mime) {
+                    return true;
+                }
+            }
+        }
+        if !saw_nonempty_content_type {
+            let has_nonempty_body = headers.contains_key(header::TRANSFER_ENCODING)
+                || headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .is_none_or(|len| len > 0);
+            if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+                return has_nonempty_body;
+            }
+            return headers.contains_key(header::TRANSFER_ENCODING)
+                || headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .is_some_and(|len| len > 0);
+        }
+        false
     }
 
     #[inline]
@@ -1708,6 +1889,7 @@ impl WafEngine {
         client_ip: Option<IpAddr>,
     ) -> WafDecision {
         let mut decision = WafDecision::allow(self.status);
+        decision.body_is_form_urlencoded = headers_are_form_urlencoded(headers);
         if !self.is_enabled() || self.is_excluded(path, client_ip) {
             return decision;
         }
@@ -1718,10 +1900,13 @@ impl WafEngine {
             return decision;
         }
 
-        // URI (inspect raw if percent-encoded to catch double-encoding, plus decoded form)
+        // URI (raw-only CRLF rules + raw positive rules when percent-encoded + decoded full eval)
         let uri_matcher = self.static_matcher(&WafTarget::Uri);
         if !uri_matcher.is_empty() {
-            if path.contains('%') && self.eval_matcher(uri_matcher, path, &mut decision) {
+            if self.eval_raw_only(uri_matcher, path, &mut decision) {
+                return decision;
+            }
+            if path.contains('%') && self.eval_positive_only(uri_matcher, path, &mut decision) {
                 return decision;
             }
             let decoded = normalize_percent_decoded(path, false);
@@ -1736,7 +1921,12 @@ impl WafEngine {
             if let Some(q) = query
                 && !q.is_empty()
             {
-                if q.contains('%') && self.eval_matcher(query_matcher, q, &mut decision) {
+                if self.eval_raw_only(query_matcher, q, &mut decision) {
+                    return decision;
+                }
+                if (q.contains('%') || q.contains('+'))
+                    && self.eval_positive_only(query_matcher, q, &mut decision)
+                {
                     return decision;
                 }
                 let decoded = normalize_percent_decoded(q, true);
@@ -1752,83 +1942,67 @@ impl WafEngine {
 
         // User-Agent
         let ua_matcher = self.static_matcher(&WafTarget::UserAgent);
-        if !ua_matcher.is_empty() {
-            let mut saw_ua = false;
-            for val in headers.get_all(header::USER_AGENT) {
-                saw_ua = true;
-                let text = String::from_utf8_lossy(val.as_bytes());
-                if self.eval_matcher(ua_matcher, &text, &mut decision) {
-                    return decision;
-                }
-            }
-            if !saw_ua
-                && !ua_matcher.negated_rules.is_empty()
-                && self.eval_negated_only(ua_matcher, "", &mut decision)
-            {
-                return decision;
-            }
+        if !ua_matcher.is_empty()
+            && self.eval_header_values(
+                ua_matcher,
+                headers.get_all(header::USER_AGENT),
+                false,
+                &mut decision,
+            )
+        {
+            return decision;
         }
 
         // Specific per-header targets (REQUEST_HEADERS:<Name>)
         for (hdr_name, matcher) in &self.header_targets {
-            let mut saw_hdr = false;
-            for val in headers.get_all(hdr_name) {
-                saw_hdr = true;
-                let text = String::from_utf8_lossy(val.as_bytes());
-                if self.eval_matcher(matcher, &text, &mut decision) {
-                    return decision;
-                }
-            }
-            if !saw_hdr
-                && !matcher.negated_rules.is_empty()
-                && self.eval_negated_only(matcher, "", &mut decision)
-            {
+            if self.eval_header_values(matcher, headers.get_all(hdr_name), false, &mut decision) {
                 return decision;
             }
         }
 
-        // Cookies
+        // Cookies (percent-decoded WITHOUT turning '+' into space, preserving base64 cookie values)
         let cookie_matcher = self.static_matcher(&WafTarget::Cookies);
-        if !cookie_matcher.is_empty() {
-            let mut saw_cookie = false;
-            for val in headers.get_all(header::COOKIE) {
-                saw_cookie = true;
-                let raw = String::from_utf8_lossy(val.as_bytes());
-                if raw.contains('%') && self.eval_matcher(cookie_matcher, &raw, &mut decision) {
-                    return decision;
-                }
-                let decoded = normalize_percent_decoded(&raw, true);
-                if self.eval_matcher(cookie_matcher, &decoded, &mut decision) {
-                    return decision;
-                }
-            }
-            if !saw_cookie
-                && !cookie_matcher.negated_rules.is_empty()
-                && self.eval_negated_only(cookie_matcher, "", &mut decision)
-            {
-                return decision;
-            }
+        if !cookie_matcher.is_empty()
+            && self.eval_header_values(
+                cookie_matcher,
+                headers.get_all(header::COOKIE),
+                true,
+                &mut decision,
+            )
+        {
+            return decision;
         }
 
         // All request headers
         let headers_matcher = self.static_matcher(&WafTarget::Headers);
         if !headers_matcher.is_empty() {
-            if headers.is_empty() {
-                if !headers_matcher.negated_rules.is_empty()
-                    && self.eval_negated_only(headers_matcher, "", &mut decision)
-                {
-                    return decision;
-                }
-            } else {
+            if headers_matcher.negated_rules.is_empty() {
                 for (name, val) in headers {
                     let raw = String::from_utf8_lossy(val.as_bytes());
                     let mut line = String::with_capacity(name.as_str().len() + 2 + raw.len());
                     line.push_str(name.as_str());
                     line.push_str(": ");
                     line.push_str(&raw);
-                    if self.eval_matcher(headers_matcher, &line, &mut decision) {
+                    if self.eval_positive_only(headers_matcher, &line, &mut decision) {
                         return decision;
                     }
+                }
+            } else {
+                let lines: Vec<String> = headers
+                    .iter()
+                    .map(|(name, val)| {
+                        let raw = String::from_utf8_lossy(val.as_bytes());
+                        let mut line = String::with_capacity(name.as_str().len() + 2 + raw.len());
+                        line.push_str(name.as_str());
+                        line.push_str(": ");
+                        line.push_str(&raw);
+                        line
+                    })
+                    .collect();
+                let refs: Vec<Cow<'_, str>> =
+                    lines.iter().map(|s| Cow::Borrowed(s.as_str())).collect();
+                if self.eval_multi_with_negated(headers_matcher, &refs, &[], &mut decision) {
+                    return decision;
                 }
             }
         }
@@ -1858,15 +2032,238 @@ impl WafEngine {
             return prior;
         }
         let raw = String::from_utf8_lossy(body);
-        if raw.contains('%') && self.eval_matcher(body_matcher, &raw, &mut prior) {
+        let plus_as_space = prior.body_is_form_urlencoded;
+        if (raw.contains('%') || (plus_as_space && raw.contains('+')))
+            && self.eval_positive_only(body_matcher, &raw, &mut prior)
+        {
             return prior;
         }
-        let decoded = normalize_percent_decoded(&raw, true);
+        let decoded = normalize_percent_decoded(&raw, plus_as_space);
         let _ = self.eval_matcher(body_matcher, &decoded, &mut prior);
         prior
     }
 
-    /// Evaluates all rules in `matcher` against `value`.
+    fn eval_header_values(
+        &self,
+        matcher: &TargetMatcher,
+        values: header::GetAll<'_, header::HeaderValue>,
+        percent_decode: bool,
+        decision: &mut WafDecision,
+    ) -> bool {
+        if matcher.negated_rules.is_empty() {
+            for val in values {
+                let raw = String::from_utf8_lossy(val.as_bytes());
+                if percent_decode {
+                    if raw.contains('%') && self.eval_positive_only(matcher, &raw, decision) {
+                        return true;
+                    }
+                    let decoded = normalize_percent_decoded(&raw, false);
+                    if self.eval_positive_only(matcher, &decoded, decision) {
+                        return true;
+                    }
+                } else if self.eval_positive_only(matcher, &raw, decision) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        let raw_owned: Vec<Cow<'_, str>> = values
+            .iter()
+            .map(|val| String::from_utf8_lossy(val.as_bytes()))
+            .collect();
+        if percent_decode {
+            let mut raw_pct = Vec::new();
+            let mut decoded_vals = Vec::with_capacity(raw_owned.len());
+            for raw in &raw_owned {
+                if raw.contains('%') {
+                    raw_pct.push(raw.as_ref());
+                }
+                decoded_vals.push(normalize_percent_decoded(raw, false));
+            }
+            self.eval_multi_with_negated(matcher, &decoded_vals, &raw_pct, decision)
+        } else {
+            self.eval_multi_with_negated(matcher, &raw_owned, &[], decision)
+        }
+    }
+
+    /// Evaluates multi-value header/cookie targets containing negated rules so that:
+    /// 1) positive `Pass` rules short-circuit first,
+    /// 2) negated `Pass` rules fire ONLY when NO value matches their regex,
+    /// 3) positive `Log`/`Deny` rules run across raw + decoded values,
+    /// 4) negated `Log`/`Deny` rules run across decoded values (or `""` if absent).
+    fn eval_multi_with_negated(
+        &self,
+        matcher: &TargetMatcher,
+        decoded_values: &[Cow<'_, str>],
+        raw_values: &[&str],
+        decision: &mut WafDecision,
+    ) -> bool {
+        // 1. Evaluate `Pass` rules (positive first, then negated requiring ALL values not to match).
+        if matcher.has_pass {
+            if let Some(set) = &matcher.positive_set {
+                for raw in raw_values {
+                    for pat_idx in set.matches(raw).into_iter() {
+                        let rule_idx = matcher.positive_rule_indices[pat_idx];
+                        if self.rules[rule_idx].action == WafAction::Pass {
+                            return self.record_match(rule_idx, decision);
+                        }
+                    }
+                }
+                for val in decoded_values {
+                    for pat_idx in set.matches(val).into_iter() {
+                        let rule_idx = matcher.positive_rule_indices[pat_idx];
+                        if self.rules[rule_idx].action == WafAction::Pass {
+                            return self.record_match(rule_idx, decision);
+                        }
+                    }
+                }
+            }
+            for (re, rule_idx) in &matcher.negated_rules {
+                if self.rules[*rule_idx].action == WafAction::Pass {
+                    let any_match = if decoded_values.is_empty() {
+                        re.is_match("")
+                    } else {
+                        decoded_values.iter().any(|v| re.is_match(v))
+                    };
+                    if !any_match {
+                        return self.record_match(*rule_idx, decision);
+                    }
+                }
+            }
+        }
+
+        if decision.blocked {
+            return false;
+        }
+
+        // 2. Evaluate non-Pass positive rules across raw + decoded values.
+        if let Some(set) = &matcher.positive_set {
+            for raw in raw_values {
+                for pat_idx in set.matches(raw).into_iter() {
+                    let rule_idx = matcher.positive_rule_indices[pat_idx];
+                    if self.rules[rule_idx].action == WafAction::Pass {
+                        continue;
+                    }
+                    if self.record_match(rule_idx, decision) {
+                        return true;
+                    }
+                    if decision.blocked {
+                        return false;
+                    }
+                }
+            }
+            for val in decoded_values {
+                for pat_idx in set.matches(val).into_iter() {
+                    let rule_idx = matcher.positive_rule_indices[pat_idx];
+                    if self.rules[rule_idx].action == WafAction::Pass {
+                        continue;
+                    }
+                    if self.record_match(rule_idx, decision) {
+                        return true;
+                    }
+                    if decision.blocked {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // 3. Evaluate non-Pass negated rules across decoded values (or `""` if absent).
+        for (re, rule_idx) in &matcher.negated_rules {
+            if self.rules[*rule_idx].action == WafAction::Pass {
+                continue;
+            }
+            let triggered = if decoded_values.is_empty() {
+                !re.is_match("")
+            } else {
+                decoded_values.iter().any(|v| !re.is_match(v))
+            };
+            if triggered {
+                if self.record_match(*rule_idx, decision) {
+                    return true;
+                }
+                if decision.blocked {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    fn eval_raw_only(
+        &self,
+        matcher: &TargetMatcher,
+        raw_value: &str,
+        decision: &mut WafDecision,
+    ) -> bool {
+        let Some(set) = &matcher.raw_only_set else {
+            return false;
+        };
+        if decision.blocked {
+            return false;
+        }
+        for pat_idx in set.matches(raw_value).into_iter() {
+            let rule_idx = matcher.raw_only_rule_indices[pat_idx];
+            if self.record_match(rule_idx, decision) {
+                return true;
+            }
+            if decision.blocked {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Evaluates only `positive_set` in `matcher` against `value` (used on raw percent-encoded
+    /// inputs so negated `Pass`/`Deny` rules never misfire before decoding).
+    fn eval_positive_only(
+        &self,
+        matcher: &TargetMatcher,
+        value: &str,
+        decision: &mut WafDecision,
+    ) -> bool {
+        let Some(set) = &matcher.positive_set else {
+            return false;
+        };
+        if decision.blocked {
+            if !matcher.has_pass {
+                return false;
+            }
+            for pat_idx in set.matches(value).into_iter() {
+                let rule_idx = matcher.positive_rule_indices[pat_idx];
+                if self.rules[rule_idx].action == WafAction::Pass {
+                    return self.record_match(rule_idx, decision);
+                }
+            }
+            return false;
+        }
+
+        let matches = set.matches(value);
+        if matcher.has_pass {
+            for pat_idx in matches.iter() {
+                let rule_idx = matcher.positive_rule_indices[pat_idx];
+                if self.rules[rule_idx].action == WafAction::Pass {
+                    return self.record_match(rule_idx, decision);
+                }
+            }
+        }
+        for pat_idx in matches.into_iter() {
+            let rule_idx = matcher.positive_rule_indices[pat_idx];
+            if self.rules[rule_idx].action == WafAction::Pass {
+                continue;
+            }
+            if self.record_match(rule_idx, decision) {
+                return true;
+            }
+            if decision.blocked {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Evaluates all rules in `matcher` against `value` (decoded/normalized form).
     /// Returns `true` if inspection should short-circuit (explicit `Pass`, or already `blocked`
     /// when no `Pass` rules exist in the engine).
     fn eval_matcher(
@@ -1875,7 +2272,7 @@ impl WafEngine {
         value: &str,
         decision: &mut WafDecision,
     ) -> bool {
-        if matcher.is_empty() {
+        if matcher.positive_set.is_none() && matcher.negated_rules.is_empty() {
             return false;
         }
         // When already blocked (only reachable if `self.has_pass_rules` is true), only check
@@ -1991,6 +2388,7 @@ impl WafEngine {
         let rule = &self.rules[rule_idx];
         match rule.action {
             WafAction::Pass => {
+                let form_flag = decision.body_is_form_urlencoded;
                 *decision = WafDecision {
                     blocked: false,
                     detected: false,
@@ -1998,6 +2396,7 @@ impl WafEngine {
                     status: self.status,
                     total_score: 0,
                     matched_rules: Vec::new(),
+                    body_is_form_urlencoded: form_flag,
                 };
                 return true;
             }
@@ -2036,8 +2435,24 @@ impl WafEngine {
     }
 }
 
+fn headers_are_form_urlencoded(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CONTENT_TYPE).iter().any(|ct_val| {
+        let Ok(ct_str) = ct_val.to_str() else {
+            return false;
+        };
+        ct_str.split(',').any(|part| {
+            part.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+    })
+}
+
 fn is_inspectable_content_type(mime: &str) -> bool {
     if mime.is_empty()
+        || mime == "text/event-stream"
         || mime == "application/grpc"
         || mime.starts_with("application/grpc+")
         || mime == "application/octet-stream"
@@ -2052,9 +2467,11 @@ fn is_inspectable_content_type(mime: &str) -> bool {
         || mime.ends_with("+xml")
         || mime == "multipart/form-data"
         || mime == "application/graphql"
+        || mime == "application/javascript"
+        || mime == "application/ecmascript"
 }
 
-/// Applies up to 2 passes of percent-decoding (plus `+` -> space when `plus_as_space` is true)
+/// Applies up to 4 passes of percent-decoding (plus `+` -> space when `plus_as_space` is true)
 /// without ever panicking on invalid UTF-8 or malformed percent escapes.
 fn normalize_percent_decoded(input: &str, plus_as_space: bool) -> Cow<'_, str> {
     let needs_plus = plus_as_space && input.contains('+');
@@ -2067,7 +2484,7 @@ fn normalize_percent_decoded(input: &str, plus_as_space: bool) -> Cow<'_, str> {
     } else {
         input.to_owned()
     };
-    for _ in 0..2 {
+    for _ in 0..4 {
         if !current.contains('%') {
             break;
         }
@@ -2388,14 +2805,18 @@ mod tests {
             Some("10.0.0.1".parse().unwrap()),
         ));
 
+        // Arbitrary `Upgrade` header on POST/PUT/PATCH must NOT bypass Phase 2 body inspection;
+        // genuine WebSocket upgrades use GET (already skipped above).
         let mut ws_hdrs = json_hdrs.clone();
         ws_hdrs.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-        assert!(!engine.should_inspect_body(&Method::POST, &ws_hdrs, "/ws", None));
+        assert!(engine.should_inspect_body(&Method::POST, &ws_hdrs, "/ws", None));
+        assert!(!engine.should_inspect_body(&Method::GET, &ws_hdrs, "/ws", None));
 
         for ct in [
             "application/grpc",
             "application/grpc+proto",
             "application/octet-stream",
+            "text/event-stream",
             "image/png",
         ] {
             let mut m = HeaderMap::new();
@@ -2411,6 +2832,8 @@ mod tests {
             "application/problem+json",
             "multipart/form-data; boundary=abc",
             "text/plain",
+            "application/javascript",
+            "application/octet-stream, application/json; charset=utf-8",
         ] {
             let mut m = HeaderMap::new();
             m.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -2419,6 +2842,17 @@ mod tests {
                 "{ct}"
             );
         }
+        // Missing or empty Content-Type on POST/PUT/PATCH with body inspects; explicit Content-Length: 0 skips.
+        assert!(engine.should_inspect_body(&Method::POST, &HeaderMap::new(), "/submit", None));
+        let mut empty_ct = HeaderMap::new();
+        empty_ct.insert(header::CONTENT_TYPE, HeaderValue::from_static("   "));
+        assert!(
+            engine.should_inspect_body(&Method::POST, &empty_ct, "/submit", None),
+            "empty Content-Type header must fall through to missing-Content-Type inspection"
+        );
+        let mut zero_len = HeaderMap::new();
+        zero_len.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        assert!(!engine.should_inspect_body(&Method::POST, &zero_len, "/submit", None));
     }
 
     #[test]
@@ -2462,7 +2896,7 @@ SecRule REQUEST_METHOD "!@streq GET" "id:2003,phase:1,log,msg:'Non-GET method'"
         assert!(cfg.exclude_rules.contains(&942_140));
         assert!(cfg.exclude_rules.contains(&941_101));
         assert_eq!(cfg.rules.len(), 3);
-        assert_eq!(cfg.included_files.len(), 1);
+        assert_eq!(cfg.included_files.0.len(), 1);
         assert_eq!(cfg.referenced_files().len(), 1);
 
         let engine = WafEngine::compile(&cfg).unwrap();
@@ -2572,7 +3006,46 @@ SecRule REQUEST_METHOD "!@streq GET" "id:2003,phase:1,log,msg:'Non-GET method'"
             None,
         );
         assert!(!d.blocked && d.detected);
-        assert_eq!(decoded.referenced_files().len(), 1);
+        // User-authored JSON must NOT be able to spoof internal `included_files` or `seclang_overrides`.
+        assert!(serde_json::from_str::<WafConfig>(r#"{"included_files":["base.conf"]}"#).is_err());
+        assert!(
+            serde_json::from_str::<WafConfig>(r#"{"seclang_overrides":{"mode":true}}"#).is_err()
+        );
+
+        // Explicit JSON `"mode": "on"` must NOT be downgraded by vendor rules_file containing DetectionOnly.
+        std::fs::write(
+            dir.join("vendor_detect.conf"),
+            "SecRuleEngine DetectionOnly\nSecRule ARGS \"@contains vblock\" \"id:3099,deny\"\n",
+        )
+        .unwrap();
+        let json_explicit_on = serde_json::json!({
+            "mode": "on",
+            "rules_files": [dir.join("vendor_detect.conf")],
+        })
+        .to_string();
+        let explicit_on_cfg: WafConfig = serde_json::from_str(&json_explicit_on).unwrap();
+        let explicit_on_engine = WafEngine::compile(&explicit_on_cfg).unwrap();
+        assert_eq!(explicit_on_engine.mode(), WafMode::On);
+        let d_block = explicit_on_engine.inspect_request(
+            "GET",
+            "/",
+            Some("x=vblock"),
+            &HeaderMap::new(),
+            None,
+        );
+        assert!(
+            d_block.blocked,
+            "explicit JSON mode:on must not be downgraded"
+        );
+
+        // Explicit Caddyfile marker `mark_explicit_mode()` also prevents downgrade.
+        let mut marked_cfg = WafConfig {
+            mode: WafMode::On,
+            rules_files: vec![dir.join("vendor_detect.conf")],
+            ..WafConfig::default()
+        };
+        marked_cfg.mark_explicit_mode();
+        assert_eq!(WafEngine::compile(&marked_cfg).unwrap().mode(), WafMode::On);
 
         // External rules_files must NOT overwrite explicit caller overrides and must dedup by ID.
         let mut override_cfg = WafConfig {
@@ -2879,5 +3352,216 @@ SecRule REQUEST_BODY "@contains badbody" "id:6003,phase:2,deny"
             HeaderValue::from_static("application/json; charset=utf-8"),
         );
         assert!(engine.should_inspect_body(&Method::POST, &multi_ct, "/api", None));
+    }
+
+    #[test]
+    fn pass2_waf_bypasses_false_positives_and_seclang_edge_cases() {
+        let engine = owasp_engine();
+        let ip: IpAddr = "203.0.113.55".parse().unwrap();
+
+        // 1. OWASP false-positive fixes: GraphQL GET with %0A, Markdown tables, HTML entities,
+        // pipe-delimited REST params, "JavaScript: The Good Parts", '"yes" and true', base64 cookies,
+        // JSON '+' preservation.
+        for (path, query) in [
+            (
+                "/graphql",
+                Some("query=%7B%0A%20%20user%20%7B%20id%20%7D%0A%7D"),
+            ),
+            ("/items", Some("fields=name|id&limit=10")),
+            ("/search", Some("q=JavaScript:+The+Good+Parts")),
+            // Legitimate OAuth/login redirect URL with %2520 (double-encoded space) must pass!
+            ("/login", Some("next=%2Fsearch%3Fq%3Dhello%2520world")),
+        ] {
+            let d = engine.inspect_request("GET", path, query, &HeaderMap::new(), Some(ip));
+            assert!(
+                !d.blocked && !d.detected,
+                "false positive on {path} {query:?}: {d:?}"
+            );
+        }
+        let mut json_hdrs = HeaderMap::new();
+        json_hdrs.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        json_hdrs.insert(
+            header::COOKIE,
+            HeaderValue::from_static("tok=abc+or+1=1+def==; id=123"),
+        );
+        let p1 = engine.inspect_request("POST", "/api/docs", None, &json_hdrs, Some(ip));
+        assert!(!p1.blocked && !p1.detected, "cookie '+' corrupted: {p1:?}");
+        let benign_json = br#"{"title":"JavaScript: The Good Parts","md":"| id | name | cat |\n|---|---|---|\n| 1 | a | b |","html":"&amp; id &nbsp; cat","expr":"a+or+1=1","quote":"She said \"yes\" and true friends agreed","code":"a || id; Backend | Python; `curl https://example.com`"}"#;
+        let p2 = engine.inspect_body("/api/docs", Some(ip), benign_json, p1);
+        assert!(
+            !p2.blocked && !p2.detected,
+            "false positive on legitimate JSON/Markdown/HTML body: {p2:?}"
+        );
+
+        // 2. Real attacks still blocked: raw CRLF, triple-encoding, `..;` matrix traversal,
+        // javascript:alert(1), ' OR true--, RCE commands, form body `+` -> space SQLi.
+        assert!(
+            engine
+                .inspect_request(
+                    "GET",
+                    "/bad\r\nX-Evil: 1",
+                    None,
+                    &HeaderMap::new(),
+                    Some(ip)
+                )
+                .blocked
+        );
+        assert!(
+            engine
+                .inspect_request(
+                    "GET",
+                    "/%25252e%25252e%25252fetc/passwd",
+                    None,
+                    &HeaderMap::new(),
+                    Some(ip),
+                )
+                .blocked
+        );
+        assert!(
+            engine
+                .inspect_request(
+                    "GET",
+                    "/x",
+                    Some("q=%25253cscript%25253ealert(1)%25253c/script%25253e"),
+                    &HeaderMap::new(),
+                    Some(ip),
+                )
+                .blocked,
+            "triple-encoded XSS must still block"
+        );
+        assert!(
+            engine
+                .inspect_request(
+                    "GET",
+                    "/public/..;/admin",
+                    None,
+                    &HeaderMap::new(),
+                    Some(ip)
+                )
+                .blocked
+        );
+        assert!(
+            engine
+                .inspect_request(
+                    "GET",
+                    "/x",
+                    Some("u=javascript:alert(1)"),
+                    &HeaderMap::new(),
+                    Some(ip),
+                )
+                .blocked
+        );
+        assert!(
+            engine
+                .inspect_request(
+                    "GET",
+                    "/x",
+                    Some("u=admin'+OR+true--"),
+                    &HeaderMap::new(),
+                    Some(ip),
+                )
+                .blocked
+        );
+        let mut form_hdrs = HeaderMap::new();
+        form_hdrs.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let fp1 = engine.inspect_request("POST", "/login", None, &form_hdrs, Some(ip));
+        let fp2 = engine.inspect_body("/login", Some(ip), b"user=1+UNION+SELECT+1", fp1);
+        assert!(fp2.blocked, "form-urlencoded '+' SQLi must block: {fp2:?}");
+
+        // 3. Negated Pass cannot be bypassed by percent-encoding one char (`/%61dmin`) or
+        // by sending two headers (one clean, one evil).
+        let mut neg_cfg = WafConfig {
+            mode: WafMode::On,
+            preset_owasp: true,
+            ..WafConfig::default()
+        };
+        parse_seclang_directives(
+            r#"
+SecRule REQUEST_FILENAME "!@contains /admin" "id:7001,phase:1,pass"
+SecRule REQUEST_HEADERS:X-Custom "!@contains evil" "id:7002,phase:1,pass"
+"#,
+            None,
+            &mut neg_cfg,
+        )
+        .unwrap();
+        let neg_engine = WafEngine::compile(&neg_cfg).unwrap();
+        let mut two_hdrs = HeaderMap::new();
+        two_hdrs.append("x-custom", HeaderValue::from_static("clean"));
+        two_hdrs.append("x-custom", HeaderValue::from_static("very-evil"));
+        let d_bypass = neg_engine.inspect_request(
+            "GET",
+            "/%61dmin",
+            Some("q=1+UNION+SELECT+1"),
+            &two_hdrs,
+            Some(ip),
+        );
+        assert!(
+            d_bypass.blocked && !d_bypass.passed,
+            "negated Pass must NOT fire on raw /%61dmin or first clean header: {d_bypass:?}"
+        );
+
+        // 4. SecLang fixes: t:none resets t:lowercase, unsupported transforms rejected,
+        // continuation skips `# comment` lines & respects even `\\`, REQUEST_URI matches query,
+        // mid-path `*` in exclude_paths rejected.
+        let mut sec_cfg = WafConfig::default();
+        parse_seclang_directives(
+            r#"
+SecRule REQUEST_URI "@contains secret=1" \
+# comment inside continuation must be skipped
+    "id:7101,phase:1,deny,t:lowercase,t:none"
+"#,
+            None,
+            &mut sec_cfg,
+        )
+        .unwrap();
+        assert!(
+            !sec_cfg.rules[0].case_insensitive,
+            "t:none must reset t:lowercase"
+        );
+        let sec_engine = WafEngine::compile(&sec_cfg).unwrap();
+        assert!(
+            sec_engine
+                .inspect_request("GET", "/ok", Some("secret=1"), &HeaderMap::new(), None)
+                .blocked,
+            "REQUEST_URI must inspect query string too"
+        );
+        assert!(
+            !sec_engine
+                .inspect_request("GET", "/ok", Some("SECRET=1"), &HeaderMap::new(), None)
+                .blocked,
+            "t:none must enforce case sensitivity"
+        );
+        assert!(
+            parse_seclang_directives(
+                "SecRule ARGS \"@contains x\" \"id:7102,deny,t:htmlEntityDecode\"",
+                None,
+                &mut WafConfig::default(),
+            )
+            .is_err(),
+            "unsupported t:htmlEntityDecode must error"
+        );
+        assert!(
+            parse_seclang_directives(
+                "SecRule REQUEST_HEADERS:Host \"@contains x\" \"id:7103,deny,t:urlDecode\"",
+                None,
+                &mut WafConfig::default(),
+            )
+            .is_err(),
+            "t:urlDecode on non-decoded header target must error"
+        );
+        let bad_excl = WafConfig {
+            exclude_paths: vec!["/api/*/health".to_owned()],
+            ..WafConfig::default()
+        };
+        assert!(
+            bad_excl.validate(None).is_err(),
+            "mid-path '*' must fail validation"
+        );
     }
 }

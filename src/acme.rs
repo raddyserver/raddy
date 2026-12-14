@@ -42,6 +42,7 @@ const ACME_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const ACME_POLL_TIMEOUT: Duration = Duration::from_secs(150);
 const ACME_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
 const DNS_CLEANUP_GRACE: Duration = Duration::from_secs(10);
+const DNS_RETRY_CLEANUP_GRACE: Duration = Duration::from_secs(30);
 const DNS_INITIAL_PROPAGATION_DELAY: Duration = Duration::from_secs(2);
 const DNS_PROPAGATION_TIMEOUT: Duration = Duration::from_secs(120);
 const DNS_AUTH_NS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -108,6 +109,7 @@ impl DnsResolvers {
         options.cache_size = 0;
         options.timeout = DNS_QUERY_TIMEOUT;
         options.attempts = 1;
+        options.ndots = 0;
         let cloudflare = Resolver::builder_with_config(
             ResolverConfig::udp_and_tcp(&CLOUDFLARE),
             TokioRuntimeProvider::default(),
@@ -122,10 +124,11 @@ impl DnsResolvers {
 
     async fn authoritative_resolver_for_zone(&self, zone: &str) -> Option<TokioResolver> {
         let lookup = async {
-            let ns = match self.cloudflare.ns_lookup(zone).await {
+            let zone_fqdn = ensure_fqdn(zone);
+            let ns = match self.cloudflare.ns_lookup(zone_fqdn.as_ref()).await {
                 Ok(ns) => Some(ns),
                 Err(_) => match &self.system {
-                    Some(system) => system.ns_lookup(zone).await.ok(),
+                    Some(system) => system.ns_lookup(zone_fqdn.as_ref()).await.ok(),
                     None => None,
                 },
             }?;
@@ -137,11 +140,12 @@ impl DnsResolvers {
                 let hickory_resolver::proto::rr::RData::NS(ns_name) = &record.data else {
                     continue;
                 };
-                let target = ns_name.0.to_utf8();
-                let resolved = match self.cloudflare.lookup_ip(target.as_str()).await {
+                let target_raw = ns_name.0.to_utf8();
+                let target = ensure_fqdn(&target_raw);
+                let resolved = match self.cloudflare.lookup_ip(target.as_ref()).await {
                     Ok(ip) => Some(ip),
                     Err(_) => match &self.system {
-                        Some(system) => system.lookup_ip(target.as_str()).await.ok(),
+                        Some(system) => system.lookup_ip(target.as_ref()).await.ok(),
                         None => None,
                     },
                 };
@@ -167,6 +171,7 @@ impl DnsResolvers {
             options.cache_size = 0;
             options.timeout = DNS_QUERY_TIMEOUT;
             options.attempts = 1;
+            options.ndots = 0;
             Resolver::builder_with_config(
                 ResolverConfig::from_parts(None, Vec::new(), servers),
                 TokioRuntimeProvider::default(),
@@ -414,9 +419,12 @@ impl CertificateStore {
         }
     }
 
-    pub async fn provision(&self) -> Result<()> {
-        self.retry_cleanup(None).await;
-        self.refresh(false, None).await.map(|_| ())
+    pub async fn provision(&self, stop: Option<&CancellationToken>) -> Result<()> {
+        self.retry_cleanup(stop).await;
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            bail!("ACME provisioning cancelled");
+        }
+        self.refresh(false, stop).await.map(|_| ())
     }
 
     pub(crate) fn needs_http01(&self) -> bool {
@@ -638,7 +646,7 @@ impl CertificateStore {
             else {
                 return true;
             };
-            if inspect_certificate_validity(&certificate).is_ok_and(|v| v.needs_renewal()) {
+            if inspect_certificate_validity(&certificate).map_or(true, |v| v.needs_renewal()) {
                 return true;
             }
         }
@@ -1294,6 +1302,18 @@ impl CertificateStore {
     }
 
     async fn retry_cleanup(&self, stop: Option<&CancellationToken>) {
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
+        // Fast path: avoid acquiring exclusive `acme.lock` when no pending cleanup files exist.
+        match has_pending_cleanup_files(&self.cleanup_directory()).await {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => {
+                warn!(%error, "could not inspect ACME DNS cleanup directory");
+                return;
+            }
+        }
         let cf = match self.cloudflare_client().await {
             Ok(client) => client,
             Err(error) => {
@@ -1319,37 +1339,65 @@ impl CertificateStore {
                 stop,
             )
             .await?;
+            // Re-read the directory once locked to get the authoritative list of journal entries.
+            let mut paths = Vec::new();
             let mut entries = match tokio::fs::read_dir(self.cleanup_directory()).await {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
             while let Some(entry) = entries.next_entry().await? {
-                if stop.is_some_and(CancellationToken::is_cancelled) {
-                    break;
-                }
                 let path = entry.path();
-                if path.extension().is_none_or(|ext| ext != "json")
-                    || !entry.file_type().await?.is_file()
+                if path.extension().is_some_and(|ext| ext == "json")
+                    && entry.file_type().await?.is_file()
                 {
-                    continue;
+                    paths.push(path);
                 }
-                let result = async {
-                    let pending: PendingChallenge =
-                        serde_json::from_slice(&tokio::fs::read(&path).await?)?;
-                    let client = match pending.provider {
-                        DnsChallengeProvider::Cloudflare => cf.clone().map(Dns01Client::Cloudflare),
-                        DnsChallengeProvider::Hostup => hu.clone().map(Dns01Client::Hostup),
-                    };
-                    let Some(client) = client else {
-                        return Ok(());
-                    };
-                    remove_challenge(&client, &path, pending).await
+            }
+            if paths.is_empty() {
+                return Ok(());
+            }
+            let cleanup_all = stream::iter(paths).for_each_concurrent(
+                CONCURRENT_CLEANUPS,
+                |path| {
+                    let cf = cf.clone();
+                    let hu = hu.clone();
+                    async move {
+                        if stop.is_some_and(CancellationToken::is_cancelled) {
+                            return;
+                        }
+                        let result = async {
+                            let pending: PendingChallenge =
+                                serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+                            let client = match pending.provider {
+                                DnsChallengeProvider::Cloudflare => {
+                                    cf.map(Dns01Client::Cloudflare)
+                                }
+                                DnsChallengeProvider::Hostup => hu.map(Dns01Client::Hostup),
+                            };
+                            let Some(client) = client else {
+                                return Ok(());
+                            };
+                            remove_challenge(&client, &path, pending).await
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            warn!(%error, "ACME DNS cleanup remains pending");
+                        }
+                    }
+                },
+            );
+            let run = tokio::time::timeout(DNS_RETRY_CLEANUP_GRACE, cleanup_all);
+            let outcome = if let Some(stop) = stop {
+                tokio::select! {
+                    _ = stop.cancelled() => return Ok(()),
+                    res = run => res,
                 }
-                .await;
-                if let Err(error) = result {
-                    warn!(%error, "ACME DNS cleanup remains pending");
-                }
+            } else {
+                run.await
+            };
+            if outcome.is_err() {
+                warn!("ACME DNS retry cleanup timed out during grace window; remaining entries deferred");
             }
             Ok::<_, anyhow::Error>(())
         }
@@ -1362,6 +1410,30 @@ impl CertificateStore {
     }
 }
 
+async fn has_pending_cleanup_files(directory: &Path) -> Result<bool> {
+    let mut entries = match tokio::fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "json") && entry.file_type().await?.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_fqdn(name: &str) -> Cow<'_, str> {
+    let trimmed = name.trim();
+    if trimmed.ends_with('.') || trimmed.is_empty() {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(format!("{trimmed}."))
+    }
+}
+
 enum TxtLookup {
     Found,
     NotFound,
@@ -1370,7 +1442,8 @@ enum TxtLookup {
 }
 
 async fn lookup_txt_contains(resolver: &TokioResolver, name: &str, expected: &str) -> TxtLookup {
-    match tokio::time::timeout(Duration::from_secs(5), resolver.txt_lookup(name)).await {
+    let fqdn = ensure_fqdn(name);
+    match tokio::time::timeout(Duration::from_secs(5), resolver.txt_lookup(fqdn.as_ref())).await {
         Ok(Ok(records)) => {
             if records.answers().iter().any(|record| {
                 matches!(
@@ -1468,15 +1541,11 @@ async fn acquire_file_lock(
             create_secret_dir_all(data_dir, parent).await?;
         }
     }
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .await?
-        .into_std()
-        .await;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(path).await?.into_std().await;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -1958,7 +2027,7 @@ mod tests {
             .unwrap();
 
         assert!(store.load_existing(&raw_hosts).await.is_some());
-        store.provision().await.unwrap();
+        store.provision(None).await.unwrap();
         assert!(!store.has_pending_http01());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -2126,7 +2195,7 @@ mod tests {
             .await
             .unwrap();
 
-        store.provision().await.unwrap();
+        store.provision(None).await.unwrap();
         assert!(!store.has_pending_http01());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -2435,7 +2504,7 @@ mod tests {
         //    before listener bindings commit; explicit publish_cert_expiries() exports deduplicated min expiries.
         let pre_provision_sentinel = vec![("pre.commit.test".to_owned(), 7_777_777_777_i64)];
         crate::metrics::global().set_cert_expiries(pre_provision_sentinel.clone());
-        store.provision().await.unwrap();
+        store.provision(None).await.unwrap();
         assert_eq!(
             crate::metrics::global().cert_expiries(),
             pre_provision_sentinel,
@@ -2866,12 +2935,12 @@ mod tests {
         assert!(store.needs_http01());
         assert!(store.has_pending_http01());
 
-        // retry_cleanup() lazily initializes the HostUp client from the env var.
-        store.retry_cleanup(None).await;
+        // Explicitly trigger lazy HostUp client init from the env var (and also run retry_cleanup).
         assert!(
-            store.hostup.get().and_then(Option::as_ref).is_some(),
-            "retry_cleanup should initialize HostUp client when env token is present"
+            store.hostup_client().await.unwrap().is_some(),
+            "hostup_client should initialize when env token is present"
         );
+        store.retry_cleanup(None).await;
 
         // Site 0 MUST remain HTTP-01 (not hijacked into HostUp DNS-01).
         assert_eq!(store.site_dns_provider(&store.config.sites[0]), None);
@@ -2882,6 +2951,62 @@ mod tests {
         assert!(store.needs_http01());
         assert!(store.has_pending_http01());
 
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[test]
+    fn ensure_fqdn_appends_trailing_dot_idempotently() {
+        assert_eq!(ensure_fqdn("example.com"), "example.com.");
+        assert_eq!(ensure_fqdn("example.com."), "example.com.");
+        assert_eq!(
+            ensure_fqdn("_acme-challenge.example.com"),
+            "_acme-challenge.example.com."
+        );
+        assert_eq!(ensure_fqdn(""), "");
+    }
+
+    #[tokio::test]
+    async fn retry_cleanup_skips_exclusive_lock_when_empty_and_provision_honors_cancel() {
+        let root = std::env::temp_dir().join(format!(
+            "raddy-acme-fast-cleanup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let mut config = Config {
+            data_dir: root.clone(),
+            ..Default::default()
+        };
+        config.hostup.api_token = "hu-lock-skip-token".to_owned();
+        let store = CertificateStore::new(Arc::new(config), None);
+
+        // Hold exclusive acme.lock; retry_cleanup must skip locking when acme-cleanup/ is absent.
+        let lock_path = root.join("acme.lock");
+        let _held = acquire_file_lock(&root, &lock_path, LockMode::Exclusive, None)
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "lock file must be created with 0600 permissions"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(2), store.retry_cleanup(None))
+            .await
+            .expect("retry_cleanup must not block on acme.lock when cleanup dir is absent");
+
+        // provision(Some(&cancelled)) returns cancelled promptly.
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let err = store.provision(Some(&stop)).await.unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+
+        drop(_held);
         let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

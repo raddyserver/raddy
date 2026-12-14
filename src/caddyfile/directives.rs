@@ -139,7 +139,6 @@ fn fixed_argument_count(directive: &Directive) -> Option<usize> {
         | "retries"
         | "bind"
         | "ca"
-        | "dial"
         | "proxy_protocol"
         | "half_close_timeout"
         | "key"

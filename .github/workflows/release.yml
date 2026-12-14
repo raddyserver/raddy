@@ -96,6 +96,7 @@ jobs:
           python3 -B tests/tls_logging.py "$tmp/raddy"
           python3 -B tests/https_listeners.py "$tmp/raddy"
           python3 -B tests/ws_half_close.py "$tmp/raddy"
+          python3 -B tests/tunnel_churn.py "$tmp/raddy"
           python3 -B tests/v06_features.py "$tmp/raddy"
           python3 -B tests/v06_observability.py "$tmp/raddy"
           python3 -B tests/v06_security_dns.py "$tmp/raddy"

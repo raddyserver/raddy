@@ -15,13 +15,15 @@
 	# trusted_proxies cloudflare
 	# client_ip_headers CF-Connecting-IP X-Forwarded-For
 
-	# Общий Cloudflare DNS-01 для сайтов с автоматическими сертификатами.
-	# Удалите блок cloudflare, чтобы использовать автоматический HTTP-01.
-	cloudflare {
-		api_token {env.CF_API_TOKEN}
-		# При раздельных правах:
-		# zone_token {env.CF_ZONE_TOKEN}
-	}
+	# Опциональный DNS-01 для автоматических (включая wildcard) сертификатов
+	# (по умолчанию без этого блока работает ACME HTTP-01):
+	# cloudflare {
+	# 	api_token {env.CF_API_TOKEN}
+	# 	# При раздельных правах:
+	# 	# zone_token {env.CF_ZONE_TOKEN}
+	# }
+	# Или HostUp API v2 DNS-01 (использует HOSTUP_API_KEY из окружения):
+	# acme_dns hostup
 }
 
 # HTTPS + reverse proxy (HTTP/1.1, WebSocket, h2c/gRPC и Unix-сокеты).
@@ -80,10 +82,11 @@ tcp://:5432 {
 	proxy 10.0.0.20:5432
 }
 
-# Статика на HTTP для локального теста или закрытого периметра.
-http://static.example.com:8080 {
-	root * ./public
-	file_server {
-		index index.html index.htm
-	}
-}
+# Статика на HTTP для локального теста или закрытого периметра
+# (создайте каталог ./public перед раскомментированием блока):
+# http://static.example.com:8080 {
+# 	root * ./public
+# 	file_server {
+# 		index index.html index.htm
+# 	}
+# }

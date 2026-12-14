@@ -457,7 +457,7 @@ pub(super) fn expand_env_with_ranges(
             i += 1;
             continue;
         }
-        if byte == b'{' && bytes.get(i + 1) == Some(&b'$') {
+        if !in_raw && byte == b'{' && bytes.get(i + 1) == Some(&b'$') {
             let after = &input[i + 2..];
             let Some((expression, _)) = after.split_once('}') else {
                 bail!("unterminated Caddyfile environment variable");

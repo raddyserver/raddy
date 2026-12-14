@@ -8,6 +8,8 @@ Without `--config`, Raddy looks for `raddy.json`, `Raddyfile`, and `Caddyfile` i
 
 ```sh
 cargo build --locked --release
+# Optional for the sample Cloudflare DNS-01 block in Raddyfile:
+# export CF_API_TOKEN='your-scoped-api-token'
 ./target/release/raddy --config Raddyfile validate
 ./target/release/raddy --config Raddyfile run
 ```

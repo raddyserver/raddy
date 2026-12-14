@@ -80,6 +80,17 @@ fn normalize_regexp(pattern: &str) -> String {
             '\\' => {
                 class_start = ClassStart::None;
                 let replacement = match chars.next() {
+                    Some('Q') => {
+                        normalized.push_str(r"\Q");
+                        while let Some(lit) = chars.next() {
+                            normalized.push(lit);
+                            if lit == '\\' && chars.peek() == Some(&'E') {
+                                normalized.push(chars.next().expect("peeked E"));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     Some('d') => (false, "0-9"),
                     Some('w') => (false, "0-9A-Za-z_"),
                     Some('s') => (false, r"\t\n\x0c\r\x20"),
@@ -422,39 +433,51 @@ pub struct RateLimitConfig {
     pub log_key: bool,
 }
 
+const MAX_RATE_LIMIT_WINDOW_SECS: u64 = 86_400 * 366;
+
 impl<'de> Deserialize<'de> for RateLimitConfig {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyWire {
+            requests: u32,
+            window_secs: u64,
+            #[serde(default)]
+            jitter: f64,
+            #[serde(default)]
+            log_key: bool,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ZonesWire {
+            zones: Vec<RateLimitZoneConfig>,
+            #[serde(default)]
+            jitter: f64,
+            #[serde(default)]
+            log_key: bool,
+        }
+
+        #[derive(Deserialize)]
         #[serde(untagged)]
         enum Wire {
-            Legacy {
-                requests: u32,
-                window_secs: u64,
-            },
-            Zones {
-                zones: Vec<RateLimitZoneConfig>,
-                #[serde(default)]
-                jitter: f64,
-                #[serde(default)]
-                log_key: bool,
-            },
+            Legacy(LegacyWire),
+            Zones(ZonesWire),
         }
         match Wire::deserialize(deserializer)? {
-            Wire::Legacy {
-                requests,
-                window_secs,
-            } => Ok(Self::simple(requests, window_secs)),
-            Wire::Zones {
-                zones,
-                jitter,
-                log_key,
-            } => Ok(Self {
-                zones,
-                jitter,
-                log_key,
+            Wire::Legacy(legacy) => {
+                let mut cfg = Self::simple(legacy.requests, legacy.window_secs);
+                cfg.jitter = legacy.jitter;
+                cfg.log_key = legacy.log_key;
+                Ok(cfg)
+            }
+            Wire::Zones(z) => Ok(Self {
+                zones: z.zones,
+                jitter: z.jitter,
+                log_key: z.log_key,
             }),
         }
     }
@@ -495,8 +518,8 @@ impl RateLimitConfig {
             if zone.events == 0 {
                 bail!("rate_limit events must be at least 1");
             }
-            if zone.window_secs == 0 {
-                bail!("rate_limit window_secs must be at least 1");
+            if zone.window_secs == 0 || zone.window_secs > MAX_RATE_LIMIT_WINDOW_SECS {
+                bail!("rate_limit window_secs must be between 1 and {MAX_RATE_LIMIT_WINDOW_SECS}");
             }
             if let Some(prefix) = zone.ipv4_prefix
                 && !(1..=32).contains(&prefix)
@@ -521,6 +544,11 @@ fn validate_rate_limit_key(key: &str) -> Result<()> {
     let trimmed = key.trim();
     if trimmed.is_empty() || trimmed == "static" {
         return Ok(());
+    }
+    if trimmed.contains("{upstream_hostport}")
+        || trimmed.contains("{http.reverse_proxy.upstream.hostport}")
+    {
+        bail!("upstream placeholders are not available in rate_limit key {key:?}");
     }
     let normalized = trimmed
         .replace("{remote_ip}", "{remote_host}")
@@ -765,10 +793,39 @@ pub(crate) fn validate_routes(routes: &[HttpRoute], depth: usize) -> Result<()> 
                 }
                 response.validate()?;
             }
-            HttpAction::FileServer { .. } => {}
+            HttpAction::FileServer { root, index } => {
+                if root.as_os_str().is_empty() {
+                    bail!("file_server requires a non-empty root path");
+                }
+                validate_index_files(index)?;
+            }
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_index_files(index: &[String]) -> Result<()> {
+    for entry in index {
+        if entry.is_empty() || entry == "." || entry == ".." || entry.contains(['/', '\\', '\0']) {
+            bail!(
+                "index filename {entry:?} must be a bare filename without path separators or traversal"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_re_placeholder_body(body: &str) -> bool {
+    let parts: Vec<&str> = body.split('.').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
 }
 
 fn validate_target(target: &str, file: bool) -> Result<()> {
@@ -782,13 +839,20 @@ fn validate_target(target: &str, file: bool) -> Result<()> {
         .replace("{http.error.status_text}", "error")
         .replace("{err.message}", "error")
         .replace("{http.error.message}", "error");
-    while let Some(start) = template
+    while let Some((start, prefix_len)) = template
         .find("{re.")
-        .or_else(|| template.find("{http.regexp."))
+        .map(|s| (s, 4usize))
+        .into_iter()
+        .chain(template.find("{http.regexp.").map(|s| (s, 13usize)))
+        .min_by_key(|(s, _)| *s)
     {
         let Some(end) = template[start..].find('}') else {
             break;
         };
+        let body = &template[start + prefix_len..start + end];
+        if !is_valid_re_placeholder_body(body) {
+            bail!("invalid regexp capture placeholder in {target:?}");
+        }
         template.replace_range(start..=start + end, "capture");
     }
     if target.is_empty()
@@ -982,7 +1046,54 @@ mod tests {
         validate_target("/{http.error.status_code}.html", false).unwrap();
         validate_target("/{err.status_code}.html", true).unwrap();
         validate_target("/err?msg={err.status_text}", false).unwrap();
+        validate_target("/items/{re.id.1}", false).unwrap();
+        validate_target("/items/{http.regexp.id.slug}", false).unwrap();
         assert!(validate_target("/{unknown}.html", false).is_err());
+        assert!(validate_target("/items/{re.}", false).is_err());
+        assert!(validate_target("/items/{re.bad name}", false).is_err());
+        assert!(validate_target("/items/{re.a.}", false).is_err());
+    }
+
+    #[test]
+    fn normalize_regexp_preserves_quoted_literal_regions() {
+        assert_eq!(normalize_regexp(r"\Q\d\w\s\E\d"), r"\Q\d\w\s\E[0-9]");
+    }
+
+    #[test]
+    fn file_server_action_validates_root_and_index_files() {
+        let ok = HttpRoute {
+            matcher: RequestMatcher::default(),
+            action: HttpAction::FileServer {
+                root: PathBuf::from("/var/www"),
+                index: vec!["index.html".to_owned()],
+            },
+        };
+        validate_routes(&[ok], 0).unwrap();
+
+        for bad_action in [
+            HttpAction::FileServer {
+                root: PathBuf::new(),
+                index: vec![],
+            },
+            HttpAction::FileServer {
+                root: PathBuf::from("/var/www"),
+                index: vec!["../secret".to_owned()],
+            },
+            HttpAction::FileServer {
+                root: PathBuf::from("/var/www"),
+                index: vec!["sub/index.html".to_owned()],
+            },
+            HttpAction::FileServer {
+                root: PathBuf::from("/var/www"),
+                index: vec!["".to_owned()],
+            },
+        ] {
+            let route = HttpRoute {
+                matcher: RequestMatcher::default(),
+                action: bad_action,
+            };
+            assert!(validate_routes(&[route], 0).is_err());
+        }
     }
 
     #[test]
@@ -1075,9 +1186,48 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
+        // Legacy JSON supports optional jitter & log_key and rejects unknown fields.
+        let legacy_extra: HttpRoute = serde_json::from_str(
+            r#"{"matcher":{},"type":"rate_limit","requests":10,"window_secs":5,"jitter":0.2,"log_key":true}"#,
+        )
+        .unwrap();
+        match legacy_extra.action {
+            HttpAction::RateLimit(cfg) => {
+                assert!((cfg.jitter - 0.2).abs() < 1e-9);
+                assert!(cfg.log_key);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(
+            serde_json::from_str::<HttpRoute>(
+                r#"{"matcher":{},"type":"rate_limit","requests":10,"window_secs":5,"typo":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<HttpRoute>(
+                r#"{"matcher":{},"type":"rate_limit","zones":[],"typo":1}"#
+            )
+            .is_err()
+        );
+
         for bad in [
             RateLimitConfig::simple(0, 60),
             RateLimitConfig::simple(10, 0),
+            RateLimitConfig::simple(10, u64::MAX),
+            RateLimitConfig {
+                zones: vec![RateLimitZoneConfig {
+                    name: "up".to_owned(),
+                    key: "{upstream_hostport}".to_owned(),
+                    events: 10,
+                    window_secs: 1,
+                    ipv4_prefix: None,
+                    ipv6_prefix: None,
+                    matcher: None,
+                }],
+                jitter: 0.0,
+                log_key: false,
+            },
             RateLimitConfig {
                 zones: Vec::new(),
                 jitter: 0.0,

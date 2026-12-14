@@ -6,9 +6,15 @@ use std::{
 use anyhow::{Result, bail};
 use cel::{
     Context, Env, FunctionContext, Program, RuntimeOptions, Value,
-    common::ast::{EntryExpr, Expr, LiteralValue},
+    common::ast::{CallExpr, EntryExpr, Expr, LiteralValue},
     extractors::Arguments,
+    parser::Macro,
 };
+
+const MAX_AST_DEPTH: usize = 64;
+const MAX_PAREN_DEPTH: usize = 32;
+const CEL_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+const CEL_REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;
 
 pub(crate) struct Expression {
     source: String,
@@ -16,7 +22,9 @@ pub(crate) struct Expression {
     placeholders: Vec<(String, String)>,
     uses_method: bool,
     uses_path: bool,
+    uses_matches: bool,
     compiled_paths: Arc<HashMap<String, crate::server::PathMatcher>>,
+    compiled_regexes: Arc<HashMap<String, regex::Regex>>,
 }
 
 impl PartialEq for Expression {
@@ -32,7 +40,7 @@ impl Expression {
         if source.len() > 8192 || source.is_empty() {
             bail!("CEL matcher requires 1 to 8192 bytes");
         }
-        let (expanded, placeholders) = expand_placeholders(source);
+        let (expanded, placeholders) = expand_placeholders(source)?;
         let program = environment().compile(&expanded)?;
         let refs = program.references();
         for name in refs.variables() {
@@ -55,21 +63,26 @@ impl Expression {
             }
         }
         let mut compiled_paths = HashMap::new();
-        validate_ast(&program.expression().expr, &mut compiled_paths)?;
-        if let Expr::Literal(literal) = &program.expression().expr
-            && !matches!(literal, LiteralValue::Boolean(_))
-        {
-            bail!("CEL matcher must return bool");
-        }
+        let mut compiled_regexes = HashMap::new();
+        validate_ast(
+            &program.expression().expr,
+            &mut compiled_paths,
+            &mut compiled_regexes,
+            0,
+        )?;
+        validate_top_level_bool(&program.expression().expr)?;
         let uses_method = refs.has_function("method");
         let uses_path = refs.has_function("path");
+        let uses_matches = !compiled_regexes.is_empty() || refs.has_function("__raddy_matches");
         Ok(Self {
             source: source.to_owned(),
             program,
             placeholders,
             uses_method,
             uses_path,
+            uses_matches,
             compiled_paths: Arc::new(compiled_paths),
+            compiled_regexes: Arc::new(compiled_regexes),
         })
     }
 
@@ -81,6 +94,26 @@ impl Expression {
         if self.uses_method {
             context.add_variable_from_value("__raddy_method", resolve("method"));
             context.add_function("method", method)?;
+        }
+        if self.uses_matches {
+            let compiled = Arc::clone(&self.compiled_regexes);
+            context.add_function(
+                "__raddy_matches",
+                move |ctx: &FunctionContext<'_, '_>, Arguments(values): Arguments| {
+                    if values.len() != 2 {
+                        return Err(ctx.error("matches expects 2 string arguments"));
+                    }
+                    let (Value::String(haystack), Value::String(pattern)) =
+                        (&values[0], &values[1])
+                    else {
+                        return Err(ctx.error("matches expects string arguments"));
+                    };
+                    let Some(re) = compiled.get(pattern.as_str()) else {
+                        return Err(ctx.error("CEL matches() requires a string literal regex"));
+                    };
+                    Ok(re.is_match(haystack.as_str()))
+                },
+            )?;
         }
         if self.uses_path {
             context
@@ -101,18 +134,10 @@ impl Expression {
                         let Value::String(pattern) = value else {
                             return Err(ctx.error("path expects string arguments"));
                         };
-                        if let Some(matcher) = compiled.get(pattern.as_str()) {
-                            if matcher.matches(&path, raw) {
-                                return Ok(true);
-                            }
-                            continue;
-                        }
-                        crate::routes::validate_match_path(pattern)
-                            .map_err(|error| ctx.error(error))?;
-                        if crate::server::PathMatcher::new(pattern)
-                            .map_err(|error| ctx.error(error))?
-                            .matches(&path, raw)
-                        {
+                        let Some(matcher) = compiled.get(pattern.as_str()) else {
+                            return Err(ctx.error("CEL path() requires string literal arguments"));
+                        };
+                        if matcher.matches(&path, raw) {
                             return Ok(true);
                         }
                     }
@@ -127,12 +152,13 @@ impl Expression {
     }
 }
 
-fn expand_placeholders(source: &str) -> (String, Vec<(String, String)>) {
+fn expand_placeholders(source: &str) -> Result<(String, Vec<(String, String)>)> {
     let mut expanded = String::with_capacity(source.len());
     let mut placeholders = Vec::new();
     let mut names: HashMap<String, String> = HashMap::new();
     let bytes = source.as_bytes();
     let mut i = 0;
+    let mut delim_depth: usize = 0;
     while i < bytes.len() {
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             let start = i;
@@ -191,11 +217,23 @@ fn expand_placeholders(source: &str) -> (String, Vec<(String, String)>) {
             i = close_pos + 1;
             continue;
         }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => {
+                delim_depth += 1;
+                if delim_depth > MAX_PAREN_DEPTH {
+                    bail!("CEL expression exceeds maximum nesting depth of {MAX_PAREN_DEPTH}");
+                }
+            }
+            b')' | b']' | b'}' => {
+                delim_depth = delim_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
         let ch = source[i..].chars().next().expect("valid UTF-8");
         expanded.push(ch);
         i += ch.len_utf8();
     }
-    (expanded, placeholders)
+    Ok((expanded, placeholders))
 }
 
 fn detect_cel_string(bytes: &[u8], i: usize) -> Option<(usize, bool, u8, bool)> {
@@ -242,16 +280,105 @@ fn parse_placeholder(source: &str, brace_pos: usize) -> Option<(&str, usize)> {
     }
 }
 
+fn compile_cel_regex(
+    pattern: &str,
+    compiled_regexes: &mut HashMap<String, regex::Regex>,
+) -> Result<()> {
+    if !compiled_regexes.contains_key(pattern) {
+        let re = regex::RegexBuilder::new(pattern)
+            .size_limit(CEL_REGEX_SIZE_LIMIT)
+            .dfa_size_limit(CEL_REGEX_DFA_SIZE_LIMIT)
+            .build()
+            .map_err(|error| anyhow::anyhow!("invalid CEL regex {pattern:?}: {error}"))?;
+        compiled_regexes.insert(pattern.to_owned(), re);
+    }
+    Ok(())
+}
+
+fn validate_top_level_bool(expr: &Expr) -> Result<()> {
+    match expr {
+        Expr::Literal(LiteralValue::Boolean(_)) => Ok(()),
+        Expr::Literal(_) | Expr::Ident(_) | Expr::List(_) | Expr::Map(_) | Expr::Struct(_) => {
+            bail!("CEL matcher must return bool")
+        }
+        Expr::Call(call) => {
+            let func = call.func_name.as_str();
+            if call.target.is_none()
+                && matches!(
+                    func,
+                    "_+_"
+                        | "_-_"
+                        | "_*_"
+                        | "_/_"
+                        | "_%_"
+                        | "-_"
+                        | "string"
+                        | "int"
+                        | "uint"
+                        | "double"
+                        | "bytes"
+                        | "size"
+                        | "type"
+                        | "duration"
+                        | "timestamp"
+                        | "max"
+                        | "min"
+                )
+            {
+                bail!("CEL matcher must return bool");
+            }
+            if call.target.is_some()
+                && matches!(
+                    func,
+                    "size"
+                        | "getDate"
+                        | "getDayOfMonth"
+                        | "getDayOfWeek"
+                        | "getDayOfYear"
+                        | "getFullYear"
+                        | "getHours"
+                        | "getMilliseconds"
+                        | "getMinutes"
+                        | "getMonth"
+                        | "getSeconds"
+                )
+            {
+                bail!("CEL matcher must return bool");
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_ast(
     expr: &Expr,
     compiled_paths: &mut HashMap<String, crate::server::PathMatcher>,
+    compiled_regexes: &mut HashMap<String, regex::Regex>,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_AST_DEPTH {
+        bail!("CEL expression exceeds maximum nesting depth of {MAX_AST_DEPTH}");
+    }
+    let next = depth + 1;
     match expr {
         Expr::Call(call) => {
+            let func = call.func_name.as_str();
             if let Some(target) = &call.target {
-                validate_ast(&target.expr, compiled_paths)?;
+                if !is_supported_method(func) {
+                    bail!("unsupported CEL method {func:?}");
+                }
+                if func == "matches" {
+                    if call.args.len() != 1 {
+                        bail!("CEL matches() method expects exactly one regex literal");
+                    }
+                    let Expr::Literal(LiteralValue::String(pattern)) = &call.args[0].expr else {
+                        bail!("CEL matches() requires a string literal regex");
+                    };
+                    compile_cel_regex(pattern, compiled_regexes)?;
+                }
+                validate_ast(&target.expr, compiled_paths, compiled_regexes, next)?;
             } else {
-                let func = call.func_name.as_str();
                 if !func.starts_with(['_', '@', '!']) && !is_supported_free_function(func) {
                     bail!("unsupported CEL function {func:?}");
                 }
@@ -273,62 +400,95 @@ fn validate_ast(
                             bail!("CEL path() requires at least one argument");
                         }
                         for arg in &call.args {
-                            match &arg.expr {
-                                Expr::Literal(LiteralValue::String(pattern)) => {
-                                    let pattern: &str = pattern;
-                                    crate::routes::validate_match_path(pattern)?;
-                                    if !compiled_paths.contains_key(pattern) {
-                                        compiled_paths.insert(
-                                            pattern.to_owned(),
-                                            crate::server::PathMatcher::new(pattern)?,
-                                        );
-                                    }
-                                }
-                                Expr::Literal(_) => {
-                                    bail!("CEL path() expects string arguments");
-                                }
-                                _ => {}
+                            let Expr::Literal(LiteralValue::String(pattern)) = &arg.expr else {
+                                bail!("CEL path() requires string literal arguments");
+                            };
+                            let pattern: &str = pattern;
+                            crate::routes::validate_match_path(pattern)?;
+                            if !compiled_paths.contains_key(pattern) {
+                                compiled_paths.insert(
+                                    pattern.to_owned(),
+                                    crate::server::PathMatcher::new(pattern)?,
+                                );
                             }
                         }
+                    }
+                    "matches" | "__raddy_matches" => {
+                        if call.args.len() != 2 {
+                            bail!("CEL matches() requires target and regex literal arguments");
+                        }
+                        let Expr::Literal(LiteralValue::String(pattern)) = &call.args[1].expr
+                        else {
+                            bail!("CEL matches() requires a string literal regex");
+                        };
+                        compile_cel_regex(pattern, compiled_regexes)?;
                     }
                     _ => {}
                 }
             }
             for arg in &call.args {
-                validate_ast(&arg.expr, compiled_paths)?;
+                validate_ast(&arg.expr, compiled_paths, compiled_regexes, next)?;
             }
         }
-        Expr::Select(select) => validate_ast(&select.operand.expr, compiled_paths)?,
+        Expr::Select(select) => {
+            validate_ast(&select.operand.expr, compiled_paths, compiled_regexes, next)?
+        }
         Expr::List(list) => {
             for elem in &list.elements {
-                validate_ast(&elem.expr, compiled_paths)?;
+                validate_ast(&elem.expr, compiled_paths, compiled_regexes, next)?;
             }
         }
         Expr::Map(map) => {
             for entry in &map.entries {
                 if let EntryExpr::MapEntry(e) = &entry.expr {
-                    validate_ast(&e.key.expr, compiled_paths)?;
-                    validate_ast(&e.value.expr, compiled_paths)?;
+                    validate_ast(&e.key.expr, compiled_paths, compiled_regexes, next)?;
+                    validate_ast(&e.value.expr, compiled_paths, compiled_regexes, next)?;
                 }
             }
         }
         Expr::Struct(s) => {
             for entry in &s.entries {
                 if let EntryExpr::StructField(f) = &entry.expr {
-                    validate_ast(&f.value.expr, compiled_paths)?;
+                    validate_ast(&f.value.expr, compiled_paths, compiled_regexes, next)?;
                 }
             }
         }
         Expr::Comprehension(comp) => {
-            validate_ast(&comp.iter_range.expr, compiled_paths)?;
-            validate_ast(&comp.accu_init.expr, compiled_paths)?;
-            validate_ast(&comp.loop_cond.expr, compiled_paths)?;
-            validate_ast(&comp.loop_step.expr, compiled_paths)?;
-            validate_ast(&comp.result.expr, compiled_paths)?;
+            validate_ast(
+                &comp.iter_range.expr,
+                compiled_paths,
+                compiled_regexes,
+                next,
+            )?;
+            validate_ast(&comp.accu_init.expr, compiled_paths, compiled_regexes, next)?;
+            validate_ast(&comp.loop_cond.expr, compiled_paths, compiled_regexes, next)?;
+            validate_ast(&comp.loop_step.expr, compiled_paths, compiled_regexes, next)?;
+            validate_ast(&comp.result.expr, compiled_paths, compiled_regexes, next)?;
         }
         Expr::Literal(_) | Expr::Ident(_) | Expr::Unspecified => {}
     }
     Ok(())
+}
+
+fn is_supported_method(name: &str) -> bool {
+    matches!(
+        name,
+        "startsWith"
+            | "endsWith"
+            | "contains"
+            | "matches"
+            | "size"
+            | "getDate"
+            | "getDayOfMonth"
+            | "getDayOfWeek"
+            | "getDayOfYear"
+            | "getFullYear"
+            | "getHours"
+            | "getMilliseconds"
+            | "getMinutes"
+            | "getMonth"
+            | "getSeconds"
+    )
 }
 
 fn is_supported_free_function(name: &str) -> bool {
@@ -383,6 +543,28 @@ fn environment() -> &'static Arc<Env> {
     ENVIRONMENT.get_or_init(|| {
         let mut env = Env::stdlib();
         env.set_options(RuntimeOptions::default().with_max_iterations(4096));
+        env.add_macro(Macro::global("matches", 2, |helper, _target, args| {
+            let pat = args.pop().expect("arity 2");
+            let hay = args.pop().expect("arity 2");
+            Ok(Some(helper.next_expr(Expr::Call(CallExpr {
+                func_name: "__raddy_matches".to_owned(),
+                target: None,
+                args: vec![hay, pat],
+            }))))
+        }))
+        .expect("register matches global macro");
+        env.add_macro(Macro::receiver("matches", 1, |helper, target, args| {
+            let Some(hay) = target.take() else {
+                return Ok(None);
+            };
+            let pat = args.pop().expect("arity 1");
+            Ok(Some(helper.next_expr(Expr::Call(CallExpr {
+                func_name: "__raddy_matches".to_owned(),
+                target: None,
+                args: vec![hay, pat],
+            }))))
+        }))
+        .expect("register matches receiver macro");
         Arc::new(env)
     })
 }
@@ -449,7 +631,7 @@ mod tests {
                 .unwrap()
         );
 
-        let (expanded, placeholders) = expand_placeholders(r#""""say "hi"""" == {path}"#);
+        let (expanded, placeholders) = expand_placeholders(r#""""say "hi"""" == {path}"#).unwrap();
         assert_eq!(expanded, r#""""say "hi"""" == __raddy_placeholder_0"#);
         assert_eq!(placeholders.len(), 1);
         assert_eq!(placeholders[0].1, "path");
@@ -478,8 +660,47 @@ mod tests {
             r#"path(123)"#,
             r#"path("/bad/[")"#,
             r#"path("/invalid%")"#,
+            r#"path({header.X-Pattern})"#,
+            r#"matches({path}, {header.X-Regex})"#,
+            r#"{path}.matches({header.X-Regex})"#,
+            r#"{path}.matches("[unclosed")"#,
+            r#"{path}.bogus()"#,
+            r#"{path}"#,
+            r#"1 + 2"#,
+            r#"{path}.size()"#,
         ] {
             assert!(Expression::new(invalid).is_err(), "{invalid}");
+        }
+
+        // Deeply nested delimiters and deep binary AST chains are both rejected safely.
+        let deep_parens = format!("{}true{}", "(".repeat(70), " || false)".repeat(70));
+        assert!(Expression::new(&deep_parens).is_err());
+        let deep_chain = format!("{}1 == 71", "1 + ".repeat(70));
+        assert!(Expression::new(&deep_chain).is_err());
+    }
+
+    #[test]
+    fn precompiled_matches_works_as_function_and_method() {
+        let free_fn = Expression::new(r#"matches({path}, "^/api/v[0-9]+/")"#).unwrap();
+        let method_fn = Expression::new(r#"{path}.matches("^/api/v[0-9]+/")"#).unwrap();
+        assert_eq!(free_fn.compiled_regexes.len(), 1);
+        assert_eq!(method_fn.compiled_regexes.len(), 1);
+        for expr in [&free_fn, &method_fn] {
+            assert!(
+                expr.matches(|name| match name {
+                    "path" => Value::from("/api/v2/items"),
+                    _ => Value::from(""),
+                })
+                .unwrap()
+            );
+            assert!(
+                !expr
+                    .matches(|name| match name {
+                        "path" => Value::from("/web/home"),
+                        _ => Value::from(""),
+                    })
+                    .unwrap()
+            );
         }
     }
 

@@ -662,8 +662,14 @@ fn current_http_date() -> [u8; 37] {
     })
 }
 
+const MAX_TRANSFER_TIMEOUT_SECS: u64 = 7 * 86_400;
+
 fn transfer_timeout(len: u64) -> Duration {
-    Duration::from_secs((len / MIN_TRANSFER_RATE_BPS).saturating_add(WRITE_TIMEOUT.as_secs()))
+    Duration::from_secs(
+        (len / MIN_TRANSFER_RATE_BPS)
+            .saturating_add(WRITE_TIMEOUT.as_secs())
+            .min(MAX_TRANSFER_TIMEOUT_SECS),
+    )
 }
 
 async fn write_all_timeout(
@@ -977,15 +983,10 @@ async fn send_file(
     });
     let mut active_fd: Option<Arc<File>> = None;
 
-    // For uncached-body files (both GET and HEAD), verify FileIdentity before writing headers
-    // so in-place edits/deletes/symlinks refresh the cache and preserve 403/404/500 accurately.
-    let needs_fd = active_file.body.is_none()
-        && (head
-            || match &reply {
-                FileReply::Full => active_file.length > 0,
-                FileReply::Partial(range) => range.end > range.start,
-                FileReply::Status(_) => false,
-            });
+    // For uncached-body files (including conditional GET 304/412/416 and HEAD), verify
+    // FileIdentity before writing headers so in-place edits/deletes/symlinks refresh the cache
+    // and re-evaluate conditions accurately.
+    let needs_fd = active_file.body.is_none();
     if needs_fd {
         let valid_cached = active_file.file.as_ref().and_then(|f| {
             let meta = f.metadata().ok()?;
@@ -1271,6 +1272,9 @@ async fn sendfile(
                         }
                         let error = io::Error::last_os_error();
                         if error.kind() == io::ErrorKind::Interrupted {
+                            if header_sent >= header_total && offset >= end {
+                                return Ok(());
+                            }
                             continue;
                         }
                         if macos_sendfile_made_progress(error.kind(), sent) {
@@ -1278,6 +1282,9 @@ async fn sendfile(
                         }
                         return Err(error);
                     } else {
+                        if offset >= end {
+                            return Ok(());
+                        }
                         let mut nbytes = (end - offset).min(SENDFILE_CHUNK);
                         let result = unsafe {
                             libc::sendfile(
@@ -1309,6 +1316,9 @@ async fn sendfile(
                         }
                         let error = io::Error::last_os_error();
                         if error.kind() == io::ErrorKind::Interrupted {
+                            if offset >= end {
+                                return Ok(());
+                            }
                             continue;
                         }
                         if macos_sendfile_made_progress(error.kind(), nbytes as usize) {
@@ -2222,6 +2232,101 @@ mod tests {
             metrics.total_http_requests_4xx.load(Ordering::Relaxed) > c4_before,
             "404 must increment total_http_requests_4xx"
         );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn transfer_timeout_is_clamped_for_giant_sparse_files() {
+        let clamped = transfer_timeout(u64::MAX);
+        assert_eq!(clamped, Duration::from_secs(MAX_TRANSFER_TIMEOUT_SECS));
+        // Must never panic when added to Instant::now().
+        let _ = Instant::now() + clamped;
+    }
+
+    #[tokio::test]
+    async fn conditional_get_revalidates_modified_cached_large_file() {
+        let root =
+            std::env::temp_dir().join(format!("raddy-static-cond-reval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("large.bin");
+        // >16 KiB so body is not cached in RAM (body.is_none()).
+        let initial = vec![b'A'; 32 * 1024];
+        std::fs::write(&file_path, &initial).unwrap();
+
+        let cfg = crate::config::Config {
+            static_cache_ttl_secs: 60,
+            sites: vec![crate::config::SiteConfig {
+                hosts: vec!["cond.local".to_owned()],
+                tls: false,
+                root: Some(root.clone()),
+                ..crate::config::SiteConfig::default()
+            }],
+            ..crate::config::Config::default()
+        };
+        let server = Arc::new(Server::new(cfg).unwrap());
+        let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Prime cache and capture initial ETag.
+        let etag = timeout(Duration::from_secs(5), async {
+            let s = server.clone();
+            let l = listener.clone();
+            let srv = tokio::spawn(async move {
+                let (conn, peer) = l.accept().await.unwrap();
+                serve_connection(conn, s, peer).await.unwrap();
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(
+                    b"HEAD /large.bin HTTP/1.1\r\nHost: cond.local\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            srv.await.unwrap();
+            let text = String::from_utf8_lossy(&resp).into_owned();
+            text.lines()
+                .find_map(|line| line.strip_prefix("ETag: "))
+                .expect("ETag header present")
+                .trim()
+                .to_owned()
+        })
+        .await
+        .unwrap();
+
+        // 2. Grow file in-place within TTL (changes length & ETag).
+        let grown = vec![b'B'; 40 * 1024];
+        std::fs::write(&file_path, &grown).unwrap();
+
+        // 3. Conditional GET with stale ETag MUST revalidate and return 200 (not stale 304!),
+        //    and a Range past the old 32 KiB length MUST return 206 (not stale 416!).
+        let resp_text = timeout(Duration::from_secs(5), async {
+            let s = server.clone();
+            let l = listener.clone();
+            let srv = tokio::spawn(async move {
+                let (conn, peer) = l.accept().await.unwrap();
+                serve_connection(conn, s, peer).await.unwrap();
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /large.bin HTTP/1.1\r\nHost: cond.local\r\nIf-None-Match: {etag}\r\nRange: bytes=35000-35009\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            srv.await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        })
+        .await
+        .unwrap();
+        assert!(
+            resp_text.starts_with("HTTP/1.1 206 "),
+            "expected refreshed 206 Partial Content after in-place growth, got: {resp_text}"
+        );
+        assert!(resp_text.ends_with("BBBBBBBBBB"));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -2318,7 +2318,255 @@ http://a.example.test:8080 {
         "{ order waf before }\nhttp://a:8080 { respond ok }",
         "{ order waf before a b }\nhttp://a:8080 { respond ok }",
         "{ order unknown first }\nhttp://a:8080 { respond ok }",
+        "{ order waf before nonexistent }\nhttp://a:8080 { respond ok }",
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");
     }
+
+    // `{ order rate_limit first }` and `{ order waf after rate_limit }` actually reorder routes.
+    let reordered = parse(
+        r#"
+{
+    order rate_limit first
+}
+http://order.example.test:8080 {
+    waf {
+        preset owasp
+    }
+    rate_limit 10 1s
+    reverse_proxy 127.0.0.1:9000
+}
+"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        reordered.sites[0].routes[0].action,
+        crate::routes::HttpAction::RateLimit(_)
+    ));
+    assert!(matches!(
+        reordered.sites[0].routes[1].action,
+        crate::routes::HttpAction::Waf(_)
+    ));
+    assert!(matches!(
+        reordered.sites[0].routes[2].action,
+        crate::routes::HttpAction::ReverseProxy { .. }
+    ));
+
+    let after_rl = parse(
+        r#"
+{
+    order waf after rate_limit
+}
+http://order2.example.test:8080 {
+    waf {
+        preset owasp
+    }
+    rate_limit 10 1s
+    reverse_proxy 127.0.0.1:9000
+}
+"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        after_rl.sites[0].routes[0].action,
+        crate::routes::HttpAction::RateLimit(_)
+    ));
+    assert!(matches!(
+        after_rl.sites[0].routes[1].action,
+        crate::routes::HttpAction::Waf(_)
+    ));
+}
+
+#[test]
+fn tls_cert_key_enables_tls_resolves_relative_paths_and_rejects_explicit_http() {
+    let dir = std::env::temp_dir().join(format!("raddy-tls-rel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let caddyfile = dir.join("Caddyfile");
+    std::fs::write(
+        &caddyfile,
+        r#"
+{
+    auto_https off
+}
+example.com {
+    tls certs/site.pem certs/site.key
+    respond ok
+}
+"#,
+    )
+    .unwrap();
+
+    let cfg = crate::caddyfile::parse_file(&caddyfile).unwrap();
+    assert!(cfg.sites[0].tls);
+    assert_eq!(
+        cfg.sites[0].certificate_file.as_deref(),
+        Some(dir.join("certs/site.pem").as_path())
+    );
+    assert_eq!(
+        cfg.sites[0].private_key_file.as_deref(),
+        Some(dir.join("certs/site.key").as_path())
+    );
+
+    // Explicit http:// site must reject `tls cert key` and `tls { ... }`.
+    assert!(parse("http://a.example.test:8080 { tls cert.pem key.pem\n respond ok }").is_err());
+    assert!(parse("http://a.example.test:8080 { tls { email a@b.com }\n respond ok }").is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn raw_backtick_strings_do_not_expand_dollar_env_placeholders() {
+    // SAFETY: unique test-only env var.
+    unsafe {
+        std::env::set_var("RADDY_TEST_RAW_BACKTICK_ENV", "INJECTED");
+    }
+    let cfg = parse(
+        r#"
+http://raw.example.test:8080 {
+    respond `literal {$RADDY_TEST_RAW_BACKTICK_ENV} and {$NONEXISTENT_999}`
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.sites[0].responses[0].body,
+        "literal {$RADDY_TEST_RAW_BACKTICK_ENV} and {$NONEXISTENT_999}"
+    );
+    unsafe {
+        std::env::remove_var("RADDY_TEST_RAW_BACKTICK_ENV");
+    }
+}
+
+#[test]
+fn layer4_dial_accepts_multiple_upstreams_on_one_line() {
+    let cfg = parse(
+        r#"
+{
+    layer4 {
+        127.0.0.1:9443 {
+            @sni tls sni app.example.com
+            route @sni {
+                proxy {
+                    upstream {
+                        dial 127.0.0.1:9001 127.0.0.1:9002
+                    }
+                }
+            }
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.streams[0].routes[0].upstreams,
+        vec!["127.0.0.1:9001", "127.0.0.1:9002"]
+    );
+}
+
+#[test]
+fn matcher_order_sorts_mid_path_wildcards_and_multi_path_matchers_by_specificity() {
+    let cfg = parse(
+        r#"
+:8080 {
+    @exact_two {
+        path /api/a /api/b
+    }
+    handle /api/* {
+        respond api_wild
+    }
+    handle @exact_two {
+        respond exact_two
+    }
+    handle /a*bbbbbb {
+        respond mid_wild
+    }
+    handle /a/b/c {
+        respond exact_abc
+    }
+}
+"#,
+    )
+    .unwrap();
+    let routes = &cfg.sites[0].routes;
+    assert_eq!(routes.len(), 4);
+    assert_eq!(routes[0].matcher.paths, ["/a/b/c"]);
+    assert_eq!(routes[1].matcher.paths, ["/api/a", "/api/b"]);
+    assert_eq!(routes[2].matcher.paths, ["/api/*"]);
+    assert_eq!(routes[3].matcher.paths, ["/a*bbbbbb"]);
+}
+
+#[test]
+fn waf_header_target_explicit_overrides_and_upstream_h2c_and_unix_edge_cases() {
+    let dir = std::env::temp_dir().join(format!("raddy-waf-override-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vendor_conf = dir.join("vendor.conf");
+    std::fs::write(
+        &vendor_conf,
+        "SecRuleEngine DetectionOnly\nSecRequestBodyAccess On\nSecRequestBodyLimit 4096\nSecRequestBodyLimitAction Reject\n",
+    )
+    .unwrap();
+    let caddyfile = dir.join("Caddyfile");
+    std::fs::write(
+        &caddyfile,
+        r#"
+http://waf-ov.example.test:8080 {
+    waf {
+        mode on
+        inspect_body off
+        max_body_bytes 131072
+        body_limit_action skip
+        rules_file vendor.conf
+        rule 99001 {
+            target header:X-Custom-Token
+            regex "bad-token"
+            action deny
+            status 403
+        }
+    }
+    reverse_proxy https://127.0.0.1:8443 {
+        transport http {
+            versions h2c 2
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let cfg = crate::caddyfile::parse_file(&caddyfile).unwrap();
+    match &cfg.sites[0].routes[0].action {
+        crate::routes::HttpAction::Waf(waf) => {
+            assert_eq!(waf.mode, crate::waf::WafMode::On);
+            assert!(!waf.inspect_body);
+            assert_eq!(waf.max_body_bytes, 131072);
+            assert_eq!(waf.body_limit_action, crate::waf::WafBodyLimitAction::Skip);
+            assert_eq!(
+                waf.rules[0].targets,
+                vec![crate::waf::WafTarget::Header("x-custom-token".to_owned())]
+            );
+            let engine = crate::waf::WafEngine::compile(waf).unwrap();
+            assert_eq!(engine.mode(), crate::waf::WafMode::On);
+            assert!(!engine.inspect_body_enabled());
+            assert_eq!(engine.max_body_bytes(), 131072);
+            assert_eq!(
+                engine.body_limit_action(),
+                crate::waf::WafBodyLimitAction::Skip
+            );
+        }
+        other => panic!("expected Waf, got {other:?}"),
+    }
+    match &cfg.sites[0].routes[1].action {
+        crate::routes::HttpAction::ReverseProxy { upstreams, .. } => {
+            assert_eq!(upstreams, &["https://127.0.0.1:8443"]);
+        }
+        other => panic!("expected ReverseProxy, got {other:?}"),
+    }
+
+    // Invalid unix: upstream fails instead of rewriting to http://unix:bad.sock.
+    assert!(parse("http://u.example.test:8080 { reverse_proxy unix:bad.sock }").is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

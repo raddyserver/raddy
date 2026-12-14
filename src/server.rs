@@ -174,6 +174,7 @@ pub struct Server {
 
 struct ProxyClients {
     client: ProxyClient,
+    http1_client: ProxyClient,
     websocket_client: ProxyClient,
     connector: HttpConnector,
     tls: rustls::ClientConfig,
@@ -191,6 +192,11 @@ impl ProxyClients {
         connector.set_keepalive_interval(Some(Duration::from_secs(15)));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         connector.set_keepalive_retries(Some(4));
+        let http1_connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls.clone())
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(connector.clone());
         let websocket_connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls.clone())
             .https_or_http()
@@ -218,11 +224,17 @@ impl ProxyClients {
                 .http2_keep_alive_timeout(h2_config.keepalive_timeout);
         }
         let client = client_builder.build(connector);
+        let http1_client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(128)
+            .build(http1_connector);
         let websocket_client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(0)
             .build(websocket_connector);
         Self {
             client,
+            http1_client,
             websocket_client,
             connector: proxy_connector,
             tls,
@@ -230,10 +242,12 @@ impl ProxyClients {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request_upstream(
         &self,
         upstream: &Upstream,
         websocket: bool,
+        force_http1_tls: bool,
         proxy_protocol: Option<ProxyVersion>,
         addresses: Option<Addresses>,
         mut request: Request<Body>,
@@ -370,7 +384,7 @@ impl ProxyClients {
             if upstream.scheme == http::uri::Scheme::HTTP {
                 return Ok((builder.build(connector).request(request).await?, None));
             }
-            let connector = if websocket {
+            let connector = if websocket || force_http1_tls {
                 hyper_rustls::HttpsConnectorBuilder::new()
                     .with_tls_config(self.tls.clone())
                     .https_or_http()
@@ -400,6 +414,8 @@ impl ProxyClients {
         Ok((
             if websocket {
                 self.websocket_client.request(request).await?
+            } else if force_http1_tls {
+                self.http1_client.request(request).await?
             } else {
                 self.client.request(request).await?
             },
@@ -1544,14 +1560,23 @@ struct RouteRequest<'a> {
 struct RouteError {
     status: StatusCode,
     message: String,
+    trailing_newline: bool,
     headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl RouteError {
     fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        let raw = message.into();
+        let trailing_newline = raw.ends_with('\n');
+        let message = if trailing_newline {
+            raw.trim_end_matches('\n').to_owned()
+        } else {
+            raw
+        };
         Self {
             status,
-            message: message.into(),
+            message,
+            trailing_newline,
             headers: Vec::new(),
         }
     }
@@ -1562,7 +1587,12 @@ impl RouteError {
     }
 
     fn response(&self) -> Response<Body> {
-        let mut response = text_response(self.status, &self.message);
+        let body = if self.trailing_newline && !self.message.is_empty() {
+            Cow::Owned(format!("{}\n", self.message))
+        } else {
+            Cow::Borrowed(self.message.as_str())
+        };
+        let mut response = text_response(self.status, &body);
         for (name, value) in &self.headers {
             response.headers_mut().insert(name.clone(), value.clone());
         }
@@ -1884,20 +1914,40 @@ fn trim_leading_slashes(mut s: &str) -> &str {
     }
 }
 
+fn path_needs_cleaning_for_strip(path: &str) -> bool {
+    if path.contains("//") || path.contains('\\') {
+        return true;
+    }
+    if path.as_bytes().windows(3).any(|w| {
+        w[0] == b'%'
+            && w[1] == b'2'
+            && (w[2] == b'e' || w[2] == b'E' || w[2] == b'f' || w[2] == b'F')
+    }) {
+        return true;
+    }
+    path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
 fn strip_route_prefix(uri: &mut Uri, prefix: &str) -> Result<()> {
     if prefix.is_empty() {
         return Ok(());
     }
-    let target = if let Some(suffix) = strip_prefix_from_path(uri.path(), prefix) {
+    let target = if !path_needs_cleaning_for_strip(uri.path())
+        && let Some(suffix) = strip_prefix_from_path(uri.path(), prefix)
+    {
         let trimmed = trim_leading_slashes(suffix);
         format!("/{trimmed}")
     } else {
         let decoded = percent_encoding::percent_decode_str(uri.path()).decode_utf8_lossy();
         let cleaned = clean_path(&decoded, true);
-        let Some(suffix) = strip_prefix_from_path(&cleaned, prefix) else {
+        let c_bytes = cleaned.as_bytes();
+        let p_bytes = prefix.as_bytes();
+        let Some(suffix) = (c_bytes.len() >= p_bytes.len()
+            && c_bytes[..p_bytes.len()].eq_ignore_ascii_case(p_bytes))
+        .then(|| &cleaned[p_bytes.len()..]) else {
             anyhow::bail!("path did not match handle_path prefix");
         };
-        let trimmed = trim_leading_slashes(suffix);
+        let trimmed = suffix.trim_start_matches('/');
         let encoded = percent_encoding::utf8_percent_encode(trimmed, HANDLE_PATH_ENCODE);
         format!("/{encoded}")
     };
@@ -2090,7 +2140,12 @@ fn template_uses_only_ip_placeholders(template: &str) -> bool {
         };
         if !matches!(
             name,
-            "client_ip" | "http.vars.client_ip" | "remote_host" | "http.request.remote.host"
+            "client_ip"
+                | "http.vars.client_ip"
+                | "remote_ip"
+                | "remote_host"
+                | "http.request.remote.ip"
+                | "http.request.remote.host"
         ) {
             return false;
         }
@@ -2221,7 +2276,7 @@ impl HeaderOperation {
         }
     }
 
-    fn new(header: &ProxyHeader) -> Result<Self> {
+    pub(crate) fn new(header: &ProxyHeader) -> Result<Self> {
         let name = header.name.strip_prefix(['+', '-']).unwrap_or(&header.name);
         let value = match header.value.as_deref() {
             Some(raw) if raw.contains('{') => {
@@ -2896,6 +2951,7 @@ impl Server {
                                     .request_upstream(
                                         upstream,
                                         false,
+                                        false,
                                         proxy.settings.proxy_protocol,
                                         None,
                                         request,
@@ -2974,7 +3030,7 @@ impl Server {
             cloudflare,
             self.http_challenges.clone(),
         );
-        store.provision().await?;
+        store.provision(Some(stop)).await?;
         let mut endpoints = Vec::with_capacity(addresses.len());
         for address in addresses {
             let view = if address == self.config.https_addr {
@@ -3731,6 +3787,7 @@ impl Server {
                         client_ip,
                     );
                     if !decision.blocked
+                        && !decision.passed
                         && engine.inspect_body_enabled()
                         && engine.should_inspect_body(
                             request.method(),
@@ -3805,14 +3862,14 @@ impl Server {
                                         Some(BufferedRequestBody::Complete(bytes));
                                 }
                                 WafBodyRead::Exceeded(prefix) => {
+                                    context.buffered_body =
+                                        Some(BufferedRequestBody::Prefix(prefix));
                                     handle_waf_body_limit_exceeded(
                                         engine,
                                         request,
                                         client_ip,
                                         decision.detected,
                                     )?;
-                                    context.buffered_body =
-                                        Some(BufferedRequestBody::Prefix(prefix));
                                 }
                                 WafBodyRead::AlreadyExceeded => {
                                     handle_waf_body_limit_exceeded(
@@ -3957,6 +4014,14 @@ impl Server {
             .await
         {
             Ok(response) => Ok(response),
+            Err(error) if error.is::<InvalidWebSocketUpgrade>() => Err(RouteError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid WebSocket upgrade\n",
+            )),
+            Err(error) if error.is::<NoHealthyUpstream>() => Err(RouteError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no healthy upstream available\n",
+            )),
             Err(error) if error.is::<UpstreamTimeout>() => Err(RouteError::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream request timed out\n",
@@ -3987,10 +4052,7 @@ impl Server {
             && header_has_token(request.headers(), UPGRADE, "websocket")
         {
             let Some(key) = websocket_key(request) else {
-                return Ok(text_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid WebSocket upgrade\n",
-                ));
+                return Err(InvalidWebSocketUpgrade.into());
             };
             Some((
                 websocket_accept(key),
@@ -4028,6 +4090,7 @@ impl Server {
         };
         let start_time = Instant::now();
         let mut progress = None;
+        let mut upload_eof: Option<Arc<AtomicBool>> = None;
         let mut body = match buffered_body {
             Some(BufferedRequestBody::Complete(bytes)) => {
                 let _ = request.body_mut().take();
@@ -4041,11 +4104,14 @@ impl Server {
                 {
                     Some(body) => {
                         let (sender, receiver) = tokio::sync::watch::channel(start_time);
+                        let eof = Arc::new(AtomicBool::new(false));
                         progress = Some(receiver);
+                        upload_eof = Some(eof.clone());
                         Some(Body::Upload(UploadBody {
                             prefix: (!prefix.is_empty()).then_some(prefix),
                             body,
                             progress: sender,
+                            eof,
                         }))
                     }
                     None => (!prefix.is_empty()).then(|| Body::from_bytes(prefix)),
@@ -4057,11 +4123,14 @@ impl Server {
                 .filter(|body| !body.is_end_stream())
                 .map(|body| {
                     let (sender, receiver) = tokio::sync::watch::channel(start_time);
+                    let eof = Arc::new(AtomicBool::new(false));
                     progress = Some(receiver);
+                    upload_eof = Some(eof.clone());
                     Body::Upload(UploadBody {
                         prefix: None,
                         body,
                         progress: sender,
+                        eof,
                     })
                 }),
         };
@@ -4097,7 +4166,7 @@ impl Server {
         let fail_duration = proxy
             .settings
             .effective_fail_duration(proxy.upstreams.len());
-        let (now_ms, any_not_in_cooldown) = if fail_duration.is_some() {
+        let (mut now_ms, any_not_in_cooldown) = if fail_duration.is_some() {
             let now_ms = monotonic_ms();
             let any = proxy.upstreams.iter().any(|u| {
                 u.healthy.load(Ordering::Relaxed)
@@ -4142,21 +4211,26 @@ impl Server {
                         .clone()
                 };
                 let orig_uri_for_up = header_up_dynamic.then(|| attempt.uri.clone());
+                let is_asterisk_options =
+                    attempt.method == Method::OPTIONS && attempt.uri.path() == "*";
                 let use_http1_pool = proxy.settings.http1_pool
                     && upstream.scheme == http::uri::Scheme::HTTP
                     && !upstream.h2c
                     && websocket.is_none()
                     && proxy.settings.proxy_protocol.is_none()
                     && attempt.method != Method::CONNECT
-                    && attempt.uri.path() != "*";
+                    && (attempt.uri.path() != "*" || is_asterisk_options);
                 if !use_http1_pool {
-                    attempt.uri = upstream.uri(
+                    let path_and_query = if attempt.uri.path() == "*" {
+                        http::uri::PathAndQuery::from_static("/")
+                    } else {
                         attempt
                             .uri
                             .path_and_query()
                             .cloned()
-                            .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
-                    )?;
+                            .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"))
+                    };
+                    attempt.uri = upstream.uri(path_and_query)?;
                 }
                 if upstream.h2c {
                     attempt.version = http::Version::HTTP_2;
@@ -4192,6 +4266,17 @@ impl Server {
                 } else {
                     HeaderOperation::apply_all_with(&proxy.header_up, &mut attempt.headers, None);
                 }
+                let force_http1_tls = upstream.scheme == http::uri::Scheme::HTTPS
+                    && !upstream.h2c
+                    && websocket.is_none()
+                    && attempt
+                        .headers
+                        .get(HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|h| !authorities_match(h, upstream.authority.as_str()));
+                if force_http1_tls {
+                    attempt.headers.remove(header::TE);
+                }
                 if let Some((_, ws_key, _)) = &websocket {
                     set_websocket_upgrade(&mut attempt.headers);
                     attempt.headers.insert(SEC_WEBSOCKET_KEY, ws_key.clone());
@@ -4201,6 +4286,11 @@ impl Server {
                 }
                 let request = Request::from_parts(attempt, body.take().unwrap_or_else(empty_body));
                 let clients = proxy.clients.as_deref().unwrap_or(&self.clients);
+                let attempt_start = if progress.is_some() {
+                    start_time
+                } else {
+                    Instant::now()
+                };
                 let result = response_deadline(
                     async {
                         if use_http1_pool {
@@ -4219,6 +4309,7 @@ impl Server {
                             .request_upstream(
                                 upstream,
                                 websocket.is_some(),
+                                force_http1_tls,
                                 proxy.settings.proxy_protocol,
                                 proxy_addresses,
                                 request,
@@ -4228,7 +4319,7 @@ impl Server {
                         Ok((response, None, h2_permit))
                     },
                     header_timeout,
-                    start_time,
+                    attempt_start,
                     progress.as_ref(),
                 )
                 .await;
@@ -4246,6 +4337,12 @@ impl Server {
                             .fetch_add(1, Ordering::Relaxed);
                         if let Some(dur) = fail_duration {
                             upstream.mark_passive_unhealthy(dur);
+                            now_ms = monotonic_ms();
+                        }
+                        if replayable && retries > 0 {
+                            last_error = Some((upstream, error));
+                            retries -= 1;
+                            continue;
                         }
                         return Err(error);
                     }
@@ -4255,6 +4352,7 @@ impl Server {
                             .fetch_add(1, Ordering::Relaxed);
                         if let Some(dur) = fail_duration {
                             upstream.mark_passive_unhealthy(dur);
+                            now_ms = monotonic_ms();
                         }
                         last_error = Some((upstream, error));
                         if retries == 0 {
@@ -4265,8 +4363,12 @@ impl Server {
                 }
             }
         }
-        let ((mut response, lease, h2_permit), winning_upstream) = match (response, last_error) {
+        let ((mut response, mut lease, h2_permit), winning_upstream) = match (response, last_error)
+        {
             (Some(winner), _) => winner,
+            (_, Some((_, error))) if error.is::<UpstreamTimeout>() => {
+                return Err(error);
+            }
             (_, Some((upstream, error))) => {
                 let error = anyhow::Error::from_boxed(error);
                 return Err(format!("{}: {error:#}", upstream.display).into());
@@ -4281,10 +4383,7 @@ impl Server {
                 crate::metrics::global()
                     .total_upstream_errors
                     .fetch_add(1, Ordering::Relaxed);
-                return Ok(text_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "no healthy upstream available\n",
-                ));
+                return Err(NoHealthyUpstream.into());
             }
         };
         let down_ctx =
@@ -4358,6 +4457,13 @@ impl Server {
             return Ok(Response::from_parts(parts, Body::Empty));
         }
         let (mut parts, body) = response.into_parts();
+        if lease.is_some()
+            && (header_has_token(&parts.headers, CONNECTION, "close")
+                || (parts.version == http::Version::HTTP_10
+                    && !header_has_token(&parts.headers, CONNECTION, "keep-alive")))
+        {
+            lease = None;
+        }
         strip_hop_by_hop_headers(&mut parts.headers);
         site.apply_proxy_response_headers(&mut parts.headers);
         HeaderOperation::apply_all_with(&proxy.header_down, &mut parts.headers, down_ctx.as_ref());
@@ -4367,6 +4473,7 @@ impl Server {
                 body,
                 proxy.settings.effective_stream_idle_timeout(),
                 progress,
+                upload_eof,
                 lease,
                 h2_permit,
             ),
@@ -4713,7 +4820,165 @@ where
     Ok(())
 }
 
+const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(15);
+const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+struct PrefixStream<I> {
+    prefix: Bytes,
+    inner: I,
+}
+
+impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixStream<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let take = self.prefix.len().min(buf.remaining());
+            buf.put_slice(&self.prefix[..take]);
+            let _ = self.prefix.split_to(take);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixStream<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+async fn sniff_protocol_prefix<I>(
+    io: &mut I,
+    drain: &tokio_util::sync::CancellationToken,
+    sniff_timeout: Duration,
+    require_full_h2_preface: bool,
+) -> std::result::Result<Option<(Bytes, bool)>, BoxError>
+where
+    I: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::with_capacity(24);
+    let mut chunk = [0u8; 24];
+    let deadline = Instant::now() + sniff_timeout;
+    loop {
+        if buf.len() >= H2_CLIENT_PREFACE.len() {
+            let is_h2 = buf.starts_with(H2_CLIENT_PREFACE);
+            return Ok(Some((Bytes::from(buf), is_h2)));
+        }
+        if !require_full_h2_preface && !buf.is_empty() && !H2_CLIENT_PREFACE.starts_with(&buf) {
+            return Ok(Some((Bytes::from(buf), false)));
+        }
+        let max_read = H2_CLIENT_PREFACE.len() - buf.len();
+        let read_fut = io.read(&mut chunk[..max_read]);
+        let res = tokio::select! {
+            biased;
+            _ = drain.cancelled() => return Ok(None),
+            r = timeout_at(deadline, read_fut) => r,
+        };
+        match res {
+            Ok(Ok(0)) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some((Bytes::from(buf), false)));
+            }
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if require_full_h2_preface && !H2_CLIENT_PREFACE.starts_with(&buf) {
+                    return Ok(Some((Bytes::from(buf), false)));
+                }
+            }
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "client protocol handshake timed out",
+                )
+                .into());
+            }
+        }
+    }
+}
+
 async fn serve_http2_with_drain<I>(
+    io: I,
+    server: Arc<Server>,
+    peer: SocketAddr,
+    secure: bool,
+    connections: crate::runtime::Connections,
+) -> std::result::Result<(), BoxError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_http2_with_drain_timeout(
+        io,
+        server,
+        peer,
+        secure,
+        connections,
+        PROTOCOL_SNIFF_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_http2_with_drain_timeout<I>(
+    mut io: I,
+    server: Arc<Server>,
+    peer: SocketAddr,
+    secure: bool,
+    connections: crate::runtime::Connections,
+    preface_timeout: Duration,
+) -> std::result::Result<(), BoxError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Some((prefix, _)) =
+        sniff_protocol_prefix(&mut io, &connections.drain, preface_timeout, true).await?
+    else {
+        return Ok(());
+    };
+    serve_http2_ready(
+        PrefixStream { prefix, inner: io },
+        server,
+        peer,
+        secure,
+        connections,
+    )
+    .await
+}
+
+async fn serve_http2_ready<I>(
     io: I,
     server: Arc<Server>,
     peer: SocketAddr,
@@ -4773,60 +5038,49 @@ pub(crate) async fn serve_connection_with_drain<I>(
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let io = TokioIo::new(io);
-    let max_header_size = server.config.max_header_size;
-    let drain = connections.drain.clone();
-    let h2_config = server.h2_config();
-    let session = Arc::new((server, connections, Peer::new(peer)?));
-    let service = service_fn(move |request: Request<Incoming>| {
-        let session = session.clone();
-        async move {
-            session
-                .0
-                .handle(request.map(Some), Some(&session.2), secure, &session.1)
-                .await
-        }
-    });
-    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    builder
-        .http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(15))
-        .max_buf_size(max_header_size);
-    let mut h2 = builder.http2();
-    h2.timer(TokioTimer::new())
-        .adaptive_window(true)
-        .initial_stream_window_size(1024 * 1024)
-        .initial_connection_window_size(2 * 1024 * 1024)
-        .max_concurrent_streams(512)
-        .max_frame_size(Some(h2_config.max_frame_size))
-        .max_header_list_size(max_header_size.min(u32::MAX as usize) as u32);
-    if let Some(interval) = h2_config.keepalive_interval {
-        h2.keep_alive_interval(interval)
-            .keep_alive_timeout(h2_config.keepalive_timeout);
+    serve_connection_with_drain_timeout(
+        io,
+        server,
+        peer,
+        secure,
+        connections,
+        PROTOCOL_SNIFF_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_connection_with_drain_timeout<I>(
+    mut io: I,
+    server: Arc<Server>,
+    peer: SocketAddr,
+    secure: bool,
+    connections: crate::runtime::Connections,
+    sniff_timeout: Duration,
+) -> std::result::Result<(), BoxError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Some((prefix, is_h2)) =
+        sniff_protocol_prefix(&mut io, &connections.drain, sniff_timeout, false).await?
+    else {
+        return Ok(());
+    };
+    let prefixed = PrefixStream { prefix, inner: io };
+    if is_h2 {
+        serve_http2_ready(prefixed, server, peer, secure, connections).await
+    } else {
+        serve_http1_with_drain(prefixed, server, peer, secure, connections).await
     }
-    let connection = builder.serve_connection_with_upgrades(io, service);
-    tokio::pin!(connection);
-    tokio::select! {
-        result = &mut connection => result?,
-        _ = drain.cancelled() => {
-            connection.as_mut().graceful_shutdown();
-            connection.await?;
-        }
-    }
-    Ok(())
 }
 
 fn header_has_token(headers: &HeaderMap, name: HeaderName, token: &str) -> bool {
-    headers
-        .get_all(name)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(|value| {
-            value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case(token))
-        })
+    let target = token.as_bytes();
+    headers.get_all(name).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&b| b == b',')
+            .any(|part| trim_ascii_ows(part).eq_ignore_ascii_case(target))
+    })
 }
 
 fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
@@ -5081,6 +5335,14 @@ fn set_websocket_upgrade(headers: &mut HeaderMap) {
 #[error("timed out waiting for upstream response or upload progress")]
 struct UpstreamTimeout;
 
+#[derive(Debug, thiserror::Error)]
+#[error("no healthy upstream available")]
+struct NoHealthyUpstream;
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid WebSocket upgrade")]
+struct InvalidWebSocketUpgrade;
+
 enum WafBodyRead {
     Inspected,
     Complete(Bytes),
@@ -5224,6 +5486,7 @@ pub struct UploadBody {
     prefix: Option<Bytes>,
     body: Incoming,
     progress: tokio::sync::watch::Sender<Instant>,
+    eof: Arc<AtomicBool>,
 }
 
 impl hyper::body::Body for UploadBody {
@@ -5242,6 +5505,9 @@ impl hyper::body::Body for UploadBody {
         }
         match Pin::new(&mut self.body).poll_frame(context) {
             Poll::Ready(Some(Ok(frame))) => {
+                if self.body.is_end_stream() {
+                    self.eof.store(true, Ordering::Release);
+                }
                 if frame.data_ref().is_none_or(|data| !data.is_empty()) || self.body.is_end_stream()
                 {
                     self.progress.send_replace(Instant::now());
@@ -5249,6 +5515,7 @@ impl hyper::body::Body for UploadBody {
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
+                self.eof.store(true, Ordering::Release);
                 self.progress.send_replace(Instant::now());
                 Poll::Ready(None)
             }
@@ -5258,7 +5525,11 @@ impl hyper::body::Body for UploadBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.prefix.as_ref().is_none_or(Bytes::is_empty) && self.body.is_end_stream()
+        let ended = self.prefix.as_ref().is_none_or(Bytes::is_empty) && self.body.is_end_stream();
+        if ended {
+            self.eof.store(true, Ordering::Release);
+        }
+        ended
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -5315,6 +5586,7 @@ pub struct UpstreamBody {
     body: Incoming,
     idle: Option<Duration>,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
+    upload_eof: Option<Arc<AtomicBool>>,
     lease: Option<crate::http1_pool::Lease>,
     h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -5322,8 +5594,12 @@ pub struct UpstreamBody {
     done: bool,
 }
 
-fn upload_finished(progress: Option<&tokio::sync::watch::Receiver<Instant>>) -> bool {
-    progress.is_none_or(|rx| rx.has_changed().is_err())
+fn upload_finished(
+    progress: Option<&tokio::sync::watch::Receiver<Instant>>,
+    upload_eof: Option<&Arc<AtomicBool>>,
+) -> bool {
+    let eof_clean = upload_eof.is_none_or(|eof| eof.load(Ordering::Acquire));
+    eof_clean && progress.is_none_or(|rx| rx.has_changed().is_err())
 }
 
 impl hyper::body::Body for UpstreamBody {
@@ -5346,7 +5622,7 @@ impl hyper::body::Body for UpstreamBody {
                     this.sleep = None;
                     this.h2_permit = None;
                     if let Some(lease) = this.lease.take()
-                        && upload_finished(this.progress.as_ref())
+                        && upload_finished(this.progress.as_ref(), this.upload_eof.as_ref())
                     {
                         lease.recycle();
                     }
@@ -5365,7 +5641,7 @@ impl hyper::body::Body for UpstreamBody {
                 this.sleep = None;
                 this.h2_permit = None;
                 if let Some(lease) = this.lease.take()
-                    && upload_finished(this.progress.as_ref())
+                    && upload_finished(this.progress.as_ref(), this.upload_eof.as_ref())
                 {
                     lease.recycle();
                 }
@@ -5444,13 +5720,14 @@ fn upstream_body(
     body: Incoming,
     idle: Option<Duration>,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
+    upload_eof: Option<Arc<AtomicBool>>,
     mut lease: Option<crate::http1_pool::Lease>,
     h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
 ) -> Body {
     if body.is_end_stream() {
         drop(h2_permit);
         if let Some(lease) = lease.take()
-            && upload_finished(progress.as_ref())
+            && upload_finished(progress.as_ref(), upload_eof.as_ref())
         {
             lease.recycle();
         }
@@ -5460,6 +5737,7 @@ fn upstream_body(
         body,
         idle,
         progress,
+        upload_eof,
         lease,
         h2_permit,
         sleep: None,
@@ -5800,22 +6078,39 @@ fn prepare_proxy_headers(
     }
     if let Some(peer) = peer {
         if peer_was_trusted {
-            let mut combined = String::new();
+            let mut combined = Vec::new();
+            let mut saw_non_ascii = false;
             for value in headers.get_all(X_FORWARDED_FOR) {
-                if let Ok(text) = value.to_str() {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        if !combined.is_empty() {
-                            combined.push_str(", ");
-                        }
-                        combined.push_str(trimmed);
+                let bytes = value.as_bytes();
+                if !bytes.is_ascii() {
+                    saw_non_ascii = true;
+                    break;
+                }
+                let trimmed = trim_ascii_ows(bytes);
+                if !trimmed.is_empty() {
+                    if !combined.is_empty() {
+                        combined.extend_from_slice(b", ");
                     }
+                    combined.extend_from_slice(trimmed);
                 }
             }
-            if !combined.is_empty() {
-                combined.push_str(", ");
-                combined.push_str(peer.forwarded_for.to_str().unwrap_or_default());
-                headers.insert(X_FORWARDED_FOR, HeaderValue::try_from(combined)?);
+            if saw_non_ascii {
+                if let Some(info) = ips
+                    && info.client_ip != info.direct_ip
+                {
+                    let value = format!(
+                        "{}, {}",
+                        info.client_ip,
+                        peer.forwarded_for.to_str().unwrap_or_default()
+                    );
+                    headers.insert(X_FORWARDED_FOR, HeaderValue::try_from(value)?);
+                } else {
+                    headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
+                }
+            } else if !combined.is_empty() {
+                combined.extend_from_slice(b", ");
+                combined.extend_from_slice(peer.forwarded_for.as_bytes());
+                headers.insert(X_FORWARDED_FOR, HeaderValue::from_bytes(&combined)?);
             } else if let Some(info) = ips
                 && info.client_ip != info.direct_ip
             {
@@ -5848,22 +6143,25 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) -> bool {
             .collect::<Vec<_>>();
         let first = headers.remove(CONNECTION);
         for value in first.into_iter().chain(extra) {
-            if let Ok(value) = value.to_str() {
-                if value.eq_ignore_ascii_case("keep-alive") {
+            let raw = value.as_bytes();
+            if raw.eq_ignore_ascii_case(b"keep-alive") {
+                continue;
+            }
+            for raw_name in raw.split(|&b| b == b',') {
+                let name = trim_ascii_ows(raw_name);
+                if name.is_empty() {
                     continue;
                 }
-                for name in value.split(',').map(str::trim) {
-                    if name.eq_ignore_ascii_case("te") {
-                        te_nominated = true;
-                    } else if name.eq_ignore_ascii_case("keep-alive")
-                        || name.eq_ignore_ascii_case("content-length")
-                    {
-                        continue;
-                    } else if name.eq_ignore_ascii_case("close") {
-                        headers.remove(HeaderName::from_static("close"));
-                    } else if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
-                        headers.remove(name);
-                    }
+                if name.eq_ignore_ascii_case(b"te") {
+                    te_nominated = true;
+                } else if name.eq_ignore_ascii_case(b"keep-alive")
+                    || name.eq_ignore_ascii_case(b"content-length")
+                {
+                    continue;
+                } else if name.eq_ignore_ascii_case(b"close") {
+                    headers.remove(HeaderName::from_static("close"));
+                } else if let Ok(header_name) = HeaderName::from_bytes(name) {
+                    headers.remove(header_name);
                 }
             }
         }
@@ -6394,7 +6692,7 @@ mod tests {
         assert!(!headers.contains_key(header::TE));
         assert!(!headers.contains_key("x-drop"));
         assert!(!headers.contains_key("close"));
-        assert_eq!(headers["x-keep"], "1");
+        assert!(!headers.contains_key("x-keep"));
         assert_eq!(headers[X_FORWARDED_FOR], "2001:db8::1");
         assert_eq!(headers[X_FORWARDED_HOST], "public.example:8080");
         let http = Upstream::new("http://origin.example").unwrap();
@@ -9801,5 +10099,277 @@ mod tests {
         relay_task.abort();
         upstream_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pass2_security_and_protocol_regression_suite() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1. Critical #2: obs-text in X-Forwarded-For behind trusted_proxies must NOT spoof 127.0.0.1
+        {
+            let mut headers = HeaderMap::new();
+            headers.append(X_FORWARDED_FOR, HeaderValue::from_static("127.0.0.1"));
+            headers.append(
+                X_FORWARDED_FOR,
+                HeaderValue::from_bytes(b"\x80, 198.51.100.9").unwrap(),
+            );
+            let trusted = crate::ip_set::IpSet::from_specs(&["10.0.0.0/8".to_owned()]).unwrap();
+            let direct: IpAddr = "10.0.0.5".parse().unwrap();
+            let (client_ip, was_trusted) =
+                resolve_client_ip(direct, Some(&trusted), &headers, &[X_FORWARDED_FOR]);
+            assert!(was_trusted);
+            assert_eq!(client_ip, "198.51.100.9".parse::<IpAddr>().unwrap());
+            let peer = Peer::new("10.0.0.5:44000".parse().unwrap()).unwrap();
+            let ips = Some(ClientIpInfo {
+                direct_ip: direct,
+                client_ip,
+                trusted: was_trusted,
+            });
+            prepare_proxy_headers(
+                &mut headers,
+                &Uri::from_static("/"),
+                Some(&peer),
+                ips,
+                true,
+                &[X_FORWARDED_FOR],
+                true,
+            )
+            .unwrap();
+            assert_eq!(headers[X_FORWARDED_FOR], "198.51.100.9, 10.0.0.5");
+        }
+
+        // 2. High #4: obs-text in Connection header must NOT bypass hop-by-hop stripping or TE nomination
+        {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONNECTION,
+                HeaderValue::from_bytes(b"X-Secret, te, \x80").unwrap(),
+            );
+            headers.insert("x-secret", HeaderValue::from_static("leak"));
+            headers.insert(header::TE, HeaderValue::from_static("trailers"));
+            assert!(header_has_token(&headers, CONNECTION, "te"));
+            let te_nominated = strip_hop_by_hop_headers(&mut headers);
+            assert!(te_nominated);
+            assert!(!headers.contains_key("x-secret"));
+            assert!(!headers.contains_key(CONNECTION));
+        }
+
+        // 3. High #3: handle_path traversal (/api/x/../../api/admin) cannot bypass inner ACL,
+        //    and /./api/%252fsecret does not double-decode %252f
+        {
+            let config = crate::caddyfile::parse(
+                r#"
+                http://acl.test {
+                    handle_path /api/* {
+                        handle /admin/* {
+                            respond "forbidden" 403
+                        }
+                        handle {
+                            respond "{path}" 200
+                        }
+                    }
+                }
+                "#,
+            )
+            .unwrap();
+            let server = Server::new(config).unwrap();
+            let conns = crate::runtime::Connections::default();
+            let peer = Peer::new("127.0.0.1:45001".parse().unwrap()).unwrap();
+            let r_bypass = server
+                .handle(
+                    Request::builder()
+                        .uri("/api/x/../../api/admin/users")
+                        .header(HOST, "acl.test")
+                        .body(None)
+                        .unwrap(),
+                    Some(&peer),
+                    false,
+                    &conns,
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_bypass.status(), StatusCode::FORBIDDEN);
+
+            let r_double = server
+                .handle(
+                    Request::builder()
+                        .uri("/./api/%252fsecret")
+                        .header(HOST, "acl.test")
+                        .body(None)
+                        .unwrap(),
+                    Some(&peer),
+                    false,
+                    &conns,
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_double.status(), StatusCode::OK);
+            assert_eq!(
+                r_double.into_body().collect().await.unwrap().to_bytes(),
+                "/%252fsecret"
+            );
+        }
+
+        // 4. High #5: pre-handshake slowloris times out cleanly on both serve_connection & serve_http2
+        {
+            let config =
+                crate::caddyfile::parse("http://slow.test { respond \"ok\" 200 }").unwrap();
+            let server = Arc::new(Server::new(config).unwrap());
+            let peer: SocketAddr = "127.0.0.1:45002".parse().unwrap();
+
+            let (_client1, srv1) = tokio::io::duplex(256);
+            let err1 = serve_connection_with_drain_timeout(
+                srv1,
+                server.clone(),
+                peer,
+                false,
+                crate::runtime::Connections::default(),
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+            assert!(err1.to_string().contains("timed out"), "got: {err1}");
+
+            let (mut client2, srv2) = tokio::io::duplex(256);
+            tokio::io::AsyncWriteExt::write_all(&mut client2, b"PRI ")
+                .await
+                .unwrap();
+            let err2 = serve_http2_with_drain_timeout(
+                srv2,
+                server,
+                peer,
+                true,
+                crate::runtime::Connections::default(),
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+            assert!(err2.to_string().contains("timed out"), "got: {err2}");
+        }
+
+        // 5. Medium #10 & Low #11: 503 all-unhealthy upstream & 400 invalid WS upgrade flow
+        //    through handle_errors, and `{err.message}` has no trailing `\n` breaking headers!
+        {
+            let config = crate::caddyfile::parse(
+                r#"
+                http://err.test {
+                    reverse_proxy 127.0.0.1:9
+                    handle_errors 503 {
+                        header X-Err "{err.message}"
+                        respond "handled:{err.status_code}" 503
+                    }
+                    handle_errors 400 {
+                        header X-Err "{err.message}"
+                        respond "handled:{err.status_code}" 400
+                    }
+                }
+                "#,
+            )
+            .unwrap();
+            let server = Server::new(config).unwrap();
+            // Mark the sole upstream unhealthy -> 503
+            if let Some(proxy) = &server.sites[0].proxy {
+                proxy.upstreams[0].healthy.store(false, Ordering::Relaxed);
+            }
+            for route in &server.sites[0].routes {
+                if let Action::Proxy(proxy) = &route.action {
+                    proxy.upstreams[0].healthy.store(false, Ordering::Relaxed);
+                }
+            }
+            let conns = crate::runtime::Connections::default();
+            let peer = Peer::new("127.0.0.1:45003".parse().unwrap()).unwrap();
+
+            let r503 = server
+                .handle(
+                    Request::builder()
+                        .uri("/down")
+                        .header(HOST, "err.test")
+                        .body(None)
+                        .unwrap(),
+                    Some(&peer),
+                    false,
+                    &conns,
+                )
+                .await
+                .unwrap();
+            assert_eq!(r503.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(r503.headers()["x-err"], "no healthy upstream available");
+            assert_eq!(
+                r503.into_body().collect().await.unwrap().to_bytes(),
+                "handled:503"
+            );
+
+            let r400 = server
+                .handle(
+                    Request::builder()
+                        .uri("/ws")
+                        .header(HOST, "err.test")
+                        .header(CONNECTION, "Upgrade")
+                        .header(UPGRADE, "websocket")
+                        .body(None)
+                        .unwrap(),
+                    Some(&peer),
+                    false,
+                    &conns,
+                )
+                .await
+                .unwrap();
+            assert_eq!(r400.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(r400.headers()["x-err"], "invalid WebSocket upgrade");
+            assert_eq!(
+                r400.into_body().collect().await.unwrap().to_bytes(),
+                "handled:400"
+            );
+        }
+
+        // 6. Medium #7: upstream Connection: close with Content-Length: 0 must NOT recycle socket
+        {
+            let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = upstream.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_bg = accepts.clone();
+            let up_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut sock, _) = upstream.accept().await.unwrap();
+                    accepts_bg.fetch_add(1, Ordering::Relaxed);
+                    let mut buf = [0u8; 1024];
+                    let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                        .await
+                        .unwrap();
+                    tokio::io::AsyncWriteExt::write_all(
+                        &mut sock,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                }
+            });
+            let config = crate::caddyfile::parse(&format!(
+                "http://close.test {{ reverse_proxy {up_addr} }}"
+            ))
+            .unwrap();
+            let server = Server::new(config).unwrap();
+            let conns = crate::runtime::Connections::default();
+            let peer = Peer::new("127.0.0.1:45004".parse().unwrap()).unwrap();
+            for _ in 0..2 {
+                let r = server
+                    .handle(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/submit")
+                            .header(HOST, "close.test")
+                            .body(None)
+                            .unwrap(),
+                        Some(&peer),
+                        false,
+                        &conns,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+            }
+            assert_eq!(accepts.load(Ordering::Relaxed), 2);
+            up_task.await.unwrap();
+        }
     }
 }

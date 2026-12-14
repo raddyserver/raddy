@@ -42,7 +42,22 @@ struct Builder {
     idle_timeout_secs: u64,
     handshake_timeout_secs: u64,
     max_handshake_bytes: usize,
+    directive_order: Vec<&'static str>,
 }
+
+const DEFAULT_DIRECTIVE_ORDER: [&str; 11] = [
+    "waf",
+    "rate_limit",
+    "header",
+    "rewrite",
+    "try_files",
+    "handle",
+    "route",
+    "error",
+    "respond",
+    "reverse_proxy",
+    "file_server",
+];
 
 impl Builder {
     fn new() -> Self {
@@ -65,7 +80,28 @@ impl Builder {
             idle_timeout_secs: 300,
             handshake_timeout_secs: 10,
             max_handshake_bytes: 16384,
+            directive_order: DEFAULT_DIRECTIVE_ORDER.to_vec(),
         }
+    }
+
+    fn route_order(&self, action: &HttpAction) -> usize {
+        let key = match action {
+            HttpAction::Waf(_) => "waf",
+            HttpAction::RateLimit(_) => "rate_limit",
+            HttpAction::Header { .. } => "header",
+            HttpAction::Rewrite { .. } => "rewrite",
+            HttpAction::TryFiles { .. } => "try_files",
+            HttpAction::Handle { .. } => "handle",
+            HttpAction::Route { .. } => "route",
+            HttpAction::Error { .. } => "error",
+            HttpAction::Respond { .. } => "respond",
+            HttpAction::ReverseProxy { .. } => "reverse_proxy",
+            HttpAction::FileServer { .. } => "file_server",
+        };
+        self.directive_order
+            .iter()
+            .position(|&entry| entry == key)
+            .unwrap_or(self.directive_order.len())
     }
 
     fn global(&mut self, directive: &Directive) -> Result<()> {
@@ -378,26 +414,63 @@ impl Builder {
             }
             "order" => {
                 no_children(directive)?;
-                let valid_target = matches!(
-                    args.first().copied(),
-                    Some("waf" | "coraza_waf" | "rate_limit")
-                );
-                let valid_pos = match args.get(1..) {
-                    Some(["first" | "last"]) => true,
-                    Some(["before" | "after", target]) if !target.is_empty() => true,
-                    _ => false,
+                let subject = match args.first().copied() {
+                    Some("waf" | "coraza_waf") => "waf",
+                    Some("rate_limit") => "rate_limit",
+                    _ => {
+                        return Err(at(
+                            &directive.name,
+                            "order supports only waf, coraza_waf, or rate_limit directives",
+                        ));
+                    }
                 };
-                if !valid_target {
-                    return Err(at(
-                        &directive.name,
-                        "order supports only waf, coraza_waf, or rate_limit directives",
-                    ));
-                }
-                if !valid_pos {
-                    return Err(at(
-                        &directive.name,
-                        "order expects: order <directive> (first | last | before <other> | after <other>)",
-                    ));
+                match args.get(1..) {
+                    Some(["first"]) => {
+                        self.directive_order.retain(|&entry| entry != subject);
+                        self.directive_order.insert(0, subject);
+                    }
+                    Some(["last"]) => {
+                        self.directive_order.retain(|&entry| entry != subject);
+                        self.directive_order.push(subject);
+                    }
+                    Some([rel @ ("before" | "after"), target]) if !target.is_empty() => {
+                        let canonical_target = match *target {
+                            "waf" | "coraza_waf" => "waf",
+                            "rate_limit" => "rate_limit",
+                            "header" => "header",
+                            "rewrite" => "rewrite",
+                            "try_files" => "try_files",
+                            "handle" | "handle_path" => "handle",
+                            "route" => "route",
+                            "error" => "error",
+                            "respond" => "respond",
+                            "reverse_proxy" => "reverse_proxy",
+                            "file_server" => "file_server",
+                            other => {
+                                return Err(at(
+                                    &directive.args[2],
+                                    format!("unsupported order target directive {other:?}"),
+                                ));
+                            }
+                        };
+                        if canonical_target != subject {
+                            self.directive_order.retain(|&entry| entry != subject);
+                            if let Some(pos) = self
+                                .directive_order
+                                .iter()
+                                .position(|&entry| entry == canonical_target)
+                            {
+                                let insert_at = if *rel == "before" { pos } else { pos + 1 };
+                                self.directive_order.insert(insert_at, subject);
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(at(
+                            &directive.name,
+                            "order expects: order <directive> (first | last | before <other> | after <other>)",
+                        ));
+                    }
                 }
             }
             "servers" => {
@@ -476,14 +549,14 @@ impl Builder {
                 return Err(at(&child.name, "conflicting bind addresses in site block"));
             }
         }
-        let mut groups = BTreeMap::<(bool, Option<u16>), Vec<String>>::new();
+        let mut groups = BTreeMap::<(bool, bool, Option<u16>), Vec<String>>::new();
         for address in parsed {
             groups
-                .entry((address.tls, address.port))
+                .entry((address.tls, address.explicit_http, address.port))
                 .or_default()
                 .push(address.host);
         }
-        for ((tls, port), hosts) in groups {
+        for ((tls, explicit_http, port), hosts) in groups {
             let mut site = SiteConfig {
                 hosts,
                 tls,
@@ -508,7 +581,7 @@ impl Builder {
             if multiple_handlers || directive.children.iter().any(needs_http_routes) {
                 for child in &directive.children {
                     if child.name.text == "tls" {
-                        self.site_directive(child, &mut site, &mut false)?;
+                        self.site_directive(child, &mut site, &mut false, explicit_http)?;
                     }
                 }
                 let mut site_root = PathBuf::from(".");
@@ -572,7 +645,7 @@ impl Builder {
                 let mut file_server = false;
                 for child in &directive.children {
                     if child.name.text != "bind" {
-                        self.site_directive(child, &mut site, &mut file_server)?;
+                        self.site_directive(child, &mut site, &mut file_server, explicit_http)?;
                     }
                 }
                 if file_server {
@@ -960,7 +1033,7 @@ impl Builder {
                     let mut handler = SiteConfig::default();
                     let mut directive = directive.clone();
                     directive.args = args.to_vec();
-                    self.site_directive(&directive, &mut handler, &mut false)?;
+                    self.site_directive(&directive, &mut handler, &mut false, false)?;
                     if name == "reverse_proxy" {
                         HttpAction::ReverseProxy {
                             upstreams: handler.upstreams,
@@ -986,14 +1059,17 @@ impl Builder {
             routes.push(route);
         }
         if !ordered {
-            routes.sort_by(|a, b| route_order(&a.action).cmp(&route_order(&b.action)));
+            routes.sort_by(|a, b| {
+                self.route_order(&a.action)
+                    .cmp(&self.route_order(&b.action))
+            });
             let mut start = 0;
             while start < routes.len() {
-                let order = route_order(&routes[start].action);
+                let order = self.route_order(&routes[start].action);
                 let end = start
                     + routes[start..]
                         .iter()
-                        .take_while(|route| route_order(&route.action) == order)
+                        .take_while(|route| self.route_order(&route.action) == order)
                         .count();
                 let group = &mut routes[start..end];
                 group.sort_by_key(|route| matcher_order(&route.matcher).0 == 2);
@@ -1022,6 +1098,26 @@ impl Builder {
                         group[slot] = route;
                     }
                 }
+                // Ensure multi-path matchers (e.g. `@exact_two { path /api/a /api/b }`) are not
+                // shadowed by an earlier, less-specific wildcard single-path route (e.g. `/api/*`).
+                for j in 1..group.len() {
+                    if group[j].matcher.paths.len() <= 1 {
+                        continue;
+                    }
+                    let multi_spec = multi_path_specificity(&group[j].matcher);
+                    if let Some(shadow_idx) = (0..j).find(|&i| {
+                        group[i].matcher.paths.len() == 1
+                            && wildcard_shadows_any(
+                                &group[i].matcher.paths[0],
+                                &group[j].matcher.paths,
+                            )
+                            && matcher_order(&group[i].matcher).1 < multi_spec
+                    }) {
+                        let route = group[j].clone();
+                        group[shadow_idx..=j].rotate_right(1);
+                        group[shadow_idx] = route;
+                    }
+                }
                 start = end;
             }
         }
@@ -1033,6 +1129,7 @@ impl Builder {
         directive: &Directive,
         site: &mut SiteConfig,
         file_server: &mut bool,
+        explicit_http: bool,
     ) -> Result<()> {
         let args = strings(&directive.args);
         match directive.name.text.as_str() {
@@ -1088,6 +1185,7 @@ impl Builder {
                 let mut upstreams = Vec::new();
                 let mut transport_seen = false;
                 let mut transport_h2c = false;
+                let mut transport_allow_https_h2 = false;
                 for upstream in args.iter().skip(usize::from(args.first() == Some(&"*"))) {
                     if upstream.starts_with('/') || upstream.starts_with('@') {
                         return Err(at(
@@ -1133,16 +1231,20 @@ impl Builder {
                                 match opt.name.text.as_str() {
                                     "versions" => {
                                         no_children(opt)?;
-                                        if matches!(
-                                            opt_args.as_slice(),
-                                            ["h2c"] | ["h2c", "2"] | ["2", "h2c"]
-                                        ) {
-                                            transport_h2c = true;
-                                        } else {
-                                            return Err(at(
-                                                &opt.name,
-                                                "transport http versions only supports h2c (or h2c 2)",
-                                            ));
+                                        match opt_args.as_slice() {
+                                            ["h2c"] => {
+                                                transport_h2c = true;
+                                            }
+                                            ["h2c", "2"] | ["2", "h2c"] => {
+                                                transport_h2c = true;
+                                                transport_allow_https_h2 = true;
+                                            }
+                                            _ => {
+                                                return Err(at(
+                                                    &opt.name,
+                                                    "transport http versions only supports h2c (or h2c 2)",
+                                                ));
+                                            }
                                         }
                                     }
                                     other => {
@@ -1275,7 +1377,11 @@ impl Builder {
                 }
                 if transport_h2c {
                     for upstream in &mut upstreams {
-                        *upstream = convert_upstream_to_h2c(upstream, &directive.name)?;
+                        *upstream = convert_upstream_to_h2c(
+                            upstream,
+                            transport_allow_https_h2,
+                            &directive.name,
+                        )?;
                     }
                 }
                 site.upstreams.extend(upstreams);
@@ -1306,21 +1412,34 @@ impl Builder {
                 }
             }
             "tls" => {
+                let is_off = args.as_slice() == ["off"] && directive.children.is_empty();
+                if !is_off && explicit_http {
+                    return Err(at(
+                        &directive.name,
+                        "cannot configure tls on an explicit http:// site",
+                    ));
+                }
                 match args.as_slice() {
-                    [] if !directive.children.is_empty() => {}
+                    [] if !directive.children.is_empty() => {
+                        site.tls = true;
+                    }
                     ["off"] if directive.children.is_empty() => site.tls = false,
-                    ["force_automate"] if directive.children.is_empty() => {}
+                    ["force_automate"] if directive.children.is_empty() => {
+                        site.tls = true;
+                    }
                     [email]
                         if directive.children.is_empty()
                             && email.contains('@')
                             && !email.contains('/')
                             && !email.contains('\\') =>
                     {
+                        site.tls = true;
                         set_email(&mut self.config, email, &directive.args[0])?;
                     }
-                    [certificate, key] => {
-                        site.certificate_file = Some(PathBuf::from(certificate));
-                        site.private_key_file = Some(PathBuf::from(key));
+                    [_certificate, _key] => {
+                        site.tls = true;
+                        site.certificate_file = Some(resolve_source_path(&directive.args[0]));
+                        site.private_key_file = Some(resolve_source_path(&directive.args[1]));
                     }
                     _ => {
                         return Err(at(
@@ -2365,6 +2484,7 @@ fn parse_waf_block(directive: &Directive) -> Result<crate::waf::WafConfig> {
                         ));
                     }
                 };
+                cfg.mark_explicit_mode();
             }
             "preset" => {
                 no_children(child)?;
@@ -2397,11 +2517,13 @@ fn parse_waf_block(directive: &Directive) -> Result<crate::waf::WafConfig> {
                         ));
                     }
                 };
+                cfg.mark_explicit_inspect_body();
             }
             "max_body_bytes" => {
                 no_children(child)?;
                 one_arg(child)?;
                 cfg.max_body_bytes = parse_number(args[0], &child.args[0])?;
+                cfg.mark_explicit_max_body_bytes();
             }
             "body_limit_action" => {
                 no_children(child)?;
@@ -2416,6 +2538,7 @@ fn parse_waf_block(directive: &Directive) -> Result<crate::waf::WafConfig> {
                         ));
                     }
                 };
+                cfg.mark_explicit_body_limit_action();
             }
             "status" => {
                 no_children(child)?;
@@ -2506,6 +2629,18 @@ fn parse_waf_block(directive: &Directive) -> Result<crate::waf::WafConfig> {
                                     "user_agent" => WafTarget::UserAgent,
                                     "method" => WafTarget::Method,
                                     "body" => WafTarget::Body,
+                                    other if other.starts_with("header:") => {
+                                        let hdr = &other["header:".len()..];
+                                        if hdr.is_empty()
+                                            || HeaderName::from_bytes(hdr.as_bytes()).is_err()
+                                        {
+                                            return Err(at(
+                                                &opt.args[idx],
+                                                format!("invalid waf header target {other:?}"),
+                                            ));
+                                        }
+                                        WafTarget::Header(hdr.to_ascii_lowercase())
+                                    }
                                     other => {
                                         return Err(at(
                                             &opt.args[idx],
@@ -2864,6 +2999,7 @@ fn stream_address(token: &Token) -> Result<StreamAddress> {
 struct SiteAddress {
     host: String,
     tls: bool,
+    explicit_http: bool,
     port: Option<u16>,
 }
 
@@ -2877,6 +3013,7 @@ fn site_address(
     let (scheme, rest) = address
         .split_once("://")
         .map_or((None, address), |(scheme, rest)| (Some(scheme), rest));
+    let explicit_http = scheme == Some("http");
     if scheme.is_some_and(|scheme| !matches!(scheme, "http" | "https")) {
         return Err(at(token, format!("unsupported site scheme in {address:?}")));
     }
@@ -2893,6 +3030,7 @@ fn site_address(
         return Ok(SiteAddress {
             host: "*".to_owned(),
             tls: false,
+            explicit_http,
             port: None,
         });
     }
@@ -2909,6 +3047,7 @@ fn site_address(
                 https_port,
                 token,
             )?,
+            explicit_http,
             port: Some(port),
         });
     }
@@ -2948,7 +3087,12 @@ fn site_address(
         https_port,
         token,
     )?;
-    Ok(SiteAddress { host, tls, port })
+    Ok(SiteAddress {
+        host,
+        tls,
+        explicit_http,
+        port,
+    })
 }
 
 fn site_tls(
@@ -3332,36 +3476,61 @@ fn route_headers(directive: &Directive, args: &[Token]) -> Result<HttpAction> {
     })
 }
 
-fn route_order(action: &HttpAction) -> u8 {
-    match action {
-        HttpAction::Waf(_) => 0,
-        HttpAction::RateLimit(_) => 1,
-        HttpAction::Header { .. } => 2,
-        HttpAction::Rewrite { .. } => 3,
-        HttpAction::TryFiles { .. } => 4,
-        HttpAction::Handle { .. } => 5,
-        HttpAction::Route { .. } => 6,
-        HttpAction::Error { .. } => 7,
-        HttpAction::Respond { .. } => 8,
-        HttpAction::ReverseProxy { .. } => 9,
-        HttpAction::FileServer { .. } => 10,
+fn path_specificity(path: &str) -> (usize, bool) {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(bytes[i], b'*' | b'?' | b'[') {
+            return (i, false);
+        }
+        i += 1;
     }
+    (path.len(), true)
 }
 
-fn matcher_order(matcher: &RequestMatcher) -> (u8, (usize, bool, usize)) {
-    let extra = usize::from(!matcher.methods.is_empty())
+fn matcher_extra_count(matcher: &RequestMatcher) -> usize {
+    usize::from(!matcher.methods.is_empty())
         + matcher.headers.len()
         + usize::from(matcher.query.is_some())
         + usize::from(matcher.path_regexp.is_some())
         + matcher.header_regexp.len()
         + usize::from(matcher.expression.is_some())
         + usize::from(!matcher.remote_ip.is_empty() || !matcher.remote_ip_file.is_empty())
-        + usize::from(!matcher.client_ip.is_empty() || !matcher.client_ip_file.is_empty());
+        + usize::from(!matcher.client_ip.is_empty() || !matcher.client_ip_file.is_empty())
+}
+
+fn multi_path_specificity(matcher: &RequestMatcher) -> (usize, bool, usize) {
+    let (prefix_len, is_exact) = matcher
+        .paths
+        .iter()
+        .map(|p| path_specificity(p))
+        .min()
+        .unwrap_or((0, false));
+    (prefix_len, is_exact, matcher_extra_count(matcher))
+}
+
+fn wildcard_shadows_any(pattern: &str, targets: &[String]) -> bool {
+    let (prefix_len, is_exact) = path_specificity(pattern);
+    if is_exact {
+        return false;
+    }
+    let literal_prefix = &pattern[..prefix_len];
+    targets
+        .iter()
+        .any(|target| target.starts_with(literal_prefix))
+}
+
+fn matcher_order(matcher: &RequestMatcher) -> (u8, (usize, bool, usize)) {
+    let extra = matcher_extra_count(matcher);
     match matcher.paths.as_slice() {
         [] if extra == 0 => (2, (0, false, 0)),
         [path] => {
-            let prefix = path.strip_suffix('*');
-            (0, (prefix.unwrap_or(path).len(), prefix.is_none(), extra))
+            let (prefix_len, is_exact) = path_specificity(path);
+            (0, (prefix_len, is_exact, extra))
         }
         _ => (1, (0, false, extra)),
     }
@@ -3479,6 +3648,7 @@ fn http_upstream(upstream: &str, token: &Token) -> Result<String> {
     }
     if upstream.starts_with("unix/")
         || upstream.starts_with("unix://")
+        || upstream.starts_with("unix:")
         || upstream.starts_with("h2c+unix")
     {
         return Err(at(
@@ -3493,7 +3663,7 @@ fn http_upstream(upstream: &str, token: &Token) -> Result<String> {
     }
 }
 
-fn convert_upstream_to_h2c(upstream: &str, token: &Token) -> Result<String> {
+fn convert_upstream_to_h2c(upstream: &str, allow_https_h2: bool, token: &Token) -> Result<String> {
     if let Some((is_h2c, path)) = crate::config::parse_http_unix_upstream(upstream) {
         if is_h2c {
             return Ok(upstream.to_owned());
@@ -3504,6 +3674,9 @@ fn convert_upstream_to_h2c(upstream: &str, token: &Token) -> Result<String> {
         return Ok(format!("h2c://{rest}"));
     }
     if upstream.starts_with("h2c://") {
+        return Ok(upstream.to_owned());
+    }
+    if allow_https_h2 && upstream.starts_with("https://") {
         return Ok(upstream.to_owned());
     }
     Err(at(

@@ -20,7 +20,8 @@
 ## Запуск
 
 ```sh
-export CF_API_TOKEN='ваш-scoped-api-token'
+# Опционально для примера Cloudflare DNS-01 в Raddyfile:
+# export CF_API_TOKEN='ваш-scoped-api-token'
 cargo build --locked --release
 ./target/release/raddy --config Raddyfile validate
 ./target/release/raddy --config Raddyfile run
