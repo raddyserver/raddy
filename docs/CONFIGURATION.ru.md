@@ -8,6 +8,7 @@
 - Streaming proxy и файлов: тела не буферизуются целиком.
 - Прямой быстрый путь для HTTP/1.1 reverse proxy и выделенный keep-alive пул (`http1_pool`), многосоединительный пул `h2c://` / `h2c+unix//` для gRPC/XHTTP, Unix domain sockets для HTTP/1.1, WebSocket, `h2c` и Layer 4, zero-heap в простое `WsRelay` для WebSocket.
 - Маршрутизация по исходному IP (CIDR) для HTTP (`remote_ip` / `client_ip` и `*_file`) и Layer 4 (`tls://`, `tcp://`, `layer4`), доверенные прокси (`trusted_proxies` / `client_ip_headers` с анти-спуфингом справа налево и пресетом `cloudflare`), настраиваемые HTTP/2 PING (`h2_keepalive_interval off` по умолчанию) и `h2_max_frame_size`, а также адаптивный zero-copy `splice(2)` для bulk TCP/TLS-потоков на Linux.
+- Наблюдаемость и защита края: встроенные Prometheus (`0.0.4`) + JSON метрики и `/healthz` (`metrics_addr`), лимит одновременных соединений на IP (`max_connections_per_ip`), HTTP `rate_limit` (`429` + `Retry-After`), опциональный JSON `access_log` (`off` по умолчанию — ноль накладных расходов), пассивный circuit breaker (`fail_duration` / `max_fails`) и активные проверки здоровья Layer 4 (`health_interval` / `health_timeout`).
 - Zero-copy `sendfile` для plaintext HTTP/1.1 статики на macOS/Linux. На Linux мелкие файлы отправляются вместе с заголовком одним системным вызовом, а крупные передаются потоком с асинхронным ожиданием готовности сокета. Кэш открытых файлов с общепроцессным бюджетом FD и защита от выхода по символическим ссылкам.
 - Автоматический HTTPS через **ACME HTTP-01** (без токена Cloudflare) и **Cloudflare DNS-01** (включая wildcard-сертификаты): двухфазная публикация TXT, проверка по авторитетным NS, журнал очистки challenge и пропорциональное продление (`min(30 дней, срок / 3)`).
 - Постоянное хранение ACME account, ключей и сертификатов с изоляцией по CA, каталогами `0700` и атомарной записью секретов с правами `0600` на Unix.
@@ -148,6 +149,7 @@ CF_API_TOKEN=ваш_токен_Cloudflare
 - `static_cache_ttl_secs`: TTL файлового кэша, по умолчанию `30`. Для малых файлов значения ETag, метаданных и тела могут оставаться прежними до истечения TTL, даже после замены или удаления файла. При `0` Raddy открывает путь заново для каждого запроса. Для частого обновления статики используйте имена с хэшем содержимого или уменьшите TTL.
 - `h2_keepalive_interval_secs`, `h2_keepalive_timeout_secs`, `h2_max_frame_size`: глобальные параметры HTTP/2 (по умолчанию `null` / `off`, `10`, `16384`; подробнее в разделе [Настройка HTTP/2](#настройка-http2)).
 - `trusted_proxies`, `trusted_proxies_file`, `client_ip_headers`: доверенные прокси (например, `["cloudflare"]`) и заголовки реального IP клиента (по умолчанию `["X-Forwarded-For"]`; подробнее в разделе [Доверенные прокси и реальный IP клиента](#доверенные-прокси-и-реальный-ip-клиента)).
+- `metrics_addr`, `max_connections_per_ip`, `access_log`: встроенные метрики (`/metrics`, `/healthz`), лимит соединений на IP и структурированный JSON access log (подробнее в разделе [Наблюдаемость, rate limiting и защита по IP](#наблюдаемость-rate-limiting-и-защита-по-ip)).
 - `sites`: массив сайтов.
   - `hosts`: точные имена или `*.example.com`.
   - `upstreams`: origin URL без пути (`http://`, `https://`, `h2c://`) или Unix domain socket (`unix//...`, `h2c+unix//...`).
@@ -207,6 +209,12 @@ tcp://:5432 {
 `tls://` — **passthrough**, а не HTTPS termination: Raddy читает ClientHello, выбирает backend и передаёт исходные TLS-байты (подходит для Xray REALITY и других сквозных TLS-бэкендов). Приоритет на общем порту: точный SNI, wildcard на одну DNS-метку, затем `tls://*:port`, затем `tcp://`. Внутри каждого уровня SNI маршруты с фильтром IP (`handle remote_ip` / `remote_ip_file`) проверяются в порядке объявления раньше безусловного маршрута. Одинаковый безусловный шаблон одновременно в `tls://` и HTTPS запрещён, но `tls://` маршрут с IP-фильтром может разделять SNI с HTTPS-сайтом: клиенты с несовпадающим IP переходят на HTTPS-терминацию (и используют быстрый путь `HttpsDirect` без `peek`, если ни один passthrough/TCP-маршрут не подходит для их IP). Обычный TCP или полноценный ClientHello без подходящего маршрута попадает в TCP fallback, если он настроен. Невалидный или незавершённый ClientHello не переключается на TCP. Если клиент ничего не отправляет, TCP fallback получает соединение после таймаута распознавания TLS (по умолчанию 10 с); для протоколов, где сервер говорит первым, лучше использовать отдельный порт.
 
 Внутри `proxy` (в `tls://`, `tcp://` и `layer4`) можно перечислять несколько upstream в одной строке (`proxy addr1 addr2`) или внутри блока через `to` / `upstream` (`proxy { to addr1 addr2 }` или несколько строк `to`). Несколько upstream балансируются по round-robin с автоматическим failover на следующий backend при ошибке подключения. Для доменных upstream используется TTL-кэш DNS, а на клиентских и upstream-сокетах включается `SO_KEEPALIVE` (`60s` / `15s`).
+
+Для Layer 4 маршрутов с несколькими backend (TCP или Unix) внутри блока `proxy` поддерживаются пассивный circuit breaker и активные проверки подключения:
+
+- `fail_duration <duration>|off` (JSON: `fail_duration_secs`): пауза (cooldown) после `max_fails` подряд ошибок подключения (по умолчанию `10s` при нескольких upstream; `0s` / `off` отключает cooldown). Если все backend оказались в cooldown, Raddy всё равно пробует их по round-robin для мгновенного восстановления.
+- `max_fails <N>` (JSON: `max_fails`, по умолчанию `1`): число подряд ошибок подключения для срабатывания cooldown.
+- `health_interval <duration>` / `health_timeout <duration>` (JSON: `health_interval_secs` / `health_timeout_secs`, таймаут по умолчанию `3s` и требует `health_interval`): периодические параллельные TCP/Unix-пробы, автоматически исключающие недоступные backend и возвращающие их в ротацию при восстановлении.
 
 Общий порт с HTTPS и passthrough выглядит так:
 
@@ -282,6 +290,7 @@ reverse_proxy http://127.0.0.1:10001 {
 - `connect_timeout`: лимит TCP-подключения (по умолчанию `10s`, не таймаут TLS).
 - `response_header_timeout`: ожидание заголовков upstream с учётом повторов; продвижение upload продлевает ожидание.
 - `stream_idle_timeout`: пауза при ожидании кадров тела ответа после заголовков; активная отправка тела **того же HTTP-запроса** также продлевает ожидание. Активность разных запросов XHTTP не суммируется; к WebSocket после Upgrade этот таймер не применяется.
+- `fail_duration <duration>|off` (JSON: `fail_duration_secs`): пассивный cooldown для `reverse_proxy` с несколькими upstream (по умолчанию `10s` при `upstreams.len() > 1`; `0s` / `off` отключает). Срабатывает как при ошибках транспорта, так и при таймаутах подключения/заголовков (`504`), сразу пропуская недоступный backend при наличии живых (и возвращаясь к перебору всех при cooldown всех backend).
 
 Без переопределений действует глобальный `request_timeout`. JSON: `connect_timeout_secs`, `response_header_timeout_secs`, `stream_idle_timeout_secs` в `proxy`.
 
@@ -385,6 +394,37 @@ app.example.com {
 - `h2_keepalive_timeout`: таймаут ожидания `PING ACK` при включённом `h2_keepalive_interval` (по умолчанию `10s`).
 - `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` в байтах (`16384..=16777215`, по умолчанию `16384`), применяется к входящим HTTP/2-серверам и исходящим HTTP/2 / `h2c`-клиентам.
 
+### Наблюдаемость, rate limiting и защита по IP
+
+```caddyfile
+{
+    metrics_addr 127.0.0.1:9100
+    max_connections_per_ip 128
+    access_log off
+}
+
+app.example.com {
+    handle /api/* {
+        rate_limit 100 1m
+        reverse_proxy {
+            to unix//run/app/a.sock unix//run/app/b.sock
+            fail_duration 10s
+        }
+    }
+    handle {
+        reverse_proxy unix//run/app/web.sock
+    }
+}
+```
+
+- **Метрики Prometheus + JSON и `/healthz` (`metrics_addr`):** глобальная директива `metrics_addr <ip:port>` (JSON: `"metrics_addr"`, по умолчанию выключено) поднимает отдельный лёгкий HTTP/1.1-эндпоинт (привязывайте к `127.0.0.1`, если порт не закрыт файрволом):
+  - `GET /metrics` — текстовый формат Prometheus (`version=0.0.4`): `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}` и `raddy_cert_expiry_seconds{host="..."}` (обновляется при запуске, продлении и успешном `SIGUSR1`; очищается при удалении всех HTTPS-сайтов).
+  - `GET /metrics?format=json` — структурированный JSON-снимок тех же метрик.
+  - `GET /healthz` — ответ `200 OK` (`ok\n`) для проверок живости контейнера или балансировщика.
+- **Лимит соединений на IP (`max_connections_per_ip`):** глобальная опция `max_connections_per_ip <N>` (JSON: `"max_connections_per_ip"`, по умолчанию `0` — отключено с нулевыми накладными расходами) ограничивает число одновременных соединений с одного канонического клиентского IP для HTTP, HTTPS, активных WebSocket-туннелей и Layer 4 TCP/TLS-потоков. На портах с `proxy_protocol_accept` учёт ведётся по декодированному исходному IP, поэтому доверенный балансировщик не блокируется как один клиент; отказы увеличивают `raddy_per_ip_rejected_total`.
+- **HTTP `rate_limit` по маршрутам:** `rate_limit [<matcher>] <requests> <window>` внутри сайта или блока `handle`/`route` (в JSON: `{"type": "rate_limit", "requests": 100, "window_secs": 60}`). Учёт ведётся по реальному `client_ip` (автоматически работает с `trusted_proxies` / `client_ip_headers`) в 64-шардовом лимитере с жёстким потолком 65 536 IP (с вытеснением истёкших/старых записей для защиты памяти). Разрешённые запросы продолжают маршрутизацию; при превышении сразу возвращается `429 Too Many Requests` с заголовком `Retry-After` и инкрементируется `raddy_rate_limited_total`.
+- **Опциональный JSON `access_log`:** глобальная директива `access_log off | stdout | stderr` (JSON: `"access_log": "off"|"stdout"|"stderr"`, по умолчанию `off`). В режиме `off` форматирование и замер времени полностью пропускаются (нулевые накладные расходы). При включении завершённые HTTP/HTTPS-запросы пишутся компактными JSON-строками (`ts`, `client_ip`, `method`, `host`, `path`, `status`, `duration_ms`, `proto`) через неблокирующий буферизованный фоновый поток, чтобы медленный лог-канал не тормозил обработку запросов.
+
 ## PROXY protocol
 
 Поддерживается отправка PROXY v1/v2 к backend. Включайте её только на тех маршрутах, где backend ожидает заголовок перед первым байтом своего протокола:
@@ -446,7 +486,7 @@ Raddy умеет завершать HTTPS на нескольких портах
 
 ## Границы совместимости
 
-Caddyfile-поддержка ограничена существующим движком Raddy. Для сайтов поддерживаются адреса `http://`, `https://`, `host[:port]`, `root`, `file_server` с `root`/`index`, `reverse_proxy` (включая Unix-сокеты и `transport http { versions h2c }`) и `upstream`, `respond`, `header`, `tls` с PEM, email, `ca` и `dns cloudflare`. Глобальные опции: `email`, `acme_ca`, `data_dir`, `default_bind`, `http_port`, `https_port`, `http_addr`, `https_addr`, `auto_https off|disable_redirects`, `tls_cipher_preference`, `h2_keepalive_interval`, `h2_keepalive_timeout`, `h2_max_frame_size`, `trusted_proxies`, `trusted_proxies_file`, `client_ip_headers`, `cloudflare`, `dns cloudflare`, `layer4`, `proxy_protocol_accept` и настройки таймаутов/кэша из JSON.
+Caddyfile-поддержка ограничена существующим движком Raddy. Для сайтов поддерживаются адреса `http://`, `https://`, `host[:port]`, `root`, `file_server` с `root`/`index`, `reverse_proxy` (включая Unix-сокеты, `fail_duration` и `transport http { versions h2c }`) и `upstream`, `rate_limit`, `respond`, `header`, `tls` с PEM, email, `ca` и `dns cloudflare`. Глобальные опции: `email`, `acme_ca`, `data_dir`, `default_bind`, `http_port`, `https_port`, `http_addr`, `https_addr`, `auto_https off|disable_redirects`, `tls_cipher_preference`, `h2_keepalive_interval`, `h2_keepalive_timeout`, `h2_max_frame_size`, `trusted_proxies`, `trusted_proxies_file`, `client_ip_headers`, `metrics_addr`, `max_connections_per_ip`, `access_log`, `cloudflare`, `dns cloudflare`, `layer4`, `proxy_protocol_accept` и настройки таймаутов/кэша из JSON.
 
 ```caddyfile
 :80 {

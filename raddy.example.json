@@ -1,9 +1,15 @@
 {
   "http_addr": "0.0.0.0:80",
   "https_addr": "0.0.0.0:443",
+  "metrics_addr": "127.0.0.1:9100",
   "email": "admin@example.com",
   "data_dir": "./raddy-data",
   "tls_cipher_preference": "auto",
+  "h2_max_frame_size": 16384,
+  "max_connections_per_ip": 0,
+  "access_log": "off",
+  "trusted_proxies": ["cloudflare"],
+  "client_ip_headers": ["CF-Connecting-IP", "X-Forwarded-For"],
   "cloudflare": {
     "api_token": "{env.CF_API_TOKEN}",
     "timeout_secs": 30,
@@ -12,12 +18,13 @@
   "sites": [
     {
       "hosts": ["example.com", "www.example.com"],
-      "upstreams": ["http://127.0.0.1:8080"],
+      "upstreams": ["http://127.0.0.1:8080", "http://127.0.0.1:8081"],
       "proxy": {
         "http1_pool": true,
         "connect_timeout_secs": 10,
         "response_header_timeout_secs": 30,
-        "stream_idle_timeout_secs": 300
+        "stream_idle_timeout_secs": 300,
+        "fail_duration_secs": 10
       },
       "response_headers": {
         "Strict-Transport-Security": "max-age=31536000",
@@ -32,7 +39,16 @@
       "routes": [
         {
           "sni": "app.example.com",
-          "upstreams": ["10.0.0.10:443", "10.0.0.11:443"]
+          "remote_ip": ["198.51.100.0/24"],
+          "upstreams": ["10.0.0.12:443"]
+        },
+        {
+          "sni": "app.example.com",
+          "upstreams": ["10.0.0.10:443", "10.0.0.11:443"],
+          "fail_duration_secs": 10,
+          "max_fails": 2,
+          "health_interval_secs": 10,
+          "health_timeout_secs": 3
         },
         {
           "sni": "*",

@@ -16,6 +16,7 @@ Raddy — высокопроизводительный обратный прок
 - **Автоматический HTTPS из коробки:** **ACME HTTP-01** без настройки и без токена Cloudflare, а также **Cloudflare DNS-01** (включая wildcard-сертификаты, двухфазную публикацию TXT и проверку по авторитетным NS).
 - **Общий порт Layer 4 и маршрутизация по IP:** завершение HTTPS, SNI TLS passthrough (например, Xray REALITY) и обычный TCP на одном порту — с маршрутизацией по исходному IP за `O(log N)` (`remote_ip` / `client_ip` и CIDR-файлы с перезагрузкой), `trusted_proxies` (включая `cloudflare` с анти-спуфингом справа налево), PROXY protocol v1/v2 (`from_trusted`), `proxy { to ... }` с failover и TTL-кэшем DNS.
 - **Unix-сокеты, современные транспорты и бережный HTTP/2:** Unix domain socket upstream для HTTP/1.1, WebSocket, `h2c` (Xray XHTTP `h2c+unix//` и `transport http { versions h2c }`) и Layer 4; настраиваемый HTTP/2 PING (`h2_keepalive_interval off` по умолчанию для экономии заряда мобильных клиентов, размер кадра `16384`); zero-heap в простое `WsRelay`; горячая перезагрузка `SIGUSR1` без обрыва активных туннелей.
+- **Наблюдаемость, защита края и отказоустойчивость:** встроенные Prometheus (`0.0.4`) + JSON `/metrics` и `/healthz` (`metrics_addr`, включая `raddy_cert_expiry_seconds`), лимит соединений на IP (`max_connections_per_ip`), HTTP `rate_limit` (`429` + `Retry-After` с ограниченной памятью), опциональный неблокирующий JSON `access_log` (`off` по умолчанию), пассивный circuit breaker (`fail_duration` / `max_fails`) и активные проверки здоровья Layer 4 (`health_interval` / `health_timeout`).
 
 ## Быстрый старт
 
@@ -43,6 +44,7 @@ docker run --rm -p 127.0.0.1:8080:8080 \
 - [Автоматический HTTPS и wildcard через Cloudflare DNS-01](docs/CONFIGURATION.ru.md#cloudflare-dns-01)
 - [TCP, TLS passthrough, маршрутизация и PROXY protocol](docs/CONFIGURATION.ru.md#tcp-и-tls-passthrough)
 - [Unix-сокеты, маршрутизация по IP (CIDR), `trusted_proxies` (Cloudflare) и настройка HTTP/2](docs/CONFIGURATION.ru.md#unix-domain-socket-upstream)
+- [Метрики Prometheus/JSON, `max_connections_per_ip`, `rate_limit`, `access_log` и failover](docs/CONFIGURATION.ru.md#наблюдаемость-rate-limiting-и-защита-по-ip)
 - [Сравнить стабильные релизы `v0.5.1` → `v0.5.2` → `v0.5.3`: скорость HTTPS и память 20 000 WSS-туннелей](docs/BENCHMARKS.releases.md)
 - Сравнить Raddy, nginx, HAProxy, Caddy, Traefik и Pingap: [HTTP/HTTPS-прокси](docs/BENCHMARKS.proxy.md) · [TCP/TLS passthrough](docs/BENCHMARKS.layer4.md) · [Прямая раздача статики](docs/BENCHMARKS.md)
 

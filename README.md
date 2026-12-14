@@ -16,6 +16,7 @@ Raddy is a high-performance Rust reverse proxy, static file server, and Layer 4 
 - **Automatic HTTPS out of the box:** Zero-config **ACME HTTP-01** (no Cloudflare token needed) plus **Cloudflare DNS-01** (including wildcard certificates, two-phase TXT publication, and authoritative NS propagation checks).
 - **Shared-port Layer 4 & source-IP routing:** Terminate HTTPS, route SNI TLS passthrough (e.g., Xray REALITY), and forward raw TCP on the same port—with `O(log N)` source-IP CIDR routing (`remote_ip` / `client_ip` & reloadable CIDR files), Cloudflare `trusted_proxies` right-to-left anti-spoofing, PROXY protocol v1/v2 (strict or mixed `from_trusted`), multi-backend `proxy { to ... }` with failover, and TTL-cached DNS.
 - **Unix sockets, modern transports & mobile-friendly HTTP/2:** Unix domain socket upstreams across HTTP/1.1, WebSocket, `h2c` (Xray XHTTP `h2c+unix//` & `transport http { versions h2c }`), and Layer 4; mobile-friendly configurable HTTP/2 PING (`h2_keepalive_interval off` by default, `16384` default frame size); zero-heap-when-idle WebSocket relay (`WsRelay`); and `SIGUSR1` hot reload preserving in-flight handshakes and established tunnels.
+- **Built-in observability, edge protection & failover:** Zero-dependency Prometheus (`0.0.4`) + JSON `/metrics` & `/healthz` (`metrics_addr`, including `raddy_cert_expiry_seconds`), per-IP connection caps (`max_connections_per_ip`), bounded sharded HTTP `rate_limit` (`429` + `Retry-After`), opt-in non-blocking JSON `access_log` (`off` by default), passive failover cooldown (`fail_duration` / `max_fails`), and active Layer 4 TCP/Unix health checks (`health_interval` / `health_timeout`).
 
 ## Try it locally
 
@@ -43,6 +44,7 @@ Open `http://127.0.0.1:8080/`. No domain or Cloudflare token is needed for this 
 - [Automatic HTTPS & wildcards with Cloudflare DNS-01](docs/CONFIGURATION.md#cloudflare-dns-01)
 - [HTTP routing, WebSocket, `h2c`, TLS passthrough, and PROXY protocol](docs/CONFIGURATION.md#routing-tls-passthrough-and-proxy-protocol)
 - [Unix domain sockets, source-IP CIDR routing, Cloudflare `trusted_proxies`, and HTTP/2 tuning](docs/CONFIGURATION.md#unix-domain-socket-upstreams)
+- [Prometheus/JSON metrics, `max_connections_per_ip`, `rate_limit`, `access_log`, and failover](docs/CONFIGURATION.md#observability-rate-limiting-and-per-ip-protection)
 - [Compare stable releases: `v0.5.1` → `v0.5.2` → `v0.5.3` throughput and 20,000-tunnel WSS memory](docs/BENCHMARKS.releases.md)
 - Compare Raddy, nginx, HAProxy, Caddy, Traefik, and Pingap: [HTTP/HTTPS reverse proxy](docs/BENCHMARKS.proxy.md) · [TCP/TLS passthrough](docs/BENCHMARKS.layer4.md) · [Native static files](docs/BENCHMARKS.md)
 

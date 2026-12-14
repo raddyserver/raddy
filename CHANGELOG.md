@@ -4,7 +4,7 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0-rc.1] - 2026-12-14
 
 ### Added
 
@@ -14,16 +14,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Layer 4 matchers**: `handle remote_ip ... { proxy ... }` and `handle remote_ip_file <path> { proxy ... }` inside `tls://` and `tcp://`, plus `@name { tls { sni ... }; remote_ip ... }` in `layer4`, with SNI → IP-filtered → unconditional priority and shared-port fallback to HTTPS (`HttpsDirect` fast path when no passthrough/TCP route can match the peer IP).
 - **Trusted proxies & real client IP**: Added global `trusted_proxies [static] <entries...>`, `trusted_proxies_file <path>`, and `client_ip_headers <headers...>` (default `X-Forwarded-For`), supporting `{client_ip}` / `{http.vars.client_ip}` vs `{remote_host}` / `{http.request.remote.host}` placeholders and CEL expressions, `X-Forwarded-For` append for trusted peers vs overwrite for untrusted peers, and resolved real `client_ip` propagation in outgoing `proxy_protocol v1|v2` headers (including IPv6 clients behind IPv4 and dual-stack listeners).
 - **Configurable HTTP/2 tuning**: Added global `h2_keepalive_interval off|<duration>` (default `off` for zero unsolicited PINGs on mobile clients and idle XHTTP/gRPC streams), `h2_keepalive_timeout` (default `10s`), and `h2_max_frame_size` (default `16384`, RFC 9113 `16384..=16777215`) across inbound HTTP/2 servers and outbound HTTP/2 / `h2c` clients.
+- **Zero-dependency Prometheus & JSON metrics + `/healthz` (`metrics_addr`)**: Added `src/metrics.rs` with relaxed atomic counters/RAII active-connection gauges (`raddy_active_connections`, `raddy_http_requests_total`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total`, `raddy_process_open_fds`, `raddy_uptime_seconds`, and `raddy_cert_expiry_seconds{host="..."}` updated on startup/renewal/`SIGUSR1` commit and cleared when HTTPS sites are removed). Serves `/metrics` (Prometheus `0.0.4`), `/metrics?format=json`, and `/healthz` with `spawn_blocking` scrape rendering, clean reload/port-swap lifecycle, 4 KiB request cap, 5s timeout, and 64-scrape concurrency cap.
+- **Per-IP connection cap (`max_connections_per_ip`)**: Added 64-shard `PerIpLimit` (`src/rate_limit.rs`) capping concurrent connections per canonical client IP across HTTP, HTTPS, live upgraded WebSocket tunnels, and Layer 4 streams (PROXY-protocol aware, zero overhead when `0`).
+- **HTTP route rate limiting (`rate_limit`)**: Added 64-shard bounded fixed-window `RateLimiter` (65,536-IP memory cap with expired/oldest eviction) exposed via `rate_limit [<matcher>] <requests> <window>` (JSON: `HttpAction::RateLimit`), keyed by resolved `client_ip` and returning `429 Too Many Requests` with `Retry-After`.
+- **Opt-in structured JSON access log (`access_log off | stdout | stderr`)**: Zero overhead when `off` (default); emits RFC 8259 escaped JSON lines via a bounded non-blocking background writer thread when enabled.
+- **Multi-backend failover cooldown & Layer 4 active health checks**: Added passive cooldown (`fail_duration <dur>|off`, default `10s` on multi-upstream routes; triggers on both transport errors and timeouts, with all-unhealthy round-robin fallback) across HTTP `reverse_proxy` (`server.rs` & `http1_proxy_fast.rs`) and Layer 4 `proxy` (`max_fails`, default `1`), plus concurrent active TCP/Unix connect health checks (`health_interval` / `health_timeout`, default `3s`) on Layer 4 routes.
+- **Expanded test coverage**: Added permanent Linux integration suite `tests/v06_features.py` (wired into CI and release workflows) plus deterministic adversarial fuzz-corpus and concurrency stress tests across `IpSet` (property-tested), HTTP/1.1 request/response/chunked parsers, `ProtectedPaths` traversal, single-flight static cache stampede, PROXY protocol v1/v2, TLS ClientHello, ACME partial-failure/cleanup/expiry metrics, and Cloudflare multi-page/malformed-TXT handling.
 
 ### Changed
 
-- **Linux zero-copy `splice(2)` Layer 4 relay & performance**: Added zero-copy kernel `splice(2)` forwarding on Linux for bulk TCP/TLS passthrough streams with pooled `pipe2` FDs that drain cleanly back to startup FD baseline when tunnels close, and offloaded `Runtime::apply` / `Config::load` CIDR file validation and compilation to `tokio::task::spawn_blocking`.
-  - **Linux benchmarks vs `nginx 1.26.3` (1 CPU, amd64)**: Bulk 256 MiB Layer 4 TCP reaches `6,545.8 MiB/s` (`2.59×` faster, `5.0×` less CPU than nginx `ngx_stream_module`); HTTPS HTTP/2 over Unix socket reaches `75,734 RPS` (`+58.9%`, `4.8×` lower p99) on `unix//` and `52,249 RPS` (`+9.6%`, `3.6×` lower p99) on `h2c+unix//`; live Xray 26.11.9 VLESS XHTTP `stream-up` over `h2c+unix//` reaches `320.6 MiB/s` (`4.71×` faster, `33%` less CPU than nginx `grpc_pass`).
+- **Adaptive Linux zero-copy `splice(2)` Layer 4 relay & non-blocking reload**: Added adaptive Linux `splice(2)` promotion (`BiCopyTcp` starts in zero-lock userspace for full small-packet speed and promotes to pooled zero-copy `splice(2)` after 2 consecutive full 16 KiB reads, draining pooled `pipe2` FDs back to exact startup FD baseline when tunnels close) and offloaded `Runtime::apply` / `Config::load` CIDR file validation and compilation to `tokio::task::spawn_blocking`.
+  - **Linux benchmarks vs `nginx 1.26.3` (1 CPU, amd64)**: `tcp-keepalive` reaches `151,059 RPS` (`100.3%` nginx), bulk 256 MiB Layer 4 TCP reaches `5,994–6,545 MiB/s` (`2.30–2.59×` faster, `3.3–5.0×` less CPU than nginx `ngx_stream_module`), HTTPS HTTP/2 over Unix socket reaches `75,734 RPS` (`+58.9%`, `4.8×` lower p99) on `unix//` and `52,249 RPS` (`+9.6%`, `3.6×` lower p99) on `h2c+unix//`, and live Xray 26.11.9 VLESS XHTTP `stream-up` over `h2c+unix//` reaches `320.6 MiB/s` (`4.71×` faster, `33%` less CPU than nginx `grpc_pass`).
 
 ### Security
 
 - **Right-to-left `trusted_proxies` anti-spoofing**: Client IP headers are ignored unless the direct socket peer (or accepted `proxy_protocol_accept` source) matches `trusted_proxies`. Header values are walked right-to-left across multiple headers and comma-separated tokens (handling bare IPs, `IP:port`, and `[IPv6]:port`) and stop immediately on the first untrusted IP or malformed token so client-injected prefixes cannot spoof `client_ip`.
 - **CIDR file hardening**: CIDR files are opened with `O_NONBLOCK`, verified as regular files (rejecting FIFOs/directories), capped at 16 MiB prior to UTF-8 validation, and automatically registered in `source_files` so static file serving (`ProtectedPaths`) never serves them.
+- **Edge DoS bounds**: Bounded `RateLimiter` memory at 65,536 tracked IPs across 64 shards, bounded `/metrics` scrapes (4 KiB read, 5s timeout, 64 concurrent permits, single-line Prometheus label escaping), and kept `max_connections_per_ip` enforced across live upgraded WebSocket tunnels and Layer 4 streams.
 
 ## [0.5.3] - 2026-12-13
 
@@ -122,7 +129,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
-[Unreleased]: https://github.com/rawtls/raddy/compare/v0.5.3...HEAD
+[0.6.0-rc.1]: https://github.com/rawtls/raddy/compare/v0.5.3...v0.6.0-rc.1
 [0.5.3]: https://github.com/rawtls/raddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/rawtls/raddy/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rawtls/raddy/compare/v0.5.0...v0.5.1

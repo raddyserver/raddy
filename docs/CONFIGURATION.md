@@ -133,6 +133,12 @@ Configure Cloudflare DNS-01 or existing PEM files for the wildcard HTTPS site. `
 
 Inside `proxy` (in `tls://`, `tcp://`, and `layer4`), multiple upstreams can be listed inline (`proxy addr1 addr2`) or inside a block with `to` / `upstream` directives (`proxy { to addr1 addr2 }` or repeated `to` lines). L4 upstreams use round-robin balancing with automatic failover to the next backend on connect error, a TTL-respecting DNS cache for hostname upstreams, and `SO_KEEPALIVE` (`60s` idle / `15s` interval) on client and upstream sockets. `max_handshake_bytes` defaults to `16384` and can be raised up to `65536` for large post-quantum ClientHello handshakes.
 
+For multi-backend Layer 4 routes (TCP or Unix upstreams), `proxy` also supports passive circuit-breaker cooldown and optional active connect health checks:
+
+- `fail_duration <duration>|off` (JSON: `fail_duration_secs`): cooldown duration after `max_fails` consecutive connect failures before retrying a failed backend (default `10s` when multiple upstreams are configured; `0s` / `off` disables cooldown). If every upstream is in cooldown, Raddy still falls back to round-robin across all upstreams so recovery is immediate.
+- `max_fails <N>` (JSON: `max_fails`, default `1`): consecutive connect failures required to trip the passive cooldown.
+- `health_interval <duration>` / `health_timeout <duration>` (JSON: `health_interval_secs` / `health_timeout_secs`, timeout defaults to `3s` and requires `health_interval`): periodic concurrent TCP/Unix connect probes that take dead backends out of rotation and restore them cleanly on reload/recovery.
+
 Matching order on a shared port is exact SNI, single-label wildcard, `tls://*:port`, then the optional `tcp://` fallback. Within each SNI tier, IP-filtered routes (`handle remote_ip` / `remote_ip_file`) are checked in declaration order ahead of the unconditional route. HTTPS and unconditional passthrough cannot use the same SNI pattern, while an IP-filtered `tls://` passthrough route can share an SNI with an HTTPS site so non-matching IPs fall through cleanly to HTTPS termination (taking the zero-peek direct HTTPS path when no passthrough or TCP route can match the peer IP). Listeners sharing a port must use the same bind address. SNI is routing information, not authentication.
 
 Enable outgoing `proxy_protocol v1` or `proxy_protocol v2` inside `proxy` or `reverse_proxy` only if the upstream expects it (supported over both TCP and Unix domain sockets). For HTTP reverse proxying, outgoing PROXY protocol disables upstream connection pooling across requests; when the peer is in `trusted_proxies`, the outgoing header carries the resolved real `client_ip`. Incoming `proxy_protocol_accept` is a per-port setting: configure it only behind a trusted load balancer and list its IP addresses or CIDRs (IPv4-mapped IPv6 entries are canonicalized automatically). In strict mode, clients without a PROXY header or from an untrusted address are rejected.
@@ -157,6 +163,7 @@ Per-route timeout options take positive whole-second durations:
 - `connect_timeout`: TCP dial timeout (default `10s`, not a TLS handshake timeout).
 - `response_header_timeout`: Wait limit for upstream response headers across attempts; upload progress extends it.
 - `stream_idle_timeout`: Idle limit between response frames after headers; request-body activity on **the same HTTP exchange** also extends it. It does not combine activity from separate XHTTP requests or apply to WebSocket tunnels after Upgrade.
+- `fail_duration <duration>|off` (JSON: `fail_duration_secs`): Passive failover cooldown for multi-upstream `reverse_proxy` routes (default `10s` when `upstreams.len() > 1`; `0s` / `off` disables cooldown). Triggered on both upstream transport errors and response-header/dial timeouts (`504`), immediately skipping the unhealthy backend while another healthy upstream is available (falling back to all upstreams if every backend is in cooldown).
 
 Without a route override, the global `request_timeout` applies. In JSON, use `connect_timeout_secs`, `response_header_timeout_secs`, and `stream_idle_timeout_secs` in `proxy`.
 
@@ -260,6 +267,37 @@ Configure HTTP/2 keepalive and frame size in the global options block (JSON: `h2
 - `h2_keepalive_timeout`: Positive whole-second timeout waiting for a `PING ACK` when `h2_keepalive_interval` is enabled (default `10s`).
 - `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` in bytes (`16384..=16777215`, default `16384`), applied to both inbound HTTP/2 servers and outbound HTTP/2 / `h2c` clients.
 
+### Observability, rate limiting, and per-IP protection
+
+```caddyfile
+{
+    metrics_addr 127.0.0.1:9100
+    max_connections_per_ip 128
+    access_log off
+}
+
+app.example.com {
+    handle /api/* {
+        rate_limit 100 1m
+        reverse_proxy {
+            to unix//run/app/a.sock unix//run/app/b.sock
+            fail_duration 10s
+        }
+    }
+    handle {
+        reverse_proxy unix//run/app/web.sock
+    }
+}
+```
+
+- **Prometheus + JSON metrics and `/healthz` (`metrics_addr`):** Set global `metrics_addr <ip:port>` (JSON: `"metrics_addr"`, default disabled) to serve a dedicated lightweight HTTP/1.1 endpoint (bind to `127.0.0.1` unless protected by a firewall):
+  - `GET /metrics` — Prometheus text exposition (`version=0.0.4`), exporting `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}`, and `raddy_cert_expiry_seconds{host="..."}` (updated on startup, renewal, and `SIGUSR1` reload commit; cleared when HTTPS sites are removed).
+  - `GET /metrics?format=json` — structured JSON snapshot of the same metrics.
+  - `GET /healthz` — returns `200 OK` (`ok\n`) for load-balancer / container liveness probes.
+- **Per-IP connection cap (`max_connections_per_ip`):** Global `max_connections_per_ip <N>` (JSON: `"max_connections_per_ip"`, default `0` = disabled with zero hot-path overhead) limits concurrent open connections per canonical client IP across HTTP, HTTPS, live upgraded WebSocket tunnels, and Layer 4 TCP/TLS streams. On `proxy_protocol_accept` listeners, enforcement runs against the decoded PROXY source IP so trusted load balancers are never capped as a single IP; rejected connections increment `raddy_per_ip_rejected_total`.
+- **HTTP route rate limiting (`rate_limit`):** Use `rate_limit [<matcher>] <requests> <window>` inside a site or `handle`/`route` block (JSON route action: `{"type": "rate_limit", "requests": 100, "window_secs": 60}`). Requests are counted per resolved `client_ip` (integrating automatically with `trusted_proxies` / `client_ip_headers`) inside a 64-shard fixed-window limiter capped at 65,536 tracked IPs (evicting expired/oldest entries so spoofed IP floods cannot exhaust memory). Allowed requests continue to subsequent directives; exceeded limits immediately return `429 Too Many Requests` with a `Retry-After` header and increment `raddy_rate_limited_total`.
+- **Opt-in structured JSON access log (`access_log`):** Global `access_log off | stdout | stderr` (JSON: `"access_log": "off"|"stdout"|"stderr"`, default `off`). When `off`, Raddy skips timestamps and log formatting completely (zero hot-path overhead). When enabled, completed HTTP/HTTPS requests emit compact escaped JSON lines (`ts`, `client_ip`, `method`, `host`, `path`, `status`, `duration_ms`, `proto`) via a bounded non-blocking background writer so a slow log pipe never stalls request handling.
+
 ## Operating Raddy
 
 On HTTPS termination listeners, connections closed before TLS completes, invalid TLS record types, and handshake timeouts are logged individually at `debug` level. At `info` level, a nonempty `TLS handshake summary` reports counts per listener every minute (and on configuration drain). Other handshake failures and post-handshake decryption errors are logged as rate-limited warnings. No client IP or SNI is included in the summary.
@@ -269,7 +307,7 @@ On HTTPS termination listeners, connections closed before TLS completes, invalid
 - **Global `request_timeout`:** Limits the wait for origin headers while upload progress is idle, then the pause between response frames. An active upload can take longer than this setting. Before origin headers, an idle timeout produces `504`; after headers it ends the response stream.
 - **Zero-downtime `SIGUSR1` reload:** On Unix, send `SIGUSR1` to reload configuration and imported files (`docker compose kill -s SIGUSR1 raddy`). If validation, certificate provisioning, or port binding fails, the old configuration stays active. In-flight TLS handshakes, active HTTP requests, and established TCP, TLS passthrough, and WebSocket tunnels are preserved across reload.
 - **Graceful shutdown:** On `SIGTERM` or `SIGINT`, Raddy stops accepting new connections and gives active traffic up to 30 seconds to finish by default. Use `run --grace-period-secs` to adjust this and give the container a longer `stop_grace_period`. A second `SIGINT`/`SIGTERM` exits immediately.
-- **Connection limits:** The global `max_connections` option limits accepted client TCP connections across ports (`0` disables the limit). It does not limit HTTP/2 streams or account for upstream file descriptors. Set host file-descriptor limits and load-test with your expected workload.
+- **Connection limits:** The global `max_connections` option limits total accepted client TCP connections across ports (`0` disables the limit), and `max_connections_per_ip` caps concurrent connections per client IP (`0` disables it). Neither limits HTTP/2 streams or accounts for upstream file descriptors. Set host file-descriptor limits and load-test with your expected workload.
 - **Static file cache:** Static files support conditional requests (`ETag`, `Last-Modified`) and single byte ranges (`206`, `416`, `If-Range`). On Unix, cached entries can hold small file bodies up to 16 KiB (default 1,024 entries, 30-second TTL) with a process-wide file-descriptor budget; large files stream via zero-copy `sendfile` on Linux/macOS. Set `static_cache_ttl 0s` in the global block to reopen paths on every request.
 - **Security:** Keep production configuration, tokens, certificates, and ACME storage outside your static file root. Without a trusted `proxy_protocol_accept` listener or matching `trusted_proxies` entry, Raddy overwrites `X-Forwarded-For` with the immediate socket peer rather than trusting client-supplied chains. All referenced CIDR files (`trusted_proxies_file`, `remote_ip_file`, `client_ip_file`) are automatically blocked from static file serving.
 
