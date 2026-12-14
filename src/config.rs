@@ -149,6 +149,12 @@ pub struct StreamConfig {
     pub max_handshake_bytes: usize,
 }
 
+impl StreamConfig {
+    pub fn effective_idle_timeout(&self) -> Option<Duration> {
+        (self.idle_timeout_secs > 0).then(|| Duration::from_secs(self.idle_timeout_secs))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamRouteConfig {
@@ -343,15 +349,24 @@ impl ProxySettings {
         }
     }
 
+    pub fn effective_response_header_timeout(&self, request_timeout: Duration) -> Option<Duration> {
+        match self.response_header_timeout_secs {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(request_timeout),
+        }
+    }
+
+    pub fn effective_stream_idle_timeout(&self) -> Option<Duration> {
+        match self.stream_idle_timeout_secs {
+            None | Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
-        if [
-            self.connect_timeout_secs,
-            self.response_header_timeout_secs,
-            self.stream_idle_timeout_secs,
-        ]
-        .contains(&Some(0))
-        {
-            bail!("reverse_proxy timeouts must be positive");
+        if self.connect_timeout_secs == Some(0) {
+            bail!("reverse_proxy connect_timeout must be positive");
         }
         if let Some(path) = &self.health_uri {
             if !path.starts_with('/')
@@ -377,6 +392,14 @@ impl ProxySettings {
 
 impl ProxyHeader {
     pub(crate) fn validate(&self, upstream: bool) -> Result<()> {
+        self.validate_literal(upstream)?;
+        if let Some(value) = &self.value {
+            validate_proxy_header_placeholders(value)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_literal(&self, upstream: bool) -> Result<()> {
         let name = self.name.strip_prefix(['+', '-']).unwrap_or(&self.name);
         if name.starts_with(['+', '-', '?', '>']) {
             bail!("invalid proxy header operator in {:?}", self.name);
@@ -408,6 +431,50 @@ impl ProxyHeader {
         }
         Ok(())
     }
+}
+
+pub fn validate_proxy_header_placeholders(value: &str) -> Result<()> {
+    let mut rest = value;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            bail!("unterminated placeholder in proxy header value {value:?}");
+        };
+        let name = &after[..end];
+        if name.contains('{') {
+            bail!("unterminated placeholder in proxy header value {value:?}");
+        }
+        let valid = matches!(
+            name,
+            "client_ip"
+                | "http.vars.client_ip"
+                | "remote_host"
+                | "http.request.remote.host"
+                | "host"
+                | "http.request.host"
+                | "scheme"
+                | "http.request.scheme"
+                | "method"
+                | "http.request.method"
+                | "path"
+                | "http.request.uri.path"
+                | "query"
+                | "http.request.uri.query"
+                | "uri"
+                | "http.request.uri"
+                | "upstream_hostport"
+                | "http.reverse_proxy.upstream.hostport"
+        ) || name
+            .strip_prefix("http.request.header.")
+            .is_some_and(|hdr| {
+                !hdr.is_empty() && http::HeaderName::from_bytes(hdr.as_bytes()).is_ok()
+            });
+        if !valid {
+            bail!("unsupported placeholder {{{name}}} in proxy header value");
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -547,6 +614,12 @@ impl Config {
         }
     }
 
+    pub fn h2_keepalive_interval(&self) -> Option<Duration> {
+        self.h2_keepalive_interval_secs
+            .filter(|&secs| secs > 0)
+            .map(Duration::from_secs)
+    }
+
     pub fn compile_trusted_proxies(&self) -> Result<Option<crate::ip_set::IpSet>> {
         if self.trusted_proxies.is_empty() && self.trusted_proxies_file.is_empty() {
             return Ok(None);
@@ -554,6 +627,9 @@ impl Config {
         let set =
             crate::ip_set::IpSet::from_cidrs(&self.trusted_proxies, &self.trusted_proxies_file)
                 .context("invalid trusted_proxies configuration")?;
+        if set.contains_all() {
+            bail!("trusted_proxies cannot trust all addresses");
+        }
         if set.is_empty() {
             Ok(None)
         } else {
@@ -636,14 +712,17 @@ impl Config {
         if self.max_header_size < 8192 {
             bail!("max_header_size must be at least 8192 bytes");
         }
-        if self.h2_keepalive_interval_secs == Some(0) {
-            bail!("h2_keepalive_interval_secs must be greater than zero when set");
-        }
         if self.h2_keepalive_timeout_secs == 0 {
             bail!("h2_keepalive_timeout_secs must be greater than zero");
         }
         if !(16_384..=16_777_215).contains(&self.h2_max_frame_size) {
             bail!("h2_max_frame_size must be between 16384 and 16777215 bytes");
+        }
+        if !self.client_ip_headers.is_empty()
+            && self.trusted_proxies.is_empty()
+            && self.trusted_proxies_file.is_empty()
+        {
+            bail!("client_ip_headers requires trusted_proxies or trusted_proxies_file");
         }
         self.compile_trusted_proxies()?;
         self.resolved_client_ip_headers()?;
@@ -728,7 +807,7 @@ impl Config {
                     name: name.clone(),
                     value: Some(value.clone()),
                 }
-                .validate(false)
+                .validate_literal(false)
                 .with_context(|| format!("invalid sites[{index}].response_headers"))?;
             }
             validate_http_upstreams(&site.upstreams)?;
@@ -750,12 +829,11 @@ impl Config {
                 bail!("streams[{index}].listen must use a fixed port in 1..65535");
             }
             if stream.connect_timeout_secs == 0
-                || stream.idle_timeout_secs == 0
                 || stream.handshake_timeout_secs == 0
                 || !(5..=65536).contains(&stream.max_handshake_bytes)
             {
                 bail!(
-                    "streams[{index}] timeouts must be positive and max_handshake_bytes must be 5..=65536"
+                    "streams[{index}] connect_timeout and handshake_timeout must be positive and max_handshake_bytes must be 5..=65536"
                 );
             }
             if stream.routes.is_empty() {
@@ -1619,8 +1697,13 @@ mod tests {
         config.validate().unwrap();
 
         config.h2_keepalive_interval_secs = Some(0);
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
+        assert_eq!(config.h2_keepalive_interval(), None);
         config.h2_keepalive_interval_secs = Some(30);
+        assert_eq!(
+            config.h2_keepalive_interval(),
+            Some(Duration::from_secs(30))
+        );
 
         config.h2_keepalive_timeout_secs = 0;
         assert!(config.validate().is_err());
@@ -1650,6 +1733,154 @@ mod tests {
 
         config.client_ip_headers = vec!["bad header".to_owned()];
         assert!(config.validate().is_err());
+
+        // client_ip_headers without trusted_proxies / trusted_proxies_file is rejected.
+        let orphan_headers = Config {
+            sites: vec![site(8080, false)],
+            client_ip_headers: vec!["CF-Connecting-IP".to_owned()],
+            ..Config::default()
+        };
+        assert!(orphan_headers.validate().is_err());
+
+        // Wildcard /0 and split /1 CIDRs are rejected in trusted_proxies (inline and file).
+        for bad in [
+            vec!["0.0.0.0/0"],
+            vec!["::/0"],
+            vec!["::ffff:0:0/96"],
+            vec!["0.0.0.0/1", "128.0.0.0/1"],
+            vec!["::/1", "8000::/1"],
+        ] {
+            let wildcard = Config {
+                sites: vec![site(8080, false)],
+                trusted_proxies: bad.iter().map(|s| (*s).to_owned()).collect(),
+                ..Config::default()
+            };
+            assert!(wildcard.validate().is_err(), "{bad:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-split-trusted-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let split_file = dir.join("split.txt");
+        std::fs::write(&split_file, "0.0.0.0/1\n128.0.0.0/1\n").unwrap();
+        let from_file = Config {
+            sites: vec![site(8080, false)],
+            trusted_proxies_file: vec![split_file],
+            ..Config::default()
+        };
+        assert!(from_file.validate().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_helpers_and_proxy_header_placeholders_validate_cleanly() {
+        let req_timeout = Duration::from_secs(60);
+        let default_proxy = ProxySettings::default();
+        assert_eq!(
+            default_proxy.effective_response_header_timeout(req_timeout),
+            Some(req_timeout)
+        );
+        assert_eq!(default_proxy.effective_stream_idle_timeout(), None);
+
+        let disabled = ProxySettings {
+            response_header_timeout_secs: Some(0),
+            stream_idle_timeout_secs: Some(0),
+            ..ProxySettings::default()
+        };
+        disabled.validate().unwrap();
+        assert_eq!(
+            disabled.effective_response_header_timeout(req_timeout),
+            None
+        );
+        assert_eq!(disabled.effective_stream_idle_timeout(), None);
+
+        let explicit = ProxySettings {
+            connect_timeout_secs: Some(5),
+            response_header_timeout_secs: Some(15),
+            stream_idle_timeout_secs: Some(90),
+            ..ProxySettings::default()
+        };
+        explicit.validate().unwrap();
+        assert_eq!(
+            explicit.effective_response_header_timeout(req_timeout),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            explicit.effective_stream_idle_timeout(),
+            Some(Duration::from_secs(90))
+        );
+
+        let zero_connect = ProxySettings {
+            connect_timeout_secs: Some(0),
+            ..ProxySettings::default()
+        };
+        assert!(zero_connect.validate().is_err());
+
+        // StreamConfig allows idle_timeout_secs == 0 (disabled).
+        let mut s = stream(9000);
+        s.idle_timeout_secs = 0;
+        assert_eq!(s.effective_idle_timeout(), None);
+        Config {
+            streams: vec![s],
+            ..Config::default()
+        }
+        .validate()
+        .unwrap();
+
+        // ProxyHeader placeholder validation.
+        for valid in [
+            "literal",
+            "{client_ip}",
+            "{http.vars.client_ip}",
+            "{remote_host}",
+            "{http.request.remote.host}",
+            "{host}",
+            "{http.request.host}",
+            "{scheme}",
+            "{http.request.scheme}",
+            "{method}",
+            "{http.request.method}",
+            "{path}",
+            "{http.request.uri.path}",
+            "{query}",
+            "{http.request.uri.query}",
+            "{uri}",
+            "{http.request.uri}",
+            "{upstream_hostport}",
+            "{http.reverse_proxy.upstream.hostport}",
+            "{http.request.header.CF-Connecting-IP}",
+            "for={client_ip};proto={scheme}",
+        ] {
+            ProxyHeader {
+                name: "X-Test".to_owned(),
+                value: Some(valid.to_owned()),
+            }
+            .validate(true)
+            .unwrap_or_else(|e| panic!("expected valid placeholder {valid:?}: {e}"));
+        }
+        for invalid in [
+            "{unknown}",
+            "{client_ip",
+            "{{client_ip}",
+            "{http.request.header.}",
+            "{http.request.header.bad header}",
+        ] {
+            assert!(
+                ProxyHeader {
+                    name: "X-Test".to_owned(),
+                    value: Some(invalid.to_owned()),
+                }
+                .validate(true)
+                .is_err(),
+                "expected invalid placeholder {invalid:?}"
+            );
+        }
     }
 
     #[test]

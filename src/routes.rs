@@ -516,7 +516,7 @@ impl ResponseHeader {
                     name: field.to_owned(),
                     value: Some(String::new()),
                 }
-                .validate(false)?;
+                .validate_literal(false)?;
             }
             HeaderValue::from_str(replacement)?;
             let pattern = self
@@ -539,7 +539,7 @@ impl ResponseHeader {
             name: proxy_name,
             value: self.value.clone(),
         }
-        .validate(false)?;
+        .validate_literal(false)?;
         Ok(())
     }
 }

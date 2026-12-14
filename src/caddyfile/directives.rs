@@ -117,6 +117,7 @@ fn fixed_argument_count(directive: &Directive) -> Option<usize> {
         | "remote_ip_file"
         | "client_ip_file"
         | "fail_duration"
+        | "flush_interval"
         | "max_fails"
         | "health_interval"
         | "health_timeout"

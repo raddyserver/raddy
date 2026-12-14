@@ -523,17 +523,24 @@ fn proxy_timeouts_are_validated_and_round_trip_through_json() {
         ),
         (Some(3), Some(4), Some(120))
     );
+    let off = parse(
+        ":8080 { reverse_proxy localhost:9000 { response_header_timeout off\n stream_idle_timeout 0s } }",
+    )
+    .unwrap();
+    assert_eq!(off.sites[0].proxy.response_header_timeout_secs, Some(0));
+    assert_eq!(off.sites[0].proxy.stream_idle_timeout_secs, Some(0));
+    assert_eq!(off.sites[0].proxy.effective_stream_idle_timeout(), None);
     for setting in [
         "connect_timeout 0",
-        "response_header_timeout 0",
-        "stream_idle_timeout 0",
+        "connect_timeout off",
         "stream_idle_timeout 1s stream_idle_timeout 2s",
     ] {
         assert!(
             parse(&format!(
                 ":8080 {{ reverse_proxy localhost:9000 {{ {setting} }} }}"
             ))
-            .is_err()
+            .is_err(),
+            "{setting}"
         );
     }
 }
@@ -1392,16 +1399,22 @@ http://example.test:8080 {
     .unwrap();
     assert_eq!(off.h2_keepalive_interval_secs, None);
 
+    let zero = parse("{ h2_keepalive_interval 0s }\nhttp://a:8080 { respond ok }").unwrap();
+    assert_eq!(zero.h2_keepalive_interval_secs, None);
+    assert_eq!(zero.h2_keepalive_interval(), None);
+
     for invalid in [
-        "{ h2_keepalive_interval 0s }\nhttp://a:8080 { respond ok }",
         "{ h2_keepalive_timeout 0s }\nhttp://a:8080 { respond ok }",
         "{ h2_max_frame_size 16383 }\nhttp://a:8080 { respond ok }",
         "{ h2_max_frame_size 16777216 }\nhttp://a:8080 { respond ok }",
         "{ trusted_proxies }\nhttp://a:8080 { respond ok }",
         "{ trusted_proxies static }\nhttp://a:8080 { respond ok }",
         "{ trusted_proxies not-a-cidr }\nhttp://a:8080 { respond ok }",
+        "{ trusted_proxies 0.0.0.0/0 }\nhttp://a:8080 { respond ok }",
+        "{ trusted_proxies ::/0 }\nhttp://a:8080 { respond ok }",
         "{ client_ip_headers }\nhttp://a:8080 { respond ok }",
-        "{ client_ip_headers \"bad header\" }\nhttp://a:8080 { respond ok }",
+        "{ client_ip_headers CF-Connecting-IP }\nhttp://a:8080 { respond ok }",
+        "{ trusted_proxies cloudflare\n client_ip_headers \"bad header\" }\nhttp://a:8080 { respond ok }",
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");
     }
@@ -1784,6 +1797,81 @@ tcp://127.0.0.1:5432 {
         "tls://a.test:9443 { proxy 127.0.0.1:8443 { max_fails 0 } }",
         "tls://a.test:9443 { proxy 127.0.0.1:8443 { health_timeout 2s } }",
         "tls://a.test:9443 { proxy 127.0.0.1:8443 { health_interval 0s } }",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn parses_caddy_ergonomics_flush_interval_versions_h2c_2_servers_block_and_idle_off() {
+    let config = parse(
+        r#"
+{
+    stream_idle_timeout off
+    servers {
+        trusted_proxies static cloudflare
+        client_ip_headers CF-Connecting-IP X-Forwarded-For
+    }
+    layer4 {
+        :9444 {
+            idle_timeout 0s
+            route {
+                proxy 127.0.0.1:9000
+            }
+        }
+    }
+}
+http://xray.example.test:8080 {
+    reverse_proxy unix//var/run/xray.sock {
+        flush_interval -1
+        response_header_timeout off
+        stream_idle_timeout off
+        header_up X-Real-IP {client_ip}
+        header_up Host {upstream_hostport}
+        transport http {
+            versions h2c 2
+        }
+    }
+}
+http://xray2.example.test:8080 {
+    reverse_proxy 127.0.0.1:8082 {
+        flush_interval 0s
+        transport http {
+            versions 2 h2c
+        }
+    }
+}
+tls://vpn.example.test:9443 {
+    idle_timeout off
+    proxy 127.0.0.1:8443
+}
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(config.trusted_proxies, ["cloudflare"]);
+    assert_eq!(
+        config.client_ip_headers,
+        ["CF-Connecting-IP", "X-Forwarded-For"]
+    );
+    assert_eq!(config.sites[0].upstreams, ["h2c+unix//var/run/xray.sock"]);
+    assert_eq!(config.sites[0].proxy.response_header_timeout_secs, Some(0));
+    assert_eq!(config.sites[0].proxy.stream_idle_timeout_secs, Some(0));
+    assert_eq!(
+        config.sites[0].proxy.header_up[0].value.as_deref(),
+        Some("{client_ip}")
+    );
+    assert_eq!(config.sites[1].upstreams, ["h2c://127.0.0.1:8082"]);
+    assert_eq!(config.streams[0].idle_timeout_secs, 0);
+    assert_eq!(config.streams[0].effective_idle_timeout(), None);
+    assert_eq!(config.streams[1].idle_timeout_secs, 0);
+
+    for invalid in [
+        "http://a:8080 { reverse_proxy 127.0.0.1:9000 { flush_interval 100ms } }",
+        "http://a:8080 { reverse_proxy 127.0.0.1:9000 { flush_interval 1s } }",
+        "http://a:8080 { reverse_proxy 127.0.0.1:9000 { header_up X-Bad {nope} } }",
+        "{ servers { email a@b.com } }\nhttp://a:8080 { respond ok }",
+        "{ servers arg {} }\nhttp://a:8080 { respond ok }",
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");
     }

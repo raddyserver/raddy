@@ -97,6 +97,12 @@ impl IpSet {
         self.v4.len() + self.v6.len()
     }
 
+    /// Returns `true` when the merged intervals cover the entire IPv4 space (`0.0.0.0/0`)
+    /// or the entire IPv6 space (`::/0`), including split CIDRs such as `0.0.0.0/1` + `128.0.0.0/1`.
+    pub fn contains_all(&self) -> bool {
+        self.v4 == [(0, u32::MAX)] || self.v6 == [(0, u128::MAX)]
+    }
+
     /// Returns `true` if `ip` (after canonicalization) falls in any interval.
     #[inline]
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -397,14 +403,25 @@ mod tests {
         assert!(!empty.contains("::".parse().unwrap()));
 
         let all_v4 = IpSet::from_specs(&["0.0.0.0/0".to_owned()]).unwrap();
+        assert!(all_v4.contains_all());
         assert!(all_v4.contains("0.0.0.0".parse().unwrap()));
         assert!(all_v4.contains("255.255.255.255".parse().unwrap()));
         assert!(!all_v4.contains("::1".parse().unwrap()));
 
         let all_v6 = IpSet::from_specs(&["::/0".to_owned()]).unwrap();
+        assert!(all_v6.contains_all());
         assert!(all_v6.contains("::".parse().unwrap()));
         assert!(all_v6.contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()));
         assert!(!all_v6.contains("1.1.1.1".parse().unwrap()));
+
+        let split_v4 =
+            IpSet::from_specs(&["0.0.0.0/1".to_owned(), "128.0.0.0/1".to_owned()]).unwrap();
+        assert!(split_v4.contains_all());
+        let split_v6 = IpSet::from_specs(&["::/1".to_owned(), "8000::/1".to_owned()]).unwrap();
+        assert!(split_v6.contains_all());
+        let partial =
+            IpSet::from_specs(&["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()]).unwrap();
+        assert!(!partial.contains_all());
     }
 
     #[test]

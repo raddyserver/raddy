@@ -340,7 +340,7 @@ impl Pool {
                     return Ok(response);
                 }
                 Err(mut error) => match error.take_message() {
-                    Some(unsent) if attempt < 3 && reused => {
+                    Some(unsent) if attempt < 3 => {
                         request = unsent;
                         if tx.is_closed() || tx.ready().await.is_err() {
                             self.evict(generation);
@@ -348,9 +348,11 @@ impl Pool {
                         } else {
                             return match tx.send_request(request).await {
                                 Ok(response) => {
-                                    crate::metrics::global()
-                                        .total_pool_hits
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if reused {
+                                        crate::metrics::global()
+                                            .total_pool_hits
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     Ok(response)
                                 }
                                 Err(err) => {

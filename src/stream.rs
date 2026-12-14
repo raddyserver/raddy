@@ -688,6 +688,8 @@ pub(crate) fn configure_tcp_socket(stream: &TcpStream) {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(60))
         .with_interval(Duration::from_secs(15));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(4);
     let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
@@ -735,6 +737,18 @@ impl StreamProxy {
         addresses: Option<Addresses>,
         drain: Option<&CancellationToken>,
     ) -> Result<()> {
+        let resolved_ip = client_ip
+            .or_else(|| addresses.map(|addr| addr.source.ip()))
+            .or_else(|| client.peer_addr().ok().map(|addr| addr.ip()))
+            .map(|ip| ip.to_canonical());
+        if let Some(ip) = resolved_ip
+            && !self.may_match_ip(ip)
+        {
+            bail!(
+                "no stream route matched (mode={:?}, client_ip={ip})",
+                self.listener.mode
+            );
+        }
         let (sni, prefix) = match self.listener.mode {
             StreamMode::Tcp => (None, BytesMut::new()),
             StreamMode::TlsPassthrough => {
@@ -759,10 +773,6 @@ impl StreamProxy {
                 (sni, prefix)
             }
         };
-        let resolved_ip = client_ip
-            .or_else(|| addresses.map(|addr| addr.source.ip()))
-            .or_else(|| client.peer_addr().ok().map(|addr| addr.ip()))
-            .map(|ip| ip.to_canonical());
         let route = self.route(sni.as_deref(), resolved_ip).ok_or_else(|| {
             anyhow!(
                 "no stream route matched (mode={:?}, sni={}, client_ip={})",
@@ -814,10 +824,12 @@ impl StreamProxy {
         configure_tcp_socket(&client);
         let (mut upstream, upstream_address) = self.connect_upstream(route).await?;
         upstream.configure_socket();
-        let idle = Duration::from_secs(self.listener.idle_timeout_secs);
+        let idle = self.listener.effective_idle_timeout();
+        let preface_timeout =
+            idle.unwrap_or_else(|| Duration::from_secs(self.listener.connect_timeout_secs.max(10)));
         let prefix_len = prefix.len() as u64;
         if route.proxy_protocol.is_some() || !prefix.is_empty() {
-            timeout(idle, async {
+            timeout(preface_timeout, async {
                 match (route.proxy_protocol, prefix.is_empty()) {
                     (Some(version), false) => {
                         let header = proxy_protocol::encode(version, addresses);
@@ -2092,13 +2104,15 @@ fn finish_bicopy_poll(
             *activity = false;
             *quiet_ticks = 0;
         } else {
-            *quiet_ticks += 1;
-            if *quiet_ticks >= max_quiet_ticks {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "stream idle timeout",
-                )
-                .into()));
+            if max_quiet_ticks > 0 {
+                *quiet_ticks += 1;
+                if *quiet_ticks >= max_quiet_ticks {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "stream idle timeout",
+                    )
+                    .into()));
+                }
             }
             c2u_dir.release_if_empty();
             u2c_dir.release_if_empty();
@@ -2111,7 +2125,12 @@ fn finish_bicopy_poll(
     Poll::Pending
 }
 
-fn idle_tick_schedule(idle: Duration) -> (Duration, u32) {
+const IDLE_DISABLED_MAINTENANCE_TICK: Duration = Duration::from_secs(60);
+
+fn idle_tick_schedule(idle: Option<Duration>) -> (Duration, u32) {
+    let Some(idle) = idle.filter(|duration| !duration.is_zero()) else {
+        return (IDLE_DISABLED_MAINTENANCE_TICK, 0);
+    };
     let quarter = idle / 4;
     if quarter.is_zero() {
         (idle, 1)
@@ -2123,7 +2142,7 @@ fn idle_tick_schedule(idle: Duration) -> (Duration, u32) {
 async fn copy_bidirectional_relay(
     client: &mut TcpStream,
     upstream: &mut RelayStream,
-    idle: Duration,
+    idle: Option<Duration>,
     initial_bytes_in: u64,
 ) -> Result<()> {
     let (tick, max_quiet_ticks) = idle_tick_schedule(idle);
@@ -2191,7 +2210,7 @@ async fn copy_bidirectional_relay(
 async fn copy_bidirectional_idle(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
-    idle: Duration,
+    idle: Option<Duration>,
 ) -> Result<()> {
     let (tick, max_quiet_ticks) = idle_tick_schedule(idle);
     let sleep = tokio::time::sleep(tick);
@@ -2562,8 +2581,11 @@ mod tests {
                 backend.write_all(&body).await.unwrap();
                 backend.shutdown().await.unwrap();
             };
-            let relay =
-                copy_bidirectional_idle(&mut downstream, &mut upstream, Duration::from_secs(3));
+            let relay = copy_bidirectional_idle(
+                &mut downstream,
+                &mut upstream,
+                Some(Duration::from_secs(3)),
+            );
             let (_, _, result) = tokio::join!(upload, echo, relay);
             result.unwrap();
         })
@@ -2590,9 +2612,10 @@ mod tests {
                 assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
             };
             let relay = async {
-                let error = copy_bidirectional_idle(&mut relay_client, &mut relay_upstream, idle)
-                    .await
-                    .unwrap_err();
+                let error =
+                    copy_bidirectional_idle(&mut relay_client, &mut relay_upstream, Some(idle))
+                        .await
+                        .unwrap_err();
                 assert_eq!(
                     error.downcast_ref::<io::Error>().unwrap().kind(),
                     io::ErrorKind::TimedOut
@@ -2785,8 +2808,11 @@ mod tests {
                 backend.write_all(b"done").await.unwrap();
                 backend.shutdown().await.unwrap();
             };
-            let relay =
-                copy_bidirectional_idle(&mut downstream, &mut upstream, Duration::from_secs(3));
+            let relay = copy_bidirectional_idle(
+                &mut downstream,
+                &mut upstream,
+                Some(Duration::from_secs(3)),
+            );
             let (_, _, res) = tokio::join!(sender, receiver, relay);
             res.unwrap();
         })
@@ -3250,7 +3276,8 @@ mod tests {
         let (mut backend, (mut upstream, _)) = (c2.unwrap(), a2.unwrap());
 
         let relay = tokio::spawn(async move {
-            copy_bidirectional_idle(&mut downstream, &mut upstream, Duration::from_secs(3)).await
+            copy_bidirectional_idle(&mut downstream, &mut upstream, Some(Duration::from_secs(3)))
+                .await
         });
 
         // Transfer 256 KiB (> 8 * 16 KiB) to ensure adaptive promotion to `linux_splice` runs.
@@ -3645,5 +3672,174 @@ mod tests {
         backend.await.unwrap();
         relay.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn idle_tick_schedule_disables_timeout_when_none_or_zero() {
+        assert_eq!(idle_tick_schedule(None), (Duration::from_secs(60), 0));
+        assert_eq!(
+            idle_tick_schedule(Some(Duration::ZERO)),
+            (Duration::from_secs(60), 0)
+        );
+        assert_eq!(
+            idle_tick_schedule(Some(Duration::from_secs(300))),
+            (Duration::from_secs(75), 4)
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_disabled_survives_maintenance_ticks_and_writes_preface() {
+        // 1. Direct BiCopy with max_quiet_ticks = 0 and fast 20ms maintenance tick:
+        //    must flush byte metrics during idle without ever returning TimedOut.
+        let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = frontend.local_addr().unwrap();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back_addr = backend.local_addr().unwrap();
+
+        let (client, accepted_front) =
+            tokio::join!(TcpStream::connect(front_addr), frontend.accept());
+        let (mut client, (mut downstream, _)) = (client.unwrap(), accepted_front.unwrap());
+        let (upstream, accepted_back) =
+            tokio::join!(TcpStream::connect(back_addr), backend.accept());
+        let (mut upstream, (mut backend_sock, _)) = (upstream.unwrap(), accepted_back.unwrap());
+
+        let metrics = crate::metrics::global();
+        let bytes_in_before = metrics.total_stream_bytes_in.load(Ordering::Relaxed);
+        let relay = tokio::spawn(async move {
+            let tick = Duration::from_millis(20);
+            let sleep = tokio::time::sleep(tick);
+            tokio::pin!(sleep);
+            BiCopy {
+                client: &mut downstream,
+                upstream: &mut upstream,
+                c2u: Direction::new(),
+                u2c: Direction::new(),
+                bytes_in: 0,
+                bytes_out: 0,
+                tick,
+                max_quiet_ticks: 0,
+                quiet_ticks: 0,
+                activity: false,
+                sleep,
+            }
+            .await
+        });
+
+        client.write_all(b"hello-idle").await.unwrap();
+        let mut received = [0u8; 10];
+        backend_sock.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"hello-idle");
+
+        // Wait through >5 quiet maintenance ticks; connection must stay open AND flush metrics.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert!(
+            metrics.total_stream_bytes_in.load(Ordering::Relaxed) >= bytes_in_before + 10,
+            "maintenance tick must flush stream byte metrics even with idle_timeout disabled"
+        );
+
+        backend_sock.write_all(b"still-alive").await.unwrap();
+        let mut reply = [0u8; 11];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"still-alive");
+
+        client.shutdown().await.unwrap();
+        backend_sock.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
+
+        // 2. End-to-end StreamProxy with idle_timeout_secs = 0 and a TLS ClientHello preface:
+        //    preface write must NOT time out on Duration::ZERO and tunnel relays cleanly.
+        let tls_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_back_addr = tls_backend.local_addr().unwrap();
+
+        let hello_body =
+            build_client_hello_with_extensions(&sni_extension_bytes(b"longlived.example.com"));
+        let mut hello_wire = vec![22, 3, 1];
+        hello_wire.extend_from_slice(&(hello_body.len() as u16).to_be_bytes());
+        hello_wire.extend_from_slice(&hello_body);
+        let expected_wire = hello_wire.clone();
+
+        let tls_backend_task = tokio::spawn(async move {
+            let (mut sock, _) = tls_backend.accept().await.unwrap();
+            let mut preface = vec![0u8; expected_wire.len()];
+            sock.read_exact(&mut preface).await.unwrap();
+            assert_eq!(preface, expected_wire);
+            let mut body = [0u8; 4];
+            sock.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"ping");
+            sock.write_all(b"pong").await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let proxy = StreamProxy::try_new(StreamConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: StreamMode::TlsPassthrough,
+            routes: vec![crate::config::StreamRouteConfig {
+                sni: Some("longlived.example.com".to_owned()),
+                upstreams: vec![tls_back_addr.to_string()],
+                ..Default::default()
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 0,
+            handshake_timeout_secs: 5,
+            max_handshake_bytes: 16384,
+        })
+        .unwrap();
+
+        let tls_frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_front_addr = tls_frontend.local_addr().unwrap();
+        let (tls_client, tls_accepted) =
+            tokio::join!(TcpStream::connect(tls_front_addr), tls_frontend.accept());
+        let (mut tls_client, (tls_downstream, _)) = (tls_client.unwrap(), tls_accepted.unwrap());
+
+        let tls_relay = tokio::spawn(async move { proxy.serve_socket(tls_downstream).await });
+        tls_client.write_all(&hello_wire).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tls_client.write_all(b"ping").await.unwrap();
+        tls_client.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        tls_client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"pong");
+
+        tls_backend_task.await.unwrap();
+        tls_relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ip_allowlisted_tls_passthrough_rejects_non_matching_ip_immediately() {
+        let proxy = StreamProxy::try_new(StreamConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: StreamMode::TlsPassthrough,
+            routes: vec![crate::config::StreamRouteConfig {
+                sni: Some("*".to_owned()),
+                remote_ip: vec!["198.51.100.0/24".to_owned()],
+                upstreams: vec!["127.0.0.1:9".to_owned()],
+                ..Default::default()
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 30,
+            max_handshake_bytes: 16384,
+        })
+        .unwrap();
+
+        let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = frontend.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(front_addr), frontend.accept());
+        let (_client, (downstream, _)) = (client.unwrap(), accepted.unwrap());
+
+        // Client sends zero bytes; rejection must happen immediately without waiting 30s.
+        let started = Instant::now();
+        let result = timeout(Duration::from_secs(1), proxy.serve_socket(downstream))
+            .await
+            .expect("non-matching IP must not wait for handshake_timeout");
+        assert!(
+            result.is_err(),
+            "non-matching IP must be rejected with no route error"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected immediate IP rejection, took {:?}",
+            started.elapsed()
+        );
     }
 }

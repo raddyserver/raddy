@@ -143,13 +143,13 @@ impl TlsEndpoint {
             .tcp
             .as_ref()
             .filter(|proxy| allow_tcp_fallback && proxy.may_match_ip(client_ip));
-        if passthrough.is_none()
-            && tcp.is_none()
-            && let Some(https) = &self.https
-        {
-            return Ok(TlsDispatch::HttpsDirect {
-                server: https.server.clone(),
-                acceptor: https.acceptor.clone(),
+        if passthrough.is_none() && tcp.is_none() {
+            return Ok(match &self.https {
+                Some(https) => TlsDispatch::HttpsDirect {
+                    server: https.server.clone(),
+                    acceptor: https.acceptor.clone(),
+                },
+                None => TlsDispatch::Closed,
             });
         }
         let (handshake_timeout, limit) = passthrough
@@ -256,8 +256,14 @@ impl TlsEndpoint {
 struct ListenerEndpoint {
     handler: Endpoint,
     trusted: Option<Arc<crate::config::ProxyTrust>>,
+    trusted_proxies: Option<Arc<crate::ip_set::IpSet>>,
     max_connections: usize,
     max_connections_per_ip: usize,
+}
+
+#[inline]
+fn is_trusted_proxy(trusted_proxies: Option<&crate::ip_set::IpSet>, ip: IpAddr) -> bool {
+    trusted_proxies.is_some_and(|set| set.contains(ip))
 }
 
 type Endpoints = HashMap<SocketAddr, ListenerEndpoint>;
@@ -616,11 +622,22 @@ impl Runtime {
             endpoints
                 .into_iter()
                 .map(|(address, handler)| {
+                    let trusted_proxies = (max_connections_per_ip > 0)
+                        .then(|| match &handler {
+                            Endpoint::Http(server) => server.trusted_proxies(),
+                            Endpoint::Tls(tls) => tls
+                                .https
+                                .as_ref()
+                                .and_then(|https| https.server.trusted_proxies()),
+                            Endpoint::Stream(_) => None,
+                        })
+                        .flatten();
                     (
                         address,
                         ListenerEndpoint {
                             handler,
                             trusted: trusted.get(&address.port()).cloned(),
+                            trusted_proxies,
                             max_connections,
                             max_connections_per_ip,
                         },
@@ -889,7 +906,9 @@ async fn accept(
                 Some(admission)
             };
             if endpoint.trusted.is_none() {
-                let per_ip = if endpoint.max_connections_per_ip == 0 {
+                let per_ip = if endpoint.max_connections_per_ip == 0
+                    || is_trusted_proxy(endpoint.trusted_proxies.as_deref(), peer.ip())
+                {
                     None
                 } else {
                     match per_ip_limit.try_acquire(peer.ip(), endpoint.max_connections_per_ip) {
@@ -1018,6 +1037,7 @@ async fn serve(
     let ListenerEndpoint {
         handler,
         trusted,
+        trusted_proxies,
         max_connections_per_ip,
         ..
     } = endpoint;
@@ -1035,12 +1055,14 @@ async fn serve(
             .iter()
             .any(|network| network.contains(&source))
         {
-            match timeout(
-                proxy_protocol::HEADER_TIMEOUT,
-                Box::pin(proxy_protocol::read(&mut socket)),
-            )
-            .await
-            {
+            match tokio::select! {
+                biased;
+                _ = connections.drain.cancelled() => return,
+                result = timeout(
+                    proxy_protocol::HEADER_TIMEOUT,
+                    Box::pin(proxy_protocol::read(&mut socket)),
+                ) => result,
+            } {
                 Ok(Ok(Some(addresses))) => {
                     peer = addresses.source;
                     connections.addresses = Some(addresses);
@@ -1064,6 +1086,7 @@ async fn serve(
     }
     if max_connections_per_ip > 0
         && let Some(limit) = per_ip_limit
+        && !is_trusted_proxy(trusted_proxies.as_deref(), peer.ip())
     {
         match limit.try_acquire(peer.ip(), max_connections_per_ip) {
             Some(guard) => {
@@ -1602,6 +1625,7 @@ mod tests {
         let endpoint = ListenerEndpoint {
             handler: Endpoint::Tls(Arc::new(TlsEndpoint::default())),
             trusted: None,
+            trusted_proxies: None,
             max_connections: 0,
             max_connections_per_ip: 0,
         };
@@ -2234,5 +2258,222 @@ mod tests {
 
         runtime.shutdown(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn trusted_proxies_are_exempt_from_max_connections_per_ip_while_untrusted_peers_are_capped()
+     {
+        let http_port = free_port().await;
+        let http_addr = SocketAddr::from(([127, 0, 0, 1], http_port));
+        let site = crate::config::SiteConfig {
+            hosts: vec!["example.com".to_owned()],
+            tls: false,
+            responses: vec![crate::config::RespondConfig {
+                path: None,
+                status: 200,
+                implicit_status: false,
+                body: "ok".to_owned(),
+                close: false,
+            }],
+            ..Default::default()
+        };
+
+        // Part 1: Direct accept() path — 127.0.0.1 is in trusted_proxies, so 3 concurrent
+        // keep-alive connections succeed despite max_connections_per_ip = 1.
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                http_addr,
+                max_connections_per_ip: 1,
+                trusted_proxies: vec!["127.0.0.1/32".to_owned()],
+                sites: vec![site.clone()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        async fn send_http_req(stream: &mut TcpStream) {
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 256];
+            let n = timeout(Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let text = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(
+                text.starts_with("HTTP/1.1 200 OK\r\n"),
+                "unexpected response: {text:?}"
+            );
+        }
+
+        let mut c1 = TcpStream::connect(http_addr).await.unwrap();
+        let mut c2 = TcpStream::connect(http_addr).await.unwrap();
+        let mut c3 = TcpStream::connect(http_addr).await.unwrap();
+        send_http_req(&mut c1).await;
+        send_http_req(&mut c2).await;
+        send_http_req(&mut c3).await;
+        drop((c1, c2, c3));
+
+        // Part 2: PROXY protocol serve() path — trusted Cloudflare edge IPs are exempt while
+        // untrusted direct client IPs are capped at max_connections_per_ip = 1.
+        let mut proxy_protocol_accept = BTreeMap::new();
+        proxy_protocol_accept.insert(
+            http_port,
+            crate::config::ProxyAccept::Required(vec!["127.0.0.1/32".to_owned()]),
+        );
+        runtime
+            .apply(Config {
+                http_addr,
+                max_connections_per_ip: 1,
+                trusted_proxies: vec!["cloudflare".to_owned()],
+                proxy_protocol_accept,
+                sites: vec![site],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let connect_with_pp = |src: &'static str| async move {
+            let header = proxy_protocol::encode(
+                proxy_protocol::Version::V2,
+                Some(Addresses {
+                    source: src.parse().unwrap(),
+                    destination: http_addr,
+                }),
+            );
+            let mut client = TcpStream::connect(http_addr).await.unwrap();
+            client.write_all(header.as_slice()).await.unwrap();
+            client
+        };
+
+        // Three simultaneous connections from the same Cloudflare edge IP succeed.
+        let mut cf1 = connect_with_pp("173.245.48.10:41001").await;
+        let mut cf2 = connect_with_pp("173.245.48.10:41002").await;
+        let mut cf3 = connect_with_pp("173.245.48.10:41003").await;
+        send_http_req(&mut cf1).await;
+        send_http_req(&mut cf2).await;
+        send_http_req(&mut cf3).await;
+        drop((cf1, cf2, cf3));
+
+        // Untrusted client IP is still capped at 1 concurrent connection.
+        let mut u1 = connect_with_pp("198.51.100.77:42001").await;
+        send_http_req(&mut u1).await;
+
+        let mut u2 = connect_with_pp("198.51.100.77:42002").await;
+        let _ = u2
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await;
+        let mut buf = [0u8; 64];
+        let read_res = timeout(Duration::from_secs(2), u2.read(&mut buf))
+            .await
+            .unwrap();
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "second concurrent connection from untrusted IP must be closed, got {read_res:?}"
+        );
+
+        drop((u1, u2));
+        runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_read_cancels_immediately_on_drain() {
+        let port = free_port().await;
+        let listen = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut proxy_protocol_accept = BTreeMap::new();
+        proxy_protocol_accept.insert(
+            port,
+            crate::config::ProxyAccept::Required(vec!["127.0.0.1/32".to_owned()]),
+        );
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                proxy_protocol_accept,
+                streams: vec![tcp_stream_config(listen, "127.0.0.1:9".parse().unwrap(), 5)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Connect from trusted 127.0.0.1 and stall without sending the PROXY protocol header.
+        let _stalled = TcpStream::connect(listen).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Shutdown must cancel proxy_protocol::read immediately rather than waiting 5s HEADER_TIMEOUT.
+        let started = Instant::now();
+        runtime.shutdown(Duration::from_secs(10)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown hung on stalled proxy_protocol::read ({:?})",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_tls_and_tcp_ip_allowlisted_listener_rejects_non_matching_ip_immediately() {
+        let port = free_port().await;
+        let listen = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                streams: vec![
+                    StreamConfig {
+                        listen,
+                        mode: StreamMode::TlsPassthrough,
+                        routes: vec![StreamRouteConfig {
+                            sni: Some("*".to_owned()),
+                            remote_ip: vec!["198.51.100.0/24".to_owned()],
+                            upstreams: vec!["127.0.0.1:9".to_owned()],
+                            ..Default::default()
+                        }],
+                        connect_timeout_secs: 2,
+                        idle_timeout_secs: 5,
+                        handshake_timeout_secs: 30,
+                        max_handshake_bytes: 16384,
+                    },
+                    StreamConfig {
+                        listen,
+                        mode: StreamMode::Tcp,
+                        routes: vec![StreamRouteConfig {
+                            sni: None,
+                            remote_ip: vec!["198.51.100.0/24".to_owned()],
+                            upstreams: vec!["127.0.0.1:9".to_owned()],
+                            ..Default::default()
+                        }],
+                        connect_timeout_secs: 2,
+                        idle_timeout_secs: 5,
+                        handshake_timeout_secs: 30,
+                        max_handshake_bytes: 16384,
+                    },
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Connect from 127.0.0.1 (not in 198.51.100.0/24) and send zero bytes.
+        // TlsEndpoint::inspect must return TlsDispatch::Closed immediately without waiting 30s.
+        let mut client = TcpStream::connect(listen).await.unwrap();
+        let started = Instant::now();
+        let mut buf = [0u8; 16];
+        let read_res = timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("non-matching IP must be closed immediately without waiting handshake_timeout");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "expected immediate EOF/close, got {read_res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected immediate rejection, took {:?}",
+            started.elapsed()
+        );
+
+        runtime.shutdown(Duration::from_secs(1)).await;
     }
 }

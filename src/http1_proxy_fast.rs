@@ -26,7 +26,7 @@ use tracing::warn;
 
 use crate::{
     config::ProxyPolicy,
-    server::{BoxError, HeaderOperation, ProxyHandler, Server, Site, Upstream},
+    server::{BoxError, HeaderOpValue, HeaderOperation, ProxyHandler, Server, Site, Upstream},
 };
 
 const MAX_IDLE: usize = 128;
@@ -253,7 +253,7 @@ impl UpstreamTarget {
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
                     })??;
-                let _ = stream.set_nodelay(true);
+                configure_upstream_tcp(&stream);
                 Ok(UpstreamStream::Tcp(stream))
             }
             Self::Host(host, port) => {
@@ -262,7 +262,7 @@ impl UpstreamTarget {
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
                     })??;
-                let _ = stream.set_nodelay(true);
+                configure_upstream_tcp(&stream);
                 Ok(UpstreamStream::Tcp(stream))
             }
             #[cfg(unix)]
@@ -276,6 +276,16 @@ impl UpstreamTarget {
             }
         }
     }
+}
+
+fn configure_upstream_tcp(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(4);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
 /// Lightweight raw TCP/Unix keep-alive pool for the single-task HTTP/1.1 fast path.
@@ -571,6 +581,13 @@ where
             down_write.reserve(INITIAL_BUF_CAP);
         }
         let peer_ip_str = peer_ip.get_or_insert_with(|| direct_ip.to_string());
+        let client_ip_owned = (client_ip != direct_ip).then(|| client_ip.to_string());
+        let client_ip_str = client_ip_owned.as_deref().unwrap_or(peer_ip_str.as_str());
+        let strip_headers = if peer_was_trusted {
+            &[][..]
+        } else {
+            server.untrusted_strip_headers()
+        };
 
         // Format upstream HTTP/1.1 request (headers + inline body) directly into `up_write`.
         format_upstream_request(
@@ -579,7 +596,9 @@ where
             &parsed,
             &header_spans,
             peer_ip_str,
+            client_ip_str,
             peer_was_trusted,
+            strip_headers,
             secure,
             proxy.header_up(),
         );
@@ -1052,6 +1071,29 @@ fn header_op_suppresses(ops: &[HeaderOperation], name: &[u8]) -> bool {
     })
 }
 
+fn write_fast_header_template(out: &mut BytesMut, template: &str, client_ip: &str, peer_ip: &str) {
+    let mut rest = template;
+    while let Some((literal, after_open)) = rest.split_once('{') {
+        out.extend_from_slice(literal.as_bytes());
+        let Some((name, tail)) = after_open.split_once('}') else {
+            out.extend_from_slice(b"{");
+            out.extend_from_slice(after_open.as_bytes());
+            return;
+        };
+        match name {
+            "client_ip" | "http.vars.client_ip" => out.extend_from_slice(client_ip.as_bytes()),
+            "remote_host" | "http.request.remote.host" => out.extend_from_slice(peer_ip.as_bytes()),
+            _ => {
+                out.extend_from_slice(b"{");
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b"}");
+            }
+        }
+        rest = tail;
+    }
+    out.extend_from_slice(rest.as_bytes());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_upstream_request(
     out: &mut BytesMut,
@@ -1059,7 +1101,9 @@ fn format_upstream_request(
     parsed: &ParsedRequest,
     header_spans: &[HeaderSpan],
     peer_ip: &str,
+    client_ip: &str,
     peer_was_trusted: bool,
+    strip_headers: &[http::HeaderName],
     secure: bool,
     header_up: &[HeaderOperation],
 ) {
@@ -1070,12 +1114,20 @@ fn format_upstream_request(
     out.extend_from_slice(b" HTTP/1.1\r\n");
 
     let has_ops = !header_up.is_empty();
+    let has_strip = !strip_headers.is_empty();
     for &(name_span, val_span) in header_spans {
         let name = slice(buf, name_span);
         if is_standard_hop_by_hop(name)
             || name.eq_ignore_ascii_case(b"x-forwarded-for")
             || name.eq_ignore_ascii_case(b"x-forwarded-host")
             || name.eq_ignore_ascii_case(b"x-forwarded-proto")
+        {
+            continue;
+        }
+        if has_strip
+            && strip_headers
+                .iter()
+                .any(|h| h.as_str().as_bytes().eq_ignore_ascii_case(name))
         {
             continue;
         }
@@ -1101,11 +1153,49 @@ fn format_upstream_request(
         out.extend_from_slice(b"\r\n");
     }
     if !has_ops || !header_op_suppresses(header_up, b"x-forwarded-proto") {
-        out.extend_from_slice(if secure {
-            b"x-forwarded-proto: https\r\n"
+        let preserved_proto = if peer_was_trusted {
+            let proto_custom_hop = parsed.custom_hop_len > 0
+                && parsed.custom_hop[..parsed.custom_hop_len]
+                    .iter()
+                    .any(|&span| slice(buf, span).eq_ignore_ascii_case(b"x-forwarded-proto"));
+            if proto_custom_hop {
+                None
+            } else {
+                let mut found: Option<&[u8]> = None;
+                let mut valid = true;
+                for &(name_span, val_span) in header_spans {
+                    if slice(buf, name_span).eq_ignore_ascii_case(b"x-forwarded-proto") {
+                        if found.is_some() {
+                            valid = false;
+                            break;
+                        }
+                        let trimmed = trim_ows(slice(buf, val_span));
+                        if trimmed.eq_ignore_ascii_case(b"http")
+                            || trimmed.eq_ignore_ascii_case(b"https")
+                        {
+                            found = Some(trimmed);
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid { found } else { None }
+            }
         } else {
-            b"x-forwarded-proto: http\r\n"
-        });
+            None
+        };
+        if let Some(proto) = preserved_proto {
+            out.extend_from_slice(b"x-forwarded-proto: ");
+            out.extend_from_slice(proto);
+            out.extend_from_slice(b"\r\n");
+        } else {
+            out.extend_from_slice(if secure {
+                b"x-forwarded-proto: https\r\n"
+            } else {
+                b"x-forwarded-proto: http\r\n"
+            });
+        }
     }
     if !has_ops || !header_op_suppresses(header_up, b"x-forwarded-for") {
         out.extend_from_slice(b"x-forwarded-for: ");
@@ -1114,6 +1204,7 @@ fn format_upstream_request(
                 && parsed.custom_hop[..parsed.custom_hop_len]
                     .iter()
                     .any(|&span| slice(buf, span).eq_ignore_ascii_case(b"x-forwarded-for"));
+            let mut wrote_existing = false;
             if !xff_custom_hop {
                 for &(name_span, val_span) in header_spans {
                     if slice(buf, name_span).eq_ignore_ascii_case(b"x-forwarded-for") {
@@ -1121,9 +1212,14 @@ fn format_upstream_request(
                         if !existing.is_empty() {
                             out.extend_from_slice(existing);
                             out.extend_from_slice(b", ");
+                            wrote_existing = true;
                         }
                     }
                 }
+            }
+            if !wrote_existing && client_ip != peer_ip {
+                out.extend_from_slice(client_ip.as_bytes());
+                out.extend_from_slice(b", ");
             }
         }
         out.extend_from_slice(peer_ip.as_bytes());
@@ -1134,7 +1230,12 @@ fn format_upstream_request(
             if let Some(value) = op.value() {
                 out.extend_from_slice(op.name().as_str().as_bytes());
                 out.extend_from_slice(b": ");
-                out.extend_from_slice(value.as_bytes());
+                match value {
+                    HeaderOpValue::Static(val) => out.extend_from_slice(val.as_bytes()),
+                    HeaderOpValue::Dynamic(tpl) => {
+                        write_fast_header_template(out, tpl, client_ip, peer_ip);
+                    }
+                }
                 out.extend_from_slice(b"\r\n");
             }
         }
@@ -1162,14 +1263,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<ExchangeOutcome, BoxError> {
     let settings = proxy.settings();
     let connect_timeout = Duration::from_secs(settings.connect_timeout_secs.unwrap_or(10));
-    let header_timeout = settings
-        .response_header_timeout_secs
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| server.request_timeout());
-    let stream_idle_timeout = settings
-        .stream_idle_timeout_secs
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| server.request_timeout());
+    let header_timeout = settings.effective_response_header_timeout(server.request_timeout());
+    let stream_idle_timeout = settings.effective_stream_idle_timeout();
     let upstreams = proxy.upstreams();
     let start = match settings.lb_policy {
         ProxyPolicy::RoundRobin if upstreams.len() > 1 => proxy.next_upstream_index(),
@@ -1346,7 +1441,7 @@ async fn send_and_read_headers(
     up_read: &mut BytesMut,
     header_spans: &mut Vec<HeaderSpan>,
     connect_timeout: Duration,
-    header_timeout: Duration,
+    header_timeout: Option<Duration>,
     replayable: bool,
     is_head: bool,
 ) -> Result<(UpstreamStream, ParsedResponse), SendError> {
@@ -1382,12 +1477,16 @@ async fn send_and_read_headers(
             Some(s) => s,
             None => {
                 reused = false;
-                let dl = *deadline.get_or_insert_with(|| Instant::now() + header_timeout);
-                let remaining = dl.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(SendError::Timeout);
-                }
-                let dial_timeout = connect_timeout.min(remaining);
+                let (dial_timeout, header_limited) = if let Some(ht) = header_timeout {
+                    let dl = *deadline.get_or_insert_with(|| Instant::now() + ht);
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(SendError::Timeout);
+                    }
+                    (connect_timeout.min(remaining), remaining <= connect_timeout)
+                } else {
+                    (connect_timeout, false)
+                };
                 crate::metrics::global()
                     .total_pool_dials
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1396,7 +1495,7 @@ async fn send_and_read_headers(
                     .connect(dial_timeout)
                     .await
                     .map_err(|err| {
-                        if err.kind() == io::ErrorKind::TimedOut && remaining <= connect_timeout {
+                        if err.kind() == io::ErrorKind::TimedOut && header_limited {
                             SendError::Timeout
                         } else {
                             SendError::Io(err)
@@ -1409,12 +1508,17 @@ async fn send_and_read_headers(
         match stream.try_write(req_bytes) {
             Ok(n) if n == req_bytes.len() => {}
             Ok(n) => {
-                let dl = *deadline.get_or_insert_with(|| Instant::now() + header_timeout);
-                let remaining = dl.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(SendError::Timeout);
-                }
-                match timeout(remaining, stream.write_all(&req_bytes[n..])).await {
+                let write_budget = if let Some(ht) = header_timeout {
+                    let dl = *deadline.get_or_insert_with(|| Instant::now() + ht);
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(SendError::Timeout);
+                    }
+                    remaining
+                } else {
+                    WRITE_TIMEOUT
+                };
+                match timeout(write_budget, stream.write_all(&req_bytes[n..])).await {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) if reused && replayable => {
                         let _ = err;
@@ -1430,12 +1534,17 @@ async fn send_and_read_headers(
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) =>
             {
-                let dl = *deadline.get_or_insert_with(|| Instant::now() + header_timeout);
-                let remaining = dl.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(SendError::Timeout);
-                }
-                match timeout(remaining, stream.write_all(req_bytes)).await {
+                let write_budget = if let Some(ht) = header_timeout {
+                    let dl = *deadline.get_or_insert_with(|| Instant::now() + ht);
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(SendError::Timeout);
+                    }
+                    remaining
+                } else {
+                    WRITE_TIMEOUT
+                };
+                match timeout(write_budget, stream.write_all(req_bytes)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) if reused && replayable => {
                         let _ = err;
@@ -1454,20 +1563,28 @@ async fn send_and_read_headers(
 
         // Read upstream response headers (skipping any 1xx interim responses except 101).
         up_read.clear();
-        let read_budget = match deadline {
-            Some(dl) => dl.saturating_duration_since(Instant::now()),
-            None => header_timeout,
+        let read_result = if let Some(ht) = header_timeout {
+            let read_budget = match deadline {
+                Some(dl) => dl.saturating_duration_since(Instant::now()),
+                None => ht,
+            };
+            if read_budget.is_zero() {
+                return Err(SendError::Timeout);
+            }
+            match timeout(
+                read_budget,
+                read_upstream_response_headers(&mut stream, up_read, header_spans, is_head),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => return Err(SendError::Timeout),
+            }
+        } else {
+            read_upstream_response_headers(&mut stream, up_read, header_spans, is_head).await
         };
-        if read_budget.is_zero() {
-            return Err(SendError::Timeout);
-        }
-        match timeout(
-            read_budget,
-            read_upstream_response_headers(&mut stream, up_read, header_spans, is_head),
-        )
-        .await
-        {
-            Ok(Ok(resp)) => {
+        match read_result {
+            Ok(resp) => {
                 if reused {
                     crate::metrics::global()
                         .total_pool_hits
@@ -1475,14 +1592,13 @@ async fn send_and_read_headers(
                 }
                 return Ok((stream, resp));
             }
-            Ok(Err(ReadRespError::EarlyClosed(err))) if reused && replayable => {
+            Err(ReadRespError::EarlyClosed(err)) if reused && replayable => {
                 let _ = err;
                 continue;
             }
-            Ok(Err(ReadRespError::EarlyClosed(err))) | Ok(Err(ReadRespError::Io(err))) => {
+            Err(ReadRespError::EarlyClosed(err)) | Err(ReadRespError::Io(err)) => {
                 return Err(SendError::Io(err));
             }
-            Err(_) => return Err(SendError::Timeout),
         }
     }
 }
@@ -1805,7 +1921,7 @@ fn format_downstream_response_headers(
     }
     if has_down {
         for op in header_down {
-            if let Some(value) = op.value() {
+            if let Some(HeaderOpValue::Static(value)) = op.value() {
                 out.extend_from_slice(op.name().as_str().as_bytes());
                 out.extend_from_slice(b": ");
                 out.extend_from_slice(value.as_bytes());
@@ -1835,7 +1951,7 @@ async fn relay_response<S: AsyncWrite + Unpin>(
     down_write: &mut BytesMut,
     header_spans: &[HeaderSpan],
     resp: ParsedResponse,
-    stream_idle_timeout: Duration,
+    stream_idle_timeout: Option<Duration>,
     mut close_downstream: bool,
 ) -> Result<ExchangeOutcome, BoxError> {
     if matches!(resp.body_mode, RespBodyMode::CloseDelimited) {
@@ -1881,11 +1997,7 @@ async fn relay_response<S: AsyncWrite + Unpin>(
                 flush_timed(downstream).await?;
             }
             while remaining > 0 {
-                let n = timeout(stream_idle_timeout, upstream.read_buf(up_read))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "upstream response body timed out")
-                    })??;
+                let n = read_upstream_body_buf(&mut upstream, up_read, stream_idle_timeout).await?;
                 if n == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1935,11 +2047,7 @@ async fn relay_response<S: AsyncWrite + Unpin>(
                 flush_timed(downstream).await?;
             }
             loop {
-                let n = timeout(stream_idle_timeout, upstream.read_buf(up_read))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "upstream response body timed out")
-                    })??;
+                let n = read_upstream_body_buf(&mut upstream, up_read, stream_idle_timeout).await?;
                 if n == 0 {
                     break;
                 }
@@ -1956,11 +2064,25 @@ async fn relay_response<S: AsyncWrite + Unpin>(
     })
 }
 
+async fn read_upstream_body_buf(
+    upstream: &mut UpstreamStream,
+    buf: &mut BytesMut,
+    idle_timeout: Option<Duration>,
+) -> Result<usize, BoxError> {
+    let n = match idle_timeout {
+        Some(dur) => timeout(dur, upstream.read_buf(buf)).await.map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "upstream response body timed out")
+        })??,
+        None => upstream.read_buf(buf).await?,
+    };
+    Ok(n)
+}
+
 async fn relay_chunked_body<S: AsyncWrite + Unpin>(
     upstream: &mut UpstreamStream,
     downstream: &mut S,
     buf: &mut BytesMut,
-    idle_timeout: Duration,
+    idle_timeout: Option<Duration>,
 ) -> Result<(), BoxError> {
     loop {
         // Read chunk-size line ending in \r\n.
@@ -2103,13 +2225,14 @@ async fn relay_chunked_body<S: AsyncWrite + Unpin>(
 async fn read_chunk_bytes(
     upstream: &mut UpstreamStream,
     buf: &mut BytesMut,
-    idle_timeout: Duration,
+    idle_timeout: Option<Duration>,
 ) -> Result<(), BoxError> {
-    let n = timeout(idle_timeout, upstream.read_buf(buf))
-        .await
-        .map_err(|_| {
+    let n = match idle_timeout {
+        Some(dur) => timeout(dur, upstream.read_buf(buf)).await.map_err(|_| {
             io::Error::new(io::ErrorKind::TimedOut, "upstream chunked body timed out")
-        })??;
+        })??,
+        None => upstream.read_buf(buf).await?,
+    };
     if n == 0 {
         return Err(
             io::Error::new(io::ErrorKind::UnexpectedEof, "upstream closed mid-chunk").into(),
@@ -2391,9 +2514,10 @@ mod tests {
             let mut up = UpstreamStream::Tcp(TcpStream::connect(addr).await.unwrap());
             let (mut down_r, mut down_w) = tokio::io::duplex(1024);
             let mut buf = BytesMut::new();
-            let err = relay_chunked_body(&mut up, &mut down_w, &mut buf, Duration::from_secs(2))
-                .await
-                .unwrap_err();
+            let err =
+                relay_chunked_body(&mut up, &mut down_w, &mut buf, Some(Duration::from_secs(2)))
+                    .await
+                    .unwrap_err();
             assert!(
                 err.to_string().contains("chunk size"),
                 "unexpected err: {err}"
@@ -2419,7 +2543,7 @@ mod tests {
         let mut up = UpstreamStream::Tcp(TcpStream::connect(addr).await.unwrap());
         let (mut down_r, mut down_w) = tokio::io::duplex(1024);
         let mut buf = BytesMut::new();
-        relay_chunked_body(&mut up, &mut down_w, &mut buf, Duration::from_secs(2))
+        relay_chunked_body(&mut up, &mut down_w, &mut buf, Some(Duration::from_secs(2)))
             .await
             .unwrap();
         drop(down_w);
@@ -3399,5 +3523,155 @@ mod tests {
         conn.await.unwrap().unwrap();
         hung_task.abort();
         live_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_proxy_header_up_client_ip_untrusted_cf_strip_proto_preserve_and_idle_stream() {
+        use crate::config::{Config, ProxyHeader, ProxySettings, SiteConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            // 1) Trusted Cloudflare peer: CF-Connecting-IP without XFF + X-Forwarded-Proto: https + header_up X-Real-IP {client_ip}
+            let (mut s1, _) = upstream.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s1.read(&mut buf).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                req1.contains("x-real-ip: 203.0.113.44\r\n"),
+                "fast path must expand {{client_ip}}: {req1}"
+            );
+            assert!(
+                req1.contains("x-peer-ip: 173.245.48.1\r\n"),
+                "fast path must expand {{remote_host}}: {req1}"
+            );
+            assert!(
+                req1.contains("x-forwarded-for: 203.0.113.44, 173.245.48.1\r\n"),
+                "fast path must emit client_ip, cf_ip when XFF absent: {req1}"
+            );
+            assert!(
+                req1.contains("x-forwarded-proto: https\r\n"),
+                "fast path must preserve trusted X-Forwarded-Proto: {req1}"
+            );
+            assert!(
+                req1.contains("cf-connecting-ip: 203.0.113.44\r\n"),
+                "trusted CF-Connecting-IP must be kept: {req1}"
+            );
+            // Send chunked response pausing 1.3s (> request_timeout 1s) — must NOT time out when stream_idle_timeout is unset!
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n",
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            s1.write_all(b"4\r\n-end\r\n0\r\n\r\n").await.unwrap();
+
+            // 2) Untrusted peer spoofing CF-Connecting-IP & X-Forwarded-Proto
+            let (mut s2, _) = upstream.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n2]).to_ascii_lowercase();
+            assert!(
+                !req2.contains("cf-connecting-ip:"),
+                "untrusted spoofed CF-Connecting-IP must be stripped: {req2}"
+            );
+            assert!(
+                req2.contains("x-real-ip: 198.51.100.9\r\n"),
+                "untrusted X-Real-IP must use direct peer: {req2}"
+            );
+            assert!(
+                req2.contains("x-forwarded-for: 198.51.100.9\r\n"),
+                "untrusted XFF must be overwritten: {req2}"
+            );
+            assert!(
+                req2.contains("x-forwarded-proto: http\r\n"),
+                "untrusted X-Forwarded-Proto must be overwritten: {req2}"
+            );
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect",
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = Config {
+            request_timeout_secs: 1,
+            trusted_proxies: vec!["cloudflare".to_owned()],
+            client_ip_headers: vec!["CF-Connecting-IP".to_owned(), "X-Forwarded-For".to_owned()],
+            ..Config::default()
+        };
+        config.sites.push(SiteConfig {
+            hosts: vec!["fast.cf.test".to_owned()],
+            tls: false,
+            upstreams: vec![format!("http://{up_addr}")],
+            proxy: ProxySettings {
+                header_up: vec![
+                    ProxyHeader {
+                        name: "X-Real-IP".to_owned(),
+                        value: Some("{client_ip}".to_owned()),
+                    },
+                    ProxyHeader {
+                        name: "X-Peer-IP".to_owned(),
+                        value: Some("{remote_host}".to_owned()),
+                    },
+                ],
+                ..ProxySettings::default()
+            },
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(config).unwrap());
+        let ip: std::net::IpAddr = "173.245.48.1".parse().unwrap();
+        assert!(
+            server
+                .resolve_fast_proxy("fast.cf.test", "GET", "/", false, ip, ip)
+                .is_some(),
+            "header_up with {{client_ip}}/{{remote_host}} must stay eligible for fast path"
+        );
+
+        // 1) Trusted Cloudflare request + 1.3s idle streaming response
+        let (mut c1, s1) = tokio::io::duplex(8192);
+        let t1 = tokio::spawn(serve_connection_with_drain(
+            s1,
+            server.clone(),
+            "173.245.48.1:44301".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        c1.write_all(
+            b"GET /stream HTTP/1.1\r\nHost: fast.cf.test\r\nCF-Connecting-IP: 203.0.113.44\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        let r1_text = String::from_utf8_lossy(&r1);
+        assert!(r1_text.starts_with("HTTP/1.1 200 OK\r\n"), "got: {r1_text}");
+        assert!(
+            r1_text.contains("ok") && r1_text.contains("-end"),
+            "chunked body must survive > request_timeout when stream_idle_timeout unset: {r1_text}"
+        );
+        drop(c1);
+        t1.await.unwrap().unwrap();
+
+        // 2) Untrusted direct request spoofing CF-Connecting-IP & X-Forwarded-Proto
+        let (mut c2, s2) = tokio::io::duplex(8192);
+        let t2 = tokio::spawn(serve_connection_with_drain(
+            s2,
+            server,
+            "198.51.100.9:44302".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        c2.write_all(
+            b"GET /direct HTTP/1.1\r\nHost: fast.cf.test\r\nCF-Connecting-IP: 1.2.3.4\r\nX-Forwarded-For: 1.2.3.4\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2).ends_with("\r\n\r\ndirect"));
+        drop(c2);
+        t2.await.unwrap().unwrap();
+        up_task.await.unwrap();
     }
 }

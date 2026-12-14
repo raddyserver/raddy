@@ -266,19 +266,8 @@ impl Builder {
             }
             "h2_keepalive_interval" => {
                 no_children(directive)?;
-                one_arg(directive)?;
-                if args[0] == "off" {
-                    self.config.h2_keepalive_interval_secs = None;
-                } else {
-                    let secs = duration_arg(directive)?;
-                    if secs == 0 {
-                        return Err(at(
-                            &directive.args[0],
-                            "h2_keepalive_interval must be positive or off",
-                        ));
-                    }
-                    self.config.h2_keepalive_interval_secs = Some(secs);
-                }
+                let secs = duration_or_off_arg(directive)?;
+                self.config.h2_keepalive_interval_secs = (secs > 0).then_some(secs);
             }
             "h2_keepalive_timeout" => {
                 no_children(directive)?;
@@ -350,7 +339,7 @@ impl Builder {
             }
             "stream_idle_timeout" => {
                 no_children(directive)?;
-                self.idle_timeout_secs = duration_arg(directive)?;
+                self.idle_timeout_secs = duration_or_off_arg(directive)?;
             }
             "stream_handshake_timeout" => {
                 no_children(directive)?;
@@ -369,6 +358,29 @@ impl Builder {
                     settings,
                     &directive.name,
                 )?;
+            }
+            "servers" => {
+                if !args.is_empty() || !directive.has_block {
+                    return Err(at(
+                        &directive.name,
+                        "servers requires a block and does not accept arguments",
+                    ));
+                }
+                for option in &directive.children {
+                    match option.name.text.as_str() {
+                        "trusted_proxies" | "trusted_proxies_file" | "client_ip_headers" => {
+                            self.global(option)?;
+                        }
+                        other => {
+                            return Err(at(
+                                &option.name,
+                                format!(
+                                    "unsupported servers option {other:?}; expected trusted_proxies, trusted_proxies_file, or client_ip_headers"
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
             "layer4" => {
                 if !args.is_empty() || !directive.has_block {
@@ -612,7 +624,7 @@ impl Builder {
                 }
                 "idle_timeout" => {
                     no_children(child)?;
-                    settings.idle_timeout_secs = duration_arg(child)?;
+                    settings.idle_timeout_secs = duration_or_off_arg(child)?;
                     specified.idle_timeout = true;
                 }
                 "handshake_timeout" if address.mode == StreamMode::TlsPassthrough => {
@@ -1057,12 +1069,15 @@ impl Builder {
                                 match opt.name.text.as_str() {
                                     "versions" => {
                                         no_children(opt)?;
-                                        if opt_args == ["h2c"] {
+                                        if matches!(
+                                            opt_args.as_slice(),
+                                            ["h2c"] | ["h2c", "2"] | ["2", "h2c"]
+                                        ) {
                                             transport_h2c = true;
                                         } else {
                                             return Err(at(
                                                 &opt.name,
-                                                "transport http versions only supports h2c",
+                                                "transport http versions only supports h2c (or h2c 2)",
                                             ));
                                         }
                                     }
@@ -1105,18 +1120,36 @@ impl Builder {
                             one_arg(child)?;
                             site.proxy.lb_retries = parse_number(child_args[0], &child.args[0])?;
                         }
-                        "connect_timeout" | "response_header_timeout" | "stream_idle_timeout" => {
+                        "connect_timeout" => {
                             no_children(child)?;
                             let timeout = duration_arg(child)?;
-                            let slot = match child.name.text.as_str() {
-                                "connect_timeout" => &mut site.proxy.connect_timeout_secs,
-                                "response_header_timeout" => {
-                                    &mut site.proxy.response_header_timeout_secs
-                                }
-                                _ => &mut site.proxy.stream_idle_timeout_secs,
+                            if site.proxy.connect_timeout_secs.replace(timeout).is_some() {
+                                return Err(at(&child.name, "duplicate reverse_proxy timeout"));
+                            }
+                        }
+                        "response_header_timeout" | "stream_idle_timeout" => {
+                            no_children(child)?;
+                            let timeout = duration_or_off_arg(child)?;
+                            let slot = if child.name.text == "response_header_timeout" {
+                                &mut site.proxy.response_header_timeout_secs
+                            } else {
+                                &mut site.proxy.stream_idle_timeout_secs
                             };
                             if slot.replace(timeout).is_some() {
                                 return Err(at(&child.name, "duplicate reverse_proxy timeout"));
+                            }
+                        }
+                        "flush_interval" => {
+                            no_children(child)?;
+                            one_arg(child)?;
+                            match child_args[0] {
+                                "-1" | "0" | "0s" => {}
+                                _ => {
+                                    return Err(at(
+                                        &child.args[0],
+                                        "flush_interval only supports -1 or 0 (Raddy always streams responses without buffering)",
+                                    ));
+                                }
                             }
                         }
                         "health_uri" => {
@@ -1134,12 +1167,7 @@ impl Builder {
                         }
                         "fail_duration" => {
                             no_children(child)?;
-                            one_arg(child)?;
-                            let secs = if child_args[0] == "off" {
-                                0
-                            } else {
-                                duration_arg(child)?
-                            };
+                            let secs = duration_or_off_arg(child)?;
                             if site.proxy.fail_duration_secs.replace(secs).is_some() {
                                 return Err(at(&child.name, "duplicate fail_duration"));
                             }
@@ -1431,7 +1459,7 @@ impl Builder {
                 }
                 "idle_timeout" => {
                     no_children(child)?;
-                    stream.idle_timeout_secs = duration_arg(child)?;
+                    stream.idle_timeout_secs = duration_or_off_arg(child)?;
                     specified.idle_timeout = true;
                 }
                 "handshake_timeout" => {
@@ -1758,12 +1786,7 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
             "proxy_protocol" => set_proxy_protocol(child, &mut proxy_protocol)?,
             "fail_duration" => {
                 no_children(child)?;
-                one_arg(child)?;
-                let secs = if args[0] == "off" {
-                    0
-                } else {
-                    duration_arg(child)?
-                };
+                let secs = duration_or_off_arg(child)?;
                 if fail_duration_secs.replace(secs).is_some() {
                     return Err(at(&child.name, "duplicate fail_duration"));
                 }
@@ -2881,6 +2904,14 @@ fn duration_arg(directive: &Directive) -> Result<u64> {
         return Err(at(value, "this setting requires a whole number of seconds"));
     }
     Ok(duration.as_secs())
+}
+
+fn duration_or_off_arg(directive: &Directive) -> Result<u64> {
+    one_arg(directive)?;
+    if directive.args[0].text == "off" {
+        return Ok(0);
+    }
+    duration_arg(directive)
 }
 
 pub(super) fn parse_duration(input: &str) -> std::result::Result<Duration, String> {

@@ -226,8 +226,9 @@ def http_req(port, path, host="obs.test", extra_headers=None, source_ip=None):
         return resp.status, headers, body
 
 
-def open_ws(port, host="obs.test"):
-    ws = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+def open_ws(port, host="obs.test", source_ip=None):
+    src = (source_ip, 0) if source_ip else None
+    ws = socket.create_connection(("127.0.0.1", port), timeout=5.0, source_address=src)
     ws.settimeout(5.0)
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
     expected = base64.b64encode(
@@ -337,7 +338,7 @@ def main(binary):
 
         cfg_path = root / "Raddyfile"
 
-        def write_config(include_https):
+        def write_config(include_https, trust_localhost=True):
             https_block = (
                 f"""
 https://obs.test:{https_port} {{
@@ -348,6 +349,7 @@ https://obs.test:{https_port} {{
                 if include_https
                 else ""
             )
+            trusted_cidr = "127.0.0.1/32" if trust_localhost else "198.51.100.254/32"
             cfg_path.write_text(
                 f"""{{
     auto_https off
@@ -357,7 +359,7 @@ https://obs.test:{https_port} {{
     metrics_addr 127.0.0.1:{metrics_port}
     max_connections_per_ip 2
     access_log stderr
-    trusted_proxies 127.0.0.1/32
+    trusted_proxies {trusted_cidr}
     client_ip_headers CF-Connecting-IP X-Forwarded-For
 }}
 
@@ -395,7 +397,8 @@ tcp://127.0.0.1:{l4_port} {{
 """
             )
 
-        write_config(include_https=True)
+        write_config(include_https=True, trust_localhost=multi_loopback)
+        expected_reloads = 0
         err_path = root / "raddy.stderr"
         err_file = stack.enter_context(open(err_path, "wb"))
         proc = subprocess.Popen(
@@ -429,23 +432,25 @@ tcp://127.0.0.1:{l4_port} {{
         status, _, sbody = http_req(http_port, "/index.html", host="obs.test")
         assert status == 200 and sbody == "hello-static", (status, sbody)
 
-        # 3. max_connections_per_ip (cap = 2) with live WebSocket tunnels
-        ws1 = open_ws(http_port, host="obs.test")
-        ws2 = open_ws(http_port, host="obs.test")
+        # 3. max_connections_per_ip (cap = 2) with live WebSocket tunnels from an untrusted peer
+        #    (trusted_proxies peers are intentionally exempt on HTTP/HTTPS)
+        cap_ip = "127.0.0.2" if multi_loopback else "127.0.0.1"
+        ws1 = open_ws(http_port, host="obs.test", source_ip=cap_ip)
+        ws2 = open_ws(http_port, host="obs.test", source_ip=cap_ip)
         try:
             wait_until(
                 lambda: prom_value(scrape_prom(metrics_port), 'raddy_active_connections{kind="websocket"}')
                 == 2,
                 message="expected 2 active websocket tunnels",
             )
-            # 3rd simultaneous connection from 127.0.0.1 must be rejected by max_connections_per_ip
+            # 3rd simultaneous connection from the same untrusted IP must be rejected by max_connections_per_ip
             rejected = False
             try:
-                status, _, _ = http_req(http_port, "/index.html", host="obs.test")
+                status, _, _ = http_req(http_port, "/index.html", host="obs.test", source_ip=cap_ip)
                 rejected = False
             except (OSError, EOFError, Exception):
                 rejected = True
-            assert rejected, "3rd connection from same IP should have been rejected"
+            assert rejected, f"3rd connection from untrusted {cap_ip} should have been rejected"
             wait_until(
                 lambda: prom_value(scrape_prom(metrics_port), "raddy_per_ip_rejected_total") >= 1,
                 message="expected raddy_per_ip_rejected_total >= 1",
@@ -460,8 +465,20 @@ tcp://127.0.0.1:{l4_port} {{
             == 0,
             message="websocket gauge did not return to 0",
         )
-        status, _, sbody = http_req(http_port, "/index.html", host="obs.test")
+        status, _, sbody = http_req(http_port, "/index.html", host="obs.test", source_ip=cap_ip)
         assert status == 200 and sbody == "hello-static", (status, sbody)
+
+        if not multi_loopback:
+            # On single-loopback macOS, reload to add 127.0.0.1/32 to trusted_proxies for CF-Connecting-IP rate_limit checks
+            write_config(include_https=True, trust_localhost=True)
+            proc.send_signal(signal.SIGUSR1)
+            expected_reloads += 1
+            wait_until(
+                lambda: prom_value(scrape_prom(metrics_port), 'raddy_reloads_total{status="ok"}')
+                == expected_reloads,
+                timeout=5.0,
+                message="SIGUSR1 reload enabling trusted_proxies did not take effect",
+            )
 
         # 4. HTTP rate_limit (2 requests / 1s) + Retry-After + trusted_proxies/CF-Connecting-IP bucketing + recovery
         cf_a = {"CF-Connecting-IP": "198.51.100.10"}
@@ -533,14 +550,15 @@ tcp://127.0.0.1:{l4_port} {{
         wait_until(has_both_access_logs, timeout=3.0, message="expected JSON access_log lines on stderr")
 
         # 8. SIGUSR1 reload increments raddy_reloads_total{status="ok"} and clears cert_expiry_seconds when HTTPS removed
-        write_config(include_https=False)
+        write_config(include_https=False, trust_localhost=True)
         proc.send_signal(signal.SIGUSR1)
+        expected_reloads += 1
 
         def reloaded_and_cleared():
             p = scrape_prom(metrics_port)
             j = scrape_json(metrics_port)
             return (
-                prom_value(p, 'raddy_reloads_total{status="ok"}') == 1
+                prom_value(p, 'raddy_reloads_total{status="ok"}') == expected_reloads
                 and 'raddy_cert_expiry_seconds{host="obs.test"}' not in p
                 and j["cert_expiry_seconds"] == {}
             )
