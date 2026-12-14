@@ -1,12 +1,17 @@
 use std::{
     collections::HashMap,
-    net::IpAddr,
-    sync::{Arc, Mutex},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const SHARDS: usize = 64;
 const MAX_ENTRIES_PER_SHARD: usize = 1024;
+
+static JITTER_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
 #[inline]
 fn shard_index(ip: IpAddr) -> usize {
@@ -21,6 +26,81 @@ fn shard_index(ip: IpAddr) -> usize {
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^= h >> 33;
     (h as usize) & (SHARDS - 1)
+}
+
+#[inline]
+fn hash_str_key(key: &str) -> ([u8; 16], usize) {
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let bytes = digest.as_ref();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes[..16]);
+    let shard = (u64::from_le_bytes(bytes[..8].try_into().expect("sha256 has >= 8 bytes"))
+        as usize)
+        & (SHARDS - 1);
+    (out, shard)
+}
+
+/// Masks a canonicalized IP address to an optional IPv4 (`1..=32`) or IPv6 (`1..=128`) prefix.
+#[inline]
+pub fn mask_ip(ip: IpAddr, ipv4_prefix: Option<u8>, ipv6_prefix: Option<u8>) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => match ipv4_prefix {
+            Some(bits) if (1..32).contains(&bits) => {
+                let mask = !0u32 << (32 - bits);
+                IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
+            }
+            _ => IpAddr::V4(v4),
+        },
+        IpAddr::V6(v6) => match ipv6_prefix {
+            Some(bits) if (1..128).contains(&bits) => {
+                let mask = !0u128 << (128 - bits);
+                IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+            }
+            _ => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Applies deterministic fast multiplicative jitter (`0.0..=1.0`) to a `Retry-After` duration,
+/// clamped to at least 1 second.
+pub fn apply_retry_after_jitter(retry_after: Duration, jitter: f64) -> Duration {
+    let base_secs = retry_after.as_secs_f64();
+    if !jitter.is_finite() || jitter <= 0.0 {
+        return retry_after.max(Duration::from_secs(1));
+    }
+    let clamped_jitter = jitter.min(1.0);
+    // Lock-free SplitMix64 step for fast uniform [0.0, 1.0) factor.
+    let mut z = JITTER_SEED
+        .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let unit = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let jittered = base_secs * (1.0 + clamped_jitter * unit);
+    Duration::from_secs_f64(jittered.max(1.0))
+}
+
+/// Typed rate-limit bucket key specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RateLimitKey {
+    ClientIp,
+    RemoteIp,
+    Static,
+    Template(String),
+}
+
+/// Parses a Caddyfile/JSON rate-limit key specification into a typed [`RateLimitKey`].
+pub fn parse_rate_limit_key(spec: &str) -> RateLimitKey {
+    match spec.trim() {
+        "" | "{client_ip}" | "{http.vars.client_ip}" => RateLimitKey::ClientIp,
+        "{remote_ip}"
+        | "{remote_host}"
+        | "{http.request.remote.ip}"
+        | "{http.request.remote.host}" => RateLimitKey::RemoteIp,
+        "static" => RateLimitKey::Static,
+        other => RateLimitKey::Template(other.to_owned()),
+    }
 }
 
 /// 64-shard per-IP concurrent connection limiter with automatic cleanup on guard drop.
@@ -113,118 +193,282 @@ impl Drop for PerIpGuard {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct WindowEntry {
+struct SlidingEntry {
     window_start: Instant,
-    count: u32,
+    prev_count: u32,
+    curr_count: u32,
+}
+
+impl SlidingEntry {
+    #[inline]
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            prev_count: 0,
+            curr_count: 1,
+        }
+    }
+
+    #[inline]
+    fn is_expired(&self, now: Instant, window: Duration) -> bool {
+        now.saturating_duration_since(self.window_start) >= window.saturating_mul(2)
+    }
+
+    /// Evaluates the O(1) two-bucket sliding window counter:
+    /// `effective = prev_count * (1 - elapsed/window) + curr_count`.
+    fn check(&mut self, now: Instant, limit: u32, window: Duration) -> Result<(), Duration> {
+        let mut elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed >= window.saturating_mul(2) {
+            self.window_start = now;
+            self.prev_count = 0;
+            self.curr_count = 1;
+            return Ok(());
+        }
+        if elapsed >= window {
+            self.window_start += window;
+            self.prev_count = self.curr_count;
+            self.curr_count = 0;
+            elapsed = now.saturating_duration_since(self.window_start);
+        }
+
+        let window_secs = window.as_secs_f64();
+        let elapsed_secs = elapsed.as_secs_f64();
+        let prev_weight = (1.0 - (elapsed_secs / window_secs)).clamp(0.0, 1.0);
+        let effective = f64::from(self.prev_count) * prev_weight + f64::from(self.curr_count);
+
+        if effective + 1.0 <= f64::from(limit) + 1e-9 {
+            self.curr_count = self.curr_count.saturating_add(1);
+            return Ok(());
+        }
+
+        // Exact time until effective + 1.0 <= limit.
+        let retry_secs = if self.curr_count >= limit {
+            // Must wait for current window to end, plus enough of the next window
+            // for `curr_count` (becoming `prev_count`) to decay below `limit - 1`.
+            let rem_curr = (window_secs - elapsed_secs).max(0.0);
+            let frac_needed = 1.0 - (f64::from(limit - 1) / f64::from(self.curr_count));
+            rem_curr + (window_secs * frac_needed).max(0.0)
+        } else if self.prev_count > 0 {
+            let headroom = f64::from(limit - 1 - self.curr_count);
+            let target_elapsed = window_secs * (1.0 - (headroom / f64::from(self.prev_count)));
+            (target_elapsed - elapsed_secs).max(0.0)
+        } else {
+            (window_secs - elapsed_secs).max(0.0)
+        };
+        Err(Duration::from_secs_f64(retry_secs.max(0.0)))
+    }
 }
 
 #[derive(Debug, Default)]
-struct RateShard {
-    entries: HashMap<IpAddr, WindowEntry>,
+struct ZoneShard {
+    ip_entries: HashMap<IpAddr, SlidingEntry>,
+    text_entries: HashMap<[u8; 16], SlidingEntry>,
 }
 
-/// 64-shard bounded fixed-window per-IP HTTP rate limiter.
+impl ZoneShard {
+    #[inline]
+    fn len(&self) -> usize {
+        self.ip_entries.len() + self.text_entries.len()
+    }
+
+    fn evict_if_full(&mut self, now: Instant, window: Duration) {
+        if self.len() < MAX_ENTRIES_PER_SHARD {
+            return;
+        }
+        self.ip_entries.retain(|_, e| !e.is_expired(now, window));
+        self.text_entries.retain(|_, e| !e.is_expired(now, window));
+        if self.len() < MAX_ENTRIES_PER_SHARD {
+            return;
+        }
+        let oldest_ip = self
+            .ip_entries
+            .iter()
+            .min_by_key(|(_, e)| e.window_start)
+            .map(|(&ip, e)| (ip, e.window_start));
+        let oldest_text = self
+            .text_entries
+            .iter()
+            .min_by_key(|(_, e)| e.window_start)
+            .map(|(&k, e)| (k, e.window_start));
+        match (oldest_ip, oldest_text) {
+            (Some((ip, t_ip)), Some((text, t_text))) => {
+                if t_ip <= t_text {
+                    self.ip_entries.remove(&ip);
+                } else {
+                    self.text_entries.remove(&text);
+                }
+            }
+            (Some((ip, _)), None) => {
+                self.ip_entries.remove(&ip);
+            }
+            (None, Some((text, _))) => {
+                self.text_entries.remove(&text);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+/// 64-shard bounded O(1) two-bucket sliding-window limiter supporting zero-alloc IP/static
+/// keys, optional IPv4/IPv6 CIDR prefix masking, and arbitrary string keys.
 ///
-/// Each shard caps tracked entries at `1024` (`65,536` total IPs max), evicting
-/// expired entries first and oldest entries if still full, preventing memory exhaustion
-/// under spoofed-IP floods.
+/// Each shard caps tracked keys at `1024` (`65,536` total keys max per zone).
 #[derive(Debug)]
-pub struct RateLimiter {
-    requests: u32,
+pub struct ZoneLimiter {
+    events: u32,
     window: Duration,
-    shards: [Mutex<RateShard>; SHARDS],
+    ipv4_prefix: Option<u8>,
+    ipv6_prefix: Option<u8>,
+    static_entry: Mutex<Option<SlidingEntry>>,
+    shards: [Mutex<ZoneShard>; SHARDS],
 }
 
-impl RateLimiter {
-    pub fn new(requests: u32, window: Duration) -> Self {
+impl ZoneLimiter {
+    pub fn new(
+        events: u32,
+        window: Duration,
+        ipv4_prefix: Option<u8>,
+        ipv6_prefix: Option<u8>,
+    ) -> Self {
         Self {
-            requests: requests.max(1),
+            events: events.max(1),
             window: if window.is_zero() {
                 Duration::from_secs(1)
             } else {
                 window
             },
-            shards: std::array::from_fn(|_| Mutex::new(RateShard::default())),
+            ipv4_prefix,
+            ipv6_prefix,
+            static_entry: Mutex::new(None),
+            shards: std::array::from_fn(|_| Mutex::new(ZoneShard::default())),
         }
     }
 
-    pub fn requests(&self) -> u32 {
-        self.requests
+    pub fn events(&self) -> u32 {
+        self.events
     }
 
     pub fn window(&self) -> Duration {
         self.window
     }
 
-    /// Checks whether `ip` (canonicalized) is allowed under the rate limit right now.
-    /// Returns `Err(retry_after)` when the current window's quota is exhausted.
+    /// Checks a static global bucket (zero hashing, zero allocations).
     #[inline]
-    pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
-        self.check_at(ip, Instant::now())
+    pub fn check_static(&self) -> Result<(), Duration> {
+        self.check_static_at(Instant::now())
     }
 
-    /// Deterministic variant of [`Self::check`] using a caller-provided [`Instant`].
-    pub fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
-        let ip = ip.to_canonical();
+    pub fn check_static_at(&self, now: Instant) -> Result<(), Duration> {
+        let mut guard = self
+            .static_entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some(entry) => entry.check(now, self.events, self.window),
+            None => {
+                *guard = Some(SlidingEntry::new(now));
+                Ok(())
+            }
+        }
+    }
+
+    /// Checks an IP bucket after canonicalization and optional CIDR prefix masking (zero allocs).
+    #[inline]
+    pub fn check_ip(&self, ip: IpAddr) -> Result<(), Duration> {
+        self.check_ip_at(ip, Instant::now())
+    }
+
+    pub fn check_ip_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        let ip = mask_ip(ip, self.ipv4_prefix, self.ipv6_prefix);
         let mut shard = self.shards[shard_index(ip)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = shard.entries.get_mut(&ip) {
-            let elapsed = now.saturating_duration_since(entry.window_start);
-            if elapsed >= self.window {
-                entry.window_start = now;
-                entry.count = 1;
-                return Ok(());
-            }
-            if entry.count < self.requests {
-                entry.count += 1;
-                return Ok(());
-            }
-            return Err(self.window.saturating_sub(elapsed));
+        if let Some(entry) = shard.ip_entries.get_mut(&ip) {
+            return entry.check(now, self.events, self.window);
         }
-        if shard.entries.len() >= MAX_ENTRIES_PER_SHARD {
-            let window = self.window;
-            shard
-                .entries
-                .retain(|_, entry| now.saturating_duration_since(entry.window_start) < window);
-            if shard.entries.len() >= MAX_ENTRIES_PER_SHARD
-                && let Some((&oldest_ip, _)) = shard
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.window_start)
-            {
-                shard.entries.remove(&oldest_ip);
-            }
-        }
-        shard.entries.insert(
-            ip,
-            WindowEntry {
-                window_start: now,
-                count: 1,
-            },
-        );
+        shard.evict_if_full(now, self.window);
+        shard.ip_entries.insert(ip, SlidingEntry::new(now));
         Ok(())
     }
 
-    /// Returns the total number of tracked IPs across all shards.
-    pub fn tracked_ips(&self) -> usize {
+    /// Checks a dynamic string key. If `key` parses as an [`IpAddr`], it is canonicalized,
+    /// masked with `ipv4_prefix`/`ipv6_prefix`, and checked without heap allocation.
+    #[inline]
+    pub fn check_str(&self, key: &str) -> Result<(), Duration> {
+        self.check_str_at(key, Instant::now())
+    }
+
+    pub fn check_str_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
+        if let Ok(ip) = key.parse::<IpAddr>() {
+            return self.check_ip_at(ip, now);
+        }
+        let (hashed, shard_idx) = hash_str_key(key);
+        let mut shard = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = shard.text_entries.get_mut(&hashed) {
+            return entry.check(now, self.events, self.window);
+        }
+        shard.evict_if_full(now, self.window);
+        shard.text_entries.insert(hashed, SlidingEntry::new(now));
+        Ok(())
+    }
+
+    /// Returns total tracked dynamic keys across all shards (excluding the static bucket).
+    pub fn tracked_keys(&self) -> usize {
         self.shards
             .iter()
             .map(|shard| {
                 shard
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .entries
                     .len()
             })
             .sum()
     }
 }
 
+/// 64-shard bounded per-IP sliding-window HTTP rate limiter (wrapper over [`ZoneLimiter`]).
+#[derive(Debug)]
+pub struct RateLimiter {
+    inner: ZoneLimiter,
+}
+
+impl RateLimiter {
+    pub fn new(requests: u32, window: Duration) -> Self {
+        Self {
+            inner: ZoneLimiter::new(requests, window, None, None),
+        }
+    }
+
+    pub fn requests(&self) -> u32 {
+        self.inner.events()
+    }
+
+    pub fn window(&self) -> Duration {
+        self.inner.window()
+    }
+
+    /// Checks whether `ip` (canonicalized) is allowed under the sliding window right now.
+    /// Returns `Err(retry_after)` when the quota is exhausted.
+    #[inline]
+    pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
+        self.inner.check_ip(ip)
+    }
+
+    /// Deterministic variant of [`Self::check`] using a caller-provided [`Instant`].
+    pub fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        self.inner.check_ip_at(ip, now)
+    }
+
+    /// Returns the total number of tracked IPs across all shards.
+    pub fn tracked_ips(&self) -> usize {
+        self.inner.tracked_keys()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-
     use super::*;
 
     #[test]
@@ -266,23 +510,23 @@ mod tests {
                 scope.spawn(move || {
                     for _ in 0..200 {
                         if let Some(_guard) = limiter.try_acquire(ip, max) {
-                            let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                            peak.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(cur, Ordering::SeqCst);
                             std::thread::yield_now();
-                            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            active.fetch_sub(1, Ordering::SeqCst);
                         }
                     }
                 });
             }
         });
 
-        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= max);
+        assert!(peak.load(Ordering::SeqCst) <= max);
         assert_eq!(limiter.current_count(ip), 0);
         assert_eq!(limiter.tracked_ips(), 0);
     }
 
     #[test]
-    fn rate_limiter_enforces_window_retry_after_and_resets() {
+    fn rate_limiter_sliding_window_prevents_boundary_burst_and_computes_retry_after() {
         let limiter = RateLimiter::new(3, Duration::from_secs(10));
         let ip: IpAddr = "192.0.2.9".parse().unwrap();
         let mapped: IpAddr = "::ffff:192.0.2.9".parse().unwrap();
@@ -296,14 +540,97 @@ mod tests {
         );
         assert!(limiter.check_at(ip, t0 + Duration::from_secs(2)).is_ok());
 
+        // Rejected at t0 + 3s: needs remaining 7s of window 0 + 3.333s of window 1 for 1 slot.
         let err = limiter
             .check_at(ip, t0 + Duration::from_secs(3))
             .unwrap_err();
-        assert_eq!(err, Duration::from_secs(7));
+        assert!(
+            err >= Duration::from_secs(10) && err <= Duration::from_millis(10_500),
+            "{err:?}"
+        );
 
-        // Window expires at t0 + 10s
-        assert!(limiter.check_at(ip, t0 + Duration::from_secs(10)).is_ok());
-        assert!(limiter.check_at(ip, t0 + Duration::from_secs(11)).is_ok());
+        // At exact boundary t0 + 10s, prev_weight = 1.0 -> effective = 3.0 -> still blocked (no 2x burst!).
+        let boundary_err = limiter
+            .check_at(ip, t0 + Duration::from_secs(10))
+            .unwrap_err();
+        assert!(
+            boundary_err >= Duration::from_millis(3_300)
+                && boundary_err <= Duration::from_millis(3_400),
+            "{boundary_err:?}"
+        );
+
+        // At t0 + 13.4s, prev_weight = 0.66 -> effective = 1.98 -> allows 1 request, blocks 2nd!
+        assert!(
+            limiter
+                .check_at(ip, t0 + Duration::from_millis(13_400))
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_at(ip, t0 + Duration::from_millis(13_500))
+                .is_err()
+        );
+
+        // After 2 full windows (t0 + 35s), full quota is restored.
+        assert!(limiter.check_at(ip, t0 + Duration::from_secs(35)).is_ok());
+        assert!(limiter.check_at(ip, t0 + Duration::from_secs(35)).is_ok());
+        assert!(limiter.check_at(ip, t0 + Duration::from_secs(35)).is_ok());
+        assert!(limiter.check_at(ip, t0 + Duration::from_secs(35)).is_err());
+    }
+
+    #[test]
+    fn zone_limiter_supports_prefix_masking_static_and_string_keys_and_jitter() {
+        let t0 = Instant::now();
+        let v6_zone = ZoneLimiter::new(2, Duration::from_secs(10), Some(24), Some(64));
+
+        // Two IPv6 addresses in the same /64 share one bucket.
+        let a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:abcd:1234:ffff::99".parse().unwrap();
+        let other: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+        assert!(v6_zone.check_ip_at(a, t0).is_ok());
+        assert!(v6_zone.check_ip_at(b, t0).is_ok());
+        assert!(v6_zone.check_ip_at(b, t0).is_err());
+        assert!(v6_zone.check_ip_at(other, t0).is_ok());
+
+        // Two IPv4 addresses in the same /24 (including via check_str) share one bucket.
+        assert!(v6_zone.check_str_at("198.51.100.1", t0).is_ok());
+        assert!(v6_zone.check_str_at("::ffff:198.51.100.250", t0).is_ok());
+        assert!(v6_zone.check_str_at("198.51.100.42", t0).is_err());
+
+        // Arbitrary string keys (e.g. API keys) have independent buckets.
+        assert!(v6_zone.check_str_at("api-key-1", t0).is_ok());
+        assert!(v6_zone.check_str_at("api-key-1", t0).is_ok());
+        assert!(v6_zone.check_str_at("api-key-1", t0).is_err());
+        assert!(v6_zone.check_str_at("api-key-2", t0).is_ok());
+
+        // Static bucket.
+        assert!(v6_zone.check_static_at(t0).is_ok());
+        assert!(v6_zone.check_static_at(t0).is_ok());
+        assert!(v6_zone.check_static_at(t0).is_err());
+
+        // Key parser & jitter bounds.
+        assert_eq!(parse_rate_limit_key("{client_ip}"), RateLimitKey::ClientIp);
+        assert_eq!(
+            parse_rate_limit_key("{http.request.remote.host}"),
+            RateLimitKey::RemoteIp
+        );
+        assert_eq!(parse_rate_limit_key("static"), RateLimitKey::Static);
+        assert_eq!(
+            parse_rate_limit_key("{http.request.header.X-API-Key}"),
+            RateLimitKey::Template("{http.request.header.X-API-Key}".to_owned())
+        );
+
+        assert_eq!(
+            apply_retry_after_jitter(Duration::from_millis(200), 0.0),
+            Duration::from_secs(1)
+        );
+        for _ in 0..32 {
+            let d = apply_retry_after_jitter(Duration::from_secs(10), 0.25);
+            assert!(
+                d >= Duration::from_secs(10) && d <= Duration::from_millis(12_501),
+                "{d:?}"
+            );
+        }
     }
 
     #[test]
@@ -311,7 +638,6 @@ mod tests {
         let limiter = RateLimiter::new(5, Duration::from_secs(60));
         let t0 = Instant::now();
 
-        // Pick a target shard and generate > MAX_ENTRIES_PER_SHARD unique IPs that hash to it.
         let target_shard = 0usize;
         let mut inserted = 0usize;
         let mut n: u32 = 1;
@@ -327,10 +653,10 @@ mod tests {
             }
             n += 1;
         }
-        let shard_len = limiter.shards[target_shard].lock().unwrap().entries.len();
+        let shard_len = limiter.inner.shards[target_shard].lock().unwrap().len();
         assert_eq!(shard_len, MAX_ENTRIES_PER_SHARD);
 
-        // Once the window expires, the next insert sweeps all expired entries.
+        // Once 2 windows elapse, expired entries are swept cleanly on the next insert.
         let mut next_ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
         for candidate in 1u32.. {
             let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + candidate));
@@ -341,10 +667,27 @@ mod tests {
         }
         assert!(
             limiter
-                .check_at(next_ip, t0 + Duration::from_secs(120))
+                .check_at(next_ip, t0 + Duration::from_secs(200))
                 .is_ok()
         );
-        let after_sweep = limiter.shards[target_shard].lock().unwrap().entries.len();
+        let after_sweep = limiter.inner.shards[target_shard].lock().unwrap().len();
         assert_eq!(after_sweep, 1);
+    }
+
+    #[test]
+    fn zone_limiter_hashes_large_string_keys_with_fixed_size_entries() {
+        let zone = ZoneLimiter::new(2, Duration::from_secs(60), None, None);
+        let t0 = Instant::now();
+        let mut large_a = "x".repeat(64 * 1024);
+        let mut large_b = large_a.clone();
+        large_a.push('a');
+        large_b.push('b');
+
+        assert!(zone.check_str_at(&large_a, t0).is_ok());
+        assert!(zone.check_str_at(&large_a, t0).is_ok());
+        assert!(zone.check_str_at(&large_a, t0).is_err());
+        assert!(zone.check_str_at(&large_b, t0).is_ok());
+        assert_eq!(zone.tracked_keys(), 2);
+        assert_eq!(std::mem::size_of::<[u8; 16]>(), 16);
     }
 }

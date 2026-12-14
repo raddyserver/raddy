@@ -61,6 +61,8 @@ pub struct Metrics {
     pub total_http_requests_5xx: AtomicU64,
     pub total_rate_limited: AtomicU64,
     pub total_per_ip_rejected: AtomicU64,
+    pub total_waf_blocked: AtomicU64,
+    pub total_waf_detected: AtomicU64,
     pub total_upstream_errors: AtomicU64,
     pub total_pool_hits: AtomicU64,
     pub total_pool_dials: AtomicU64,
@@ -95,6 +97,8 @@ impl Metrics {
             total_http_requests_5xx: AtomicU64::new(0),
             total_rate_limited: AtomicU64::new(0),
             total_per_ip_rejected: AtomicU64::new(0),
+            total_waf_blocked: AtomicU64::new(0),
+            total_waf_detected: AtomicU64::new(0),
             total_upstream_errors: AtomicU64::new(0),
             total_pool_hits: AtomicU64::new(0),
             total_pool_dials: AtomicU64::new(0),
@@ -187,6 +191,8 @@ impl Metrics {
         let r5xx = self.total_http_requests_5xx.load(Ordering::Relaxed);
         let rate_limited = self.total_rate_limited.load(Ordering::Relaxed);
         let per_ip_rejected = self.total_per_ip_rejected.load(Ordering::Relaxed);
+        let waf_blocked = self.total_waf_blocked.load(Ordering::Relaxed);
+        let waf_detected = self.total_waf_detected.load(Ordering::Relaxed);
         let upstream_errors = self.total_upstream_errors.load(Ordering::Relaxed);
         let pool_hits = self.total_pool_hits.load(Ordering::Relaxed);
         let pool_dials = self.total_pool_dials.load(Ordering::Relaxed);
@@ -263,6 +269,20 @@ impl Metrics {
         );
         let _ = writeln!(out, "# TYPE raddy_per_ip_rejected_total counter");
         let _ = writeln!(out, "raddy_per_ip_rejected_total {per_ip_rejected}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_waf_blocked_total Total HTTP requests blocked by WAF."
+        );
+        let _ = writeln!(out, "# TYPE raddy_waf_blocked_total counter");
+        let _ = writeln!(out, "raddy_waf_blocked_total {waf_blocked}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_waf_detected_total Total HTTP requests flagged by WAF in detection mode."
+        );
+        let _ = writeln!(out, "# TYPE raddy_waf_detected_total counter");
+        let _ = writeln!(out, "raddy_waf_detected_total {waf_detected}");
 
         let _ = writeln!(
             out,
@@ -375,6 +395,8 @@ impl Metrics {
             },
             "rate_limited_total": self.total_rate_limited.load(Ordering::Relaxed),
             "per_ip_rejected_total": self.total_per_ip_rejected.load(Ordering::Relaxed),
+            "waf_blocked_total": self.total_waf_blocked.load(Ordering::Relaxed),
+            "waf_detected_total": self.total_waf_detected.load(Ordering::Relaxed),
             "upstream_errors_total": self.total_upstream_errors.load(Ordering::Relaxed),
             "pool": {
                 "hits": self.total_pool_hits.load(Ordering::Relaxed),
@@ -651,6 +673,8 @@ mod tests {
         metrics
             .total_per_ip_rejected
             .fetch_add(2, Ordering::Relaxed);
+        metrics.total_waf_blocked.fetch_add(5, Ordering::Relaxed);
+        metrics.total_waf_detected.fetch_add(3, Ordering::Relaxed);
         metrics
             .total_upstream_errors
             .fetch_add(1, Ordering::Relaxed);
@@ -684,6 +708,8 @@ mod tests {
         assert!(prom.contains("raddy_http_requests_total{class=\"5xx\"} 1\n"));
         assert!(prom.contains("raddy_rate_limited_total 4\n"));
         assert!(prom.contains("raddy_per_ip_rejected_total 2\n"));
+        assert!(prom.contains("raddy_waf_blocked_total 5\n"));
+        assert!(prom.contains("raddy_waf_detected_total 3\n"));
         assert!(prom.contains("raddy_upstream_errors_total 1\n"));
         assert!(prom.contains("raddy_pool_hits_total 9\n"));
         assert!(prom.contains("raddy_pool_dials_total 5\n"));
@@ -704,6 +730,8 @@ mod tests {
         assert_eq!(parsed["active_connections"]["websocket"], 11);
         assert_eq!(parsed["http_requests"]["2xx"], 1);
         assert_eq!(parsed["rate_limited_total"], 4);
+        assert_eq!(parsed["waf_blocked_total"], 5);
+        assert_eq!(parsed["waf_detected_total"], 3);
         assert_eq!(parsed["stream"]["bytes_out"], 2048);
         assert_eq!(parsed["reloads"]["ok"], 2);
         let remaining = parsed["cert_expiry_seconds"]["b.example.com"]

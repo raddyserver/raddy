@@ -54,3 +54,4 @@ jobs:
           python3 -B tests/tunnel_churn.py target/debug/raddy
           python3 -B tests/v06_features.py target/debug/raddy
           python3 -B tests/v06_observability.py target/debug/raddy
+          python3 -B tests/v06_security_dns.py target/debug/raddy

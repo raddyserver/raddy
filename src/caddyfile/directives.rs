@@ -132,6 +132,7 @@ fn fixed_argument_count(directive: &Directive) -> Option<usize> {
         | "handshake_timeout"
         | "max_handshake_bytes"
         | "api_token"
+        | "api_token_env"
         | "zone_token"
         | "api_base"
         | "timeout"
@@ -140,7 +141,24 @@ fn fixed_argument_count(directive: &Directive) -> Option<usize> {
         | "ca"
         | "dial"
         | "proxy_protocol"
-        | "half_close_timeout" => Some(1),
+        | "half_close_timeout"
+        | "key"
+        | "events"
+        | "window"
+        | "ipv4_prefix"
+        | "ipv6_prefix"
+        | "jitter"
+        | "mode"
+        | "preset"
+        | "anomaly_threshold"
+        | "inspect_body"
+        | "max_body_bytes"
+        | "body_limit_action"
+        | "rules_file"
+        | "regex"
+        | "action"
+        | "score"
+        | "msg" => Some(1),
         "protocols" if directive.args.len() == 2 => Some(2),
         _ => None,
     }

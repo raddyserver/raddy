@@ -24,6 +24,7 @@ pub(crate) fn parse_file(path: &Path) -> Result<Config> {
     let (tokens, files) = imports::load(path)?;
     let mut config = builder::build(&tokens)?;
     config.source_files = files;
+    config.record_ip_set_source_files();
     Ok(config)
 }
 

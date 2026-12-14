@@ -388,27 +388,151 @@ pub struct HttpRoute {
     pub action: HttpAction,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct RateLimitConfig {
-    pub requests: u32,
+fn default_rate_limit_key() -> String {
+    "{client_ip}".to_owned()
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitZoneConfig {
+    pub name: String,
+    #[serde(default = "default_rate_limit_key")]
+    pub key: String,
+    pub events: u32,
     pub window_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_prefix: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_prefix: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<RequestMatcher>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RateLimitConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<RateLimitZoneConfig>,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub jitter: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_key: bool,
+}
+
+impl<'de> Deserialize<'de> for RateLimitConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Legacy {
+                requests: u32,
+                window_secs: u64,
+            },
+            Zones {
+                zones: Vec<RateLimitZoneConfig>,
+                #[serde(default)]
+                jitter: f64,
+                #[serde(default)]
+                log_key: bool,
+            },
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Legacy {
+                requests,
+                window_secs,
+            } => Ok(Self::simple(requests, window_secs)),
+            Wire::Zones {
+                zones,
+                jitter,
+                log_key,
+            } => Ok(Self {
+                zones,
+                jitter,
+                log_key,
+            }),
+        }
+    }
 }
 
 impl RateLimitConfig {
-    pub fn validate(&self) -> Result<()> {
-        if self.requests == 0 {
-            bail!("rate_limit requests must be at least 1");
+    pub fn simple(requests: u32, window_secs: u64) -> Self {
+        Self {
+            zones: vec![RateLimitZoneConfig {
+                name: "default".to_owned(),
+                key: default_rate_limit_key(),
+                events: requests,
+                window_secs,
+                ipv4_prefix: None,
+                ipv6_prefix: None,
+                matcher: None,
+            }],
+            jitter: 0.0,
+            log_key: false,
         }
-        if self.window_secs == 0 {
-            bail!("rate_limit window_secs must be at least 1");
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.zones.is_empty() {
+            bail!("rate_limit requires at least one zone");
+        }
+        if !self.jitter.is_finite() || !(0.0..=1.0).contains(&self.jitter) {
+            bail!("rate_limit jitter must be between 0.0 and 1.0");
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for zone in &self.zones {
+            if zone.name.is_empty() {
+                bail!("rate_limit zone name must not be empty");
+            }
+            if !names.insert(zone.name.as_str()) {
+                bail!("duplicate rate_limit zone {:?}", zone.name);
+            }
+            if zone.events == 0 {
+                bail!("rate_limit events must be at least 1");
+            }
+            if zone.window_secs == 0 {
+                bail!("rate_limit window_secs must be at least 1");
+            }
+            if let Some(prefix) = zone.ipv4_prefix
+                && !(1..=32).contains(&prefix)
+            {
+                bail!("rate_limit ipv4_prefix must be in 1..=32");
+            }
+            if let Some(prefix) = zone.ipv6_prefix
+                && !(1..=128).contains(&prefix)
+            {
+                bail!("rate_limit ipv6_prefix must be in 1..=128");
+            }
+            validate_rate_limit_key(&zone.key)?;
+            if let Some(matcher) = &zone.matcher {
+                matcher.validate()?;
+            }
         }
         Ok(())
     }
 }
 
+fn validate_rate_limit_key(key: &str) -> Result<()> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed == "static" {
+        return Ok(());
+    }
+    let normalized = trimmed
+        .replace("{remote_ip}", "{remote_host}")
+        .replace("{http.request.remote.ip}", "{http.request.remote.host}");
+    crate::config::validate_proxy_header_placeholders(&normalized)
+        .with_context(|| format!("invalid rate_limit key {key:?}"))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HttpAction {
+    Waf(crate::waf::WafConfig),
     RateLimit(RateLimitConfig),
     Handle {
         routes: Vec<HttpRoute>,
@@ -575,6 +699,7 @@ pub(crate) fn validate_routes(routes: &[HttpRoute], depth: usize) -> Result<()> 
     for route in routes {
         route.matcher.validate()?;
         match &route.action {
+            HttpAction::Waf(cfg) => cfg.validate(None)?,
             HttpAction::RateLimit(cfg) => cfg.validate()?,
             HttpAction::Handle {
                 routes,
@@ -917,10 +1042,7 @@ mod tests {
                 paths: vec!["/api/*".to_owned()],
                 ..RequestMatcher::default()
             },
-            action: HttpAction::RateLimit(RateLimitConfig {
-                requests: 100,
-                window_secs: 60,
-            }),
+            action: HttpAction::RateLimit(RateLimitConfig::simple(100, 60)),
         };
         validate_routes(std::slice::from_ref(&route), 0).unwrap();
 
@@ -930,32 +1052,82 @@ mod tests {
         assert_eq!(decoded.matcher.paths, vec!["/api/*"]);
         match decoded.action {
             HttpAction::RateLimit(cfg) => {
-                assert_eq!(
-                    cfg,
-                    RateLimitConfig {
-                        requests: 100,
-                        window_secs: 60
-                    }
-                );
+                assert_eq!(cfg.zones.len(), 1);
+                assert_eq!(cfg.zones[0].events, 100);
+                assert_eq!(cfg.zones[0].window_secs, 60);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Backwards-compatible legacy JSON deserialization (`requests` + `window_secs`).
+        let legacy: HttpRoute = serde_json::from_str(
+            r#"{"matcher":{"paths":["/v1/*"]},"type":"rate_limit","requests":50,"window_secs":10}"#,
+        )
+        .unwrap();
+        validate_routes(std::slice::from_ref(&legacy), 0).unwrap();
+        match legacy.action {
+            HttpAction::RateLimit(cfg) => {
+                assert_eq!(cfg.zones.len(), 1);
+                assert_eq!(cfg.zones[0].events, 50);
+                assert_eq!(cfg.zones[0].window_secs, 10);
+                assert_eq!(cfg.zones[0].key, "{client_ip}");
             }
             other => panic!("unexpected action: {other:?}"),
         }
 
         for bad in [
+            RateLimitConfig::simple(0, 60),
+            RateLimitConfig::simple(10, 0),
             RateLimitConfig {
-                requests: 0,
-                window_secs: 60,
+                zones: Vec::new(),
+                jitter: 0.0,
+                log_key: false,
             },
             RateLimitConfig {
-                requests: 10,
-                window_secs: 0,
+                zones: vec![RateLimitZoneConfig {
+                    name: "z".to_owned(),
+                    key: "{client_ip}".to_owned(),
+                    events: 10,
+                    window_secs: 1,
+                    ipv4_prefix: Some(33),
+                    ipv6_prefix: None,
+                    matcher: None,
+                }],
+                jitter: 0.0,
+                log_key: false,
+            },
+            RateLimitConfig {
+                zones: vec![RateLimitZoneConfig {
+                    name: "z".to_owned(),
+                    key: "{client_ip}".to_owned(),
+                    events: 10,
+                    window_secs: 1,
+                    ipv4_prefix: None,
+                    ipv6_prefix: Some(0),
+                    matcher: None,
+                }],
+                jitter: 0.0,
+                log_key: false,
+            },
+            RateLimitConfig {
+                zones: vec![RateLimitZoneConfig {
+                    name: "z".to_owned(),
+                    key: "{client_ip}".to_owned(),
+                    events: 10,
+                    window_secs: 1,
+                    ipv4_prefix: None,
+                    ipv6_prefix: None,
+                    matcher: None,
+                }],
+                jitter: 1.5,
+                log_key: false,
             },
         ] {
             let route = HttpRoute {
                 matcher: RequestMatcher::default(),
                 action: HttpAction::RateLimit(bad),
             };
-            assert!(validate_routes(&[route], 0).is_err(), "{bad:?}");
+            assert!(validate_routes(&[route], 0).is_err());
         }
     }
 }

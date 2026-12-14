@@ -29,7 +29,8 @@ use tracing::{info, warn};
 
 use crate::{
     cloudflare::{Cloudflare, DnsRecord},
-    config::Config,
+    config::{Config, DnsChallengeProvider, SiteConfig},
+    hostup::HostupClient,
 };
 
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -181,10 +182,71 @@ impl DnsResolvers {
     }
 }
 
+#[derive(Clone)]
+enum Dns01Client {
+    Cloudflare(Arc<Cloudflare>),
+    Hostup(Arc<HostupClient>),
+}
+
+impl Dns01Client {
+    fn provider(&self) -> DnsChallengeProvider {
+        match self {
+            Self::Cloudflare(_) => DnsChallengeProvider::Cloudflare,
+            Self::Hostup(_) => DnsChallengeProvider::Hostup,
+        }
+    }
+
+    async fn find_zone_name(&self, domain: &str) -> Result<String> {
+        match self {
+            Self::Cloudflare(cf) => Ok(cf.find_zone_for_name(domain).await?.name),
+            Self::Hostup(hu) => Ok(hu.find_zone_for_name(domain).await?.name),
+        }
+    }
+
+    async fn ensure_txt_record(
+        &self,
+        zone: &str,
+        challenge_name: &str,
+        value: &str,
+        ttl: u32,
+    ) -> Result<()> {
+        match self {
+            Self::Cloudflare(cf) => {
+                let record = DnsRecord {
+                    ttl,
+                    ..DnsRecord::txt(challenge_name.to_owned(), value.to_owned())
+                };
+                cf.append_records(zone, vec![record]).await?;
+                Ok(())
+            }
+            Self::Hostup(hu) => {
+                hu.ensure_txt_record(challenge_name, value, ttl).await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn delete_txt_record(&self, zone: &str, record: &DnsRecord) -> Result<()> {
+        match self {
+            Self::Cloudflare(cf) => {
+                cf.delete_records(zone, vec![record.clone()]).await?;
+                Ok(())
+            }
+            Self::Hostup(hu) => {
+                hu.delete_txt_record(&record.name, &record.content).await?;
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct CertificateStore {
     certificates: Vec<RwLock<Option<Arc<CertifiedKey>>>>,
     config: Arc<Config>,
-    cloudflare: Option<Arc<Cloudflare>>,
+    cloudflare: OnceCell<Option<Arc<Cloudflare>>>,
+    hostup: OnceCell<Option<Arc<HostupClient>>>,
+    injected_cloudflare: bool,
+    injected_hostup: bool,
     account: OnceCell<Account>,
     http_challenges: Arc<HttpChallenges>,
     resolvers: OnceCell<DnsResolvers>,
@@ -200,15 +262,109 @@ impl CertificateStore {
         cloudflare: Option<Arc<Cloudflare>>,
         http_challenges: Arc<HttpChallenges>,
     ) -> Arc<Self> {
+        Self::with_providers(config, cloudflare, None, http_challenges)
+    }
+
+    pub(crate) fn with_providers(
+        config: Arc<Config>,
+        cloudflare: Option<Arc<Cloudflare>>,
+        hostup: Option<Arc<HostupClient>>,
+        http_challenges: Arc<HttpChallenges>,
+    ) -> Arc<Self> {
         let certificates = (0..config.sites.len()).map(|_| RwLock::new(None)).collect();
+        let injected_cloudflare = cloudflare.is_some();
+        let injected_hostup = hostup.is_some();
+        let cloudflare_cell = match cloudflare {
+            Some(client) => OnceCell::new_with(Some(Some(client))),
+            None => OnceCell::new(),
+        };
+        let hostup_cell = match hostup {
+            Some(client) => OnceCell::new_with(Some(Some(client))),
+            None => OnceCell::new(),
+        };
         Arc::new(Self {
             http_challenges,
             certificates,
             config,
-            cloudflare,
+            cloudflare: cloudflare_cell,
+            hostup: hostup_cell,
+            injected_cloudflare,
+            injected_hostup,
             account: OnceCell::new(),
             resolvers: OnceCell::new(),
         })
+    }
+
+    fn site_dns_provider(&self, site: &SiteConfig) -> Option<DnsChallengeProvider> {
+        if !site.tls || site.certificate_file.is_some() {
+            return None;
+        }
+        if let Some(provider) = self.config.effective_dns_provider(site) {
+            return Some(provider);
+        }
+        if self.injected_cloudflare {
+            return Some(DnsChallengeProvider::Cloudflare);
+        }
+        if self.injected_hostup {
+            return Some(DnsChallengeProvider::Hostup);
+        }
+        None
+    }
+
+    async fn cloudflare_client(&self) -> Result<Option<Arc<Cloudflare>>> {
+        self.cloudflare
+            .get_or_try_init(|| async {
+                if self.config.cloudflare.api_token.is_empty() {
+                    return Ok(None);
+                }
+                let cfg = self.config.cloudflare_config()?;
+                Ok(Some(Arc::new(Cloudflare::new(cfg)?)))
+            })
+            .await
+            .cloned()
+    }
+
+    async fn hostup_client(&self) -> Result<Option<Arc<HostupClient>>> {
+        self.hostup
+            .get_or_try_init(|| async {
+                if self.config.hostup.resolve_api_token().is_none() {
+                    return Ok(None);
+                }
+                let cfg = self.config.hostup_config()?;
+                Ok(Some(Arc::new(HostupClient::new(cfg)?)))
+            })
+            .await
+            .cloned()
+    }
+
+    async fn dns_client_if_available(
+        &self,
+        provider: DnsChallengeProvider,
+    ) -> Result<Option<Dns01Client>> {
+        match provider {
+            DnsChallengeProvider::Cloudflare => {
+                Ok(self.cloudflare_client().await?.map(Dns01Client::Cloudflare))
+            }
+            DnsChallengeProvider::Hostup => {
+                Ok(self.hostup_client().await?.map(Dns01Client::Hostup))
+            }
+        }
+    }
+
+    async fn dns_client_for(&self, provider: DnsChallengeProvider) -> Result<Dns01Client> {
+        if let Some(client) = self.dns_client_if_available(provider).await? {
+            return Ok(client);
+        }
+        match provider {
+            DnsChallengeProvider::Cloudflare => {
+                let cfg = self.config.cloudflare_config()?;
+                Ok(Dns01Client::Cloudflare(Arc::new(Cloudflare::new(cfg)?)))
+            }
+            DnsChallengeProvider::Hostup => {
+                let cfg = self.config.hostup_config()?;
+                Ok(Dns01Client::Hostup(Arc::new(HostupClient::new(cfg)?)))
+            }
+        }
     }
 
     pub(crate) fn resolver_for(
@@ -264,12 +420,9 @@ impl CertificateStore {
     }
 
     pub(crate) fn needs_http01(&self) -> bool {
-        self.cloudflare.is_none()
-            && self
-                .config
-                .sites
-                .iter()
-                .any(|site| site.tls && site.certificate_file.is_none())
+        self.config.sites.iter().any(|site| {
+            site.tls && site.certificate_file.is_none() && self.site_dns_provider(site).is_none()
+        })
     }
 
     pub(crate) fn has_pending_http01(&self) -> bool {
@@ -277,7 +430,10 @@ impl CertificateStore {
             return false;
         }
         for (index, site) in self.config.sites.iter().enumerate() {
-            if !site.tls || site.certificate_file.is_some() {
+            if !site.tls
+                || site.certificate_file.is_some()
+                || self.site_dns_provider(site).is_some()
+            {
                 continue;
             }
             let Some(certificate) = self
@@ -298,7 +454,21 @@ impl CertificateStore {
     }
 
     async fn refresh(&self, renewal: bool, stop: Option<&CancellationToken>) -> Result<bool> {
-        type CertGroupKey = (Vec<String>, Option<PathBuf>, Option<PathBuf>);
+        fn provider_tag(provider: Option<DnsChallengeProvider>) -> u8 {
+            match provider {
+                None => 0,
+                Some(DnsChallengeProvider::Cloudflare) => 1,
+                Some(DnsChallengeProvider::Hostup) => 2,
+            }
+        }
+        fn provider_from_tag(tag: u8) -> Option<DnsChallengeProvider> {
+            match tag {
+                1 => Some(DnsChallengeProvider::Cloudflare),
+                2 => Some(DnsChallengeProvider::Hostup),
+                _ => None,
+            }
+        }
+        type CertGroupKey = (Vec<String>, Option<PathBuf>, Option<PathBuf>, u8);
         let mut groups: BTreeMap<CertGroupKey, (Vec<usize>, Vec<Vec<String>>)> = BTreeMap::new();
         for (index, site) in self
             .config
@@ -312,6 +482,7 @@ impl CertificateStore {
                     canonical_hosts(&site.hosts),
                     site.certificate_file.clone(),
                     site.private_key_file.clone(),
+                    provider_tag(self.site_dns_provider(site)),
                 ))
                 .or_default();
             entry.0.push(index);
@@ -320,7 +491,7 @@ impl CertificateStore {
             }
         }
 
-        let concurrency = if self.cloudflare.is_some() {
+        let concurrency = if groups.keys().any(|(_, _, _, tag)| *tag != 0) {
             CONCURRENT_ISSUANCES
         } else {
             1
@@ -331,13 +502,14 @@ impl CertificateStore {
         let mut complete = true;
         let mut first_error: Option<anyhow::Error> = None;
         let mut results = stream::iter(groups.into_iter().map(
-            |((hosts, cert, key), (sites, raw_host_lists))| async move {
+            |((hosts, cert, key, dns_tag), (sites, raw_host_lists))| async move {
+                let dns_provider = provider_from_tag(dns_tag);
                 if group_stop.is_cancelled() {
                     return Ok::<_, anyhow::Error>((false, None));
                 }
                 let result = if let Some((cert_path, key_path)) = cert.as_ref().zip(key.as_ref()) {
                     load_pem_pair(cert_path, key_path, &hosts).await
-                } else if !renewal && self.cloudflare.is_none() {
+                } else if !renewal && dns_provider.is_none() {
                     // Load existing keys before publishing this listener generation; new HTTP-01 orders need a live HTTP endpoint.
                     let Some((cached, _)) = self
                         .load_existing_with_legacy(&hosts, &raw_host_lists)
@@ -347,8 +519,13 @@ impl CertificateStore {
                     };
                     Ok(cached)
                 } else {
-                    self.load_or_issue_with_legacy(&hosts, &raw_host_lists, Some(group_stop))
-                        .await
+                    self.load_or_issue_with_legacy(
+                        &hosts,
+                        &raw_host_lists,
+                        dns_provider,
+                        Some(group_stop),
+                    )
+                    .await
                 };
                 let certificate = match result {
                     Ok(certificate) => certificate,
@@ -541,6 +718,7 @@ impl CertificateStore {
         &self,
         hosts: &[String],
         legacy_host_lists: &[Vec<String>],
+        dns_provider: Option<DnsChallengeProvider>,
         stop: Option<&CancellationToken>,
     ) -> Result<Arc<CertifiedKey>> {
         let canonical = canonical_hosts(hosts);
@@ -567,12 +745,17 @@ impl CertificateStore {
             info!(hosts = ?canonical, "using a cached certificate");
             return Ok(certificate);
         }
+        let challenge_label = match dns_provider {
+            Some(DnsChallengeProvider::Cloudflare) => "dns-01 (cloudflare)",
+            Some(DnsChallengeProvider::Hostup) => "dns-01 (hostup)",
+            None => "http-01",
+        };
         info!(
             hosts = ?canonical,
-            challenge = if self.cloudflare.is_some() { "dns-01" } else { "http-01" },
+            challenge = challenge_label,
             "issuing a certificate with ACME"
         );
-        let (certificate_pem, private_key_pem) = self.issue(&canonical, stop).await?;
+        let (certificate_pem, private_key_pem) = self.issue(&canonical, dns_provider, stop).await?;
         create_secret_dir_all(&self.config.data_dir, &directory).await?;
         let certificate =
             parse_certified_key(certificate_pem.as_bytes(), private_key_pem.as_bytes())?;
@@ -765,6 +948,7 @@ impl CertificateStore {
     async fn issue(
         &self,
         hosts: &[String],
+        dns_provider: Option<DnsChallengeProvider>,
         stop: Option<&CancellationToken>,
     ) -> Result<(String, String)> {
         let canonical = canonical_hosts(hosts);
@@ -772,6 +956,10 @@ impl CertificateStore {
         let mut cleanup = Vec::new();
 
         let operation = async {
+            let dns_client = match dns_provider {
+                Some(provider) => Some(self.dns_client_for(provider).await?),
+                None => None,
+            };
             let account = self.account(stop).await?;
             let identifiers = canonical
                 .iter()
@@ -784,7 +972,7 @@ impl CertificateStore {
             )
             .await?;
 
-            if let Some(cloudflare) = &self.cloudflare {
+            if let Some(dns_client) = &dns_client {
                 // Phase 1: create ALL DNS-01 TXT records before waiting or calling set_ready().
                 // This prevents recursive DNS cache collisions on apex + wildcard orders.
                 let mut expected_txt: Vec<(String, String, String)> = Vec::new();
@@ -817,22 +1005,27 @@ impl CertificateStore {
                         let domain = identifier.strip_prefix("*.").unwrap_or(&identifier);
                         let challenge_name = format!("_acme-challenge.{domain}");
                         let value = challenge.key_authorization().dns_value();
-                        let zone = cloudflare.find_zone_for_name(domain).await?;
+                        let zone_name = dns_client.find_zone_name(domain).await?;
                         let record = DnsRecord {
                             ttl: DNS_CHALLENGE_TTL,
                             ..DnsRecord::txt(challenge_name.clone(), value.clone())
                         };
                         let pending = PendingChallenge {
-                            zone: zone.name.clone(),
+                            provider: dns_client.provider(),
+                            zone: zone_name.clone(),
                             record,
                         };
                         let path = self.remember_challenge(&pending).await?;
                         cleanup.push((path, pending));
-                        let (_, pending) = cleanup.last().expect("challenge just recorded");
-                        cloudflare
-                            .append_records(&pending.zone, vec![pending.record.clone()])
+                        dns_client
+                            .ensure_txt_record(
+                                &zone_name,
+                                &challenge_name,
+                                &value,
+                                DNS_CHALLENGE_TTL,
+                            )
                             .await?;
-                        expected_txt.push((zone.name, challenge_name, value));
+                        expected_txt.push((zone_name, challenge_name, value));
                     }
                 }
 
@@ -948,23 +1141,35 @@ impl CertificateStore {
     }
 
     async fn cleanup_dns_challenges(&self, cleanup: Vec<(PathBuf, PendingChallenge)>) {
-        if let Some(cloudflare) = &self.cloudflare
-            && !cleanup.is_empty()
-        {
-            let cleanup_all = stream::iter(cleanup).for_each_concurrent(
-                CONCURRENT_CLEANUPS,
-                |(path, pending)| async move {
-                    if let Err(error) = remove_challenge(cloudflare, &path, pending).await {
+        if cleanup.is_empty() {
+            return;
+        }
+        let cleanup_all = stream::iter(cleanup).for_each_concurrent(
+            CONCURRENT_CLEANUPS,
+            |(path, pending)| async move {
+                match self.dns_client_if_available(pending.provider).await {
+                    Ok(Some(client)) => {
+                        if let Err(error) = remove_challenge(&client, &path, pending).await {
+                            warn!(%error, "ACME DNS cleanup deferred");
+                        }
+                    }
+                    Ok(None) => {
+                        warn!(
+                            provider = ?pending.provider,
+                            "ACME DNS cleanup deferred: provider credentials unavailable"
+                        );
+                    }
+                    Err(error) => {
                         warn!(%error, "ACME DNS cleanup deferred");
                     }
-                },
-            );
-            if tokio::time::timeout(DNS_CLEANUP_GRACE, cleanup_all)
-                .await
-                .is_err()
-            {
-                warn!("ACME DNS cleanup timed out during grace window; deferred to journal");
-            }
+                }
+            },
+        );
+        if tokio::time::timeout(DNS_CLEANUP_GRACE, cleanup_all)
+            .await
+            .is_err()
+        {
+            warn!("ACME DNS cleanup timed out during grace window; deferred to journal");
         }
     }
 
@@ -1089,9 +1294,23 @@ impl CertificateStore {
     }
 
     async fn retry_cleanup(&self, stop: Option<&CancellationToken>) {
-        let Some(cloudflare) = &self.cloudflare else {
-            return;
+        let cf = match self.cloudflare_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(%error, "could not initialize Cloudflare client for ACME DNS cleanup");
+                None
+            }
         };
+        let hu = match self.hostup_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(%error, "could not initialize HostUp client for ACME DNS cleanup");
+                None
+            }
+        };
+        if cf.is_none() && hu.is_none() {
+            return;
+        }
         let result = async {
             let _issuance = acquire_file_lock(
                 &self.config.data_dir,
@@ -1118,7 +1337,14 @@ impl CertificateStore {
                 let result = async {
                     let pending: PendingChallenge =
                         serde_json::from_slice(&tokio::fs::read(&path).await?)?;
-                    remove_challenge(cloudflare, &path, pending).await
+                    let client = match pending.provider {
+                        DnsChallengeProvider::Cloudflare => cf.clone().map(Dns01Client::Cloudflare),
+                        DnsChallengeProvider::Hostup => hu.clone().map(Dns01Client::Hostup),
+                    };
+                    let Some(client) = client else {
+                        return Ok(());
+                    };
+                    remove_challenge(&client, &path, pending).await
                 }
                 .await;
                 if let Err(error) = result {
@@ -1196,12 +1422,14 @@ where
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PendingChallenge {
+    #[serde(default)]
+    provider: DnsChallengeProvider,
     zone: String,
     record: DnsRecord,
 }
 
 async fn remove_challenge(
-    cloudflare: &Cloudflare,
+    dns_client: &Dns01Client,
     path: &Path,
     pending: PendingChallenge,
 ) -> Result<()> {
@@ -1211,8 +1439,8 @@ async fn remove_challenge(
     {
         bail!("invalid pending ACME DNS cleanup record");
     }
-    cloudflare
-        .delete_records(&pending.zone, vec![pending.record])
+    dns_client
+        .delete_txt_record(&pending.zone, &pending.record)
         .await?;
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
@@ -2039,6 +2267,7 @@ mod tests {
         let store = CertificateStore::new(config.clone(), None);
         let path = store
             .remember_challenge(&PendingChallenge {
+                provider: DnsChallengeProvider::Cloudflare,
                 zone: "example.test".to_owned(),
                 record: DnsRecord::txt("_acme-challenge.example.test", "pending"),
             })
@@ -2403,6 +2632,7 @@ mod tests {
         let mut pending_batch = Vec::new();
         for (sub, tok) in [("a", "tok-a"), ("b", "tok-b"), ("c", "tok-c")] {
             let pending = PendingChallenge {
+                provider: DnsChallengeProvider::Cloudflare,
                 zone: "example.test".to_owned(),
                 record: DnsRecord::txt(format!("_acme-challenge.{sub}.example.test"), tok),
             };
@@ -2431,6 +2661,227 @@ mod tests {
         assert_eq!(got, vec!["rec-ok-1", "rec-ok-2"]);
 
         server.abort();
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn hostup_cleanup_journal_roundtrip_and_legacy_compat() {
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Backwards-compatibility: legacy journal without `provider` defaults to Cloudflare.
+        let legacy_json = r#"{"zone":"example.test","record":{"type":"TXT","name":"_acme-challenge.example.test","content":"old-tok","ttl":60}}"#;
+        let legacy_parsed: PendingChallenge = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_parsed.provider, DnsChallengeProvider::Cloudflare);
+        assert_eq!(legacy_parsed.zone, "example.test");
+        assert_eq!(legacy_parsed.record.content, "old-tok");
+
+        // 2. HostUp journal round-trip + deferred retry_cleanup via HostUp API v2.
+        let root = std::env::temp_dir().join(format!(
+            "raddy-acme-hostup-cleanup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let seen = deletes.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(
+                        move |request: hyper::Request<hyper::body::Incoming>| {
+                            let seen = seen.clone();
+                            async move {
+                                let (status, body) = match (
+                                    request.method().as_str(),
+                                    request.uri().path(),
+                                ) {
+                                    ("GET", "/api/v2/dns-zones") => (
+                                        hyper::StatusCode::OK,
+                                        json!({
+                                            "data": [{"id": "hu-z1", "name": "example.test", "status": "active"}],
+                                            "hasMore": false
+                                        })
+                                        .to_string(),
+                                    ),
+                                    ("GET", "/api/v2/dns-zones/hu-z1/records") => (
+                                        hyper::StatusCode::OK,
+                                        json!({
+                                            "zone": {"id": "hu-z1", "name": "example.test"},
+                                            "records": [
+                                                {"id": "rec-hu-1", "type": "TXT", "name": "_acme-challenge.example.test", "value": "hostup-tok", "ttl": 60},
+                                                {"id": "rec-other", "type": "TXT", "name": "_acme-challenge.example.test", "value": "keep-me", "ttl": 60}
+                                            ]
+                                        })
+                                        .to_string(),
+                                    ),
+                                    ("DELETE", "/api/v2/dns-zones/hu-z1/records/rec-hu-1") => {
+                                        if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                                            (
+                                                hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                                                json!({"status": 500, "title": "Transient"}).to_string(),
+                                            )
+                                        } else {
+                                            (hyper::StatusCode::NO_CONTENT, String::new())
+                                        }
+                                    }
+                                    _ => (hyper::StatusCode::NOT_FOUND, "{}".to_owned()),
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(bytes::Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let mut config = Config {
+            data_dir: root.clone(),
+            ..Default::default()
+        };
+        config.hostup.api_token = "hu-test-secret".to_owned();
+        config.hostup.api_base = Some(format!("http://{addr}/api/v2"));
+        config.hostup.retries = 0;
+        let config = Arc::new(config);
+
+        let store = CertificateStore::new(config.clone(), None);
+        let pending = PendingChallenge {
+            provider: DnsChallengeProvider::Hostup,
+            zone: "example.test".to_owned(),
+            record: DnsRecord::txt("_acme-challenge.example.test", "hostup-tok"),
+        };
+        let serialized = serde_json::to_string(&pending).unwrap();
+        assert!(serialized.contains("\"provider\":\"hostup\""));
+        let path = store.remember_challenge(&pending).await.unwrap();
+
+        // Also leave a Cloudflare journal entry behind; HostUp-only store must leave it untouched.
+        let cf_path = store
+            .remember_challenge(&PendingChallenge {
+                provider: DnsChallengeProvider::Cloudflare,
+                zone: "cf.test".to_owned(),
+                record: DnsRecord::txt("_acme-challenge.cf.test", "cf-tok"),
+            })
+            .await
+            .unwrap();
+
+        // First retry_cleanup sees 500 -> keeps HostUp journal file.
+        store.retry_cleanup(None).await;
+        assert!(path.exists());
+        assert!(cf_path.exists());
+
+        // Second retry_cleanup succeeds -> removes HostUp journal, leaves Cloudflare journal intact.
+        store.retry_cleanup(None).await;
+        assert!(!path.exists());
+        assert!(cf_path.exists());
+        assert_eq!(deletes.load(Ordering::Relaxed), 2);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[test]
+    fn mixed_provider_dispatch_distinguishes_cloudflare_hostup_and_http01() {
+        let mut config = Config::default();
+        config.hostup.api_token = "hu-token".to_owned();
+        config.sites = vec![
+            SiteConfig {
+                hosts: vec!["hu.example.test".to_owned()],
+                tls: true,
+                dns_provider: Some(DnsChallengeProvider::Hostup),
+                ..Default::default()
+            },
+            SiteConfig {
+                hosts: vec!["cf.example.test".to_owned()],
+                tls: true,
+                dns_provider: Some(DnsChallengeProvider::Cloudflare),
+                ..Default::default()
+            },
+        ];
+        let store = CertificateStore::new(Arc::new(config), None);
+        assert_eq!(
+            store.site_dns_provider(&store.config.sites[0]),
+            Some(DnsChallengeProvider::Hostup)
+        );
+        assert_eq!(
+            store.site_dns_provider(&store.config.sites[1]),
+            Some(DnsChallengeProvider::Cloudflare)
+        );
+        assert!(!store.needs_http01());
+        assert!(!store.has_pending_http01());
+    }
+
+    #[tokio::test]
+    async fn retry_cleanup_with_hostup_env_does_not_hijack_http01_sites() {
+        let root = std::env::temp_dir().join(format!(
+            "raddy-acme-http01-no-hijack-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let mut config = Config {
+            data_dir: root.clone(),
+            ..Default::default()
+        };
+        // Point api_token_env at CARGO_PKG_NAME (always set to "raddy" during cargo test)
+        // while leaving inline hostup.api_token empty and site 0 on HTTP-01.
+        config.hostup.api_token_env = "CARGO_PKG_NAME".to_owned();
+        config.sites = vec![
+            SiteConfig {
+                hosts: vec!["http01.example.test".to_owned()],
+                tls: true,
+                ..Default::default()
+            },
+            SiteConfig {
+                hosts: vec!["hostup.example.test".to_owned()],
+                tls: true,
+                dns_provider: Some(DnsChallengeProvider::Hostup),
+                ..Default::default()
+            },
+        ];
+
+        let store = CertificateStore::new(Arc::new(config), None);
+        assert_eq!(store.site_dns_provider(&store.config.sites[0]), None);
+        assert_eq!(
+            store.site_dns_provider(&store.config.sites[1]),
+            Some(DnsChallengeProvider::Hostup)
+        );
+        assert!(store.needs_http01());
+        assert!(store.has_pending_http01());
+
+        // retry_cleanup() lazily initializes the HostUp client from the env var.
+        store.retry_cleanup(None).await;
+        assert!(
+            store.hostup.get().and_then(Option::as_ref).is_some(),
+            "retry_cleanup should initialize HostUp client when env token is present"
+        );
+
+        // Site 0 MUST remain HTTP-01 (not hijacked into HostUp DNS-01).
+        assert_eq!(store.site_dns_provider(&store.config.sites[0]), None);
+        assert_eq!(
+            store.site_dns_provider(&store.config.sites[1]),
+            Some(DnsChallengeProvider::Hostup)
+        );
+        assert!(store.needs_http01());
+        assert!(store.has_pending_http01());
+
         let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

@@ -9,13 +9,13 @@ use anyhow::{Result, anyhow};
 use http::{HeaderName, HeaderValue};
 
 use crate::config::{
-    CloudflareSettings, Config, ProxyHeader, ProxyPolicy, RespondConfig, SiteConfig, StreamConfig,
-    StreamMode, StreamRouteConfig,
+    CloudflareSettings, Config, DnsChallengeProvider, HostupSettings, ProxyHeader, ProxyPolicy,
+    RespondConfig, SiteConfig, StreamConfig, StreamMode, StreamRouteConfig,
 };
 
 use crate::routes::{
-    ErrorRoute, HttpAction, HttpRoute, RateLimitConfig, RegexpMatcher, RequestMatcher,
-    ResponseCondition, ResponseHeader, TryFilesPolicy, validate_match_path,
+    ErrorRoute, HttpAction, HttpRoute, RateLimitConfig, RateLimitZoneConfig, RegexpMatcher,
+    RequestMatcher, ResponseCondition, ResponseHeader, TryFilesPolicy, validate_match_path,
 };
 
 use super::{
@@ -26,6 +26,7 @@ use super::{
 struct Builder {
     config: Config,
     cloudflare_explicit: CloudflareExplicit,
+    hostup_explicit: HostupExplicit,
     stream_settings: BTreeMap<SocketAddr, StreamSettings>,
     automatic_https: bool,
     default_bind: IpAddr,
@@ -48,6 +49,7 @@ impl Builder {
         Self {
             config: Config::default(),
             cloudflare_explicit: CloudflareExplicit::default(),
+            hostup_explicit: HostupExplicit::default(),
             stream_settings: BTreeMap::new(),
             automatic_https: true,
             default_bind: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -350,7 +352,11 @@ impl Builder {
                 one_arg(directive)?;
                 self.max_handshake_bytes = parse_number(args[0], &directive.args[0])?;
             }
-            "dns" | "cloudflare" => {
+            "dns" | "acme_dns" => {
+                let provider = self.apply_dns_provider(directive)?;
+                self.config.default_dns_provider = Some(provider);
+            }
+            "cloudflare" => {
                 let settings = cloudflare(directive)?;
                 merge_cloudflare(
                     &mut self.config.cloudflare,
@@ -358,6 +364,41 @@ impl Builder {
                     settings,
                     &directive.name,
                 )?;
+                self.cloudflare_explicit.global_configured = true;
+            }
+            "hostup" => {
+                let settings = hostup(directive)?;
+                merge_hostup(
+                    &mut self.config.hostup,
+                    &mut self.hostup_explicit,
+                    settings,
+                    &directive.name,
+                )?;
+                self.hostup_explicit.global_configured = true;
+            }
+            "order" => {
+                no_children(directive)?;
+                let valid_target = matches!(
+                    args.first().copied(),
+                    Some("waf" | "coraza_waf" | "rate_limit")
+                );
+                let valid_pos = match args.get(1..) {
+                    Some(["first" | "last"]) => true,
+                    Some(["before" | "after", target]) if !target.is_empty() => true,
+                    _ => false,
+                };
+                if !valid_target {
+                    return Err(at(
+                        &directive.name,
+                        "order supports only waf, coraza_waf, or rate_limit directives",
+                    ));
+                }
+                if !valid_pos {
+                    return Err(at(
+                        &directive.name,
+                        "order expects: order <directive> (first | last | before <other> | after <other>)",
+                    ));
+                }
             }
             "servers" => {
                 if !args.is_empty() || !directive.has_block {
@@ -804,27 +845,50 @@ impl Builder {
                         to: target.text.clone(),
                     }
                 }
-                "rate_limit" => {
-                    no_children(directive)?;
-                    let [requests_tok, window_tok] = args else {
+                "waf" | "coraza_waf" => {
+                    if !args.is_empty() || !directive.has_block {
                         return Err(at(
                             &directive.name,
-                            "rate_limit expects [<matcher>] <requests> <window>",
-                        ));
-                    };
-                    let requests: u32 = parse_number(&requests_tok.text, requests_tok)?;
-                    let duration = parse_duration(&window_tok.text)
-                        .map_err(|message| at(window_tok, message))?;
-                    if duration.subsec_nanos() != 0 {
-                        return Err(at(
-                            window_tok,
-                            "rate_limit window requires a whole number of seconds",
+                            format!(
+                                "{} accepts an optional matcher followed by a block",
+                                directive.name.text
+                            ),
                         ));
                     }
-                    HttpAction::RateLimit(RateLimitConfig {
-                        requests,
-                        window_secs: duration.as_secs(),
-                    })
+                    let cfg = if name == "waf" {
+                        parse_waf_block(directive)?
+                    } else {
+                        parse_coraza_waf_block(directive)?
+                    };
+                    HttpAction::Waf(cfg)
+                }
+                "rate_limit" => {
+                    if directive.has_block {
+                        if !args.is_empty() {
+                            return Err(at(
+                                &directive.name,
+                                "rate_limit block accepts an optional matcher and no inline limit arguments",
+                            ));
+                        }
+                        HttpAction::RateLimit(parse_rate_limit_block(directive)?)
+                    } else {
+                        let [requests_tok, window_tok] = args else {
+                            return Err(at(
+                                &directive.name,
+                                "rate_limit expects [<matcher>] <requests> <window> or a block",
+                            ));
+                        };
+                        let requests: u32 = parse_number(&requests_tok.text, requests_tok)?;
+                        let duration = parse_duration(&window_tok.text)
+                            .map_err(|message| at(window_tok, message))?;
+                        if duration.subsec_nanos() != 0 {
+                            return Err(at(
+                                window_tok,
+                                "rate_limit window requires a whole number of seconds",
+                            ));
+                        }
+                        HttpAction::RateLimit(RateLimitConfig::simple(requests, duration.as_secs()))
+                    }
                 }
                 "try_files" => {
                     let policy = match directive.children.as_slice() {
@@ -1268,13 +1332,17 @@ impl Builder {
                 for child in &directive.children {
                     match child.name.text.as_str() {
                         "dns" => {
-                            let settings = cloudflare(child)?;
-                            merge_cloudflare(
-                                &mut self.config.cloudflare,
-                                &mut self.cloudflare_explicit,
-                                settings,
-                                &child.name,
-                            )?;
+                            let provider = self.apply_dns_provider(child)?;
+                            if site
+                                .dns_provider
+                                .replace(provider)
+                                .is_some_and(|prev| prev != provider)
+                            {
+                                return Err(at(
+                                    &child.name,
+                                    "conflicting DNS providers in one tls block",
+                                ));
+                            }
                         }
                         "email" => {
                             no_children(child)?;
@@ -1312,6 +1380,36 @@ impl Builder {
             }
         }
         Ok(())
+    }
+
+    fn apply_dns_provider(&mut self, directive: &Directive) -> Result<DnsChallengeProvider> {
+        let args = strings(&directive.args);
+        match args.first().copied() {
+            Some("cloudflare") => {
+                let settings = cloudflare(directive)?;
+                merge_cloudflare(
+                    &mut self.config.cloudflare,
+                    &mut self.cloudflare_explicit,
+                    settings,
+                    &directive.name,
+                )?;
+                Ok(DnsChallengeProvider::Cloudflare)
+            }
+            Some("hostup") => {
+                let settings = hostup(directive)?;
+                merge_hostup(
+                    &mut self.config.hostup,
+                    &mut self.hostup_explicit,
+                    settings,
+                    &directive.name,
+                )?;
+                Ok(DnsChallengeProvider::Hostup)
+            }
+            _ => Err(at(
+                &directive.name,
+                "unsupported DNS provider; expected cloudflare or hostup",
+            )),
+        }
     }
 
     fn set_bind(&mut self, https: bool, requested: Option<IpAddr>, token: &Token) -> Result<()> {
@@ -1866,6 +1964,7 @@ fn set_proxy_protocol(
 struct CloudflareExplicit {
     timeout: bool,
     retries: bool,
+    global_configured: bool,
 }
 
 struct ParsedCloudflare {
@@ -1878,11 +1977,11 @@ struct ParsedCloudflare {
 
 fn cloudflare(directive: &Directive) -> Result<ParsedCloudflare> {
     let mut args = strings(&directive.args);
-    if directive.name.text == "dns" {
+    if matches!(directive.name.text.as_str(), "dns" | "acme_dns") {
         if args.first() != Some(&"cloudflare") {
             return Err(at(
                 &directive.name,
-                "only the cloudflare DNS provider is supported",
+                "only the cloudflare DNS provider is supported here",
             ));
         }
         args.remove(0);
@@ -1991,6 +2090,591 @@ fn merge_cloudflare(
         explicit.retries = true;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct HostupExplicit {
+    api_token_env: bool,
+    timeout: bool,
+    retries: bool,
+    global_configured: bool,
+}
+
+struct ParsedHostup {
+    api_token: Option<String>,
+    api_token_env: Option<String>,
+    api_base: Option<String>,
+    timeout_secs: Option<u64>,
+    retries: Option<usize>,
+}
+
+fn hostup(directive: &Directive) -> Result<ParsedHostup> {
+    let mut args = strings(&directive.args);
+    if matches!(directive.name.text.as_str(), "dns" | "acme_dns") {
+        if args.first() != Some(&"hostup") {
+            return Err(at(&directive.name, "expected hostup DNS provider"));
+        }
+        args.remove(0);
+    }
+    let mut settings = ParsedHostup {
+        api_token: None,
+        api_token_env: None,
+        api_base: None,
+        timeout_secs: None,
+        retries: None,
+    };
+    match args.as_slice() {
+        [] if !directive.has_block => {
+            return Ok(settings);
+        }
+        [token] if !directive.has_block => {
+            settings.api_token = Some((*token).to_owned());
+            return Ok(settings);
+        }
+        [] if directive.has_block => {}
+        _ => {
+            return Err(at(
+                &directive.name,
+                "hostup expects an optional API token or a block with api_token/api_base/timeout/retries",
+            ));
+        }
+    }
+    for child in &directive.children {
+        no_children(child)?;
+        one_arg(child)?;
+        let value = strings(&child.args)[0];
+        match child.name.text.as_str() {
+            "api_token" => settings.api_token = Some(value.to_owned()),
+            "api_token_env" => settings.api_token_env = Some(value.to_owned()),
+            "api_base" => settings.api_base = Some(value.to_owned()),
+            "timeout" => {
+                let secs = duration_arg(child)?;
+                if secs == 0 {
+                    return Err(at(&child.args[0], "hostup timeout must be positive"));
+                }
+                settings.timeout_secs = Some(secs);
+            }
+            "retries" => settings.retries = Some(parse_number(value, &child.args[0])?),
+            option => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported hostup option {option:?}"),
+                ));
+            }
+        }
+    }
+    Ok(settings)
+}
+
+fn merge_hostup(
+    target: &mut HostupSettings,
+    explicit: &mut HostupExplicit,
+    source: ParsedHostup,
+    token: &Token,
+) -> Result<()> {
+    if let Some(api_token) = source.api_token {
+        if !target.api_token.is_empty() && target.api_token != api_token {
+            return Err(at(token, "all sites must use the same HostUp API token"));
+        }
+        target.api_token = api_token;
+    }
+    if let Some(api_token_env) = source.api_token_env {
+        if explicit.api_token_env && target.api_token_env != api_token_env {
+            return Err(at(
+                token,
+                "all sites must use the same HostUp API token env var",
+            ));
+        }
+        target.api_token_env = api_token_env;
+        explicit.api_token_env = true;
+    }
+    if let Some(api_base) = source.api_base {
+        if target
+            .api_base
+            .as_deref()
+            .is_some_and(|existing| existing != api_base)
+        {
+            return Err(at(token, "all sites must use the same HostUp API URL"));
+        }
+        target.api_base = Some(api_base);
+    }
+    if let Some(timeout_secs) = source.timeout_secs {
+        if explicit.timeout && target.timeout_secs != timeout_secs {
+            return Err(at(token, "all sites must use the same HostUp timeout"));
+        }
+        target.timeout_secs = timeout_secs;
+        explicit.timeout = true;
+    }
+    if let Some(retries) = source.retries {
+        if explicit.retries && target.retries != retries {
+            return Err(at(token, "all sites must use the same HostUp retries"));
+        }
+        target.retries = retries;
+        explicit.retries = true;
+    }
+    Ok(())
+}
+
+fn parse_rate_limit_block(directive: &Directive) -> Result<RateLimitConfig> {
+    let mut zones = Vec::new();
+    let mut jitter = 0.0;
+    let mut jitter_seen = false;
+    let mut log_key = false;
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "zone" => {
+                if child_args.len() != 1 || !child.has_block {
+                    return Err(at(
+                        &child.name,
+                        "rate_limit zone expects a name and a block",
+                    ));
+                }
+                let name = child_args[0].to_owned();
+                let mut key = "{client_ip}".to_owned();
+                let mut events: Option<u32> = None;
+                let mut window_secs: Option<u64> = None;
+                let mut ipv4_prefix: Option<u8> = None;
+                let mut ipv6_prefix: Option<u8> = None;
+                let mut matcher: Option<RequestMatcher> = None;
+                for opt in &child.children {
+                    let opt_args = strings(&opt.args);
+                    match opt.name.text.as_str() {
+                        "key" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            key = opt_args[0].to_owned();
+                        }
+                        "events" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            events = Some(parse_number(opt_args[0], &opt.args[0])?);
+                        }
+                        "window" => {
+                            no_children(opt)?;
+                            window_secs = Some(duration_arg(opt)?);
+                        }
+                        "ipv4_prefix" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            ipv4_prefix = Some(parse_number(opt_args[0], &opt.args[0])?);
+                        }
+                        "ipv6_prefix" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            ipv6_prefix = Some(parse_number(opt_args[0], &opt.args[0])?);
+                        }
+                        "match" => {
+                            if !opt_args.is_empty() || !opt.has_block || opt.children.is_empty() {
+                                return Err(at(
+                                    &opt.name,
+                                    "rate_limit zone match expects a non-empty matcher block",
+                                ));
+                            }
+                            if matcher.is_some() {
+                                return Err(at(
+                                    &opt.name,
+                                    "duplicate match block in rate_limit zone",
+                                ));
+                            }
+                            let mut zone_matcher = RequestMatcher::default();
+                            for rule in &opt.children {
+                                no_children(rule)?;
+                                add_matcher(&mut zone_matcher, &name, &rule.name, &rule.args)?;
+                            }
+                            zone_matcher
+                                .validate()
+                                .map_err(|error| at(&opt.name, error))?;
+                            matcher = Some(zone_matcher);
+                        }
+                        other => {
+                            return Err(at(
+                                &opt.name,
+                                format!("unsupported rate_limit zone option {other:?}"),
+                            ));
+                        }
+                    }
+                }
+                let Some(events) = events else {
+                    return Err(at(&child.name, "rate_limit zone requires events"));
+                };
+                let Some(window_secs) = window_secs else {
+                    return Err(at(&child.name, "rate_limit zone requires window"));
+                };
+                zones.push(RateLimitZoneConfig {
+                    name,
+                    key,
+                    events,
+                    window_secs,
+                    ipv4_prefix,
+                    ipv6_prefix,
+                    matcher,
+                });
+            }
+            "jitter" => {
+                no_children(child)?;
+                one_arg(child)?;
+                if jitter_seen {
+                    return Err(at(&child.name, "duplicate jitter in rate_limit"));
+                }
+                jitter = parse_number(child_args[0], &child.args[0])?;
+                jitter_seen = true;
+            }
+            "log_key" => {
+                no_children(child)?;
+                if !child_args.is_empty() {
+                    return Err(at(&child.name, "log_key takes no arguments"));
+                }
+                log_key = true;
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported rate_limit option {other:?}"),
+                ));
+            }
+        }
+    }
+    let cfg = RateLimitConfig {
+        zones,
+        jitter,
+        log_key,
+    };
+    cfg.validate().map_err(|error| at(&directive.name, error))?;
+    Ok(cfg)
+}
+
+fn parse_waf_block(directive: &Directive) -> Result<crate::waf::WafConfig> {
+    use crate::waf::{WafAction, WafBodyLimitAction, WafConfig, WafMode, WafRuleConfig, WafTarget};
+
+    let mut cfg = WafConfig::default();
+    for child in &directive.children {
+        let args = strings(&child.args);
+        match child.name.text.as_str() {
+            "mode" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.mode = match args[0] {
+                    "on" => WafMode::On,
+                    "detect" | "detection_only" => WafMode::DetectionOnly,
+                    "off" => WafMode::Off,
+                    other => {
+                        return Err(at(
+                            &child.args[0],
+                            format!("unsupported waf mode {other:?}; expected on, detect, or off"),
+                        ));
+                    }
+                };
+            }
+            "preset" => {
+                no_children(child)?;
+                one_arg(child)?;
+                match args[0] {
+                    "owasp" => cfg.preset_owasp = true,
+                    other => {
+                        return Err(at(
+                            &child.args[0],
+                            format!("unsupported waf preset {other:?}; expected owasp"),
+                        ));
+                    }
+                }
+            }
+            "anomaly_threshold" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.anomaly_threshold = parse_number(args[0], &child.args[0])?;
+            }
+            "inspect_body" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.inspect_body = match args[0] {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    other => {
+                        return Err(at(
+                            &child.args[0],
+                            format!("inspect_body expects on or off, got {other:?}"),
+                        ));
+                    }
+                };
+            }
+            "max_body_bytes" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_body_bytes = parse_number(args[0], &child.args[0])?;
+            }
+            "body_limit_action" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.body_limit_action = match args[0] {
+                    "reject" => WafBodyLimitAction::Reject,
+                    "skip" => WafBodyLimitAction::Skip,
+                    other => {
+                        return Err(at(
+                            &child.args[0],
+                            format!("body_limit_action expects reject or skip, got {other:?}"),
+                        ));
+                    }
+                };
+            }
+            "status" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.status = parse_number(args[0], &child.args[0])?;
+            }
+            "exclude_path" => {
+                no_children(child)?;
+                if args.is_empty() {
+                    return Err(at(&child.name, "exclude_path requires at least one path"));
+                }
+                cfg.exclude_paths
+                    .extend(args.iter().map(|path| (*path).to_owned()));
+            }
+            "exclude_rule" => {
+                no_children(child)?;
+                if args.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "exclude_rule requires at least one rule ID",
+                    ));
+                }
+                for tok in &child.args {
+                    cfg.exclude_rules.push(parse_number(&tok.text, tok)?);
+                }
+            }
+            "exclude_category" => {
+                no_children(child)?;
+                if args.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "exclude_category requires at least one category",
+                    ));
+                }
+                cfg.exclude_categories
+                    .extend(args.iter().map(|cat| (*cat).to_owned()));
+            }
+            "exclude_ip" => {
+                no_children(child)?;
+                if args.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "exclude_ip requires at least one IP or CIDR",
+                    ));
+                }
+                cfg.exclude_ips
+                    .extend(args.iter().map(|ip| (*ip).to_owned()));
+            }
+            "rules_file" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.rules_files.push(resolve_source_path(&child.args[0]));
+            }
+            "rule" => {
+                if args.len() != 1 || !child.has_block {
+                    return Err(at(
+                        &child.name,
+                        "waf rule expects an integer ID and a block",
+                    ));
+                }
+                let id: u32 = parse_number(args[0], &child.args[0])?;
+                let mut targets = Vec::new();
+                let mut pattern = String::new();
+                let mut case_insensitive = true;
+                let mut negate = false;
+                let mut action = WafAction::Deny;
+                let mut status = None;
+                let mut score = 5u32;
+                let mut category = None;
+                let mut msg = String::new();
+                for opt in &child.children {
+                    let opt_args = strings(&opt.args);
+                    match opt.name.text.as_str() {
+                        "target" => {
+                            no_children(opt)?;
+                            if opt_args.is_empty() {
+                                return Err(at(
+                                    &opt.name,
+                                    "waf rule target requires at least one target",
+                                ));
+                            }
+                            for (idx, t) in opt_args.iter().enumerate() {
+                                let target = match *t {
+                                    "uri" => WafTarget::Uri,
+                                    "query" => WafTarget::Query,
+                                    "headers" => WafTarget::Headers,
+                                    "cookies" => WafTarget::Cookies,
+                                    "user_agent" => WafTarget::UserAgent,
+                                    "method" => WafTarget::Method,
+                                    "body" => WafTarget::Body,
+                                    other => {
+                                        return Err(at(
+                                            &opt.args[idx],
+                                            format!("unsupported waf target {other:?}"),
+                                        ));
+                                    }
+                                };
+                                targets.push(target);
+                            }
+                        }
+                        "regex" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            pattern = opt_args[0].to_owned();
+                        }
+                        "case_insensitive" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            case_insensitive = match opt_args[0] {
+                                "on" | "true" => true,
+                                "off" | "false" => false,
+                                other => {
+                                    return Err(at(
+                                        &opt.args[0],
+                                        format!(
+                                            "case_insensitive expects on or off, got {other:?}"
+                                        ),
+                                    ));
+                                }
+                            };
+                        }
+                        "negate" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            negate = match opt_args[0] {
+                                "on" | "true" => true,
+                                "off" | "false" => false,
+                                other => {
+                                    return Err(at(
+                                        &opt.args[0],
+                                        format!("negate expects on or off, got {other:?}"),
+                                    ));
+                                }
+                            };
+                        }
+                        "action" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            action = match opt_args[0] {
+                                "deny" | "block" => WafAction::Deny,
+                                "log" => WafAction::Log,
+                                "pass" => WafAction::Pass,
+                                other => {
+                                    return Err(at(
+                                        &opt.args[0],
+                                        format!("unsupported waf rule action {other:?}"),
+                                    ));
+                                }
+                            };
+                        }
+                        "status" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            status = Some(parse_number(opt_args[0], &opt.args[0])?);
+                        }
+                        "score" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            score = parse_number(opt_args[0], &opt.args[0])?;
+                        }
+                        "category" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            category = Some(opt_args[0].to_owned());
+                        }
+                        "msg" => {
+                            no_children(opt)?;
+                            one_arg(opt)?;
+                            msg = opt_args[0].to_owned();
+                        }
+                        other => {
+                            return Err(at(
+                                &opt.name,
+                                format!("unsupported waf rule option {other:?}"),
+                            ));
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    return Err(at(&child.name, "waf rule requires at least one target"));
+                }
+                if pattern.is_empty() {
+                    return Err(at(&child.name, "waf rule requires a regex pattern"));
+                }
+                cfg.rules.push(WafRuleConfig {
+                    id,
+                    targets,
+                    pattern,
+                    case_insensitive,
+                    negate,
+                    action,
+                    status,
+                    score,
+                    category,
+                    msg,
+                });
+            }
+            other => {
+                return Err(at(&child.name, format!("unsupported waf option {other:?}")));
+            }
+        }
+    }
+    let base_dir = directive
+        .name
+        .source
+        .as_deref()
+        .and_then(|source| source.parent())
+        .filter(|parent| !parent.as_os_str().is_empty());
+    cfg.validate(base_dir)
+        .map_err(|error| at(&directive.name, error))?;
+    Ok(cfg)
+}
+
+fn parse_coraza_waf_block(directive: &Directive) -> Result<crate::waf::WafConfig> {
+    let mut cfg = crate::waf::WafConfig::default();
+    let base_dir = directive
+        .name
+        .source
+        .as_deref()
+        .and_then(|source| source.parent())
+        .filter(|parent| !parent.as_os_str().is_empty());
+    for child in &directive.children {
+        let args = strings(&child.args);
+        match child.name.text.as_str() {
+            "load_owasp_crs" => {
+                no_children(child)?;
+                if !args.is_empty() {
+                    return Err(at(&child.name, "load_owasp_crs takes no arguments"));
+                }
+                cfg.preset_owasp = true;
+            }
+            "directives" => {
+                no_children(child)?;
+                one_arg(child)?;
+                let child_base = child.args[0]
+                    .source
+                    .as_deref()
+                    .and_then(|source| source.parent())
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .or(base_dir);
+                crate::waf::parse_seclang_directives(&child.args[0].text, child_base, &mut cfg)
+                    .map_err(|error| at(&child.args[0], error))?;
+            }
+            "include" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.rules_files.push(resolve_source_path(&child.args[0]));
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported coraza_waf option {other:?}"),
+                ));
+            }
+        }
+    }
+    cfg.validate(base_dir)
+        .map_err(|error| at(&directive.name, error))?;
+    Ok(cfg)
 }
 
 #[derive(Default)]
@@ -2325,6 +3009,8 @@ fn needs_http_routes(directive: &Directive) -> bool {
                 | "try_files"
                 | "error"
                 | "rate_limit"
+                | "waf"
+                | "coraza_waf"
         )
         || name == "header"
             && (directive.args.len() > 2
@@ -2648,16 +3334,17 @@ fn route_headers(directive: &Directive, args: &[Token]) -> Result<HttpAction> {
 
 fn route_order(action: &HttpAction) -> u8 {
     match action {
-        HttpAction::RateLimit(_) => 0,
-        HttpAction::Header { .. } => 1,
-        HttpAction::Rewrite { .. } => 2,
-        HttpAction::TryFiles { .. } => 3,
-        HttpAction::Handle { .. } => 4,
-        HttpAction::Route { .. } => 5,
-        HttpAction::Error { .. } => 6,
-        HttpAction::Respond { .. } => 7,
-        HttpAction::ReverseProxy { .. } => 8,
-        HttpAction::FileServer { .. } => 9,
+        HttpAction::Waf(_) => 0,
+        HttpAction::RateLimit(_) => 1,
+        HttpAction::Header { .. } => 2,
+        HttpAction::Rewrite { .. } => 3,
+        HttpAction::TryFiles { .. } => 4,
+        HttpAction::Handle { .. } => 5,
+        HttpAction::Route { .. } => 6,
+        HttpAction::Error { .. } => 7,
+        HttpAction::Respond { .. } => 8,
+        HttpAction::ReverseProxy { .. } => 9,
+        HttpAction::FileServer { .. } => 10,
     }
 }
 
@@ -3028,6 +3715,12 @@ pub(super) fn build(tokens: &[Token]) -> Result<Config> {
         .or_else(|| listeners.first().filter(|_| listeners.len() == 1))
     {
         builder.config.https_addr = *primary;
+    }
+    if builder.config.default_dns_provider.is_none()
+        && builder.hostup_explicit.global_configured
+        && !builder.cloudflare_explicit.global_configured
+    {
+        builder.config.default_dns_provider = Some(DnsChallengeProvider::Hostup);
     }
     builder.config.validate()?;
     builder.config.record_ip_set_source_files();

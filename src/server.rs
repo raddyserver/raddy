@@ -1217,6 +1217,21 @@ fn valid_query_pair(pair: &str) -> bool {
             })
 }
 
+struct CompiledRateLimitZone {
+    name: String,
+    key: crate::rate_limit::RateLimitKey,
+    ipv4_prefix: Option<u8>,
+    ipv6_prefix: Option<u8>,
+    matcher: Option<Match>,
+    limiter: crate::rate_limit::ZoneLimiter,
+}
+
+struct CompiledRateLimit {
+    zones: Vec<CompiledRateLimitZone>,
+    jitter: f64,
+    log_key: bool,
+}
+
 enum Action {
     Handle {
         routes: Vec<Route>,
@@ -1235,7 +1250,8 @@ enum Action {
     Respond(Respond),
     Proxy(Arc<ProxyHandler>),
     Files(Arc<StaticFiles>),
-    RateLimit(Arc<crate::rate_limit::RateLimiter>),
+    RateLimit(Arc<CompiledRateLimit>),
+    Waf(Arc<crate::waf::WafEngine>),
 }
 
 impl Route {
@@ -1295,10 +1311,34 @@ impl Route {
                     ),
                     HttpAction::RateLimit(limit) => {
                         limit.validate()?;
-                        Action::RateLimit(Arc::new(crate::rate_limit::RateLimiter::new(
-                            limit.requests,
-                            Duration::from_secs(limit.window_secs),
-                        )))
+                        let zones = limit
+                            .zones
+                            .iter()
+                            .map(|zone| -> Result<CompiledRateLimitZone> {
+                                let matcher = zone.matcher.as_ref().map(Match::new).transpose()?;
+                                Ok(CompiledRateLimitZone {
+                                    name: zone.name.clone(),
+                                    key: crate::rate_limit::parse_rate_limit_key(&zone.key),
+                                    ipv4_prefix: zone.ipv4_prefix,
+                                    ipv6_prefix: zone.ipv6_prefix,
+                                    matcher,
+                                    limiter: crate::rate_limit::ZoneLimiter::new(
+                                        zone.events,
+                                        Duration::from_secs(zone.window_secs),
+                                        zone.ipv4_prefix,
+                                        zone.ipv6_prefix,
+                                    ),
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        Action::RateLimit(Arc::new(CompiledRateLimit {
+                            zones,
+                            jitter: limit.jitter,
+                            log_key: limit.log_key,
+                        }))
+                    }
+                    HttpAction::Waf(waf) => {
+                        Action::Waf(Arc::new(crate::waf::WafEngine::compile(waf)?))
                     }
                 };
                 Ok(Self { matcher, action })
@@ -1464,8 +1504,22 @@ fn resolve_client_ip(
     (direct, true)
 }
 
+enum BufferedRequestBody {
+    Complete(Bytes),
+    Prefix(Bytes),
+}
+
+impl BufferedRequestBody {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Complete(bytes) | Self::Prefix(bytes) => bytes.is_empty(),
+        }
+    }
+}
+
 struct RouteRequest<'a> {
     request: &'a mut Request<Option<Incoming>>,
+    buffered_body: Option<BufferedRequestBody>,
     site: &'a Site,
     peer: Option<&'a Peer>,
     ips: Option<ClientIpInfo>,
@@ -1480,6 +1534,7 @@ struct RouteRequest<'a> {
 struct RouteError {
     status: StatusCode,
     message: String,
+    headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl RouteError {
@@ -1487,16 +1542,29 @@ impl RouteError {
         Self {
             status,
             message: message.into(),
+            headers: Vec::new(),
         }
     }
 
+    fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
     fn response(&self) -> Response<Body> {
-        text_response(self.status, &self.message)
+        let mut response = text_response(self.status, &self.message);
+        for (name, value) in &self.headers {
+            response.headers_mut().insert(name.clone(), value.clone());
+        }
+        response
     }
 
     fn empty_response(&self) -> Response<Body> {
         let mut response = route_empty_response();
         *response.status_mut() = self.status;
+        for (name, value) in &self.headers {
+            response.headers_mut().insert(name.clone(), value.clone());
+        }
         response
     }
 }
@@ -2039,7 +2107,10 @@ fn expand_proxy_header_template<'a>(
                         let _ = write!(out, "{}", info.client_ip);
                     }
                 }
-                "remote_host" | "http.request.remote.host" => {
+                "remote_ip"
+                | "remote_host"
+                | "http.request.remote.ip"
+                | "http.request.remote.host" => {
                     if let Some(info) = ctx.ips {
                         use std::fmt::Write as _;
                         let _ = write!(out, "{}", info.direct_ip);
@@ -3208,6 +3279,7 @@ impl Server {
     ) -> Response<Body> {
         let mut context = RouteRequest {
             request: &mut request,
+            buffered_body: None,
             site,
             peer,
             ips,
@@ -3226,19 +3298,37 @@ impl Server {
                 if let Some(uri) = original_uri {
                     *context.request.uri_mut() = uri;
                 }
+                if context.buffered_body.take().is_some() {
+                    let _ = context.request.body_mut().take();
+                    context.request.headers_mut().remove(header::CONTENT_LENGTH);
+                    context
+                        .request
+                        .headers_mut()
+                        .remove(header::TRANSFER_ENCODING);
+                } else if context.request.body().is_none() {
+                    context.request.headers_mut().remove(header::CONTENT_LENGTH);
+                    context
+                        .request
+                        .headers_mut()
+                        .remove(header::TRANSFER_ENCODING);
+                }
                 context.immediate_headers.clear();
                 context.immediate_replacements.clear();
                 context.stripped_prefix.clear();
                 context.captures = RouteCaptures::default();
-                if context.request.body().is_none() {
-                    context.request.headers_mut().remove(header::CONTENT_LENGTH);
-                }
                 for (condition, routes) in &site.error_routes {
                     if condition.matches(error.status.as_u16()) {
-                        return self
+                        let mut response = self
                             .run_routes(routes, &mut context, Some(&error))
                             .await
                             .unwrap_or_else(|_| error.response());
+                        for (name, value) in &error.headers {
+                            response
+                                .headers_mut()
+                                .entry(name.clone())
+                                .or_insert_with(|| value.clone());
+                        }
+                        return response;
                     }
                 }
                 error.response()
@@ -3476,6 +3566,7 @@ impl Server {
                     break self
                         .proxy_attempt(
                             request,
+                            context.buffered_body.take(),
                             context.site,
                             proxy,
                             context.peer,
@@ -3490,21 +3581,291 @@ impl Server {
                         .then_some(context.stripped_prefix.as_str());
                     break Self::try_static_response(request, files, stripped).await?;
                 }
-                Action::RateLimit(limiter) => {
-                    if let Some(ip) = context.ips.map(|info| info.client_ip)
-                        && let Err(retry_after) = limiter.check(ip)
-                    {
-                        crate::metrics::global()
-                            .total_rate_limited
-                            .fetch_add(1, Ordering::Relaxed);
-                        let secs =
-                            retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
-                        let mut response =
-                            text_response(StatusCode::TOO_MANY_REQUESTS, "too many requests\n");
-                        if let Ok(value) = HeaderValue::from_str(&secs.max(1).to_string()) {
-                            response.headers_mut().insert(header::RETRY_AFTER, value);
+                Action::RateLimit(compiled) => {
+                    for zone in &compiled.zones {
+                        if let Some(matcher) = &zone.matcher {
+                            let needs_path =
+                                !matcher.paths.is_empty() || matcher.path_regexp.is_some();
+                            if needs_path && cached_path.is_none() {
+                                cached_path =
+                                    Some(normalize_match_path(request.uri().path()).into_owned());
+                            }
+                            staged_captures.clear();
+                            if !matcher.matches(
+                                request,
+                                cached_path.as_deref(),
+                                context.ips,
+                                &mut staged_captures,
+                            ) {
+                                continue;
+                            }
+                            if let Some(expression) = &matcher.expression {
+                                match expression.matches(|name| {
+                                    expression_value(
+                                        name,
+                                        request,
+                                        context.ips,
+                                        context.secure,
+                                        error,
+                                        &context.captures,
+                                        &staged_captures,
+                                    )
+                                }) {
+                                    Ok(true) => {}
+                                    Ok(false) => continue,
+                                    Err(err) => {
+                                        tracing::debug!(%err, "rate_limit zone CEL matcher failed");
+                                        return Err(RouteError::new(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "CEL matcher failed\n",
+                                        ));
+                                    }
+                                }
+                            }
                         }
-                        break response;
+                        let decision = match &zone.key {
+                            crate::rate_limit::RateLimitKey::ClientIp => {
+                                let Some(ip) = context.ips.map(|info| info.client_ip) else {
+                                    continue;
+                                };
+                                zone.limiter.check_ip(ip).map_err(|retry| {
+                                    let log_val = compiled.log_key.then(|| {
+                                        crate::rate_limit::mask_ip(
+                                            ip,
+                                            zone.ipv4_prefix,
+                                            zone.ipv6_prefix,
+                                        )
+                                        .to_string()
+                                    });
+                                    (retry, log_val)
+                                })
+                            }
+                            crate::rate_limit::RateLimitKey::RemoteIp => {
+                                let Some(ip) = context.ips.map(|info| info.direct_ip) else {
+                                    continue;
+                                };
+                                zone.limiter.check_ip(ip).map_err(|retry| {
+                                    let log_val = compiled.log_key.then(|| {
+                                        crate::rate_limit::mask_ip(
+                                            ip,
+                                            zone.ipv4_prefix,
+                                            zone.ipv6_prefix,
+                                        )
+                                        .to_string()
+                                    });
+                                    (retry, log_val)
+                                })
+                            }
+                            crate::rate_limit::RateLimitKey::Static => {
+                                zone.limiter.check_static().map_err(|retry| {
+                                    let log_val = compiled.log_key.then(|| "static".to_owned());
+                                    (retry, log_val)
+                                })
+                            }
+                            crate::rate_limit::RateLimitKey::Template(template) => {
+                                let ctx = ProxyPlaceholderCtx {
+                                    method: request.method(),
+                                    uri: request.uri(),
+                                    headers: request.headers(),
+                                    ips: context.ips,
+                                    secure: context.secure,
+                                    upstream_hostport: "",
+                                };
+                                let expanded = expand_proxy_header_template(template, &ctx);
+                                zone.limiter.check_str(&expanded).map_err(|retry| {
+                                    let log_val = compiled.log_key.then(|| expanded.into_owned());
+                                    (retry, log_val)
+                                })
+                            }
+                        };
+                        if let Err((retry_after, logged_key)) = decision {
+                            crate::metrics::global()
+                                .total_rate_limited
+                                .fetch_add(1, Ordering::Relaxed);
+                            let adjusted = crate::rate_limit::apply_retry_after_jitter(
+                                retry_after,
+                                compiled.jitter,
+                            );
+                            let secs = (adjusted.as_secs()
+                                + u64::from(adjusted.subsec_nanos() > 0))
+                            .max(1);
+                            if let Some(key_str) = logged_key {
+                                warn!(
+                                    zone = %zone.name,
+                                    key = %key_str,
+                                    retry_after_secs = secs,
+                                    "rate limit exceeded"
+                                );
+                            }
+                            let mut err = RouteError::new(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "too many requests\n",
+                            );
+                            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                                err = err.with_header(header::RETRY_AFTER, value);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Action::Waf(engine) => {
+                    if !engine.is_enabled() {
+                        continue;
+                    }
+                    let client_ip = context.ips.map(|info| info.client_ip);
+                    let mut decision = engine.inspect_request(
+                        request.method().as_str(),
+                        request.uri().path(),
+                        request.uri().query(),
+                        request.headers(),
+                        client_ip,
+                    );
+                    if !decision.blocked
+                        && engine.inspect_body_enabled()
+                        && engine.should_inspect_body(
+                            request.method(),
+                            request.headers(),
+                            request.uri().path(),
+                            client_ip,
+                        )
+                    {
+                        let max_bytes = engine.max_body_bytes();
+                        let declared_len = request
+                            .headers()
+                            .get(header::TRANSFER_ENCODING)
+                            .is_none()
+                            .then(|| {
+                                request
+                                    .headers()
+                                    .get(header::CONTENT_LENGTH)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.trim().parse::<usize>().ok())
+                            })
+                            .flatten();
+                        let fast_exceeded = context.buffered_body.is_none()
+                            && declared_len.is_some_and(|len| len > max_bytes);
+                        if fast_exceeded {
+                            handle_waf_body_limit_exceeded(
+                                engine,
+                                request,
+                                client_ip,
+                                decision.detected,
+                            )?;
+                            // Skip or DetectionOnly: leave Incoming stream untouched!
+                        } else {
+                            let body_result = match context.buffered_body.take() {
+                                Some(BufferedRequestBody::Complete(bytes)) => {
+                                    if bytes.len() > max_bytes {
+                                        context.buffered_body =
+                                            Some(BufferedRequestBody::Complete(bytes));
+                                        WafBodyRead::AlreadyExceeded
+                                    } else {
+                                        decision = engine.inspect_body(
+                                            request.uri().path(),
+                                            client_ip,
+                                            &bytes,
+                                            decision,
+                                        );
+                                        context.buffered_body =
+                                            Some(BufferedRequestBody::Complete(bytes));
+                                        WafBodyRead::Inspected
+                                    }
+                                }
+                                existing => {
+                                    let prefix = match existing {
+                                        Some(BufferedRequestBody::Prefix(p)) => Some(p),
+                                        _ => None,
+                                    };
+                                    let deadline =
+                                        Instant::now().checked_add(self.config.request_timeout());
+                                    read_waf_body(request.body_mut(), prefix, max_bytes, deadline)
+                                        .await
+                                }
+                            };
+                            match body_result {
+                                WafBodyRead::Inspected => {}
+                                WafBodyRead::Complete(bytes) => {
+                                    decision = engine.inspect_body(
+                                        request.uri().path(),
+                                        client_ip,
+                                        &bytes,
+                                        decision,
+                                    );
+                                    context.buffered_body =
+                                        Some(BufferedRequestBody::Complete(bytes));
+                                }
+                                WafBodyRead::Exceeded(prefix) => {
+                                    handle_waf_body_limit_exceeded(
+                                        engine,
+                                        request,
+                                        client_ip,
+                                        decision.detected,
+                                    )?;
+                                    context.buffered_body =
+                                        Some(BufferedRequestBody::Prefix(prefix));
+                                }
+                                WafBodyRead::AlreadyExceeded => {
+                                    handle_waf_body_limit_exceeded(
+                                        engine,
+                                        request,
+                                        client_ip,
+                                        decision.detected,
+                                    )?;
+                                }
+                                WafBodyRead::Timeout => {
+                                    return Err(RouteError::new(
+                                        StatusCode::REQUEST_TIMEOUT,
+                                        "request body read timed out\n",
+                                    ));
+                                }
+                                WafBodyRead::Error => {
+                                    return Err(RouteError::new(
+                                        StatusCode::BAD_REQUEST,
+                                        "invalid request body\n",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if decision.blocked {
+                        crate::metrics::global()
+                            .total_waf_blocked
+                            .fetch_add(1, Ordering::Relaxed);
+                        let (rule_ids, categories) = format_waf_matches(&decision.matched_rules);
+                        let host = request_host(request).unwrap_or(Cow::Borrowed(""));
+                        warn!(
+                            action = "blocked",
+                            status = decision.status,
+                            score = decision.total_score,
+                            rules = %rule_ids,
+                            categories = %categories,
+                            client_ip = ?client_ip,
+                            method = %request.method(),
+                            host = %host,
+                            path = %request.uri().path(),
+                            "WAF blocked request"
+                        );
+                        let status =
+                            StatusCode::from_u16(decision.status).unwrap_or(StatusCode::FORBIDDEN);
+                        return Err(RouteError::new(status, "blocked by WAF\n"));
+                    }
+                    if decision.detected {
+                        crate::metrics::global()
+                            .total_waf_detected
+                            .fetch_add(1, Ordering::Relaxed);
+                        let (rule_ids, categories) = format_waf_matches(&decision.matched_rules);
+                        let host = request_host(request).unwrap_or(Cow::Borrowed(""));
+                        warn!(
+                            action = "detected",
+                            score = decision.total_score,
+                            rules = %rule_ids,
+                            categories = %categories,
+                            client_ip = ?client_ip,
+                            method = %request.method(),
+                            host = %host,
+                            path = %request.uri().path(),
+                            "WAF detected suspicious request"
+                        );
                     }
                 }
             }
@@ -3546,15 +3907,25 @@ impl Server {
         secure: bool,
         connections: &crate::runtime::Connections,
     ) -> Response<Body> {
-        self.proxy_attempt(&mut request, site, proxy, peer, ips, secure, connections)
-            .await
-            .unwrap_or_else(|error| error.response())
+        self.proxy_attempt(
+            &mut request,
+            None,
+            site,
+            proxy,
+            peer,
+            ips,
+            secure,
+            connections,
+        )
+        .await
+        .unwrap_or_else(|error| error.response())
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn proxy_attempt(
         &self,
         request: &mut Request<Option<Incoming>>,
+        buffered_body: Option<BufferedRequestBody>,
         site: &Site,
         proxy: &ProxyHandler,
         peer: Option<&Peer>,
@@ -3563,7 +3934,16 @@ impl Server {
         connections: &crate::runtime::Connections,
     ) -> Result<Response<Body>, RouteError> {
         match self
-            .proxy(request, site, proxy, peer, ips, secure, connections)
+            .proxy(
+                request,
+                buffered_body,
+                site,
+                proxy,
+                peer,
+                ips,
+                secure,
+                connections,
+            )
             .await
         {
             Ok(response) => Ok(response),
@@ -3585,6 +3965,7 @@ impl Server {
     async fn proxy(
         &self,
         request: &mut Request<Option<Incoming>>,
+        buffered_body: Option<BufferedRequestBody>,
         site: &Site,
         proxy: &ProxyHandler,
         peer: Option<&Peer>,
@@ -3615,11 +3996,13 @@ impl Server {
             }
             _ => 0,
         };
+        let has_buffered_body = buffered_body.as_ref().is_some_and(|b| !b.is_empty());
         let replayable = websocket.is_none()
             && matches!(
                 *request.method(),
                 Method::GET | Method::HEAD | Method::OPTIONS
             )
+            && !has_buffered_body
             && request
                 .body()
                 .as_ref()
@@ -3635,18 +4018,43 @@ impl Server {
         };
         let start_time = Instant::now();
         let mut progress = None;
-        let mut body = request
-            .body_mut()
-            .take()
-            .filter(|body| !body.is_end_stream())
-            .map(|body| {
-                let (sender, receiver) = tokio::sync::watch::channel(start_time);
-                progress = Some(receiver);
-                Body::Upload(UploadBody {
-                    body,
-                    progress: sender,
-                })
-            });
+        let mut body = match buffered_body {
+            Some(BufferedRequestBody::Complete(bytes)) => {
+                let _ = request.body_mut().take();
+                (!bytes.is_empty()).then(|| Body::from_bytes(bytes))
+            }
+            Some(BufferedRequestBody::Prefix(prefix)) => {
+                match request
+                    .body_mut()
+                    .take()
+                    .filter(|body| !body.is_end_stream())
+                {
+                    Some(body) => {
+                        let (sender, receiver) = tokio::sync::watch::channel(start_time);
+                        progress = Some(receiver);
+                        Some(Body::Upload(UploadBody {
+                            prefix: (!prefix.is_empty()).then_some(prefix),
+                            body,
+                            progress: sender,
+                        }))
+                    }
+                    None => (!prefix.is_empty()).then(|| Body::from_bytes(prefix)),
+                }
+            }
+            None => request
+                .body_mut()
+                .take()
+                .filter(|body| !body.is_end_stream())
+                .map(|body| {
+                    let (sender, receiver) = tokio::sync::watch::channel(start_time);
+                    progress = Some(receiver);
+                    Body::Upload(UploadBody {
+                        prefix: None,
+                        body,
+                        progress: sender,
+                    })
+                }),
+        };
         let trailers = prepare_proxy_headers(
             &mut parts.headers,
             &parts.uri,
@@ -4662,7 +5070,147 @@ fn set_websocket_upgrade(headers: &mut HeaderMap) {
 #[error("timed out waiting for upstream response or upload progress")]
 struct UpstreamTimeout;
 
+enum WafBodyRead {
+    Inspected,
+    Complete(Bytes),
+    Exceeded(Bytes),
+    AlreadyExceeded,
+    Timeout,
+    Error,
+}
+
+async fn read_waf_body(
+    body_slot: &mut Option<Incoming>,
+    existing_prefix: Option<Bytes>,
+    max_bytes: usize,
+    deadline: Option<Instant>,
+) -> WafBodyRead {
+    let mut buf = match existing_prefix {
+        Some(prefix) => {
+            if prefix.len() > max_bytes {
+                return WafBodyRead::Exceeded(prefix);
+            }
+            let mut v = Vec::with_capacity(prefix.len().min(max_bytes.saturating_add(1)));
+            v.extend_from_slice(&prefix);
+            v
+        }
+        None => Vec::new(),
+    };
+    let Some(incoming) = body_slot.as_mut() else {
+        return WafBodyRead::Complete(Bytes::from(buf));
+    };
+    if incoming.is_end_stream() {
+        let _ = body_slot.take();
+        return WafBodyRead::Complete(Bytes::from(buf));
+    }
+    loop {
+        let next_frame = match deadline {
+            Some(dl) => match timeout_at(dl, incoming.frame()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    let _ = body_slot.take();
+                    return WafBodyRead::Timeout;
+                }
+            },
+            None => incoming.frame().await,
+        };
+        match next_frame {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data()
+                    && !data.is_empty()
+                {
+                    if buf.is_empty() && incoming.is_end_stream() && data.len() <= max_bytes {
+                        let _ = body_slot.take();
+                        return WafBodyRead::Complete(data);
+                    }
+                    buf.extend_from_slice(&data);
+                    if buf.len() > max_bytes {
+                        return WafBodyRead::Exceeded(Bytes::from(buf));
+                    }
+                }
+            }
+            Some(Err(_)) => {
+                let _ = body_slot.take();
+                return WafBodyRead::Error;
+            }
+            None => {
+                let _ = body_slot.take();
+                return WafBodyRead::Complete(Bytes::from(buf));
+            }
+        }
+    }
+}
+
+fn handle_waf_body_limit_exceeded(
+    engine: &crate::waf::WafEngine,
+    request: &Request<Option<Incoming>>,
+    client_ip: Option<IpAddr>,
+    already_detected: bool,
+) -> Result<(), RouteError> {
+    if engine.body_limit_action() != crate::waf::WafBodyLimitAction::Reject {
+        return Ok(());
+    }
+    let host = request_host(request).unwrap_or(Cow::Borrowed(""));
+    if engine.mode() == crate::waf::WafMode::On {
+        crate::metrics::global()
+            .total_waf_blocked
+            .fetch_add(1, Ordering::Relaxed);
+        warn!(
+            action = "blocked",
+            reason = "body_limit_exceeded",
+            max_body_bytes = engine.max_body_bytes(),
+            client_ip = ?client_ip,
+            method = %request.method(),
+            host = %host,
+            path = %request.uri().path(),
+            "WAF rejected oversized request body"
+        );
+        return Err(RouteError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds WAF inspection limit\n",
+        ));
+    }
+    if engine.mode() == crate::waf::WafMode::DetectionOnly {
+        if !already_detected {
+            crate::metrics::global()
+                .total_waf_detected
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        warn!(
+            action = "detected",
+            reason = "body_limit_exceeded",
+            max_body_bytes = engine.max_body_bytes(),
+            client_ip = ?client_ip,
+            method = %request.method(),
+            host = %host,
+            path = %request.uri().path(),
+            "WAF detected oversized request body"
+        );
+    }
+    Ok(())
+}
+
+fn format_waf_matches(matches: &[crate::waf::WafMatch]) -> (String, String) {
+    let mut ids = String::new();
+    let mut cats = String::new();
+    for (idx, m) in matches.iter().enumerate() {
+        if idx > 0 {
+            ids.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(ids, "{}", m.id);
+        if !m.category.is_empty() && !cats.split(',').any(|existing| existing == m.category) {
+            if !cats.is_empty() {
+                cats.push(',');
+            }
+            cats.push_str(&m.category);
+        }
+    }
+    (ids, cats)
+}
+
 pub struct UploadBody {
+    prefix: Option<Bytes>,
     body: Incoming,
     progress: tokio::sync::watch::Sender<Instant>,
 }
@@ -4675,6 +5223,12 @@ impl hyper::body::Body for UploadBody {
         mut self: Pin<&mut Self>,
         context: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if let Some(prefix) = self.prefix.take()
+            && !prefix.is_empty()
+        {
+            self.progress.send_replace(Instant::now());
+            return Poll::Ready(Some(Ok(Frame::data(prefix))));
+        }
         match Pin::new(&mut self.body).poll_frame(context) {
             Poll::Ready(Some(Ok(frame))) => {
                 if frame.data_ref().is_none_or(|data| !data.is_empty()) || self.body.is_end_stream()
@@ -4693,11 +5247,19 @@ impl hyper::body::Body for UploadBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.prefix.as_ref().is_none_or(Bytes::is_empty) && self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
-        self.body.size_hint()
+        let mut hint = self.body.size_hint();
+        if let Some(prefix) = &self.prefix {
+            let extra = prefix.len() as u64;
+            hint.set_lower(hint.lower().saturating_add(extra));
+            if let Some(upper) = hint.upper() {
+                hint.set_upper(upper.saturating_add(extra));
+            }
+        }
+        hint
     }
 }
 
@@ -4990,16 +5552,47 @@ fn site_has_fast_proxy(site: &Site) -> bool {
     routes_have_fast_proxy(&site.routes)
 }
 
+fn is_unconditional_matcher(m: &Match) -> bool {
+    m.paths.is_empty()
+        && m.methods.is_empty()
+        && m.headers.is_empty()
+        && m.query.is_none()
+        && m.path_regexp.is_none()
+        && m.header_regexp.is_empty()
+        && m.expression.is_none()
+        && m.remote_ip.is_none()
+        && m.client_ip.is_none()
+}
+
 fn routes_have_fast_proxy(routes: &[Route]) -> bool {
-    routes.iter().any(|route| match &route.action {
-        Action::Proxy(proxy) => proxy.fast_http1_eligible,
-        Action::Handle {
-            routes,
-            strip_prefix: None,
+    for route in routes {
+        match &route.action {
+            Action::Proxy(proxy) => {
+                if proxy.fast_http1_eligible {
+                    return true;
+                }
+                if is_unconditional_matcher(&route.matcher) {
+                    return false;
+                }
+            }
+            Action::Handle {
+                routes,
+                strip_prefix: None,
+            }
+            | Action::Route(routes) => {
+                if routes_have_fast_proxy(routes) {
+                    return true;
+                }
+            }
+            Action::RateLimit(_) | Action::Waf(_) => {
+                if is_unconditional_matcher(&route.matcher) {
+                    return false;
+                }
+            }
+            _ => {}
         }
-        | Action::Route(routes) => routes_have_fast_proxy(routes),
-        _ => false,
-    })
+    }
+    false
 }
 
 fn resolve_fast_proxy_routes<'a>(
@@ -5305,19 +5898,9 @@ mod tests {
 
     fn site(host: &str) -> SiteConfig {
         SiteConfig {
-            listen: None,
             hosts: vec![host.to_owned()],
             tls: false,
-            certificate_file: None,
-            private_key_file: None,
-            upstreams: vec![],
-            proxy: Default::default(),
-            root: None,
-            index: vec![],
-            response_headers: BTreeMap::new(),
-            responses: vec![],
-            routes: vec![],
-            error_routes: vec![],
+            ..SiteConfig::default()
         }
     }
 
@@ -7156,10 +7739,7 @@ mod tests {
             routes: vec![
                 HttpRoute {
                     matcher: RequestMatcher::default(),
-                    action: HttpAction::RateLimit(crate::routes::RateLimitConfig {
-                        requests: 2,
-                        window_secs: 1,
-                    }),
+                    action: HttpAction::RateLimit(crate::routes::RateLimitConfig::simple(2, 1)),
                 },
                 HttpRoute {
                     matcher: RequestMatcher::default(),
@@ -7208,11 +7788,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r3.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            r3.headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()),
-            Some("1")
+        let retry_after: u64 = r3
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("Retry-After header");
+        assert!(
+            retry_after >= 1,
+            "expected Retry-After >= 1, got {retry_after}"
         );
         assert!(
             crate::metrics::global()
@@ -7228,8 +7812,8 @@ mod tests {
             .unwrap();
         assert_eq!(rb.status(), StatusCode::OK);
 
-        // After 1s window expires, Client A is allowed again
-        tokio::time::sleep(Duration::from_millis(1050)).await;
+        // After sliding window decays (1.5s for 2 events / 1s window), Client A is allowed again
+        tokio::time::sleep(Duration::from_millis(1600)).await;
         let r4 = server
             .handle(make_req("203.0.113.10"), Some(&cf_peer), false, &conns)
             .await
@@ -8208,5 +8792,809 @@ mod tests {
         assert_eq!(headers["x-client-host"], "public.example");
         assert_eq!(headers["x-orig-host-header"], "public.example:443");
         assert_eq!(headers["x-upstream"], "origin.internal:8443");
+    }
+
+    #[tokio::test]
+    async fn multi_zone_rate_limit_ipv6_prefix_custom_header_matcher_and_handle_errors_429() {
+        let config = crate::caddyfile::parse(
+            r#"
+            http://rl-multi.test {
+                rate_limit {
+                    zone ipv6_subnet {
+                        key {client_ip}
+                        ipv6_prefix 64
+                        events 2
+                        window 10s
+                    }
+                    zone api_key {
+                        match {
+                            path /api/*
+                        }
+                        key {http.request.header.X-API-Key}
+                        events 1
+                        window 10s
+                    }
+                    jitter 0.1
+                    log_key
+                }
+                respond "ok" 200
+                handle_errors 429 {
+                    respond "custom-rate-limited" 429
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let server = Server::new(config).unwrap();
+        assert!(!server.has_fast_http_proxy);
+        assert!(!server.has_static_http);
+        let conns = crate::runtime::Connections::default();
+
+        // 1. Two distinct IPv6 peers inside the SAME /64 share the `ipv6_subnet` quota (events=2)
+        let v6_a = Peer::new("[2001:db8:abcd:1::10]:40001".parse().unwrap()).unwrap();
+        let v6_b = Peer::new("[2001:db8:abcd:1::99]:40002".parse().unwrap()).unwrap();
+        let v6_other = Peer::new("[2001:db8:abcd:2::10]:40003".parse().unwrap()).unwrap();
+
+        let make_req = |path: &str, api_key: Option<&str>| {
+            let mut b = Request::builder().uri(path).header(HOST, "rl-multi.test");
+            if let Some(k) = api_key {
+                b = b.header("x-api-key", k);
+            }
+            b.body(None).unwrap()
+        };
+
+        let r1 = server
+            .handle(make_req("/health", None), Some(&v6_a), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r2 = server
+            .handle(make_req("/health", None), Some(&v6_b), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        // 3rd request from same /64 triggers 429 routed through handle_errors 429 preserving Retry-After
+        let rl_before = crate::metrics::global()
+            .total_rate_limited
+            .load(Ordering::Relaxed);
+        let r3 = server
+            .handle(make_req("/health", None), Some(&v6_b), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = r3
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("handle_errors 429 must preserve Retry-After");
+        assert!(retry_after >= 1);
+        let r3_body = r3.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(r3_body, "custom-rate-limited");
+        assert!(
+            crate::metrics::global()
+                .total_rate_limited
+                .load(Ordering::Relaxed)
+                > rl_before
+        );
+
+        // Different /64 is NOT blocked by `ipv6_subnet`
+        let r_other = server
+            .handle(make_req("/health", None), Some(&v6_other), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(r_other.status(), StatusCode::OK);
+
+        // 2. Per-zone `match { path /api/* }` + custom `key {http.request.header.X-API-Key}` (events=1)
+        let ip1 = Peer::new("198.51.100.1:41001".parse().unwrap()).unwrap();
+        let ip2 = Peer::new("198.51.100.2:41002".parse().unwrap()).unwrap();
+
+        // /health is NOT matched by `api_key` zone even with same X-API-Key
+        let h1 = server
+            .handle(
+                make_req("/health", Some("key-alpha")),
+                Some(&ip1),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(h1.status(), StatusCode::OK);
+
+        // First /api/data with key-alpha succeeds
+        let a1 = server
+            .handle(
+                make_req("/api/data", Some("key-alpha")),
+                Some(&ip1),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(a1.status(), StatusCode::OK);
+
+        // Second /api/data with SAME key-alpha from a DIFFERENT IP is blocked by `api_key` zone
+        let a2 = server
+            .handle(
+                make_req("/api/data", Some("key-alpha")),
+                Some(&ip2),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(a2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(a2.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(
+            a2.into_body().collect().await.unwrap().to_bytes(),
+            "custom-rate-limited"
+        );
+
+        // /api/data with a DIFFERENT key-beta from ip2 succeeds
+        let b1 = server
+            .handle(
+                make_req("/api/data", Some("key-beta")),
+                Some(&ip2),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(b1.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn waf_blocks_owasp_probes_supports_detection_only_exclude_path_and_handle_errors() {
+        let config = crate::caddyfile::parse(
+            r#"
+            http://waf-block.test {
+                waf {
+                    preset owasp
+                    exclude_path /xhttp/*
+                }
+                respond "clean" 200
+                handle_errors 403 {
+                    respond "custom-waf-denied" 403
+                }
+            }
+            http://waf-detect.test {
+                waf {
+                    mode detection_only
+                    preset owasp
+                }
+                respond "allowed-in-detect" 200
+            }
+            http://fast-no-waf.test {
+                reverse_proxy 127.0.0.1:9
+            }
+            "#,
+        )
+        .unwrap();
+        let server = Server::new(config).unwrap();
+        let peer = Peer::new("203.0.113.50:50001".parse().unwrap()).unwrap();
+        let conns = crate::runtime::Connections::default();
+
+        // Site without WAF/RateLimit remains fast-path eligible; WAF sites delegate cleanly
+        assert!(server.has_fast_http_proxy);
+        let ip = peer.address.ip();
+        assert!(
+            server
+                .resolve_fast_proxy("fast-no-waf.test", "GET", "/", false, ip, ip)
+                .is_some()
+        );
+        assert!(
+            server
+                .resolve_fast_proxy("waf-block.test", "GET", "/", false, ip, ip)
+                .is_none()
+        );
+
+        // Clean request passes
+        let clean = server
+            .handle(
+                Request::builder()
+                    .uri("/items?page=1")
+                    .header(HOST, "waf-block.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(clean.status(), StatusCode::OK);
+        assert_eq!(
+            clean.into_body().collect().await.unwrap().to_bytes(),
+            "clean"
+        );
+
+        // OWASP probes: SQLi, XSS, LFI, RCE, scanner User-Agent all blocked (403 via handle_errors)
+        let probes: &[(&str, Option<(&str, &str)>)] = &[
+            (
+                "/search?q=1%20UNION%20SELECT%20username,password%20FROM%20users",
+                None,
+            ),
+            ("/comment?body=%3Cscript%3Ealert(1)%3C/script%3E", None),
+            ("/download?file=../../../../etc/passwd", None),
+            ("/run?cmd=;cat%20/etc/passwd", None),
+            ("/", Some(("user-agent", "sqlmap/1.7.2#stable"))),
+        ];
+        for (uri, extra_header) in probes {
+            let blocked_before = crate::metrics::global()
+                .total_waf_blocked
+                .load(Ordering::Relaxed);
+            let mut req = Request::builder().uri(*uri).header(HOST, "waf-block.test");
+            if let Some((k, v)) = extra_header {
+                req = req.header(*k, *v);
+            }
+            let resp = server
+                .handle(req.body(None).unwrap(), Some(&peer), false, &conns)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for probe {uri}"
+            );
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes(),
+                "custom-waf-denied"
+            );
+            assert!(
+                crate::metrics::global()
+                    .total_waf_blocked
+                    .load(Ordering::Relaxed)
+                    > blocked_before
+            );
+        }
+
+        // exclude_path /xhttp/* bypasses WAF even with SQLi query
+        let bypassed = server
+            .handle(
+                Request::builder()
+                    .uri("/xhttp/tunnel?q=1%20UNION%20SELECT%201,2%20FROM%20users")
+                    .header(HOST, "waf-block.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bypassed.status(), StatusCode::OK);
+
+        // DetectionOnly allows request and increments total_waf_detected
+        let detected_before = crate::metrics::global()
+            .total_waf_detected
+            .load(Ordering::Relaxed);
+        let det = server
+            .handle(
+                Request::builder()
+                    .uri("/search?q=1%20UNION%20SELECT%201,2%20FROM%20users")
+                    .header(HOST, "waf-detect.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(det.status(), StatusCode::OK);
+        assert_eq!(
+            det.into_body().collect().await.unwrap().to_bytes(),
+            "allowed-in-detect"
+        );
+        assert!(
+            crate::metrics::global()
+                .total_waf_detected
+                .load(Ordering::Relaxed)
+                > detected_before
+        );
+    }
+
+    #[tokio::test]
+    async fn waf_body_inspection_replays_clean_body_blocks_sqli_handles_limits_and_skips_ws_grpc() {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+            http://waf-body-skip.test {{
+                waf {{
+                    preset owasp
+                    inspect_body on
+                    max_body_bytes 32
+                    body_limit_action skip
+                    exclude_path /xhttp/*
+                }}
+                reverse_proxy {addr}
+            }}
+            http://waf-body-reject.test {{
+                waf {{
+                    preset owasp
+                    inspect_body on
+                    max_body_bytes 32
+                    body_limit_action reject
+                }}
+                reverse_proxy {addr}
+            }}
+            "#
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        assert!(!server.has_fast_http_proxy);
+
+        // Echo upstream: echoes request body bytes back; upgrades WebSocket cleanly
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = upstream.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(|req: Request<Incoming>| async move {
+                                if header_has_token(req.headers(), UPGRADE, "websocket") {
+                                    let key = req
+                                        .headers()
+                                        .get(SEC_WEBSOCKET_KEY)
+                                        .unwrap()
+                                        .to_str()
+                                        .unwrap()
+                                        .to_owned();
+                                    let accept = websocket_accept(&key);
+                                    tokio::spawn(async move {
+                                        if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                                            let mut io = TokioIo::new(upgraded);
+                                            let mut buf = [0u8; 64];
+                                            if let Ok(n) =
+                                                tokio::io::AsyncReadExt::read(&mut io, &mut buf)
+                                                    .await
+                                            {
+                                                let _ = tokio::io::AsyncWriteExt::write_all(
+                                                    &mut io,
+                                                    &buf[..n],
+                                                )
+                                                .await;
+                                                let _ = tokio::io::AsyncWriteExt::shutdown(&mut io)
+                                                    .await;
+                                            }
+                                        }
+                                    });
+                                    let mut resp = Response::new(Full::new(Bytes::new()));
+                                    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                                    resp.headers_mut()
+                                        .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+                                    resp.headers_mut()
+                                        .insert(UPGRADE, HeaderValue::from_static("websocket"));
+                                    resp.headers_mut().insert(
+                                        SEC_WEBSOCKET_ACCEPT,
+                                        HeaderValue::from_str(&accept).unwrap(),
+                                    );
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                Ok::<_, Infallible>(Response::new(Full::new(body)))
+                            }),
+                        )
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+
+        // Helper to send a single request over a fresh duplex HTTP/1.1 connection
+        let send_full = |host: &'static str,
+                         method: Method,
+                         uri: &'static str,
+                         content_type: &'static str,
+                         payload: Bytes| {
+            let server = server.clone();
+            async move {
+                let (client, relay) = tokio::io::duplex(64 * 1024);
+                let relay_task = tokio::spawn(serve_connection(relay, server, addr, false));
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(client))
+                        .await
+                        .unwrap();
+                let conn_task = tokio::spawn(conn);
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(HOST, host)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Full::new(payload))
+                    .unwrap();
+                let resp = timeout(Duration::from_secs(5), sender.send_request(req))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                drop(sender);
+                let _ = conn_task.await;
+                let _ = relay_task.await;
+                (status, bytes)
+            }
+        };
+
+        // 1. Clean JSON POST body is inspected AND replayed byte-for-byte to upstream
+        let clean_json = Bytes::from_static(br#"{"user":"alice","ok":true}"#);
+        let (status, echoed) = send_full(
+            "waf-body-skip.test",
+            Method::POST,
+            "/api/user",
+            "application/json",
+            clean_json.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(echoed, clean_json);
+
+        // 2. SQLi in JSON POST body is blocked with 403
+        let sqli_json = Bytes::from_static(br#"{"q":"1 UNION SELECT 1"}"#);
+        let (status, _) = send_full(
+            "waf-body-skip.test",
+            Method::POST,
+            "/api/search",
+            "application/json",
+            sqli_json,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 3. SQLi in form POST body is blocked with 403
+        let sqli_form = Bytes::from_static(b"q=1+UNION+SELECT+1");
+        let (status, _) = send_full(
+            "waf-body-skip.test",
+            Method::POST,
+            "/api/search",
+            "application/x-www-form-urlencoded",
+            sqli_form,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 4. Oversized body (> 32 bytes) with `body_limit_action reject` -> 413 Payload Too Large
+        let oversized =
+            Bytes::from_static(br#"{"msg":"this payload definitely exceeds thirty two bytes"}"#);
+        let blocked_before = crate::metrics::global()
+            .total_waf_blocked
+            .load(Ordering::Relaxed);
+        let (status, _) = send_full(
+            "waf-body-reject.test",
+            Method::POST,
+            "/api/large",
+            "application/json",
+            oversized.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            crate::metrics::global()
+                .total_waf_blocked
+                .load(Ordering::Relaxed)
+                > blocked_before
+        );
+
+        // 5. Chunked multi-frame body exceeding max_body_bytes (32) with `body_limit_action skip`
+        //    preserves ALL prefix + remaining stream bytes cleanly byte-for-byte!
+        {
+            let chunks: Vec<Result<Frame<Bytes>, Infallible>> = vec![
+                Ok(Frame::data(Bytes::from_static(
+                    b"{\"chunk1\":\"aaaaaaaa\",",
+                ))),
+                Ok(Frame::data(Bytes::from_static(b"\"chunk2\":\"bbbbbbbb\","))),
+                Ok(Frame::data(Bytes::from_static(b"\"chunk3\":\"cccccccc\"}"))),
+            ];
+            let expected = Bytes::from_static(
+                b"{\"chunk1\":\"aaaaaaaa\",\"chunk2\":\"bbbbbbbb\",\"chunk3\":\"cccccccc\"}",
+            );
+            let (client, relay) = tokio::io::duplex(64 * 1024);
+            let relay_task = tokio::spawn(serve_connection(relay, server.clone(), addr, false));
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+            let conn_task = tokio::spawn(conn);
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/chunked")
+                .header(HOST, "waf-body-skip.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(StreamBody::new(stream::iter(chunks)))
+                .unwrap();
+            let resp = timeout(Duration::from_secs(5), sender.send_request(req))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let echoed = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(echoed, expected);
+            drop(sender);
+            let _ = conn_task.await;
+            let _ = relay_task.await;
+        }
+
+        // 6. application/grpc is NEVER buffered or rejected even on `waf-body-reject.test` with
+        //    max_body_bytes=32 and an oversized payload containing SQLi-like bytes
+        let grpc_payload = Bytes::from_static(
+            b"\x00\x00\x00\x00\x30grpc-binary-payload-1-UNION-SELECT-from-users-over-32-bytes",
+        );
+        let (status, echoed) = send_full(
+            "waf-body-reject.test",
+            Method::POST,
+            "/pkg.Svc/Call",
+            "application/grpc",
+            grpc_payload.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(echoed, grpc_payload);
+
+        // 7. WebSocket upgrade is NEVER buffered and relays cleanly through WAF
+        {
+            let (client, relay) = tokio::io::duplex(64 * 1024);
+            let relay_task = tokio::spawn(serve_connection(relay, server.clone(), addr, false));
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+            let conn_task = tokio::spawn(conn.with_upgrades());
+            let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/ws")
+                .header(HOST, "waf-body-reject.test")
+                .header(CONNECTION, "Upgrade")
+                .header(UPGRADE, "websocket")
+                .header(SEC_WEBSOCKET_KEY, ws_key)
+                .header(SEC_WEBSOCKET_VERSION, "13")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let resp = timeout(Duration::from_secs(5), sender.send_request(req))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+            let upgraded = timeout(Duration::from_secs(5), hyper::upgrade::on(resp))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut io = TokioIo::new(upgraded);
+            tokio::io::AsyncWriteExt::write_all(&mut io, b"ws-ping")
+                .await
+                .unwrap();
+            let mut echoed = vec![0u8; 7];
+            tokio::io::AsyncReadExt::read_exact(&mut io, &mut echoed)
+                .await
+                .unwrap();
+            assert_eq!(&echoed, b"ws-ping");
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut io).await;
+            drop(io);
+            drop(sender);
+            let _ = conn_task.await;
+            relay_task.abort();
+        }
+
+        // 8. exclude_path /xhttp/* skips body inspection too
+        let (status, echoed) = send_full(
+            "waf-body-skip.test",
+            Method::POST,
+            "/xhttp/stream",
+            "application/json",
+            Bytes::from_static(br#"{"q":"1 UNION SELECT 1"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(echoed, Bytes::from_static(br#"{"q":"1 UNION SELECT 1"}"#));
+
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rate_limit_composite_remote_ip_placeholder_isolates_clients_and_paths() {
+        let config = crate::caddyfile::parse(
+            r#"
+            http://rl-remote-ip.test {
+                rate_limit {
+                    zone per_remote_path {
+                        key "{http.request.remote.ip}:{path}"
+                        events 1
+                        window 10s
+                    }
+                }
+                respond "ok" 200
+            }
+            "#,
+        )
+        .unwrap();
+        let server = Server::new(config).unwrap();
+        let conns = crate::runtime::Connections::default();
+        let peer_a = Peer::new("198.51.100.10:51001".parse().unwrap()).unwrap();
+        let peer_b = Peer::new("198.51.100.20:51002".parse().unwrap()).unwrap();
+
+        let make_req = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header(HOST, "rl-remote-ip.test")
+                .body(None)
+                .unwrap()
+        };
+
+        // Client A hits /one -> allowed; 2nd hit on /one -> 429
+        assert_eq!(
+            server
+                .handle(make_req("/one"), Some(&peer_a), false, &conns)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            server
+                .handle(make_req("/one"), Some(&peer_a), false, &conns)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Client A hits /two -> distinct bucket -> allowed!
+        assert_eq!(
+            server
+                .handle(make_req("/two"), Some(&peer_a), false, &conns)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Client B hits /one -> distinct remote IP bucket (NOT collapsed with Client A!) -> allowed!
+        assert_eq!(
+            server
+                .handle(make_req("/one"), Some(&peer_b), false, &conns)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn waf_detection_only_body_limit_reject_detects_without_blocking_and_preserves_body() {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+            http://waf-detect-limit.test {{
+                waf {{
+                    mode detection_only
+                    preset owasp
+                    inspect_body on
+                    max_body_bytes 32
+                    body_limit_action reject
+                }}
+                reverse_proxy {addr}
+            }}
+            "#
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = upstream.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(|req: Request<Incoming>| async move {
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                Ok::<_, Infallible>(Response::new(Full::new(body)))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        // 1. Oversized Content-Length body in DetectionOnly must NOT 413; must detect & forward intact
+        {
+            let oversized = Bytes::from_static(
+                br#"{"msg":"oversized fixed-length payload over 32 bytes in detect mode"}"#,
+            );
+            let detected_before = crate::metrics::global()
+                .total_waf_detected
+                .load(Ordering::Relaxed);
+            let (client, relay) = tokio::io::duplex(64 * 1024);
+            let relay_task = tokio::spawn(serve_connection(relay, server.clone(), addr, false));
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+            let conn_task = tokio::spawn(conn);
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/detect-fixed")
+                .header(HOST, "waf-detect-limit.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(oversized.clone()))
+                .unwrap();
+            let resp = timeout(Duration::from_secs(5), sender.send_request(req))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let echoed = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(echoed, oversized);
+            assert!(
+                crate::metrics::global()
+                    .total_waf_detected
+                    .load(Ordering::Relaxed)
+                    > detected_before
+            );
+            drop(sender);
+            let _ = conn_task.await;
+            let _ = relay_task.await;
+        }
+
+        // 2. Oversized chunked multi-frame body in DetectionOnly must NOT 413; preserves prefix + tail
+        {
+            let chunks: Vec<Result<Frame<Bytes>, Infallible>> = vec![
+                Ok(Frame::data(Bytes::from_static(b"{\"part1\":\"11111111\","))),
+                Ok(Frame::data(Bytes::from_static(b"\"part2\":\"22222222\","))),
+                Ok(Frame::data(Bytes::from_static(b"\"part3\":\"33333333\"}"))),
+            ];
+            let expected = Bytes::from_static(
+                b"{\"part1\":\"11111111\",\"part2\":\"22222222\",\"part3\":\"33333333\"}",
+            );
+            let detected_before = crate::metrics::global()
+                .total_waf_detected
+                .load(Ordering::Relaxed);
+            let (client, relay) = tokio::io::duplex(64 * 1024);
+            let relay_task = tokio::spawn(serve_connection(relay, server.clone(), addr, false));
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+            let conn_task = tokio::spawn(conn);
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/detect-chunked")
+                .header(HOST, "waf-detect-limit.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(StreamBody::new(stream::iter(chunks)))
+                .unwrap();
+            let resp = timeout(Duration::from_secs(5), sender.send_request(req))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let echoed = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(echoed, expected);
+            assert!(
+                crate::metrics::global()
+                    .total_waf_detected
+                    .load(Ordering::Relaxed)
+                    > detected_before
+            );
+            drop(sender);
+            let _ = conn_task.await;
+            let _ = relay_task.await;
+        }
+
+        upstream_task.abort();
     }
 }

@@ -73,6 +73,10 @@ pub struct Config {
     #[serde(default)]
     pub cloudflare: CloudflareSettings,
     #[serde(default)]
+    pub hostup: HostupSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dns_provider: Option<DnsChallengeProvider>,
+    #[serde(default)]
     pub tls_cipher_preference: TlsCipherPreference,
     #[serde(default = "default_true")]
     pub redirect_http: bool,
@@ -250,6 +254,83 @@ impl Default for CloudflareSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsChallengeProvider {
+    #[default]
+    Cloudflare,
+    Hostup,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostupSettings {
+    #[serde(default)]
+    pub api_token: String,
+    #[serde(default = "default_hostup_api_token_env")]
+    pub api_token_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    #[serde(default = "default_hostup_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_hostup_retries")]
+    pub retries: usize,
+}
+
+impl Default for HostupSettings {
+    fn default() -> Self {
+        Self {
+            api_token: String::new(),
+            api_token_env: default_hostup_api_token_env(),
+            api_base: None,
+            timeout_secs: default_hostup_timeout(),
+            retries: default_hostup_retries(),
+        }
+    }
+}
+
+impl HostupSettings {
+    pub fn resolve_api_token(&self) -> Option<String> {
+        let trimmed = self.api_token.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+        if !self.api_token_env.is_empty()
+            && let Ok(val) = env::var(&self.api_token_env)
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        None
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.resolve_api_token().is_none() {
+            bail!(
+                "HostUp DNS-01 requires an API token (configure hostup.api_token or set {})",
+                if self.api_token_env.is_empty() {
+                    "HOSTUP_API_KEY"
+                } else {
+                    self.api_token_env.as_str()
+                }
+            );
+        }
+        if self.timeout_secs == 0 {
+            bail!("hostup.timeout_secs must be greater than zero");
+        }
+        if let Some(base) = &self.api_base {
+            let url = url::Url::parse(base)
+                .with_context(|| format!("invalid hostup.api_base {base:?}"))?;
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                bail!("hostup.api_base must be an http:// or https:// URL: {base:?}");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
@@ -258,6 +339,8 @@ pub struct SiteConfig {
     pub hosts: Vec<String>,
     #[serde(default = "default_true")]
     pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_provider: Option<DnsChallengeProvider>,
     #[serde(default)]
     pub certificate_file: Option<PathBuf>,
     #[serde(default)]
@@ -517,6 +600,8 @@ impl Default for Config {
             email: None,
             acme_ca: default_acme_ca(),
             cloudflare: CloudflareSettings::default(),
+            hostup: HostupSettings::default(),
+            default_dns_provider: None,
             tls_cipher_preference: TlsCipherPreference::default(),
             redirect_http: true,
             request_timeout_secs: default_request_timeout(),
@@ -596,6 +681,17 @@ impl Config {
                     | crate::routes::HttpAction::Route { routes } => {
                         resolve_http_routes(routes, base_dir);
                     }
+                    crate::routes::HttpAction::RateLimit(cfg) => {
+                        for zone in &mut cfg.zones {
+                            if let Some(matcher) = &mut zone.matcher {
+                                resolve_list(&mut matcher.remote_ip_file, base_dir);
+                                resolve_list(&mut matcher.client_ip_file, base_dir);
+                            }
+                        }
+                    }
+                    crate::routes::HttpAction::Waf(cfg) => {
+                        cfg.resolve_relative_paths(base_dir);
+                    }
                     _ => {}
                 }
             }
@@ -671,6 +767,22 @@ impl Config {
                     crate::routes::HttpAction::Handle { routes, .. }
                     | crate::routes::HttpAction::Route { routes } => {
                         collect_http_routes(files, routes);
+                    }
+                    crate::routes::HttpAction::RateLimit(cfg) => {
+                        for zone in &cfg.zones {
+                            if let Some(matcher) = &zone.matcher {
+                                for path in
+                                    matcher.remote_ip_file.iter().chain(&matcher.client_ip_file)
+                                {
+                                    push_unique(files, path);
+                                }
+                            }
+                        }
+                    }
+                    crate::routes::HttpAction::Waf(cfg) => {
+                        for path in cfg.referenced_files() {
+                            push_unique(files, &path);
+                        }
                     }
                     _ => {}
                 }
@@ -756,15 +868,21 @@ impl Config {
                 bail!("sites[{index}] must set both certificate_file and private_key_file");
             }
             if site.tls && site.certificate_file.is_none() {
-                let uses_cloudflare =
-                    !self.cloudflare.api_token.is_empty() || self.cloudflare.zone_token.is_some();
-                if uses_cloudflare {
-                    self.cloudflare_config()?.validate()?;
+                let dns_provider = self.effective_dns_provider(site);
+                match dns_provider {
+                    Some(DnsChallengeProvider::Cloudflare) => {
+                        self.cloudflare_config()?.validate()?;
+                    }
+                    Some(DnsChallengeProvider::Hostup) => {
+                        self.hostup.validate()?;
+                        self.hostup_config()?.validate()?;
+                    }
+                    None => {}
                 }
                 for host in &site.hosts {
-                    if !uses_cloudflare && host.contains('*') {
+                    if dns_provider.is_none() && host.contains('*') {
                         bail!(
-                            "automatic wildcard certificate for {host} requires DNS-01: configure a Cloudflare token or provide a PEM certificate"
+                            "automatic wildcard certificate for {host} requires DNS-01: configure a DNS provider (Cloudflare or HostUp) or provide a PEM certificate"
                         );
                     }
                     validate_sni_pattern(host)?;
@@ -773,7 +891,11 @@ impl Config {
                         .parse::<std::net::IpAddr>()
                         .is_ok()
                     {
-                        let challenge = if uses_cloudflare { "DNS-01" } else { "HTTP-01" };
+                        let challenge = if dns_provider.is_some() {
+                            "DNS-01"
+                        } else {
+                            "HTTP-01"
+                        };
                         bail!("automatic {challenge} issuance requires a DNS name, not {host}");
                     }
                 }
@@ -1043,6 +1165,22 @@ impl Config {
             .collect()
     }
 
+    pub fn effective_dns_provider(&self, site: &SiteConfig) -> Option<DnsChallengeProvider> {
+        if !site.tls || site.certificate_file.is_some() {
+            return None;
+        }
+        if let Some(provider) = site.dns_provider.or(self.default_dns_provider) {
+            return Some(provider);
+        }
+        if !self.cloudflare.api_token.is_empty() || self.cloudflare.zone_token.is_some() {
+            return Some(DnsChallengeProvider::Cloudflare);
+        }
+        if !self.hostup.api_token.is_empty() {
+            return Some(DnsChallengeProvider::Hostup);
+        }
+        None
+    }
+
     pub fn cloudflare_config(&self) -> Result<CloudflareConfig> {
         let mut config = CloudflareConfig::new(self.cloudflare.api_token.clone());
         config.zone_token = self.cloudflare.zone_token.clone();
@@ -1051,6 +1189,29 @@ impl Config {
         }
         config.timeout = Duration::from_secs(self.cloudflare.timeout_secs.max(1));
         config.retries = self.cloudflare.retries;
+        Ok(config)
+    }
+
+    pub fn hostup_config(&self) -> Result<crate::hostup::HostupConfig> {
+        let token = self.hostup.resolve_api_token().ok_or_else(|| {
+            anyhow!(
+                "HostUp DNS-01 requires an API token (configure hostup.api_token or set {})",
+                if self.hostup.api_token_env.is_empty() {
+                    "HOSTUP_API_KEY"
+                } else {
+                    self.hostup.api_token_env.as_str()
+                }
+            )
+        })?;
+        if self.hostup.timeout_secs == 0 {
+            bail!("hostup.timeout_secs must be greater than zero");
+        }
+        let mut config = crate::hostup::HostupConfig::new(token);
+        if let Some(base) = &self.hostup.api_base {
+            config.api_base = base.clone();
+        }
+        config.timeout = Duration::from_secs(self.hostup.timeout_secs.max(1));
+        config.retries = self.hostup.retries;
         Ok(config)
     }
 
@@ -1360,6 +1521,15 @@ fn default_cloudflare_timeout() -> u64 {
     30
 }
 fn default_cloudflare_retries() -> usize {
+    3
+}
+fn default_hostup_api_token_env() -> String {
+    "HOSTUP_API_KEY".to_owned()
+}
+fn default_hostup_timeout() -> u64 {
+    30
+}
+fn default_hostup_retries() -> usize {
     3
 }
 
@@ -2241,5 +2411,100 @@ mod tests {
                 "mismatch for probe {ip} (canonical {canonical})"
             );
         }
+    }
+
+    #[test]
+    fn hostup_dns_provider_validates_without_cloudflare_and_allows_wildcard() {
+        let mut config = Config {
+            email: Some("ops@example.com".to_owned()),
+            hostup: HostupSettings {
+                api_token: "hu-secret-token".to_owned(),
+                ..HostupSettings::default()
+            },
+            default_dns_provider: Some(DnsChallengeProvider::Hostup),
+            sites: vec![SiteConfig {
+                hosts: vec!["*.example.com".to_owned()],
+                tls: true,
+                upstreams: vec!["http://127.0.0.1:8080".to_owned()],
+                ..SiteConfig::default()
+            }],
+            ..Config::default()
+        };
+        assert_eq!(
+            config.effective_dns_provider(&config.sites[0]),
+            Some(DnsChallengeProvider::Hostup)
+        );
+        config.validate().unwrap();
+        let hostup_cfg = config.hostup_config().unwrap();
+        assert_eq!(hostup_cfg.api_token, "hu-secret-token");
+        hostup_cfg.validate().unwrap();
+        config.hostup.validate().unwrap();
+
+        // Malformed api_base is rejected during Config::validate().
+        config.hostup.api_base = Some("https://bad host/v2".to_owned());
+        assert!(config.validate().is_err());
+        config.hostup.api_base = Some("https://".to_owned());
+        assert!(config.validate().is_err());
+        config.hostup.api_base = None;
+        config.validate().unwrap();
+
+        // Missing HostUp token fails when a site explicitly selects HostUp.
+        config.hostup.api_token.clear();
+        config.hostup.api_token_env = "RADDY_TEST_MISSING_HOSTUP_TOKEN_12345".to_owned();
+        assert!(config.validate().is_err());
+        assert!(config.hostup.validate().is_err());
+
+        // Switching site to Cloudflare requires Cloudflare token, not HostUp.
+        config.sites[0].dns_provider = Some(DnsChallengeProvider::Cloudflare);
+        assert_eq!(
+            config.effective_dns_provider(&config.sites[0]),
+            Some(DnsChallengeProvider::Cloudflare)
+        );
+        assert!(config.validate().is_err());
+        config.cloudflare.api_token = "cf-scoped-token-0123456789abcdef01234567".to_owned();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn waf_referenced_files_are_recorded_in_source_files() {
+        let dir = std::env::temp_dir().join(format!("raddy-waf-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rules_path = dir.join("custom.conf");
+        let included_path = dir.join("extra.conf");
+        std::fs::write(&included_path, "SecRuleEngine On\n").unwrap();
+        std::fs::write(
+            &rules_path,
+            "Include extra.conf\nSecRule REQUEST_URI \"@rx /bad\" \"id:9001,deny,status:403\"\n",
+        )
+        .unwrap();
+
+        let mut waf = crate::waf::WafConfig::default();
+        waf.rules_files.push(PathBuf::from("custom.conf"));
+        let mut config = Config {
+            sites: vec![SiteConfig {
+                hosts: vec!["example.com".to_owned()],
+                tls: false,
+                routes: vec![crate::routes::HttpRoute {
+                    matcher: crate::routes::RequestMatcher::default(),
+                    action: crate::routes::HttpAction::Waf(waf),
+                }],
+                ..SiteConfig::default()
+            }],
+            ..Config::default()
+        };
+        config.resolve_ip_set_paths(&dir);
+        config.validate().unwrap();
+        config.record_ip_set_source_files();
+
+        let canonical_rules = std::fs::canonicalize(&rules_path).unwrap();
+        assert!(
+            config.source_files.contains(&canonical_rules),
+            "expected {} in {:?}",
+            canonical_rules.display(),
+            config.source_files
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

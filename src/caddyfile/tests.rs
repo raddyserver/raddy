@@ -1739,21 +1739,23 @@ tcp://127.0.0.1:5432 {
     // RateLimit routes sort before ReverseProxy regardless of declared order.
     let routes = &config.sites[0].routes;
     assert_eq!(routes.len(), 3);
-    assert!(matches!(
-        routes[0].action,
-        crate::routes::HttpAction::RateLimit(crate::routes::RateLimitConfig {
-            requests: 20,
-            window_secs: 1
-        })
-    ));
+    match &routes[0].action {
+        crate::routes::HttpAction::RateLimit(cfg) => {
+            assert_eq!(cfg.zones.len(), 1);
+            assert_eq!(cfg.zones[0].events, 20);
+            assert_eq!(cfg.zones[0].window_secs, 1);
+        }
+        other => panic!("expected RateLimit, got {other:?}"),
+    }
     assert_eq!(routes[0].matcher.paths, ["/api/*"]);
-    assert!(matches!(
-        routes[1].action,
-        crate::routes::HttpAction::RateLimit(crate::routes::RateLimitConfig {
-            requests: 100,
-            window_secs: 60
-        })
-    ));
+    match &routes[1].action {
+        crate::routes::HttpAction::RateLimit(cfg) => {
+            assert_eq!(cfg.zones.len(), 1);
+            assert_eq!(cfg.zones[0].events, 100);
+            assert_eq!(cfg.zones[0].window_secs, 60);
+        }
+        other => panic!("expected RateLimit, got {other:?}"),
+    }
     assert!(routes[1].matcher.is_empty());
     match &routes[2].action {
         crate::routes::HttpAction::ReverseProxy { proxy, .. } => {
@@ -1872,6 +1874,450 @@ tls://vpn.example.test:9443 {
         "http://a:8080 { reverse_proxy 127.0.0.1:9000 { header_up X-Bad {nope} } }",
         "{ servers { email a@b.com } }\nhttp://a:8080 { respond ok }",
         "{ servers arg {} }\nhttp://a:8080 { respond ok }",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn parses_hostup_dns_challenge_global_site_and_mixed_providers() {
+    let config = parse(
+        r#"
+{
+    email ops@example.com
+    acme_dns hostup hu-global-token
+}
+*.hostup.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+cf.example.com {
+    tls {
+        dns cloudflare cf-scoped-token-0123456789abcdef01234567
+    }
+    reverse_proxy 127.0.0.1:8081
+}
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        config.default_dns_provider,
+        Some(crate::config::DnsChallengeProvider::Hostup)
+    );
+    assert_eq!(config.hostup.api_token, "hu-global-token");
+    assert_eq!(
+        config.cloudflare.api_token,
+        "cf-scoped-token-0123456789abcdef01234567"
+    );
+    assert_eq!(
+        config.effective_dns_provider(&config.sites[0]),
+        Some(crate::config::DnsChallengeProvider::Hostup)
+    );
+    assert_eq!(
+        config.effective_dns_provider(&config.sites[1]),
+        Some(crate::config::DnsChallengeProvider::Cloudflare)
+    );
+
+    let block_cfg = parse(
+        r#"
+{
+    email ops@example.com
+}
+*.block.example.com {
+    tls {
+        dns hostup {
+            api_token hu-block-token
+            api_base https://api.hostup.se/v2
+            timeout 45s
+            retries 5
+        }
+    }
+    reverse_proxy 127.0.0.1:8080
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(block_cfg.hostup.api_token, "hu-block-token");
+    assert_eq!(
+        block_cfg.hostup.api_base.as_deref(),
+        Some("https://api.hostup.se/v2")
+    );
+    assert_eq!(block_cfg.hostup.timeout_secs, 45);
+    assert_eq!(block_cfg.hostup.retries, 5);
+    assert_eq!(
+        block_cfg.effective_dns_provider(&block_cfg.sites[0]),
+        Some(crate::config::DnsChallengeProvider::Hostup)
+    );
+
+    // Conflicting HostUp tokens across sites must fail.
+    let conflict = parse(
+        r#"
+{
+    email ops@example.com
+}
+a.example.com {
+    tls {
+        dns hostup tok-one
+    }
+    reverse_proxy 127.0.0.1:8080
+}
+b.example.com {
+    tls {
+        dns hostup tok-two
+    }
+    reverse_proxy 127.0.0.1:8081
+}
+"#,
+    );
+    assert!(conflict.is_err());
+}
+
+#[test]
+fn parses_multi_zone_rate_limit_blocks() {
+    let config = parse(
+        r#"
+{
+    order rate_limit before reverse_proxy
+}
+http://api.example.test:8080 {
+    reverse_proxy 127.0.0.1:9000
+    rate_limit {
+        zone dynamic {
+            key {http.request.remote.ip}
+            events 60
+            window 1m
+            ipv4_prefix 24
+            ipv6_prefix 64
+        }
+        zone login {
+            match {
+                method POST
+                path /login
+            }
+            key {client_ip}
+            events 5
+            window 30s
+        }
+        zone global {
+            key static
+            events 1000
+            window 1s
+        }
+        jitter 0.15
+        log_key
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let routes = &config.sites[0].routes;
+    assert_eq!(routes.len(), 2);
+    match &routes[0].action {
+        crate::routes::HttpAction::RateLimit(cfg) => {
+            assert_eq!(cfg.zones.len(), 3);
+            assert_eq!(cfg.zones[0].name, "dynamic");
+            assert_eq!(cfg.zones[0].key, "{http.request.remote.ip}");
+            assert_eq!(cfg.zones[0].events, 60);
+            assert_eq!(cfg.zones[0].window_secs, 60);
+            assert_eq!(cfg.zones[0].ipv4_prefix, Some(24));
+            assert_eq!(cfg.zones[0].ipv6_prefix, Some(64));
+            assert!(cfg.zones[0].matcher.is_none());
+
+            assert_eq!(cfg.zones[1].name, "login");
+            assert_eq!(cfg.zones[1].key, "{client_ip}");
+            assert_eq!(cfg.zones[1].events, 5);
+            assert_eq!(cfg.zones[1].window_secs, 30);
+            let m = cfg.zones[1].matcher.as_ref().unwrap();
+            assert_eq!(m.methods, ["POST"]);
+            assert_eq!(m.paths, ["/login"]);
+
+            assert_eq!(cfg.zones[2].name, "global");
+            assert_eq!(cfg.zones[2].key, "static");
+            assert_eq!(cfg.zones[2].events, 1000);
+            assert_eq!(cfg.zones[2].window_secs, 1);
+
+            assert!((cfg.jitter - 0.15).abs() < 1e-9);
+            assert!(cfg.log_key);
+        }
+        other => panic!("expected RateLimit, got {other:?}"),
+    }
+    assert!(matches!(
+        routes[1].action,
+        crate::routes::HttpAction::ReverseProxy { .. }
+    ));
+
+    for invalid in [
+        "http://a:8080 { rate_limit { zone z { events 10\n window 1s }\n zone z { events 5\n window 1s } } }",
+        "http://a:8080 { rate_limit { zone z { events 10\n window 1s\n ipv4_prefix 33 } } }",
+        "http://a:8080 { rate_limit { zone z { events 10\n window 1s\n ipv6_prefix 129 } } }",
+        "http://a:8080 { rate_limit { zone z { events 10\n window 1s }\n jitter 1.5 } }",
+        "http://a:8080 { rate_limit { } }",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn parses_native_waf_and_coraza_waf_directives_and_orders_before_rate_limit() {
+    let config = parse(
+        r#"
+{
+    order coraza_waf first
+    order waf before rate_limit
+}
+http://app.example.test:8080 {
+    reverse_proxy 127.0.0.1:9000
+    rate_limit 100 1m
+    waf {
+        mode on
+        preset owasp
+        anomaly_threshold 7
+        status 403
+        inspect_body on
+        max_body_bytes 65536
+        body_limit_action reject
+        exclude_path /healthz /metrics
+        exclude_rule 942100 941100
+        exclude_category protocol
+        exclude_ip 127.0.0.1 10.0.0.0/8
+        rule 10001 {
+            target uri query
+            regex "(?i)evil_payload"
+            case_insensitive on
+            action deny
+            status 406
+            score 10
+            category custom
+            msg "Blocked evil payload"
+        }
+    }
+}
+http://coraza.example.test:8080 {
+    coraza_waf {
+        load_owasp_crs
+        directives `
+            SecRuleEngine DetectionOnly
+            SecRequestBodyAccess On
+            SecRule REQUEST_URI "@rx /admin-secret" "id:20001,deny,status:403,msg:'Admin blocked'"
+        `
+    }
+    reverse_proxy 127.0.0.1:9001
+}
+"#,
+    )
+    .unwrap();
+
+    // Order must be: Waf (0) < RateLimit (1) < ReverseProxy (5)
+    let routes = &config.sites[0].routes;
+    assert_eq!(routes.len(), 3);
+    match &routes[0].action {
+        crate::routes::HttpAction::Waf(waf) => {
+            assert_eq!(waf.mode, crate::waf::WafMode::On);
+            assert!(waf.preset_owasp);
+            assert_eq!(waf.anomaly_threshold, 7);
+            assert_eq!(waf.status, 403);
+            assert!(waf.inspect_body);
+            assert_eq!(waf.max_body_bytes, 65536);
+            assert_eq!(
+                waf.body_limit_action,
+                crate::waf::WafBodyLimitAction::Reject
+            );
+            assert_eq!(waf.exclude_paths, ["/healthz", "/metrics"]);
+            assert_eq!(waf.exclude_rules, [942100, 941100]);
+            assert_eq!(waf.exclude_categories, ["protocol"]);
+            assert_eq!(waf.exclude_ips, ["127.0.0.1", "10.0.0.0/8"]);
+            assert_eq!(waf.rules.len(), 1);
+            assert_eq!(waf.rules[0].id, 10001);
+            assert_eq!(
+                waf.rules[0].targets,
+                [crate::waf::WafTarget::Uri, crate::waf::WafTarget::Query]
+            );
+            assert_eq!(waf.rules[0].status, Some(406));
+            assert_eq!(waf.rules[0].score, 10);
+            assert_eq!(waf.rules[0].msg, "Blocked evil payload");
+        }
+        other => panic!("expected Waf first, got {other:?}"),
+    }
+    assert!(matches!(
+        routes[1].action,
+        crate::routes::HttpAction::RateLimit(_)
+    ));
+    assert!(matches!(
+        routes[2].action,
+        crate::routes::HttpAction::ReverseProxy { .. }
+    ));
+
+    let coraza_routes = &config.sites[1].routes;
+    assert_eq!(coraza_routes.len(), 2);
+    match &coraza_routes[0].action {
+        crate::routes::HttpAction::Waf(waf) => {
+            assert_eq!(waf.mode, crate::waf::WafMode::DetectionOnly);
+            assert!(waf.preset_owasp);
+            assert!(waf.inspect_body);
+            assert!(waf.rules.iter().any(|r| r.id == 20001));
+        }
+        other => panic!("expected Waf from coraza_waf, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn caddyfile_load_tracks_waf_rules_file_and_seclang_include_in_source_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "raddy-caddyfile-waf-sources-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let extra_conf = dir.join("extra.conf");
+    let main_conf = dir.join("custom.conf");
+    let caddyfile = dir.join("Caddyfile");
+    std::fs::write(
+        &extra_conf,
+        "SecRule REQUEST_URI \"@rx /nested\" \"id:30002,deny,status:403\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_conf,
+        "Include extra.conf\nSecRule REQUEST_URI \"@rx /blocked\" \"id:30001,deny,status:403\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &caddyfile,
+        r#"
+http://waf-file.example.test:8080 {
+    waf {
+        rules_file custom.conf
+    }
+    reverse_proxy 127.0.0.1:9000
+}
+"#,
+    )
+    .unwrap();
+
+    let config = crate::config::Config::load(&caddyfile).await.unwrap();
+    let canonical_main = std::fs::canonicalize(&main_conf).unwrap();
+    assert!(
+        config.source_files.contains(&canonical_main),
+        "expected {} in {:?}",
+        canonical_main.display(),
+        config.source_files
+    );
+
+    // Direct caddyfile::parse_file also records referenced WAF files in source_files.
+    let direct = crate::caddyfile::parse_file(&caddyfile).unwrap();
+    assert!(
+        direct.source_files.contains(&canonical_main),
+        "expected {} in {:?}",
+        canonical_main.display(),
+        direct.source_files
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_dns_hostup_and_hostup_block_with_env_token_set_default_provider() {
+    // SAFETY: unique test-only environment variables not touched by any other test.
+    unsafe {
+        std::env::set_var("RADDY_TEST_HOSTUP_DNS_ENV_TOKEN", "hu-from-dns-env");
+        std::env::set_var("RADDY_TEST_HOSTUP_BLK_ENV_TOKEN", "hu-from-blk-env");
+    }
+
+    let dns_cfg = parse(
+        r#"
+{
+    email ops@example.com
+    dns hostup {
+        api_token_env RADDY_TEST_HOSTUP_DNS_ENV_TOKEN
+    }
+}
+*.wild.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        dns_cfg.default_dns_provider,
+        Some(crate::config::DnsChallengeProvider::Hostup)
+    );
+    assert_eq!(
+        dns_cfg.effective_dns_provider(&dns_cfg.sites[0]),
+        Some(crate::config::DnsChallengeProvider::Hostup)
+    );
+    assert_eq!(
+        dns_cfg.hostup_config().unwrap().api_token,
+        "hu-from-dns-env"
+    );
+
+    let blk_cfg = parse(
+        r#"
+{
+    email ops@example.com
+    hostup {
+        api_token_env RADDY_TEST_HOSTUP_BLK_ENV_TOKEN
+    }
+}
+*.wild2.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+cf.example.com {
+    tls {
+        dns cloudflare cf-scoped-token-0123456789abcdef01234567
+    }
+    reverse_proxy 127.0.0.1:8081
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        blk_cfg.default_dns_provider,
+        Some(crate::config::DnsChallengeProvider::Hostup)
+    );
+    assert_eq!(
+        blk_cfg.effective_dns_provider(&blk_cfg.sites[0]),
+        Some(crate::config::DnsChallengeProvider::Hostup)
+    );
+    assert_eq!(
+        blk_cfg.effective_dns_provider(&blk_cfg.sites[1]),
+        Some(crate::config::DnsChallengeProvider::Cloudflare)
+    );
+    assert_eq!(
+        blk_cfg.hostup_config().unwrap().api_token,
+        "hu-from-blk-env"
+    );
+
+    unsafe {
+        std::env::remove_var("RADDY_TEST_HOSTUP_DNS_ENV_TOKEN");
+        std::env::remove_var("RADDY_TEST_HOSTUP_BLK_ENV_TOKEN");
+    }
+}
+
+#[test]
+fn order_directive_validates_position_syntax() {
+    parse(
+        r#"
+{
+    order waf first
+    order coraza_waf last
+    order rate_limit before reverse_proxy
+    order waf after header
+}
+http://a.example.test:8080 {
+    respond ok
+}
+"#,
+    )
+    .unwrap();
+
+    for invalid in [
+        "{ order waf anything_here }\nhttp://a:8080 { respond ok }",
+        "{ order waf first extra }\nhttp://a:8080 { respond ok }",
+        "{ order waf before }\nhttp://a:8080 { respond ok }",
+        "{ order waf before a b }\nhttp://a:8080 { respond ok }",
+        "{ order unknown first }\nhttp://a:8080 { respond ok }",
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");
     }
