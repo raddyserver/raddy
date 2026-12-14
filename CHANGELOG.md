@@ -4,6 +4,18 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.6] - 2026-12-15
+
+### Added
+
+- **Per-route `h2c` stream concurrency control (`max_streams_per_conn`)**: Added `max_streams_per_conn <1|auto|0|N>` inside `reverse_proxy` and `reverse_proxy { transport http { ... } }` (JSON: `proxy.h2c_max_streams_per_conn` or alias `max_streams_per_conn`) to control HTTP/2 cleartext upstream stream multiplexing per route (`1` = isolated nginx-style keepalive reuse, `auto`/`0` = peer `SETTINGS_MAX_CONCURRENT_STREAMS` multiplexing, `>= 2` = capped multiplexing `min(N, peer SETTINGS)`).
+
+### Changed
+
+- **Eliminated `h2c` HTTP/2 flow-control head-of-line blocking by default (`src/h2c_pool.rs`, `src/server.rs`)**:
+  - Defaulted `h2c://` and `h2c+unix//` upstreams to `max_streams_per_conn = 1` (dedicated upstream `h2c` connection per active stream with warm keepalive reuse up to 256 idle connections, 90s idle TTL, unbounded active concurrency, parallel cold dials without `FIRST_SETTINGS_WAIT`, and clean discard on aborted/errored streams), preventing stalled XHTTP/gRPC streams from freezing sibling tunnels via connection-level HTTP/2 flow-control windows in either download or upload direction.
+  - Raised multiplexed `h2c` pool ceiling (`MAX_H2C_CONNS`) from `256` to `1,024`, bumped outbound `h2c` `INITIAL_CONN_WINDOW` from `2 MiB` to `512 MiB` (zero upfront RAM cost), outbound `https://` HTTP/2 initial connection window to `64 MiB`, and inbound client HTTP/2 initial connection window to `16 MiB`.
+
 ## [0.6.0-rc.5] - 2026-12-15
 
 ### Security
@@ -208,6 +220,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.0-rc.6]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.5...v0.6.0-rc.6
 [0.6.0-rc.5]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.4...v0.6.0-rc.5
 [0.6.0-rc.4]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.3...v0.6.0-rc.4
 [0.6.0-rc.3]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.2...v0.6.0-rc.3

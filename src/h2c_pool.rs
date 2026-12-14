@@ -1,10 +1,11 @@
 #[cfg(unix)]
 use std::path::Path;
 use std::{
+    collections::VecDeque,
     future::poll_fn,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
@@ -23,6 +24,7 @@ use hyper_util::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::Notify,
+    task::JoinHandle,
 };
 use tower_service::Service;
 
@@ -32,8 +34,10 @@ use crate::{
 };
 
 const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
-const INITIAL_CONN_WINDOW: u32 = 2 * 1024 * 1024;
-const MAX_H2C_CONNS: usize = 256;
+const INITIAL_CONN_WINDOW: u32 = 512 * 1024 * 1024;
+const MAX_H2C_CONNS: usize = 1024;
+const MAX_IDLE_H2C_CONNS: usize = 256;
+pub(crate) const DEFAULT_MAX_STREAMS_PER_CONN: usize = 1;
 const INITIAL_MAX_STREAMS: usize = 100;
 const DEFAULT_UNBOUNDED_MAX_STREAMS: usize = 256;
 const FIRST_SETTINGS_WAIT: Duration = Duration::from_millis(10);
@@ -128,12 +132,23 @@ fn h2_builder(config: H2Config, is_unix: bool) -> http2::Builder<TokioExecutor> 
 struct ConnState {
     in_flight: AtomicUsize,
     max_streams: AtomicUsize,
+    configured_max_streams: Option<usize>,
     goaway_received: AtomicBool,
     last_used_ms: AtomicU64,
     waiters: Arc<AtomicUsize>,
     slot_freed: Arc<Notify>,
     first_settings_seen: AtomicBool,
     first_settings_notify: Arc<Notify>,
+}
+
+impl ConnState {
+    #[inline]
+    fn effective_max_streams(&self, peer_limit: usize) -> usize {
+        match self.configured_max_streams {
+            Some(cap) => peer_limit.min(cap),
+            None => peer_limit,
+        }
+    }
 }
 
 struct WaiterGuard<'a>(&'a AtomicUsize);
@@ -151,38 +166,243 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+struct ExclusiveIdle {
+    idle: Mutex<VecDeque<(u64, Active)>>,
+    sweeper: OnceLock<JoinHandle<()>>,
+}
+
+impl Default for ExclusiveIdle {
+    fn default() -> Self {
+        Self {
+            idle: Mutex::new(VecDeque::new()),
+            sweeper: OnceLock::new(),
+        }
+    }
+}
+
+impl Drop for ExclusiveIdle {
+    fn drop(&mut self) {
+        if let Some(task) = self.sweeper.get() {
+            task.abort();
+        }
+    }
+}
+
+impl ExclusiveIdle {
+    #[inline]
+    fn is_idle_usable(active: &Active) -> bool {
+        active.is_usable() && active.state.max_streams.load(Ordering::Acquire) > 0
+    }
+
+    async fn take_ready(&self) -> Option<Active> {
+        loop {
+            let candidate = {
+                let mut evicted = Vec::new();
+                let picked = {
+                    let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    let now_ms = monotonic_ms();
+                    while idle.front().is_some_and(|(since_ms, conn)| {
+                        now_ms.saturating_sub(*since_ms) >= IDLE_EVICT_MS
+                            || !Self::is_idle_usable(conn)
+                    }) {
+                        if let Some((_, conn)) = idle.pop_front() {
+                            evicted.push(conn);
+                        }
+                    }
+                    let mut found = None;
+                    while let Some((since_ms, conn)) = idle.pop_back() {
+                        if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS
+                            && Self::is_idle_usable(&conn)
+                        {
+                            found = Some(conn);
+                            break;
+                        }
+                        evicted.push(conn);
+                    }
+                    found
+                };
+                drop(evicted);
+                picked
+            };
+            let mut active = candidate?;
+            match poll_fn(|cx| Poll::Ready(active.tx.poll_ready(cx))).await {
+                Poll::Ready(Ok(())) => return Some(active),
+                Poll::Ready(Err(_)) => drop(active),
+                Poll::Pending => {
+                    // Yield once in case the h2 driver task is finishing stream cleanup
+                    // immediately after the previous sequential request released its permit.
+                    tokio::task::yield_now().await;
+                    match poll_fn(|cx| Poll::Ready(active.tx.poll_ready(cx))).await {
+                        Poll::Ready(Ok(())) => return Some(active),
+                        Poll::Ready(Err(_)) | Poll::Pending => drop(active),
+                    }
+                }
+            }
+        }
+    }
+
+    fn put(self: &Arc<Self>, active: Active) {
+        if !Self::is_idle_usable(&active) {
+            return;
+        }
+        let now_ms = monotonic_ms();
+        active.state.last_used_ms.store(now_ms, Ordering::Relaxed);
+        let mut evicted = Vec::new();
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            while idle.front().is_some_and(|(since_ms, conn)| {
+                now_ms.saturating_sub(*since_ms) >= IDLE_EVICT_MS || !Self::is_idle_usable(conn)
+            }) {
+                if let Some((_, conn)) = idle.pop_front() {
+                    evicted.push(conn);
+                }
+            }
+            if idle.len() >= MAX_IDLE_H2C_CONNS {
+                let mut kept = VecDeque::with_capacity(idle.len());
+                while let Some((since_ms, conn)) = idle.pop_front() {
+                    if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS
+                        && Self::is_idle_usable(&conn)
+                    {
+                        kept.push_back((since_ms, conn));
+                    } else {
+                        evicted.push(conn);
+                    }
+                }
+                *idle = kept;
+                if idle.len() >= MAX_IDLE_H2C_CONNS
+                    && let Some((_, conn)) = idle.pop_front()
+                {
+                    evicted.push(conn);
+                }
+            }
+            idle.push_back((now_ms, active));
+        }
+        drop(evicted);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.sweeper.get_or_init(|| {
+                let pool = Arc::downgrade(self);
+                handle.spawn(async move {
+                    loop {
+                        let Some(pool) = pool.upgrade() else { break };
+                        let mut evicted = Vec::new();
+                        let sleep_ms = {
+                            let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+                            let now_ms = monotonic_ms();
+                            let mut kept = VecDeque::with_capacity(idle.len());
+                            while let Some((since_ms, conn)) = idle.pop_front() {
+                                if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS
+                                    && Self::is_idle_usable(&conn)
+                                {
+                                    kept.push_back((since_ms, conn));
+                                } else {
+                                    evicted.push(conn);
+                                }
+                            }
+                            *idle = kept;
+                            idle.front().map_or(IDLE_EVICT_MS, |(since_ms, _)| {
+                                IDLE_EVICT_MS
+                                    .saturating_sub(now_ms.saturating_sub(*since_ms))
+                                    .max(1)
+                            })
+                        };
+                        drop(evicted);
+                        drop(pool);
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    }
+                })
+            });
+        }
+    }
+}
+
+enum PermitInner {
+    Multiplexed {
+        state: Arc<ConnState>,
+    },
+    Exclusive {
+        idle: Weak<ExclusiveIdle>,
+        active: Option<Active>,
+        discard: AtomicBool,
+    },
+}
+
 /// RAII stream-slot permit for a single HTTP/2 stream on a pooled h2c connection.
 ///
 /// Held as an `Arc<H2StreamPermit>` by both the outbound request body (`PermitBody`)
-/// and the inbound response body (`UpstreamBody` in `server.rs`), so `in_flight`
-/// tracks the exact full stream lifetime across bidirectional uploads and streaming
-/// responses.
+/// and the inbound response body (`UpstreamBody` in `server.rs`), so stream lifetime
+/// is tracked accurately across bidirectional uploads and streaming responses.
+///
+/// In `Exclusive` mode (`max_streams_per_conn == 1`), dropping the last `Arc` returns
+/// a healthy, cleanly finished connection to the warm idle cache (or discards it if
+/// `mark_discard()` was called on error/timeout/abort). In `Multiplexed` mode, it
+/// decrements `in_flight` and wakes parked waiters.
 pub(crate) struct H2StreamPermit {
-    state: Arc<ConnState>,
+    inner: PermitInner,
+}
+
+impl H2StreamPermit {
+    pub(crate) fn mark_discard(&self) {
+        if let PermitInner::Exclusive { discard, .. } = &self.inner {
+            discard.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Drop for H2StreamPermit {
     fn drop(&mut self) {
-        self.state
-            .last_used_ms
-            .store(monotonic_ms(), Ordering::Relaxed);
-        let prev = self.state.in_flight.fetch_sub(1, Ordering::SeqCst);
-        if prev >= self.state.max_streams.load(Ordering::Acquire)
-            || self.state.waiters.load(Ordering::SeqCst) > 0
-        {
-            self.state.slot_freed.notify_waiters();
+        match &mut self.inner {
+            PermitInner::Multiplexed { state } => {
+                state.last_used_ms.store(monotonic_ms(), Ordering::Relaxed);
+                let prev = state.in_flight.fetch_sub(1, Ordering::SeqCst);
+                if prev >= state.max_streams.load(Ordering::Acquire)
+                    || state.waiters.load(Ordering::SeqCst) > 0
+                {
+                    state.slot_freed.notify_waiters();
+                }
+            }
+            PermitInner::Exclusive {
+                idle,
+                active,
+                discard,
+            } => {
+                if discard.load(Ordering::Acquire) {
+                    let _ = active.take();
+                    return;
+                }
+                if let Some(conn) = active.take()
+                    && ExclusiveIdle::is_idle_usable(&conn)
+                    && let Some(pool) = idle.upgrade()
+                {
+                    pool.put(conn);
+                }
+            }
         }
     }
 }
 
 struct PermitBody {
-    inner: Body,
-    _permit: Arc<H2StreamPermit>,
+    inner: Option<Body>,
+    permit: Arc<H2StreamPermit>,
+    finished: bool,
 }
 
 impl PermitBody {
-    fn into_inner(self) -> Body {
-        self.inner
+    fn into_inner(mut self) -> Body {
+        self.finished = true;
+        self.inner.take().unwrap_or_else(empty_body)
+    }
+}
+
+impl Drop for PermitBody {
+    fn drop(&mut self) {
+        if !self.finished
+            && self
+                .inner
+                .as_ref()
+                .is_some_and(|body| !hyper::body::Body::is_end_stream(body))
+        {
+            self.permit.mark_discard();
+        }
     }
 }
 
@@ -194,15 +414,43 @@ impl hyper::body::Body for PermitBody {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let this = self.as_mut().get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            this.finished = true;
+            return Poll::Ready(None);
+        };
+        match Pin::new(&mut *inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if inner.is_end_stream() {
+                    this.finished = true;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.finished = true;
+                this.permit.mark_discard();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                this.finished = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.finished
+            || self
+                .inner
+                .as_ref()
+                .is_none_or(hyper::body::Body::is_end_stream)
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
+        self.inner
+            .as_ref()
+            .map_or_else(hyper::body::SizeHint::default, hyper::body::Body::size_hint)
     }
 }
 
@@ -250,13 +498,13 @@ impl<S> H2FrameSnooper<S> {
     fn finish_settings(&self, saw_max_streams: bool) {
         let was_first = !self.state.first_settings_seen.swap(true, Ordering::AcqRel);
         if was_first && !saw_max_streams {
-            let prev = self
+            let effective = self
                 .state
-                .max_streams
-                .swap(DEFAULT_UNBOUNDED_MAX_STREAMS, Ordering::AcqRel);
+                .effective_max_streams(DEFAULT_UNBOUNDED_MAX_STREAMS);
+            let prev = self.state.max_streams.swap(effective, Ordering::AcqRel);
             self.last_peer_max_streams
                 .store(DEFAULT_UNBOUNDED_MAX_STREAMS, Ordering::Release);
-            if DEFAULT_UNBOUNDED_MAX_STREAMS > prev {
+            if effective > prev {
                 self.state.slot_freed.notify_waiters();
             }
         }
@@ -365,10 +613,12 @@ impl<S> H2FrameSnooper<S> {
                             ]);
                             if id == H2_SETTING_MAX_CONCURRENT_STREAMS {
                                 *saw_max_streams = true;
-                                let new_max = val as usize;
+                                let peer_max = val as usize;
+                                let new_max = self.state.effective_max_streams(peer_max);
                                 let prev = self.state.max_streams.swap(new_max, Ordering::AcqRel);
-                                if new_max > 0 {
-                                    self.last_peer_max_streams.store(new_max, Ordering::Release);
+                                if peer_max > 0 {
+                                    self.last_peer_max_streams
+                                        .store(peer_max, Ordering::Release);
                                 }
                                 if new_max > prev {
                                     self.state.slot_freed.notify_waiters();
@@ -465,7 +715,9 @@ fn try_acquire_slot(state: &Arc<ConnState>) -> Option<Arc<H2StreamPermit>> {
                 }
                 state.last_used_ms.store(monotonic_ms(), Ordering::Relaxed);
                 return Some(Arc::new(H2StreamPermit {
-                    state: state.clone(),
+                    inner: PermitInner::Multiplexed {
+                        state: state.clone(),
+                    },
                 }));
             }
             Err(actual) => cur = actual,
@@ -486,32 +738,241 @@ impl Active {
     }
 }
 
-/// Per-upstream HTTP/2 cleartext (h2c) connection pool.
-///
-/// Keyed strictly by `Upstream` rather than client request `:authority`, so wildcard
-/// or multi-host sites multiplex traffic over shared HTTP/2 connections instead of
-/// spawning one connection per distinct `Host` header. Tracks exact per-connection
-/// in-flight stream counts against the peer's advertised `SETTINGS_MAX_CONCURRENT_STREAMS`
-/// (snooped passively at zero copy cost) and scales out to additional connections (up to
-/// `MAX_H2C_CONNS`) instead of blocking new streams behind long-lived gRPC/XHTTP tunnels.
-pub(crate) struct Pool {
+struct MultiplexedPool {
     active: Mutex<Vec<Active>>,
     next_generation: AtomicU64,
     last_peer_max_streams: Arc<AtomicUsize>,
+    configured_max_streams: Option<usize>,
     waiters: Arc<AtomicUsize>,
     slot_freed: Arc<Notify>,
     dial: tokio::sync::Mutex<()>,
 }
 
-impl Default for Pool {
-    fn default() -> Self {
+impl MultiplexedPool {
+    fn new(configured_max_streams: Option<usize>) -> Self {
         Self {
             active: Mutex::new(Vec::new()),
             next_generation: AtomicU64::new(0),
             last_peer_max_streams: Arc::new(AtomicUsize::new(0)),
+            configured_max_streams,
             waiters: Arc::new(AtomicUsize::new(0)),
             slot_freed: Arc::new(Notify::new()),
             dial: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+enum PoolInner {
+    Exclusive {
+        idle: Arc<ExclusiveIdle>,
+        next_generation: AtomicU64,
+    },
+    Multiplexed(MultiplexedPool),
+}
+
+/// Per-upstream HTTP/2 cleartext (h2c) connection pool.
+///
+/// Supports two modes configured via `max_streams_per_conn`:
+/// - `1` (`Exclusive`, default): nginx-style isolated 1-active-stream-per-connection
+///   keepalive reuse (unbounded active concurrency, up to `MAX_IDLE_H2C_CONNS` warm idle
+///   connections with 90s TTL, parallel dials), eliminating HTTP/2 connection-level
+///   flow-control head-of-line blocking in both download and upload directions.
+/// - `0` (`auto`) or `>= 2` (`Multiplexed`): shares pooled connections across concurrent
+///   streams up to `min(configured_cap, peer SETTINGS_MAX_CONCURRENT_STREAMS)` with passive
+///   zero-copy `SETTINGS`/`GOAWAY` snooping and automatic scale-out up to `MAX_H2C_CONNS`.
+pub(crate) struct Pool {
+    inner: PoolInner,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if let PoolInner::Exclusive { idle, .. } = &self.inner
+            && let Some(task) = idle.sweeper.get()
+        {
+            task.abort();
+        }
+    }
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self::with_max_streams_per_conn(DEFAULT_MAX_STREAMS_PER_CONN)
+    }
+}
+
+impl Pool {
+    pub(crate) fn with_max_streams_per_conn(max_streams_per_conn: usize) -> Self {
+        match max_streams_per_conn {
+            1 => Self {
+                inner: PoolInner::Exclusive {
+                    idle: Arc::new(ExclusiveIdle::default()),
+                    next_generation: AtomicU64::new(0),
+                },
+            },
+            0 => Self {
+                inner: PoolInner::Multiplexed(MultiplexedPool::new(None)),
+            },
+            cap => Self {
+                inner: PoolInner::Multiplexed(MultiplexedPool::new(Some(cap))),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn active_in_flight(&self) -> Vec<(u64, usize, usize)> {
+        match &self.inner {
+            PoolInner::Multiplexed(pool) => pool.active_in_flight(),
+            PoolInner::Exclusive { .. } => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn exclusive_idle_len(&self) -> usize {
+        match &self.inner {
+            PoolInner::Exclusive { idle, .. } => {
+                idle.idle.lock().unwrap_or_else(|e| e.into_inner()).len()
+            }
+            PoolInner::Multiplexed(_) => 0,
+        }
+    }
+
+    async fn dial_exclusive(
+        next_generation: &AtomicU64,
+        target: H2cTarget<'_>,
+        h2_config: H2Config,
+    ) -> Result<Active, BoxError> {
+        let is_unix = target.is_unix();
+        crate::metrics::global()
+            .total_pool_dials
+            .fetch_add(1, Ordering::Relaxed);
+        let state = Arc::new(ConnState {
+            in_flight: AtomicUsize::new(0),
+            max_streams: AtomicUsize::new(1),
+            configured_max_streams: Some(1),
+            goaway_received: AtomicBool::new(false),
+            last_used_ms: AtomicU64::new(monotonic_ms()),
+            waiters: Arc::new(AtomicUsize::new(0)),
+            slot_freed: Arc::new(Notify::new()),
+            first_settings_seen: AtomicBool::new(false),
+            first_settings_notify: Arc::new(Notify::new()),
+        });
+        let stream = target.dial().await?;
+        let snooped = H2FrameSnooper::new(stream, state.clone(), Arc::new(AtomicUsize::new(0)));
+        let (mut tx, conn) = h2_builder(h2_config, is_unix)
+            .handshake(TokioIo::new(snooped))
+            .await?;
+        let conn_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = conn.await {
+                tracing::debug!(%error, "h2c exclusive upstream connection closed");
+            }
+            conn_state.goaway_received.store(true, Ordering::Release);
+        });
+        tx.ready().await?;
+        let generation = next_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        Ok(Active {
+            generation,
+            tx,
+            state,
+        })
+    }
+
+    pub(crate) async fn request(
+        &self,
+        target: H2cTarget<'_>,
+        mut request: Request<Body>,
+        h2_config: H2Config,
+    ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), BoxError> {
+        match &self.inner {
+            PoolInner::Multiplexed(pool) => pool.request(target, request, h2_config).await,
+            PoolInner::Exclusive {
+                idle,
+                next_generation,
+            } => {
+                let replay_parts = clone_empty_request_parts(&request);
+                for attempt in 0..4 {
+                    let (active, reused) = if attempt == 0 {
+                        match idle.take_ready().await {
+                            Some(conn) => (conn, true),
+                            None => (
+                                Self::dial_exclusive(next_generation, target, h2_config).await?,
+                                false,
+                            ),
+                        }
+                    } else {
+                        (
+                            Self::dial_exclusive(next_generation, target, h2_config).await?,
+                            false,
+                        )
+                    };
+                    struct DiscardOnDrop<'a> {
+                        permit: &'a H2StreamPermit,
+                        armed: bool,
+                    }
+                    impl Drop for DiscardOnDrop<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                self.permit.mark_discard();
+                            }
+                        }
+                    }
+
+                    let mut tx = active.tx.clone();
+                    let permit = Arc::new(H2StreamPermit {
+                        inner: PermitInner::Exclusive {
+                            idle: Arc::downgrade(idle),
+                            active: Some(active),
+                            discard: AtomicBool::new(false),
+                        },
+                    });
+                    let mut discard_guard = DiscardOnDrop {
+                        permit: &permit,
+                        armed: true,
+                    };
+                    let wrapped = wrap_request(request, &permit);
+                    match tx.try_send_request(wrapped).await {
+                        Ok(response) => {
+                            discard_guard.armed = false;
+                            drop(discard_guard);
+                            if reused {
+                                crate::metrics::global()
+                                    .total_pool_hits
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Ok((response, permit));
+                        }
+                        Err(mut error) => {
+                            drop(discard_guard);
+                            match error.take_message() {
+                                Some(unsent) if attempt < 3 => {
+                                    request = unwrap_request(unsent);
+                                    drop(permit);
+                                }
+                                Some(unsent) => {
+                                    drop(unsent);
+                                    drop(permit);
+                                    return Err(error.into_error().into());
+                                }
+                                None => {
+                                    drop(permit);
+                                    let err = error.into_error();
+                                    if attempt < 3
+                                        && is_refused_stream(&err)
+                                        && let Some(parts) = replay_parts.clone()
+                                    {
+                                        request = Request::from_parts(parts, empty_body());
+                                        continue;
+                                    }
+                                    return Err(err.into());
+                                }
+                            }
+                        }
+                    }
+                }
+                unreachable!("h2c exclusive request retry loop always returns by attempt 3")
+            }
         }
     }
 }
@@ -537,8 +998,9 @@ fn wrap_request(request: Request<Body>, permit: &Arc<H2StreamPermit>) -> Request
     Request::from_parts(
         parts,
         PermitBody {
-            inner: body,
-            _permit: permit.clone(),
+            inner: Some(body),
+            permit: permit.clone(),
+            finished: false,
         },
     )
 }
@@ -587,7 +1049,7 @@ fn prune_active(guard: &mut Vec<Active>, now_ms: u64, evicted: &mut Vec<Active>)
     }
 }
 
-impl Pool {
+impl MultiplexedPool {
     fn live_count(&self) -> usize {
         let mut evicted = Vec::new();
         let len = {
@@ -735,14 +1197,19 @@ impl Pool {
             .fetch_add(1, Ordering::Relaxed);
         let initial_peer_max = self.last_peer_max_streams.load(Ordering::Acquire);
         let wait_first_settings = initial_peer_max == 0;
-        let initial_limit = if initial_peer_max > 0 {
+        let peer_initial = if initial_peer_max > 0 {
             initial_peer_max
         } else {
             INITIAL_MAX_STREAMS
         };
+        let initial_limit = match self.configured_max_streams {
+            Some(cap) => peer_initial.min(cap),
+            None => peer_initial,
+        };
         let state = Arc::new(ConnState {
             in_flight: AtomicUsize::new(0),
             max_streams: AtomicUsize::new(initial_limit),
+            configured_max_streams: self.configured_max_streams,
             goaway_received: AtomicBool::new(false),
             last_used_ms: AtomicU64::new(monotonic_ms()),
             waiters: self.waiters.clone(),
@@ -894,7 +1361,7 @@ impl Pool {
         }
     }
 
-    pub(crate) async fn request(
+    async fn request(
         &self,
         target: H2cTarget<'_>,
         mut request: Request<Body>,
@@ -1046,7 +1513,7 @@ mod tests {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         connector.set_nodelay(true);
-        let pool = Arc::new(Pool::default());
+        let pool = Arc::new(Pool::with_max_streams_per_conn(0));
         let target: Uri = format!("http://{addr}/").parse().unwrap();
 
         let mut tasks = tokio::task::JoinSet::new();
@@ -1120,7 +1587,7 @@ mod tests {
 
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
-        let pool = Pool::default();
+        let pool = Pool::with_max_streams_per_conn(0);
         let target: Uri = format!("http://{addr}/").parse().unwrap();
 
         let req1 = Request::get("http://a.example/1")
@@ -1217,7 +1684,7 @@ mod tests {
 
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
-        let pool = Arc::new(Pool::default());
+        let pool = Arc::new(Pool::with_max_streams_per_conn(0));
         let target: Uri = format!("http://{addr}/").parse().unwrap();
 
         let slow_pool = pool.clone();
@@ -1316,7 +1783,7 @@ mod tests {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         connector.set_nodelay(true);
-        let pool = Arc::new(Pool::default());
+        let pool = Arc::new(Pool::with_max_streams_per_conn(0));
         let target: Uri = format!("http://{addr}/").parse().unwrap();
 
         let mut tasks = tokio::task::JoinSet::new();
@@ -1390,7 +1857,7 @@ mod tests {
             }
         });
 
-        let pool = Arc::new(Pool::default());
+        let pool = Arc::new(Pool::with_max_streams_per_conn(0));
         let h2_cfg = H2Config {
             keepalive_interval: Some(Duration::from_secs(1)),
             keepalive_timeout: Duration::from_secs(5),
@@ -1445,10 +1912,14 @@ mod tests {
         out
     }
 
-    fn new_test_conn_state(initial: usize) -> (Arc<ConnState>, Arc<AtomicUsize>) {
+    fn new_test_conn_state(
+        initial: usize,
+        configured_max_streams: Option<usize>,
+    ) -> (Arc<ConnState>, Arc<AtomicUsize>) {
         let state = Arc::new(ConnState {
             in_flight: AtomicUsize::new(0),
             max_streams: AtomicUsize::new(initial),
+            configured_max_streams,
             goaway_received: AtomicBool::new(false),
             last_used_ms: AtomicU64::new(monotonic_ms()),
             waiters: Arc::new(AtomicUsize::new(0)),
@@ -1467,7 +1938,7 @@ mod tests {
         //    SETTINGS with multiple pairs including MAX_CONCURRENT_STREAMS=250,
         //    dynamic update to 0 (must not overwrite last_peer_max_streams),
         //    dynamic update to 128 (must notify slot_freed), and GOAWAY.
-        let (state, last_peer) = new_test_conn_state(INITIAL_MAX_STREAMS);
+        let (state, last_peer) = new_test_conn_state(INITIAL_MAX_STREAMS, None);
         let (mut writer, reader) = tokio::io::duplex(4096);
         let mut snooper = H2FrameSnooper::new(reader, state.clone(), last_peer.clone());
 
@@ -1568,7 +2039,7 @@ mod tests {
         assert!(try_acquire_slot(&state).is_none());
 
         // 2. Empty first SETTINGS frame defaults to DEFAULT_UNBOUNDED_MAX_STREAMS (256)
-        let (state2, last_peer2) = new_test_conn_state(INITIAL_MAX_STREAMS);
+        let (state2, last_peer2) = new_test_conn_state(INITIAL_MAX_STREAMS, None);
         let (mut w2, r2) = tokio::io::duplex(256);
         let mut snooper2 = H2FrameSnooper::new(r2, state2.clone(), last_peer2.clone());
         let empty_settings = make_h2_frame(H2_FRAME_SETTINGS, 0x00, 0, &[]);
@@ -1699,7 +2170,7 @@ mod tests {
             })
         };
 
-        let pool = Arc::new(Pool::default());
+        let pool = Arc::new(Pool::with_max_streams_per_conn(0));
         let target = if use_unix {
             #[cfg(unix)]
             {
@@ -1941,7 +2412,7 @@ mod tests {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         connector.set_nodelay(true);
-        let pool = Arc::new(Pool::default());
+        let pool = Arc::new(Pool::with_max_streams_per_conn(0));
         let target: Uri = format!("http://{addr}/").parse().unwrap();
 
         let mut tasks = tokio::task::JoinSet::new();
@@ -1990,7 +2461,7 @@ mod tests {
 
         // 1. Empty first SETTINGS frame resets a previously cached lower `last_peer_max_streams`
         //    to DEFAULT_UNBOUNDED_MAX_STREAMS (256).
-        let (state, last_peer) = new_test_conn_state(INITIAL_MAX_STREAMS);
+        let (state, last_peer) = new_test_conn_state(INITIAL_MAX_STREAMS, None);
         last_peer.store(16, Ordering::Release);
         let (mut w, r) = tokio::io::duplex(256);
         let mut snooper = H2FrameSnooper::new(r, state.clone(), last_peer.clone());
@@ -2004,10 +2475,11 @@ mod tests {
         );
 
         // 2. WaiterGuard + H2StreamPermit::drop notifies waiters even when prev < max_streams
-        let pool = Pool::default();
+        let pool = MultiplexedPool::new(None);
         let s1 = Arc::new(ConnState {
             in_flight: AtomicUsize::new(0),
             max_streams: AtomicUsize::new(10),
+            configured_max_streams: None,
             goaway_received: AtomicBool::new(false),
             last_used_ms: AtomicU64::new(0),
             waiters: pool.waiters.clone(),
@@ -2072,5 +2544,803 @@ mod tests {
         assert_eq!(evicted.len(), 1);
         drop(evicted);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn exclusive_default_isolates_upload_and_download_flow_control_hol() {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use tokio::sync::mpsc;
+
+        // Mock h2c server with a tiny 64 KiB connection receive window.
+        // 3 stalled streams each push >64 KiB upload data (never read by server!) AND receive
+        // >64 KiB download data (never read by client!). In multiplexed mode this fills the
+        // server's connection receive window and freezes all sibling streams; in Exclusive
+        // mode (default 1), streams 4 and 5 MUST complete immediately (<100ms).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stalled_bodies: Arc<Mutex<Vec<Incoming>>> = Arc::new(Mutex::new(Vec::new()));
+        let stalled_bg = stalled_bodies.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let stalled = stalled_bg.clone();
+                tokio::spawn(async move {
+                    let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                    builder
+                        .initial_connection_window_size(65_535)
+                        .initial_stream_window_size(65_535);
+                    let _ = builder
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: Request<Incoming>| {
+                                let stalled = stalled.clone();
+                                async move {
+                                    if req.uri().path().starts_with("/stall") {
+                                        // Hold Incoming unread so server never sends WINDOW_UPDATE
+                                        // for the upload, and stream 128 KiB back unread.
+                                        stalled.lock().unwrap().push(req.into_body());
+                                        let chunks: Vec<Result<Frame<Bytes>, Infallible>> = (0..8)
+                                            .map(|_| {
+                                                Ok(Frame::data(Bytes::from(vec![b'D'; 16_384])))
+                                            })
+                                            .collect();
+                                        return Ok::<_, Infallible>(Response::new(
+                                            StreamBody::new(stream::iter(chunks)).boxed(),
+                                        ));
+                                    }
+                                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                                    Ok::<_, Infallible>(Response::new(
+                                        Full::new(Bytes::from(format!("ok:{}", body.len())))
+                                            .map_err(|e| match e {})
+                                            .boxed(),
+                                    ))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+        let pool = Arc::new(Pool::default());
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        let mut held = Vec::new();
+        for i in 0..3 {
+            let (tx, mut rx) = mpsc::channel::<Result<Frame<Bytes>, BoxError>>(16);
+            // Enqueue 128 KiB (>64 KiB server connection window) and keep upload open!
+            for _ in 0..8 {
+                tx.send(Ok(Frame::data(Bytes::from(vec![b'U'; 16_384]))))
+                    .await
+                    .unwrap();
+            }
+            let req = Request::post(format!("http://hol.test/stall/{i}"))
+                .version(Version::HTTP_2)
+                .body(Body::Boxed(
+                    StreamBody::new(stream::poll_fn(move |cx| rx.poll_recv(cx))).boxed(),
+                ))
+                .unwrap();
+            let (resp, permit) = pool
+                .request(
+                    H2cTarget::Tcp(&connector, &target),
+                    req,
+                    H2Config::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            // Keep both response body AND upload sender open and unread.
+            held.push((tx, resp, permit));
+        }
+        // Let the 3 stalled streams saturate their connection windows.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 4th stream (download) and 5th stream (upload + download) MUST finish immediately!
+        let start = tokio::time::Instant::now();
+        let req4 = Request::get("http://hol.test/fast-get")
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let (r4, p4) = tokio::time::timeout(
+            Duration::from_millis(200),
+            pool.request(
+                H2cTarget::Tcp(&connector, &target),
+                req4,
+                H2Config::default(),
+            ),
+        )
+        .await
+        .expect("4th concurrent stream must not stall behind stalled streams")
+        .unwrap();
+        assert_eq!(r4.into_body().collect().await.unwrap().to_bytes(), "ok:0");
+        drop(p4);
+
+        let upload_payload = Bytes::from(vec![b'X'; 96 * 1024]);
+        let req5 = Request::post("http://hol.test/fast-post")
+            .version(Version::HTTP_2)
+            .body(Body::Full(Some(upload_payload.clone())))
+            .unwrap();
+        let (r5, p5) = tokio::time::timeout(
+            Duration::from_millis(200),
+            pool.request(
+                H2cTarget::Tcp(&connector, &target),
+                req5,
+                H2Config::default(),
+            ),
+        )
+        .await
+        .expect("5th concurrent upload stream must not stall behind stalled streams")
+        .unwrap();
+        assert_eq!(
+            r5.into_body().collect().await.unwrap().to_bytes(),
+            format!("ok:{}", upload_payload.len())
+        );
+        drop(p5);
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "concurrent fast streams took too long: {:?}",
+            start.elapsed()
+        );
+
+        for (_, _, permit) in &held {
+            permit.mark_discard();
+        }
+        drop(held);
+        stalled_bodies.lock().unwrap().clear();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn exclusive_default_warm_keepalive_reuses_single_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _ = h2_server::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(|req: Request<Incoming>| async move {
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                                    req.uri().path().to_owned(),
+                                ))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+        let pool = Pool::default();
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        let hits_before = crate::metrics::global()
+            .total_pool_hits
+            .load(Ordering::Relaxed);
+        for i in 0..5 {
+            let req = Request::get(format!("http://keepalive.test/{i}"))
+                .version(Version::HTTP_2)
+                .body(empty_body())
+                .unwrap();
+            let (resp, permit) = pool
+                .request(
+                    H2cTarget::Tcp(&connector, &target),
+                    req,
+                    H2Config::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes(),
+                format!("/{i}")
+            );
+            drop(permit);
+            // Wait briefly for PermitBody to drop on the h2 task and return the conn to idle.
+            for _ in 0..20 {
+                if pool.exclusive_idle_len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let hits_after = crate::metrics::global()
+            .total_pool_hits
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "sequential requests must reuse 1 warm h2c connection"
+        );
+        assert!(
+            hits_after.saturating_sub(hits_before) >= 4,
+            "expected >= 4 pool hits, got {}",
+            hits_after.saturating_sub(hits_before)
+        );
+        assert_eq!(pool.exclusive_idle_len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn exclusive_aborted_response_and_upload_discard_connection() {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use tokio::sync::mpsc;
+
+        type HoldSenders = Arc<Mutex<Vec<mpsc::Sender<Result<Frame<Bytes>, Infallible>>>>>;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let hold_senders: HoldSenders = Arc::new(Mutex::new(Vec::new()));
+        let hold_bg = hold_senders.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                let hold = hold_bg.clone();
+                tokio::spawn(async move {
+                    let _ = h2_server::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: Request<Incoming>| {
+                                let hold = hold.clone();
+                                async move {
+                                    if req.uri().path() == "/stream" {
+                                        let (tx, mut rx) =
+                                            mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
+                                        tx.send(Ok(Frame::data(Bytes::from(format!(
+                                            "conn-{conn_id}"
+                                        )))))
+                                        .await
+                                        .unwrap();
+                                        hold.lock().unwrap().push(tx);
+                                        return Ok::<_, Infallible>(Response::new(
+                                            StreamBody::new(stream::poll_fn(move |cx| {
+                                                rx.poll_recv(cx)
+                                            }))
+                                            .boxed(),
+                                        ));
+                                    }
+                                    if req.uri().path() == "/upload" {
+                                        // Return headers immediately while client upload is still open.
+                                        tokio::spawn(async move {
+                                            let _ = req.into_body().collect().await;
+                                        });
+                                        return Ok::<_, Infallible>(Response::new(
+                                            Full::new(Bytes::from(format!("upload-{conn_id}")))
+                                                .map_err(|e| match e {})
+                                                .boxed(),
+                                        ));
+                                    }
+                                    Ok::<_, Infallible>(Response::new(
+                                        Full::new(Bytes::from(format!("ok-{conn_id}")))
+                                            .map_err(|e| match e {})
+                                            .boxed(),
+                                    ))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+        let pool = Pool::default();
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        // 1. Aborted response body (mark_discard called as UpstreamBody::drop does):
+        let req1 = Request::get("http://discard.test/stream")
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let (mut resp1, permit1) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req1,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        let first = resp1
+            .body_mut()
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(first, "conn-1");
+        permit1.mark_discard();
+        drop(resp1);
+        drop(permit1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            pool.exclusive_idle_len(),
+            0,
+            "discarded response conn must NOT return to idle"
+        );
+
+        // 2. Aborted upload body: open an upload stream whose response headers arrive first,
+        //    then fail the upload body with an error frame so PermitBody marks discard!
+        let (tx, mut rx) = mpsc::channel::<Result<Frame<Bytes>, BoxError>>(2);
+        tx.send(Ok(Frame::data(Bytes::from_static(b"part1"))))
+            .await
+            .unwrap();
+        let req2 = Request::post("http://discard.test/upload")
+            .version(Version::HTTP_2)
+            .body(Body::Boxed(
+                StreamBody::new(stream::poll_fn(move |cx| rx.poll_recv(cx))).boxed(),
+            ))
+            .unwrap();
+        let (resp2, permit2) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req2,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp2.into_body().collect().await.unwrap().to_bytes(),
+            "upload-2"
+        );
+        // Response finished, but upload is still open -> now fail the upload so PermitBody
+        // receives Poll::Ready(Some(Err(_))) and marks the connection for discard.
+        tx.send(Err("client upload aborted".into())).await.unwrap();
+        drop(tx);
+        drop(permit2);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            pool.exclusive_idle_len(),
+            0,
+            "errored upload conn must NOT return to idle"
+        );
+
+        // Next clean request dials fresh conn-3 and returns it to idle.
+        let req3 = Request::get("http://discard.test/clean")
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let (resp3, permit3) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req3,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp3.into_body().collect().await.unwrap().to_bytes(),
+            "ok-3"
+        );
+        drop(permit3);
+        for _ in 0..20 {
+            if pool.exclusive_idle_len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 3);
+        assert_eq!(pool.exclusive_idle_len(), 1);
+        hold_senders.lock().unwrap().clear();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn exclusive_cancelled_get_request_discards_hung_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                tokio::spawn(async move {
+                    let _ = h2_server::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: Request<Incoming>| async move {
+                                if req.uri().path() == "/hang" {
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                                    "ok-{conn_id}"
+                                )))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+        let pool = Pool::default();
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        // Timeout/cancel a bodyless GET mid-`try_send_request`: hung conn-1 MUST be discarded.
+        let req_hang = Request::get("http://cancel.test/hang")
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(60),
+            pool.request(
+                H2cTarget::Tcp(&connector, &target),
+                req_hang,
+                H2Config::default(),
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err(), "expected /hang request to time out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            pool.exclusive_idle_len(),
+            0,
+            "cancelled/timed-out Exclusive GET must NOT recycle hung conn into idle"
+        );
+
+        // Next request must dial fresh conn-2.
+        let req_ok = Request::get("http://cancel.test/ok")
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let (resp, permit) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req_ok,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), "ok-2");
+        drop(permit);
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn exclusive_scales_past_max_idle_conns_without_stalling() {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use tokio::sync::mpsc;
+
+        const CONCURRENT: usize = 300;
+        type HoldSenders = Arc<Mutex<Vec<mpsc::Sender<Result<Frame<Bytes>, Infallible>>>>>;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let hold_senders: HoldSenders = Arc::new(Mutex::new(Vec::with_capacity(CONCURRENT)));
+        let hold_bg = hold_senders.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                let hold = hold_bg.clone();
+                tokio::spawn(async move {
+                    let _ = h2_server::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let hold = hold.clone();
+                                async move {
+                                    let (tx, mut rx) =
+                                        mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
+                                    tx.send(Ok(Frame::data(Bytes::from_static(b"hi"))))
+                                        .await
+                                        .unwrap();
+                                    hold.lock().unwrap().push(tx);
+                                    Ok::<_, Infallible>(Response::new(
+                                        StreamBody::new(stream::poll_fn(move |cx| {
+                                            rx.poll_recv(cx)
+                                        }))
+                                        .boxed(),
+                                    ))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+        let pool = Arc::new(Pool::default());
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        // Pace in-flight TCP handshakes to <= 64 so macOS default somaxconn=128 never RSTs
+        // SYNs, while still holding all 300 streams open simultaneously!
+        let dial_sem = Arc::new(tokio::sync::Semaphore::new(64));
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..CONCURRENT {
+            let pool = pool.clone();
+            let connector = connector.clone();
+            let target = target.clone();
+            let dial_sem = dial_sem.clone();
+            tasks.spawn(async move {
+                let _dial_slot = dial_sem.acquire_owned().await.unwrap();
+                let req = Request::get(format!("http://scale.test/{i}"))
+                    .version(Version::HTTP_2)
+                    .body(empty_body())
+                    .unwrap();
+                let (mut resp, permit) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    pool.request(
+                        H2cTarget::Tcp(&connector, &target),
+                        req,
+                        H2Config::default(),
+                    ),
+                )
+                .await
+                .expect("300 simultaneous exclusive streams must not stall at MAX_IDLE_H2C_CONNS")
+                .unwrap();
+                drop(_dial_slot);
+                let first = resp
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                assert_eq!(first, "hi");
+                (resp, permit)
+            });
+        }
+
+        let mut held = Vec::with_capacity(CONCURRENT);
+        while let Some(res) = tasks.join_next().await {
+            held.push(res.unwrap());
+        }
+        assert_eq!(held.len(), CONCURRENT);
+        assert_eq!(accepts.load(Ordering::Relaxed), CONCURRENT);
+
+        // Release all 300 streams cleanly; idle cache must stay capped at MAX_IDLE_H2C_CONNS.
+        hold_senders.lock().unwrap().clear();
+        for (resp, permit) in held {
+            let _ = resp.into_body().collect().await.unwrap();
+            drop(permit);
+        }
+        for _ in 0..30 {
+            if pool.exclusive_idle_len() == MAX_IDLE_H2C_CONNS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            pool.exclusive_idle_len() <= MAX_IDLE_H2C_CONNS && pool.exclusive_idle_len() > 0,
+            "expected 0 < idle_len <= {}, got {}",
+            MAX_IDLE_H2C_CONNS,
+            pool.exclusive_idle_len()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn capped_multiplexed_enforces_cap_and_obeys_dynamic_lower_settings() {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::mpsc,
+        };
+
+        type HoldSenders = Arc<Mutex<Vec<mpsc::Sender<Result<Frame<Bytes>, Infallible>>>>>;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let hold_senders: HoldSenders = Arc::new(Mutex::new(Vec::new()));
+        let hold_bg = hold_senders.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                let hold = hold_bg.clone();
+                tokio::spawn(async move {
+                    let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                    builder.max_concurrent_streams(100);
+                    let _ = builder
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: Request<Incoming>| {
+                                let hold = hold.clone();
+                                async move {
+                                    if req.uri().path() == "/warmup" {
+                                        return Ok::<_, Infallible>(Response::new(
+                                            Full::new(Bytes::from(format!("warmup-{conn_id}")))
+                                                .map_err(|e| match e {})
+                                                .boxed(),
+                                        ));
+                                    }
+                                    let (tx, mut rx) =
+                                        mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
+                                    tx.send(Ok(Frame::data(Bytes::from(format!(
+                                        "conn-{conn_id}"
+                                    )))))
+                                    .await
+                                    .unwrap();
+                                    hold.lock().unwrap().push(tx);
+                                    Ok::<_, Infallible>(Response::new(
+                                        StreamBody::new(stream::poll_fn(move |cx| {
+                                            rx.poll_recv(cx)
+                                        }))
+                                        .boxed(),
+                                    ))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+        let pool = Pool::with_max_streams_per_conn(2);
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        // Warm up conn1: server advertises SETTINGS=100, pool caps effective limit at 2.
+        let (r0, p0) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                Request::get("http://cap.test/warmup")
+                    .version(Version::HTTP_2)
+                    .body(empty_body())
+                    .unwrap(),
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r0.into_body().collect().await.unwrap().to_bytes(),
+            "warmup-1"
+        );
+        drop(p0);
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+
+        let mut held = Vec::new();
+        for i in 0..2 {
+            let (mut resp, permit) = pool
+                .request(
+                    H2cTarget::Tcp(&connector, &target),
+                    Request::get(format!("http://cap.test/hold/{i}"))
+                        .version(Version::HTTP_2)
+                        .body(empty_body())
+                        .unwrap(),
+                    H2Config::default(),
+                )
+                .await
+                .unwrap();
+            let first = resp
+                .body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            assert_eq!(first, "conn-1");
+            held.push((resp, permit));
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.active_in_flight(), vec![(1, 2, 2)]);
+
+        // 3rd concurrent stream MUST dial conn2 despite peer advertising SETTINGS=100!
+        let (mut r3, p3) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                Request::get("http://cap.test/hold/2")
+                    .version(Version::HTTP_2)
+                    .body(empty_body())
+                    .unwrap(),
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        let first3 = r3
+            .body_mut()
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(first3, "conn-2");
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        held.push((r3, p3));
+
+        hold_senders.lock().unwrap().clear();
+        for (resp, permit) in held {
+            let _ = resp.into_body().collect().await.unwrap();
+            drop(permit);
+        }
+        server.abort();
+
+        // Dynamic SETTINGS=1 drops effective limit from cap=2 to 1; SETTINGS=50 restores cap=2.
+        let (state, last_peer) = new_test_conn_state(2, Some(2));
+        let (mut w, r) = tokio::io::duplex(512);
+        let mut snooper = H2FrameSnooper::new(r, state.clone(), last_peer.clone());
+        let s100 = make_h2_frame(
+            H2_FRAME_SETTINGS,
+            0x00,
+            0,
+            &make_settings_payload(&[(H2_SETTING_MAX_CONCURRENT_STREAMS, 100)]),
+        );
+        let s1 = make_h2_frame(
+            H2_FRAME_SETTINGS,
+            0x00,
+            0,
+            &make_settings_payload(&[(H2_SETTING_MAX_CONCURRENT_STREAMS, 1)]),
+        );
+        let s0 = make_h2_frame(
+            H2_FRAME_SETTINGS,
+            0x00,
+            0,
+            &make_settings_payload(&[(H2_SETTING_MAX_CONCURRENT_STREAMS, 0)]),
+        );
+        let s50 = make_h2_frame(
+            H2_FRAME_SETTINGS,
+            0x00,
+            0,
+            &make_settings_payload(&[(H2_SETTING_MAX_CONCURRENT_STREAMS, 50)]),
+        );
+
+        w.write_all(&s100).await.unwrap();
+        let mut buf = vec![0u8; s100.len()];
+        snooper.read_exact(&mut buf).await.unwrap();
+        assert_eq!(state.max_streams.load(Ordering::Acquire), 2);
+        assert_eq!(last_peer.load(Ordering::Acquire), 100);
+
+        w.write_all(&s1).await.unwrap();
+        snooper.read_exact(&mut buf).await.unwrap();
+        assert_eq!(state.max_streams.load(Ordering::Acquire), 1);
+
+        w.write_all(&s0).await.unwrap();
+        snooper.read_exact(&mut buf).await.unwrap();
+        assert_eq!(state.max_streams.load(Ordering::Acquire), 0);
+
+        w.write_all(&s50).await.unwrap();
+        snooper.read_exact(&mut buf).await.unwrap();
+        assert_eq!(state.max_streams.load(Ordering::Acquire), 2);
     }
 }

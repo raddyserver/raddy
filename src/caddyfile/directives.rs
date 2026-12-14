@@ -127,6 +127,7 @@ fn fixed_argument_count(directive: &Directive) -> Option<usize> {
         | "stream_max_handshake_bytes"
         | "connect_timeout"
         | "http1_pool"
+        | "max_streams_per_conn"
         | "response_header_timeout"
         | "idle_timeout"
         | "handshake_timeout"

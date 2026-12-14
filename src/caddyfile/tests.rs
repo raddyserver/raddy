@@ -2570,3 +2570,97 @@ http://waf-ov.example.test:8080 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn h2c_max_streams_per_conn_defaults_parses_round_trips_and_validates() {
+    let cfg = parse(
+        r#"
+http://default.example.test:8080 {
+    reverse_proxy h2c://127.0.0.1:9000
+}
+http://transport-with-versions.example.test:8080 {
+    reverse_proxy 127.0.0.1:9001 {
+        transport http {
+            versions h2c
+            max_streams_per_conn auto
+        }
+    }
+}
+http://transport-alone.example.test:8080 {
+    reverse_proxy h2c+unix//var/run/xray.sock {
+        transport http {
+            max_streams_per_conn 64
+        }
+    }
+}
+http://direct-zero.example.test:8080 {
+    reverse_proxy h2c://127.0.0.1:9002 {
+        max_streams_per_conn 0
+    }
+}
+http://direct-one.example.test:8080 {
+    reverse_proxy h2c://127.0.0.1:9003 {
+        max_streams_per_conn 1
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(cfg.sites[0].proxy.h2c_max_streams_per_conn, 1);
+    assert_eq!(cfg.sites[1].upstreams, ["h2c://127.0.0.1:9001"]);
+    assert_eq!(cfg.sites[1].proxy.h2c_max_streams_per_conn, 0);
+    assert_eq!(cfg.sites[2].upstreams, ["h2c+unix//var/run/xray.sock"]);
+    assert_eq!(cfg.sites[2].proxy.h2c_max_streams_per_conn, 64);
+    assert_eq!(cfg.sites[3].proxy.h2c_max_streams_per_conn, 0);
+    assert_eq!(cfg.sites[4].proxy.h2c_max_streams_per_conn, 1);
+
+    // JSON defaults to 1 and supports both `h2c_max_streams_per_conn` and alias `max_streams_per_conn`.
+    let default_json: crate::config::ProxySettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(default_json.h2c_max_streams_per_conn, 1);
+    let canonical_json: crate::config::ProxySettings =
+        serde_json::from_str(r#"{"h2c_max_streams_per_conn": 32}"#).unwrap();
+    assert_eq!(canonical_json.h2c_max_streams_per_conn, 32);
+    let alias_json: crate::config::ProxySettings =
+        serde_json::from_str(r#"{"max_streams_per_conn": 0}"#).unwrap();
+    assert_eq!(alias_json.h2c_max_streams_per_conn, 0);
+    let round_trip: crate::config::Config =
+        serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(round_trip.sites[0].proxy.h2c_max_streams_per_conn, 1);
+    assert_eq!(round_trip.sites[1].proxy.h2c_max_streams_per_conn, 0);
+    assert_eq!(round_trip.sites[2].proxy.h2c_max_streams_per_conn, 64);
+
+    // Validation rejects values > u32::MAX on 64-bit platforms.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut too_big = crate::config::Config {
+            sites: vec![crate::config::SiteConfig {
+                hosts: vec!["example.test".to_owned()],
+                tls: false,
+                upstreams: vec!["h2c://127.0.0.1:9000".to_owned()],
+                proxy: crate::config::ProxySettings {
+                    h2c_max_streams_per_conn: (u32::MAX as usize) + 1,
+                    ..crate::config::ProxySettings::default()
+                },
+                ..crate::config::SiteConfig::default()
+            }],
+            ..crate::config::Config::default()
+        };
+        assert!(too_big.validate().is_err());
+        too_big.sites[0].proxy.h2c_max_streams_per_conn = u32::MAX as usize;
+        too_big.validate().unwrap();
+    }
+
+    // Duplicates and invalid values must be rejected.
+    for invalid in [
+        "http://a:8080 { reverse_proxy h2c://127.0.0.1:9000 { max_streams_per_conn 1\n max_streams_per_conn 2 } }",
+        "http://a:8080 { reverse_proxy h2c://127.0.0.1:9000 { max_streams_per_conn 1\n transport http { max_streams_per_conn 2 } } }",
+        "http://a:8080 { reverse_proxy h2c://127.0.0.1:9000 { transport http { max_streams_per_conn 1\n max_streams_per_conn 2 } } }",
+        "http://a:8080 { reverse_proxy h2c://127.0.0.1:9000 { max_streams_per_conn -1 } }",
+        "http://a:8080 { reverse_proxy h2c://127.0.0.1:9000 { max_streams_per_conn bogus } }",
+        "http://a:8080 { reverse_proxy h2c://127.0.0.1:9000 { max_streams_per_conn 4294967296 } }",
+        "http://a:8080 { reverse_proxy h2c://127.0.0.1:9000 { transport http { max_streams_per_conn -5 } } }",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}

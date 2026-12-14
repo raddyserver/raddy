@@ -216,7 +216,7 @@ impl ProxyClients {
             .pool_max_idle_per_host(128)
             .http2_adaptive_window(true)
             .http2_initial_stream_window_size(1024 * 1024)
-            .http2_initial_connection_window_size(2 * 1024 * 1024)
+            .http2_initial_connection_window_size(64 * 1024 * 1024)
             .http2_max_frame_size(Some(h2_config.max_frame_size));
         if let Some(interval) = h2_config.keepalive_interval {
             client_builder
@@ -291,7 +291,7 @@ impl ProxyClients {
                             .await?;
                     return Ok((response, None));
                 }
-                let pool = upstream.h2c_pool.get_or_init(Default::default);
+                let pool = upstream.h2c_pool();
                 let (response, permit) = pool
                     .request(
                         crate::h2c_pool::H2cTarget::Unix(path, self.connect_timeout),
@@ -312,7 +312,7 @@ impl ProxyClients {
                     crate::h2c_pool::request_once(socket, request, h2_config, false).await?;
                 return Ok((response, None));
             }
-            let pool = upstream.h2c_pool.get_or_init(Default::default);
+            let pool = upstream.h2c_pool();
             let (response, permit) = pool
                 .request(
                     crate::h2c_pool::H2cTarget::Tcp(&self.connector, &upstream.origin_uri),
@@ -395,7 +395,7 @@ impl ProxyClients {
                     .pool_timer(TokioTimer::new())
                     .http2_adaptive_window(true)
                     .http2_initial_stream_window_size(1024 * 1024)
-                    .http2_initial_connection_window_size(2 * 1024 * 1024)
+                    .http2_initial_connection_window_size(64 * 1024 * 1024)
                     .http2_max_frame_size(Some(h2_config.max_frame_size));
                 if let Some(interval) = h2_config.keepalive_interval {
                     builder
@@ -500,7 +500,9 @@ impl ProxyHandler {
         settings.validate()?;
         let compiled_upstreams: Vec<Upstream> = upstreams
             .iter()
-            .map(|url| Upstream::new(url))
+            .map(|url| {
+                Upstream::with_h2c_max_streams_per_conn(url, settings.h2c_max_streams_per_conn)
+            })
             .collect::<Result<_>>()?;
         let header_up: Vec<HeaderOperation> = settings
             .header_up
@@ -1978,6 +1980,7 @@ pub(crate) struct Upstream {
     unix_path: Option<PathBuf>,
     host_header: HeaderValue,
     h2c: bool,
+    h2c_max_streams_per_conn: usize,
     healthy: AtomicBool,
     unhealthy_until_ms: AtomicU64,
     h2c_pool: std::sync::OnceLock<crate::h2c_pool::Pool>,
@@ -1986,7 +1989,12 @@ pub(crate) struct Upstream {
 }
 
 impl Upstream {
+    #[cfg(test)]
     fn new(raw: &str) -> Result<Self> {
+        Self::with_h2c_max_streams_per_conn(raw, crate::h2c_pool::DEFAULT_MAX_STREAMS_PER_CONN)
+    }
+
+    fn with_h2c_max_streams_per_conn(raw: &str, h2c_max_streams_per_conn: usize) -> Result<Self> {
         #[cfg(unix)]
         if let Some((h2c, path)) = crate::config::parse_http_unix_upstream(raw) {
             let path_buf = PathBuf::from(path);
@@ -2006,6 +2014,7 @@ impl Upstream {
                 unix_path: Some(path_buf),
                 host_header: HeaderValue::from_static("localhost"),
                 h2c,
+                h2c_max_streams_per_conn,
                 healthy: AtomicBool::new(true),
                 unhealthy_until_ms: AtomicU64::new(0),
                 h2c_pool: Default::default(),
@@ -2040,11 +2049,18 @@ impl Upstream {
             unix_path: None,
             host_header: HeaderValue::from_str(authority_str)?,
             h2c,
+            h2c_max_streams_per_conn,
             healthy: AtomicBool::new(true),
             unhealthy_until_ms: AtomicU64::new(0),
             h2c_pool: Default::default(),
             http1_pool: Default::default(),
             raw_pool: Default::default(),
+        })
+    }
+
+    fn h2c_pool(&self) -> &crate::h2c_pool::Pool {
+        self.h2c_pool.get_or_init(|| {
+            crate::h2c_pool::Pool::with_max_streams_per_conn(self.h2c_max_streams_per_conn)
         })
     }
 
@@ -2944,7 +2960,7 @@ impl Server {
                                     .header(HOST, upstream.authority.as_str())
                                     .version(if upstream.h2c { http::Version::HTTP_2 } else { http::Version::HTTP_11 })
                                     .body(empty_body())?;
-                                let (response, _h2_permit) = proxy
+                                let (response, h2_permit) = proxy
                                     .clients
                                     .as_deref()
                                     .unwrap_or(&server.clients)
@@ -2958,21 +2974,49 @@ impl Server {
                                         server.h2_config(),
                                     )
                                     .await?;
+                                struct HealthPermitGuard(
+                                    Option<Arc<crate::h2c_pool::H2StreamPermit>>,
+                                    bool,
+                                );
+                                impl Drop for HealthPermitGuard {
+                                    fn drop(&mut self) {
+                                        if self.1
+                                            && let Some(p) = self.0.take()
+                                        {
+                                            p.mark_discard();
+                                        }
+                                    }
+                                }
+                                let mut permit_guard = HealthPermitGuard(h2_permit, true);
                                 let ok = response.status().is_success();
                                 // Drain a small response body so HTTP/1.1 keep-alive connections
                                 // can be reused and HTTP/2 streams close cleanly without RST_STREAM.
                                 let mut body = response.into_body();
                                 let mut drained = 0usize;
-                                while drained < 64 * 1024 {
+                                let mut reached_eof = body.is_end_stream();
+                                while !reached_eof && drained < 64 * 1024 {
                                     match body.frame().await {
                                         Some(Ok(frame)) => {
                                             if let Some(data) = frame.data_ref() {
                                                 drained += data.len();
                                             }
+                                            if body.is_end_stream() {
+                                                reached_eof = true;
+                                                break;
+                                            }
                                         }
-                                        _ => break,
+                                        None => {
+                                            reached_eof = true;
+                                            break;
+                                        }
+                                        Some(Err(_)) => break,
                                     }
                                 }
+                                drop(body);
+                                if reached_eof {
+                                    permit_guard.1 = false;
+                                }
+                                drop(permit_guard);
                                 Ok::<_, BoxError>(ok)
                             }) => matches!(result, Ok(Ok(true))),
                         };
@@ -4399,6 +4443,9 @@ impl Server {
                 });
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let Some((accept, _, downstream)) = websocket else {
+                if let Some(p) = h2_permit {
+                    p.mark_discard();
+                }
                 return Err("unexpected upstream protocol switch".into());
             };
             let headers = response.headers();
@@ -5007,7 +5054,7 @@ where
         .timer(TokioTimer::new())
         .adaptive_window(true)
         .initial_stream_window_size(1024 * 1024)
-        .initial_connection_window_size(2 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
         .max_concurrent_streams(512)
         .max_frame_size(Some(h2_config.max_frame_size))
         .max_header_list_size(max_header_size);
@@ -5602,6 +5649,16 @@ fn upload_finished(
     eof_clean && progress.is_none_or(|rx| rx.has_changed().is_err())
 }
 
+impl Drop for UpstreamBody {
+    fn drop(&mut self) {
+        if !self.done
+            && let Some(p) = self.h2_permit.take()
+        {
+            p.mark_discard();
+        }
+    }
+}
+
 impl hyper::body::Body for UpstreamBody {
     type Data = Bytes;
     type Error = BoxError;
@@ -5633,7 +5690,9 @@ impl hyper::body::Body for UpstreamBody {
                 this.done = true;
                 this.sleep = None;
                 this.lease = None;
-                this.h2_permit = None;
+                if let Some(p) = this.h2_permit.take() {
+                    p.mark_discard();
+                }
                 Poll::Ready(Some(Err(BoxError::from(error))))
             }
             Poll::Ready(None) => {
@@ -5692,7 +5751,9 @@ impl hyper::body::Body for UpstreamBody {
                                     this.done = true;
                                     this.sleep = None;
                                     this.lease = None;
-                                    this.h2_permit = None;
+                                    if let Some(p) = this.h2_permit.take() {
+                                        p.mark_discard();
+                                    }
                                     return Poll::Ready(Some(Err(std::io::Error::new(
                                         std::io::ErrorKind::TimedOut,
                                         "upstream response body timed out",
@@ -5725,6 +5786,7 @@ fn upstream_body(
     h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
 ) -> Body {
     if body.is_end_stream() {
+        drop(body);
         drop(h2_permit);
         if let Some(lease) = lease.take()
             && upload_finished(progress.as_ref(), upload_eof.as_ref())
@@ -9985,7 +10047,7 @@ mod tests {
         });
 
         let config = crate::caddyfile::parse(&format!(
-            "http://xhttp.test {{ reverse_proxy h2c+unix//{} }}",
+            "http://xhttp.test {{ reverse_proxy h2c+unix//{} {{ max_streams_per_conn auto }} }}",
             sock_path.display()
         ))
         .unwrap();

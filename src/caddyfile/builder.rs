@@ -1186,6 +1186,7 @@ impl Builder {
                 let mut transport_seen = false;
                 let mut transport_h2c = false;
                 let mut transport_allow_https_h2 = false;
+                let mut max_streams_seen = false;
                 for upstream in args.iter().skip(usize::from(args.first() == Some(&"*"))) {
                     if upstream.starts_with('/') || upstream.starts_with('@') {
                         return Err(at(
@@ -1223,7 +1224,7 @@ impl Builder {
                             {
                                 return Err(at(
                                     &child.name,
-                                    "only 'transport http { versions h2c }' is supported in reverse_proxy",
+                                    "transport expects 'transport http { ... }' with versions or max_streams_per_conn",
                                 ));
                             }
                             for opt in &child.children {
@@ -1247,6 +1248,17 @@ impl Builder {
                                             }
                                         }
                                     }
+                                    "max_streams_per_conn" => {
+                                        if max_streams_seen {
+                                            return Err(at(
+                                                &opt.name,
+                                                "duplicate max_streams_per_conn in reverse_proxy",
+                                            ));
+                                        }
+                                        site.proxy.h2c_max_streams_per_conn =
+                                            parse_max_streams_per_conn(opt)?;
+                                        max_streams_seen = true;
+                                    }
                                     other => {
                                         return Err(at(
                                             &opt.name,
@@ -1266,6 +1278,17 @@ impl Builder {
                                     return Err(at(&child.args[0], "http1_pool expects on or off"));
                                 }
                             };
+                        }
+                        "max_streams_per_conn" => {
+                            if max_streams_seen {
+                                return Err(at(
+                                    &child.name,
+                                    "duplicate max_streams_per_conn in reverse_proxy",
+                                ));
+                            }
+                            site.proxy.h2c_max_streams_per_conn =
+                                parse_max_streams_per_conn(child)?;
+                            max_streams_seen = true;
                         }
                         "lb_policy" => {
                             no_children(child)?;
@@ -3747,6 +3770,17 @@ fn parse_port(value: &str, token: &Token) -> Result<u16> {
         return Err(at(token, "port must be in 1..65535"));
     }
     Ok(port)
+}
+
+fn parse_max_streams_per_conn(directive: &Directive) -> Result<usize> {
+    no_children(directive)?;
+    one_arg(directive)?;
+    let token = &directive.args[0];
+    if token.text == "auto" {
+        Ok(0)
+    } else {
+        Ok(parse_number::<u32>(&token.text, token)? as usize)
+    }
 }
 
 fn parse_number<T: std::str::FromStr>(value: &str, token: &Token) -> Result<T> {

@@ -443,7 +443,7 @@ def start_unix_h2c_server(sock_path, stop_event, max_concurrent_streams=None, ho
                     for k, v in pairs:
                         hdr_all.setdefault(k.lower(), []).append(v)
                     req_path = (hdr_all.get(":path") or [""])[0]
-                    if req_path == "/h2c/hold" and hold_release is not None:
+                    if req_path.endswith("/hold") and hold_release is not None:
                         # Send response headers + first chunk WITHOUT END_STREAM to hold stream open
                         send_frame(conn, write_lock, 0x01, 0x04, sid, b"\x88")
                         send_frame(conn, write_lock, 0x00, 0x00, sid, b"held:")
@@ -838,10 +838,13 @@ def main(binary):
         # Backends
         sock_http = root / "http.sock"
         sock_h2c = root / "h2c.sock"
+        sock_h2c_iso = root / "h2c_iso.sock"
         sock_l4_tls = root / "l4_tls.sock"
         sock_l4_tcp = root / "l4_tcp.sock"
         h2c_hold_release = threading.Event()
         h2c_stats = {"accepts": 0, "held": 0, "lock": threading.Lock()}
+        h2c_iso_hold_release = threading.Event()
+        h2c_iso_stats = {"accepts": 0, "held": 0, "lock": threading.Lock()}
         start_unix_http_ws_server(sock_http, stop_event)
         start_unix_h2c_server(
             sock_h2c,
@@ -849,6 +852,13 @@ def main(binary):
             max_concurrent_streams=2,
             hold_release=h2c_hold_release,
             stats=h2c_stats,
+        )
+        start_unix_h2c_server(
+            sock_h2c_iso,
+            stop_event,
+            max_concurrent_streams=100,
+            hold_release=h2c_iso_hold_release,
+            stats=h2c_iso_stats,
         )
 
         l4_unix_tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -885,6 +895,16 @@ http://unix.test:{http_port} {{
 }}
 
 http://hdrs.test:{http_port} {{
+    handle /h2c-iso* {{
+        reverse_proxy unix/{sock_h2c_iso} {{
+            flush_interval -1
+            header_up X-Real-IP {{client_ip}}
+            header_up X-Forwarded-For {{client_ip}}
+            transport http {{
+                versions h2c 2
+            }}
+        }}
+    }}
     handle /h2c* {{
         reverse_proxy unix/{sock_h2c} {{
             flush_interval -1
@@ -892,6 +912,7 @@ http://hdrs.test:{http_port} {{
             header_up X-Forwarded-For {{client_ip}}
             transport http {{
                 versions h2c 2
+                max_streams_per_conn auto
             }}
         }}
     }}
@@ -1021,7 +1042,50 @@ tcp://127.0.0.1:{tcp_l4_port} {{
         assert d_h2c["xfp"] == "https", d_h2c
         assert d_h2c["cf"] == "198.51.100.77", d_h2c
 
-        # 2c. h2c+unix pool scales out past upstream SETTINGS_MAX_CONCURRENT_STREAMS (2):
+        # 2c. Default isolated h2c+unix (max_streams_per_conn = 1):
+        #     sequential requests reuse 1 warm keepalive connection (accepts == 1),
+        #     while concurrent held streams get isolated dedicated connections (accepts >= 2, >= 3)!
+        for i in range(3):
+            st_i, _, b_i = http_request(
+                http_port,
+                f"/h2c-iso/seq-{i}",
+                host="hdrs.test",
+                extra_headers={"CF-Connecting-IP": "198.51.100.77"},
+                source_ip="127.0.0.1",
+            )
+            assert st_i == 200 and json.loads(b_i)["path"] == f"/h2c-iso/seq-{i}", (st_i, b_i)
+        assert h2c_iso_stats["accepts"] == 1, f"expected warm keepalive reuse: {h2c_iso_stats}"
+        with ThreadPoolExecutor(max_workers=4) as iso_pool:
+            iso_held = [
+                iso_pool.submit(
+                    http_request, http_port, "/h2c-iso/hold", "hdrs.test", None, "127.0.0.1", 8.0
+                )
+                for _ in range(2)
+            ]
+            try:
+                wait_until(
+                    lambda: h2c_iso_stats["held"] == 2,
+                    timeout=5.0,
+                    message="expected 2 held isolated h2c streaming responses",
+                )
+                assert h2c_iso_stats["accepts"] >= 2, (
+                    f"expected isolated dedicated connections for concurrent streams: {h2c_iso_stats}"
+                )
+                st_c, _, b_c = http_request(
+                    http_port, "/h2c-iso/concurrent", host="hdrs.test", source_ip="127.0.0.1", timeout=4.0
+                )
+                assert st_c == 200 and json.loads(b_c)["path"] == "/h2c-iso/concurrent", (st_c, b_c)
+                assert h2c_iso_stats["accepts"] >= 3, (
+                    f"expected 3rd isolated connection while 2 streams held: {h2c_iso_stats}"
+                )
+            finally:
+                h2c_iso_hold_release.set()
+            for fut in iso_held:
+                st_h, _, b_h = fut.result(timeout=5.0)
+                assert st_h == 200 and b_h == "held:done", (st_h, b_h)
+
+        # 2d. Multiplexed h2c+unix (max_streams_per_conn auto) scales out past upstream
+        #     SETTINGS_MAX_CONCURRENT_STREAMS (2):
         #     conn1 is already warmed up with SETTINGS=2 (accepts == 1). Hold 2 streaming
         #     responses open on conn1, then verify requests #3 & #4 scale out to conn2 cleanly!
         assert h2c_stats["accepts"] == 1, h2c_stats

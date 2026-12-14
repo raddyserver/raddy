@@ -34,6 +34,11 @@ example.com {
 
 	handle /grpc.Service/* {
 		# Также поддерживаются Unix-сокеты: h2c+unix//var/run/xray.sock
+		# По умолчанию max_streams_per_conn = 1 (выделенное keep-alive h2c-соединение
+		# на активный поток без HOL-блокировки окна HTTP/2); auto / <N> включает мультиплексирование:
+		# reverse_proxy h2c://127.0.0.1:8082 {
+		# 	max_streams_per_conn auto
+		# }
 		reverse_proxy h2c://127.0.0.1:8082
 	}
 

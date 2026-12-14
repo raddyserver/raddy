@@ -363,10 +363,15 @@ pub struct SiteConfig {
     pub error_routes: Vec<crate::routes::ErrorRoute>,
 }
 
+pub fn default_h2c_max_streams_per_conn() -> usize {
+    1
+}
+
 impl Default for ProxySettings {
     fn default() -> Self {
         Self {
             http1_pool: true,
+            h2c_max_streams_per_conn: default_h2c_max_streams_per_conn(),
             lb_policy: ProxyPolicy::default(),
             lb_retries: 0,
             connect_timeout_secs: None,
@@ -387,6 +392,11 @@ impl Default for ProxySettings {
 #[serde(default, deny_unknown_fields)]
 pub struct ProxySettings {
     pub http1_pool: bool,
+    #[serde(
+        default = "default_h2c_max_streams_per_conn",
+        alias = "max_streams_per_conn"
+    )]
+    pub h2c_max_streams_per_conn: usize,
     pub lb_policy: ProxyPolicy,
     pub lb_retries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -448,6 +458,9 @@ impl ProxySettings {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.h2c_max_streams_per_conn > u32::MAX as usize {
+            bail!("h2c_max_streams_per_conn must be <= {}", u32::MAX);
+        }
         if self.connect_timeout_secs == Some(0) {
             bail!("reverse_proxy connect_timeout must be positive");
         }
