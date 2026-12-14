@@ -4,6 +4,12 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.4] - 2026-12-15
+
+### Fixed
+
+- **`h2c` connection pool scale-out past `SETTINGS_MAX_CONCURRENT_STREAMS` (`src/h2c_pool.rs`, `src/server.rs`)**: Fixed `h2c://` and `h2c+unix//` connection pools stalling once concurrent streams reached the upstream's advertised `SETTINGS_MAX_CONCURRENT_STREAMS` (e.g., `250` on Xray/ferrum XHTTP). Added zero-copy passive HTTP/2 `SETTINGS` and `GOAWAY` frame snooping (`H2FrameSnooper`) and full-lifetime per-stream permits (`H2StreamPermit` held across both request upload and response streaming `UpstreamBody`), scaling out automatically up to `256` connections on demand with zero-allocation fast-path slot acquisition and `SETTINGS_MAX_CONCURRENT_STREAMS = 0` spin-dial protection.
+
 ## [0.6.0-rc.3] - 2026-12-14
 
 ### Added
@@ -172,6 +178,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.0-rc.4]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.3...v0.6.0-rc.4
 [0.6.0-rc.3]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.2...v0.6.0-rc.3
 [0.6.0-rc.2]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.1...v0.6.0-rc.2
 [0.6.0-rc.1]: https://github.com/rawtls/raddy/compare/v0.5.3...v0.6.0-rc.1

@@ -372,8 +372,9 @@ def start_unix_http_ws_server(sock_path, stop_event):
     return t
 
 
-def start_unix_h2c_server(sock_path, stop_event):
-    """Minimal stdlib HTTP/2 cleartext (h2c) server over Unix socket returning decoded headers as JSON."""
+def start_unix_h2c_server(sock_path, stop_event, max_concurrent_streams=None, hold_release=None, stats=None):
+    """Minimal stdlib HTTP/2 cleartext (h2c) server over Unix socket returning decoded headers as JSON,
+    with optional SETTINGS_MAX_CONCURRENT_STREAMS advertisement and /h2c/hold streaming responses."""
     if os.path.exists(sock_path):
         os.unlink(sock_path)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -382,21 +383,31 @@ def start_unix_h2c_server(sock_path, stop_event):
     srv.listen(32)
     srv.settimeout(0.2)
 
-    def send_frame(conn, ftype, flags, stream_id, payload=b""):
+    def send_frame(conn, write_lock, ftype, flags, stream_id, payload=b""):
         hdr = (
             len(payload).to_bytes(3, "big")
             + bytes([ftype, flags])
             + struct.pack("!I", stream_id & 0x7FFFFFFF)
         )
-        conn.sendall(hdr + payload)
+        with write_lock:
+            conn.sendall(hdr + payload)
 
     def handle_conn(conn):
+        write_lock = threading.Lock()
         try:
-            conn.settimeout(5.0)
+            conn.settimeout(10.0)
             preface = recv_exact(conn, 24)
             if preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":
                 return
-            send_frame(conn, 0x04, 0x00, 0)  # Server SETTINGS
+            if stats is not None:
+                with stats["lock"]:
+                    stats["accepts"] += 1
+            settings_payload = (
+                struct.pack("!HI", 0x0003, max_concurrent_streams)
+                if max_concurrent_streams is not None
+                else b""
+            )
+            send_frame(conn, write_lock, 0x04, 0x00, 0, settings_payload)  # Server SETTINGS
             dyn_table = []
             while not stop_event.is_set():
                 try:
@@ -408,9 +419,9 @@ def start_unix_h2c_server(sock_path, stop_event):
                 sid = struct.unpack("!I", fh[5:9])[0] & 0x7FFFFFFF
                 payload = recv_exact(conn, flen) if flen else b""
                 if ftype == 0x04 and not (fflags & 0x01):  # SETTINGS -> ACK
-                    send_frame(conn, 0x04, 0x01, 0)
+                    send_frame(conn, write_lock, 0x04, 0x01, 0)
                 elif ftype == 0x06 and not (fflags & 0x01):  # PING -> ACK
-                    send_frame(conn, 0x06, 0x01, 0, payload)
+                    send_frame(conn, write_lock, 0x06, 0x01, 0, payload)
                 elif ftype == 0x01:  # HEADERS
                     block = payload
                     pad_len = 0
@@ -431,10 +442,28 @@ def start_unix_h2c_server(sock_path, stop_event):
                     hdr_all = {}
                     for k, v in pairs:
                         hdr_all.setdefault(k.lower(), []).append(v)
+                    req_path = (hdr_all.get(":path") or [""])[0]
+                    if req_path == "/h2c/hold" and hold_release is not None:
+                        # Send response headers + first chunk WITHOUT END_STREAM to hold stream open
+                        send_frame(conn, write_lock, 0x01, 0x04, sid, b"\x88")
+                        send_frame(conn, write_lock, 0x00, 0x00, sid, b"held:")
+                        if stats is not None:
+                            with stats["lock"]:
+                                stats["held"] += 1
+
+                        def finish_later(stream_id=sid):
+                            hold_release.wait(5.0)
+                            try:
+                                send_frame(conn, write_lock, 0x00, 0x01, stream_id, b"done")
+                            except OSError:
+                                pass
+
+                        threading.Thread(target=finish_later, daemon=True).start()
+                        continue
                     body = json.dumps(
                         {
                             "authority": (hdr_all.get(":authority") or [""])[0],
-                            "path": (hdr_all.get(":path") or [""])[0],
+                            "path": req_path,
                             "x_real_ip": (hdr_all.get("x-real-ip") or [""])[0],
                             "xff": ", ".join(hdr_all.get("x-forwarded-for", [])),
                             "xff_count": len(hdr_all.get("x-forwarded-for", [])),
@@ -443,9 +472,9 @@ def start_unix_h2c_server(sock_path, stop_event):
                         }
                     ).encode("utf-8")
                     # HEADERS: static index 8 = :status: 200 (0x88), END_HEADERS=0x04
-                    send_frame(conn, 0x01, 0x04, sid, b"\x88")
+                    send_frame(conn, write_lock, 0x01, 0x04, sid, b"\x88")
                     # DATA with END_STREAM=0x01
-                    send_frame(conn, 0x00, 0x01, sid, body)
+                    send_frame(conn, write_lock, 0x00, 0x01, sid, body)
         except OSError:
             return
         finally:
@@ -811,8 +840,16 @@ def main(binary):
         sock_h2c = root / "h2c.sock"
         sock_l4_tls = root / "l4_tls.sock"
         sock_l4_tcp = root / "l4_tcp.sock"
+        h2c_hold_release = threading.Event()
+        h2c_stats = {"accepts": 0, "held": 0, "lock": threading.Lock()}
         start_unix_http_ws_server(sock_http, stop_event)
-        start_unix_h2c_server(sock_h2c, stop_event)
+        start_unix_h2c_server(
+            sock_h2c,
+            stop_event,
+            max_concurrent_streams=2,
+            hold_release=h2c_hold_release,
+            stats=h2c_stats,
+        )
 
         l4_unix_tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         l4_unix_tls_ctx.load_cert_chain(str(l4_unix_cert[0]), str(l4_unix_cert[1]))
@@ -983,6 +1020,38 @@ tcp://127.0.0.1:{tcp_l4_port} {{
         assert d_h2c["xff"] == "198.51.100.77" and d_h2c["xff_count"] == 1, d_h2c
         assert d_h2c["xfp"] == "https", d_h2c
         assert d_h2c["cf"] == "198.51.100.77", d_h2c
+
+        # 2c. h2c+unix pool scales out past upstream SETTINGS_MAX_CONCURRENT_STREAMS (2):
+        #     conn1 is already warmed up with SETTINGS=2 (accepts == 1). Hold 2 streaming
+        #     responses open on conn1, then verify requests #3 & #4 scale out to conn2 cleanly!
+        assert h2c_stats["accepts"] == 1, h2c_stats
+        with ThreadPoolExecutor(max_workers=4) as h2c_pool:
+            held_futs = [
+                h2c_pool.submit(http_request, http_port, "/h2c/hold", "hdrs.test", None, "127.0.0.1", 8.0)
+                for _ in range(2)
+            ]
+            try:
+                wait_until(
+                    lambda: h2c_stats["held"] == 2,
+                    timeout=5.0,
+                    message="expected 2 held h2c streaming responses on conn1",
+                )
+                assert h2c_stats["accepts"] == 1, h2c_stats
+                over_futs = [
+                    h2c_pool.submit(
+                        http_request, http_port, f"/h2c/overflow-{i}", "hdrs.test", None, "127.0.0.1", 4.0
+                    )
+                    for i in range(2)
+                ]
+                for fut in over_futs:
+                    st_o, _, b_o = fut.result(timeout=4.0)
+                    assert st_o == 200 and json.loads(b_o)["path"].startswith("/h2c/overflow-"), (st_o, b_o)
+                assert h2c_stats["accepts"] >= 2, f"expected h2c pool scale-out to conn2: {h2c_stats}"
+            finally:
+                h2c_hold_release.set()
+            for fut in held_futs:
+                st_h, _, b_h = fut.result(timeout=5.0)
+                assert st_h == 200 and b_h == "held:done", (st_h, b_h)
 
         ws_hdr, ws_hdr_map = open_ws(
             http_port,

@@ -238,7 +238,13 @@ impl ProxyClients {
         addresses: Option<Addresses>,
         mut request: Request<Body>,
         h2_config: crate::h2c_pool::H2Config,
-    ) -> Result<Response<Incoming>, BoxError> {
+    ) -> Result<
+        (
+            Response<Incoming>,
+            Option<Arc<crate::h2c_pool::H2StreamPermit>>,
+        ),
+        BoxError,
+    > {
         if upstream.h2c {
             if let Some(host) = request.headers_mut().remove(HOST) {
                 let authority = http::uri::Authority::try_from(host.as_bytes())?;
@@ -266,22 +272,20 @@ impl ProxyClients {
                         proxy_protocol::write(&mut sock, version, addresses),
                     )
                     .await??;
-                    return crate::h2c_pool::request_once(
-                        TokioIo::new(sock),
-                        request,
-                        h2_config,
-                        true,
-                    )
-                    .await;
+                    let response =
+                        crate::h2c_pool::request_once(TokioIo::new(sock), request, h2_config, true)
+                            .await?;
+                    return Ok((response, None));
                 }
                 let pool = upstream.h2c_pool.get_or_init(Default::default);
-                return pool
+                let (response, permit) = pool
                     .request(
                         crate::h2c_pool::H2cTarget::Unix(path, self.connect_timeout),
                         request,
                         h2_config,
                     )
-                    .await;
+                    .await?;
+                return Ok((response, Some(permit)));
             }
             if let Some(version) = proxy_protocol {
                 let mut connector = ProxyConnector {
@@ -290,16 +294,19 @@ impl ProxyClients {
                     addresses,
                 };
                 let socket = connector.call(upstream.origin_uri.clone()).await?;
-                return crate::h2c_pool::request_once(socket, request, h2_config, false).await;
+                let response =
+                    crate::h2c_pool::request_once(socket, request, h2_config, false).await?;
+                return Ok((response, None));
             }
             let pool = upstream.h2c_pool.get_or_init(Default::default);
-            return pool
+            let (response, permit) = pool
                 .request(
                     crate::h2c_pool::H2cTarget::Tcp(&self.connector, &upstream.origin_uri),
                     request,
                     h2_config,
                 )
-                .await;
+                .await?;
+            return Ok((response, Some(permit)));
         }
         #[cfg(unix)]
         if let Some(path) = &upstream.unix_path {
@@ -350,7 +357,7 @@ impl ProxyClients {
                 });
             }
             tx.ready().await?;
-            return Ok(tx.send_request(request).await?);
+            return Ok((tx.send_request(request).await?, None));
         }
         if let Some(version) = proxy_protocol {
             let connector = ProxyConnector {
@@ -361,7 +368,7 @@ impl ProxyClients {
             let mut builder = Client::builder(TokioExecutor::new());
             builder.pool_max_idle_per_host(0);
             if upstream.scheme == http::uri::Scheme::HTTP {
-                return Ok(builder.build(connector).request(request).await?);
+                return Ok((builder.build(connector).request(request).await?, None));
             }
             let connector = if websocket {
                 hyper_rustls::HttpsConnectorBuilder::new()
@@ -388,13 +395,16 @@ impl ProxyClients {
                     .enable_http2()
                     .wrap_connector(connector)
             };
-            return Ok(builder.build(connector).request(request).await?);
+            return Ok((builder.build(connector).request(request).await?, None));
         }
-        Ok(if websocket {
-            self.websocket_client.request(request).await?
-        } else {
-            self.client.request(request).await?
-        })
+        Ok((
+            if websocket {
+                self.websocket_client.request(request).await?
+            } else {
+                self.client.request(request).await?
+            },
+            None,
+        ))
     }
 }
 
@@ -2879,7 +2889,7 @@ impl Server {
                                     .header(HOST, upstream.authority.as_str())
                                     .version(if upstream.h2c { http::Version::HTTP_2 } else { http::Version::HTTP_11 })
                                     .body(empty_body())?;
-                                let response = proxy
+                                let (response, _h2_permit) = proxy
                                     .clients
                                     .as_deref()
                                     .unwrap_or(&server.clients)
@@ -4203,9 +4213,9 @@ impl Server {
                                     replayable,
                                 )
                                 .await?;
-                            return Ok((response, Some(lease)));
+                            return Ok((response, Some(lease), None));
                         }
-                        let response = clients
+                        let (response, h2_permit) = clients
                             .request_upstream(
                                 upstream,
                                 websocket.is_some(),
@@ -4215,7 +4225,7 @@ impl Server {
                                 h2_config,
                             )
                             .await?;
-                        Ok((response, None))
+                        Ok((response, None, h2_permit))
                     },
                     header_timeout,
                     start_time,
@@ -4255,7 +4265,7 @@ impl Server {
                 }
             }
         }
-        let ((mut response, lease), winning_upstream) = match (response, last_error) {
+        let ((mut response, lease, h2_permit), winning_upstream) = match (response, last_error) {
             (Some(winner), _) => winner,
             (_, Some((upstream, error))) => {
                 let error = anyhow::Error::from_boxed(error);
@@ -4358,6 +4368,7 @@ impl Server {
                 proxy.settings.effective_stream_idle_timeout(),
                 progress,
                 lease,
+                h2_permit,
             ),
         ))
     }
@@ -5305,6 +5316,7 @@ pub struct UpstreamBody {
     idle: Option<Duration>,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
     lease: Option<crate::http1_pool::Lease>,
+    h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     last_activity: Option<Instant>,
     done: bool,
@@ -5332,6 +5344,7 @@ impl hyper::body::Body for UpstreamBody {
                 if this.body.is_end_stream() {
                     this.done = true;
                     this.sleep = None;
+                    this.h2_permit = None;
                     if let Some(lease) = this.lease.take()
                         && upload_finished(this.progress.as_ref())
                     {
@@ -5344,11 +5357,13 @@ impl hyper::body::Body for UpstreamBody {
                 this.done = true;
                 this.sleep = None;
                 this.lease = None;
+                this.h2_permit = None;
                 Poll::Ready(Some(Err(BoxError::from(error))))
             }
             Poll::Ready(None) => {
                 this.done = true;
                 this.sleep = None;
+                this.h2_permit = None;
                 if let Some(lease) = this.lease.take()
                     && upload_finished(this.progress.as_ref())
                 {
@@ -5401,6 +5416,7 @@ impl hyper::body::Body for UpstreamBody {
                                     this.done = true;
                                     this.sleep = None;
                                     this.lease = None;
+                                    this.h2_permit = None;
                                     return Poll::Ready(Some(Err(std::io::Error::new(
                                         std::io::ErrorKind::TimedOut,
                                         "upstream response body timed out",
@@ -5429,8 +5445,10 @@ fn upstream_body(
     idle: Option<Duration>,
     progress: Option<tokio::sync::watch::Receiver<Instant>>,
     mut lease: Option<crate::http1_pool::Lease>,
+    h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
 ) -> Body {
     if body.is_end_stream() {
+        drop(h2_permit);
         if let Some(lease) = lease.take()
             && upload_finished(progress.as_ref())
         {
@@ -5443,6 +5461,7 @@ fn upstream_body(
         idle,
         progress,
         lease,
+        h2_permit,
         sleep: None,
         last_activity: None,
         done: false,
@@ -9596,5 +9615,191 @@ mod tests {
         }
 
         upstream_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn h2c_unix_server_proxy_scales_out_while_streaming_upstream_body_holds_permits() {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use hyper::{client::conn::http2 as h2_client, server::conn::http2 as h2_server};
+        use tokio::sync::mpsc;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-server-h2c-unix-scale-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("upstream.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        type HoldSenders =
+            Arc<std::sync::Mutex<Vec<mpsc::Sender<Result<Frame<Bytes>, Infallible>>>>>;
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let hold_senders: HoldSenders = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hold_bg = hold_senders.clone();
+
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                let hold = hold_bg.clone();
+                tokio::spawn(async move {
+                    let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                    builder.max_concurrent_streams(2);
+                    let _ = builder
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: Request<Incoming>| {
+                                let hold = hold.clone();
+                                async move {
+                                    if req.uri().path() == "/quick" {
+                                        return Ok::<_, Infallible>(Response::new(
+                                            Full::new(Bytes::from(format!("quick-{conn_id}")))
+                                                .map_err(|e| match e {})
+                                                .boxed(),
+                                        ));
+                                    }
+                                    let (tx, mut rx) =
+                                        mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
+                                    tx.send(Ok(Frame::data(Bytes::from(format!(
+                                        "stream-{conn_id}"
+                                    )))))
+                                    .await
+                                    .unwrap();
+                                    hold.lock().unwrap().push(tx);
+                                    let s = stream::poll_fn(move |cx| rx.poll_recv(cx));
+                                    Ok::<_, Infallible>(Response::new(BodyExt::boxed(
+                                        StreamBody::new(s),
+                                    )))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let config = crate::caddyfile::parse(&format!(
+            "http://xhttp.test {{ reverse_proxy h2c+unix//{} }}",
+            sock_path.display()
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let peer_addr: SocketAddr = "127.0.0.1:45123".parse().unwrap();
+        let (relay, client) = tokio::io::duplex(64 * 1024);
+        let relay_task = tokio::spawn(serve_connection(relay, server, peer_addr, false));
+        let (mut tx, conn) = h2_client::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+
+        // 1. Warm up conn1 so SETTINGS_MAX_CONCURRENT_STREAMS=2 is active
+        let r0 = tx
+            .send_request(
+                Request::get("http://xhttp.test/quick")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::OK);
+        assert_eq!(
+            r0.into_body().collect().await.unwrap().to_bytes(),
+            "quick-1"
+        );
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+
+        // 2. Open 2 held-open streaming responses through Server::proxy -> UpstreamBody
+        let mut r1 = tx
+            .send_request(
+                Request::get("http://xhttp.test/stream/1")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r1.body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            "stream-1"
+        );
+        let mut r2 = tx
+            .send_request(
+                Request::get("http://xhttp.test/stream/2")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            "stream-1"
+        );
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+
+        // 3. While r1 & r2 bodies remain open in UpstreamBody, request #3 MUST scale to conn2!
+        let r3 = timeout(
+            Duration::from_secs(2),
+            tx.send_request(
+                Request::get("http://xhttp.test/quick")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("request #3 must scale to conn2 while UpstreamBody holds conn1 permits")
+        .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(
+            r3.into_body().collect().await.unwrap().to_bytes(),
+            "quick-2"
+        );
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+
+        // 4. Close streaming bodies r1 & r2 -> permits released cleanly -> request #4 reuses pool
+        hold_senders.lock().unwrap().clear();
+        let _ = r1.into_body().collect().await.unwrap();
+        let _ = r2.into_body().collect().await.unwrap();
+        let r4 = timeout(
+            Duration::from_secs(2),
+            tx.send_request(
+                Request::get("http://xhttp.test/quick")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(
+            r4.into_body().collect().await.unwrap().to_bytes(),
+            "quick-1"
+        );
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+
+        drop(tx);
+        conn_task.abort();
+        relay_task.abort();
+        upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

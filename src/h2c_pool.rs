@@ -1,15 +1,28 @@
 #[cfg(unix)]
 use std::path::Path;
-use std::{future::poll_fn, sync::Mutex, task::Poll, time::Duration};
+use std::{
+    future::poll_fn,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 
 use http::{Request, Response, Uri};
 use hyper::{
-    body::Incoming,
+    body::{Frame, Incoming},
     client::conn::http2::{self, SendRequest},
 };
 use hyper_util::{
     client::legacy::connect::HttpConnector,
     rt::{TokioExecutor, TokioIo, TokioTimer},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::Notify,
 };
 use tower_service::Service;
 
@@ -20,7 +33,15 @@ use crate::{
 
 const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
 const INITIAL_CONN_WINDOW: u32 = 2 * 1024 * 1024;
-const MAX_H2C_CONNS: usize = 64;
+const MAX_H2C_CONNS: usize = 256;
+const INITIAL_MAX_STREAMS: usize = 100;
+const DEFAULT_UNBOUNDED_MAX_STREAMS: usize = 256;
+const FIRST_SETTINGS_WAIT: Duration = Duration::from_millis(10);
+
+const H2_FRAME_SETTINGS: u8 = 0x04;
+const H2_FRAME_GOAWAY: u8 = 0x07;
+const H2_SETTINGS_ACK: u8 = 0x01;
+const H2_SETTING_MAX_CONCURRENT_STREAMS: u16 = 0x0003;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct H2Config {
@@ -55,11 +76,11 @@ impl H2cTarget<'_> {
         }
     }
 
-    async fn dial(&self) -> Result<TokioIo<UpstreamStream>, BoxError> {
+    async fn dial(&self) -> Result<UpstreamStream, BoxError> {
         match *self {
             Self::Tcp(connector, target) => {
                 let socket = connector.clone().call(target.clone()).await?;
-                Ok(TokioIo::new(UpstreamStream::Tcp(socket.into_inner())))
+                Ok(UpstreamStream::Tcp(socket.into_inner()))
             }
             #[cfg(unix)]
             Self::Unix(path, connect_timeout) => {
@@ -72,7 +93,7 @@ impl H2cTarget<'_> {
                                 "upstream Unix socket connect timed out",
                             )
                         })??;
-                Ok(TokioIo::new(UpstreamStream::Unix(stream)))
+                Ok(UpstreamStream::Unix(stream))
             }
         }
     }
@@ -95,25 +116,374 @@ fn h2_builder(config: H2Config, is_unix: bool) -> http2::Builder<TokioExecutor> 
     builder
 }
 
+struct ConnState {
+    in_flight: AtomicUsize,
+    max_streams: AtomicUsize,
+    goaway_received: AtomicBool,
+    slot_freed: Arc<Notify>,
+    first_settings_seen: AtomicBool,
+    first_settings_notify: Arc<Notify>,
+}
+
+/// RAII stream-slot permit for a single HTTP/2 stream on a pooled h2c connection.
+///
+/// Held as an `Arc<H2StreamPermit>` by both the outbound request body (`PermitBody`)
+/// and the inbound response body (`UpstreamBody` in `server.rs`), so `in_flight`
+/// tracks the exact full stream lifetime across bidirectional uploads and streaming
+/// responses.
+pub(crate) struct H2StreamPermit {
+    state: Arc<ConnState>,
+}
+
+impl Drop for H2StreamPermit {
+    fn drop(&mut self) {
+        let prev = self.state.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev >= self.state.max_streams.load(Ordering::Acquire) {
+            self.state.slot_freed.notify_waiters();
+        }
+    }
+}
+
+struct PermitBody {
+    inner: Body,
+    _permit: Arc<H2StreamPermit>,
+}
+
+impl PermitBody {
+    fn into_inner(self) -> Body {
+        self.inner
+    }
+}
+
+impl hyper::body::Body for PermitBody {
+    type Data = bytes::Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+enum SnoopPhase {
+    Header {
+        buf: [u8; 9],
+        filled: usize,
+    },
+    SkipPayload {
+        remaining: usize,
+    },
+    SettingsPayload {
+        remaining: usize,
+        entry_buf: [u8; 6],
+        entry_filled: usize,
+        saw_max_streams: bool,
+    },
+}
+
+/// Zero-copy passive HTTP/2 frame snooper for the server -> client byte stream.
+///
+/// Inspects only stream-0 `SETTINGS` (`SETTINGS_MAX_CONCURRENT_STREAMS`) and `GOAWAY`
+/// frames directly in `poll_read` without buffering or copying payloads, fast-skipping
+/// all other frames (`DATA`, `HEADERS`, `WINDOW_UPDATE`, etc.) in O(1).
+struct H2FrameSnooper<S> {
+    inner: S,
+    state: Arc<ConnState>,
+    last_peer_max_streams: Arc<AtomicUsize>,
+    phase: SnoopPhase,
+}
+
+impl<S> H2FrameSnooper<S> {
+    fn new(inner: S, state: Arc<ConnState>, last_peer_max_streams: Arc<AtomicUsize>) -> Self {
+        Self {
+            inner,
+            state,
+            last_peer_max_streams,
+            phase: SnoopPhase::Header {
+                buf: [0; 9],
+                filled: 0,
+            },
+        }
+    }
+
+    fn finish_settings(&self, saw_max_streams: bool) {
+        let was_first = !self.state.first_settings_seen.swap(true, Ordering::AcqRel);
+        if was_first && !saw_max_streams {
+            let prev = self
+                .state
+                .max_streams
+                .swap(DEFAULT_UNBOUNDED_MAX_STREAMS, Ordering::AcqRel);
+            let _ = self.last_peer_max_streams.compare_exchange(
+                0,
+                DEFAULT_UNBOUNDED_MAX_STREAMS,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if DEFAULT_UNBOUNDED_MAX_STREAMS > prev {
+                self.state.slot_freed.notify_waiters();
+            }
+        }
+        if was_first {
+            self.state.first_settings_notify.notify_waiters();
+        }
+    }
+
+    #[inline]
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match &mut self.phase {
+                SnoopPhase::SkipPayload { remaining } => {
+                    if bytes.len() < *remaining {
+                        *remaining -= bytes.len();
+                        return;
+                    }
+                    bytes = &bytes[*remaining..];
+                    self.phase = SnoopPhase::Header {
+                        buf: [0; 9],
+                        filled: 0,
+                    };
+                }
+                SnoopPhase::Header { buf, filled } => {
+                    let take = (9 - *filled).min(bytes.len());
+                    buf[*filled..*filled + take].copy_from_slice(&bytes[..take]);
+                    *filled += take;
+                    bytes = &bytes[take..];
+                    if *filled < 9 {
+                        return;
+                    }
+                    let payload_len =
+                        ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | (buf[2] as usize);
+                    let frame_type = buf[3];
+                    let flags = buf[4];
+                    let stream_id = u32::from_be_bytes([buf[5] & 0x7f, buf[6], buf[7], buf[8]]);
+
+                    if frame_type == H2_FRAME_GOAWAY && stream_id == 0 {
+                        self.state.goaway_received.store(true, Ordering::Release);
+                        self.state.first_settings_notify.notify_waiters();
+                        self.state.slot_freed.notify_waiters();
+                        self.phase = if payload_len == 0 {
+                            SnoopPhase::Header {
+                                buf: [0; 9],
+                                filled: 0,
+                            }
+                        } else {
+                            SnoopPhase::SkipPayload {
+                                remaining: payload_len,
+                            }
+                        };
+                    } else if frame_type == H2_FRAME_SETTINGS
+                        && stream_id == 0
+                        && (flags & H2_SETTINGS_ACK) == 0
+                    {
+                        if payload_len == 0 {
+                            self.phase = SnoopPhase::Header {
+                                buf: [0; 9],
+                                filled: 0,
+                            };
+                            self.finish_settings(false);
+                        } else if payload_len.is_multiple_of(6) {
+                            self.phase = SnoopPhase::SettingsPayload {
+                                remaining: payload_len,
+                                entry_buf: [0; 6],
+                                entry_filled: 0,
+                                saw_max_streams: false,
+                            };
+                        } else {
+                            self.phase = SnoopPhase::SkipPayload {
+                                remaining: payload_len,
+                            };
+                        }
+                    } else if payload_len == 0 {
+                        self.phase = SnoopPhase::Header {
+                            buf: [0; 9],
+                            filled: 0,
+                        };
+                    } else {
+                        self.phase = SnoopPhase::SkipPayload {
+                            remaining: payload_len,
+                        };
+                    }
+                }
+                SnoopPhase::SettingsPayload {
+                    remaining,
+                    entry_buf,
+                    entry_filled,
+                    saw_max_streams,
+                } => {
+                    while *remaining > 0 && !bytes.is_empty() {
+                        let take = (6 - *entry_filled).min(*remaining).min(bytes.len());
+                        entry_buf[*entry_filled..*entry_filled + take]
+                            .copy_from_slice(&bytes[..take]);
+                        *entry_filled += take;
+                        *remaining -= take;
+                        bytes = &bytes[take..];
+                        if *entry_filled == 6 {
+                            *entry_filled = 0;
+                            let id = u16::from_be_bytes([entry_buf[0], entry_buf[1]]);
+                            let val = u32::from_be_bytes([
+                                entry_buf[2],
+                                entry_buf[3],
+                                entry_buf[4],
+                                entry_buf[5],
+                            ]);
+                            if id == H2_SETTING_MAX_CONCURRENT_STREAMS {
+                                *saw_max_streams = true;
+                                let new_max = val as usize;
+                                let prev = self.state.max_streams.swap(new_max, Ordering::AcqRel);
+                                if new_max > 0 {
+                                    self.last_peer_max_streams.store(new_max, Ordering::Release);
+                                }
+                                if new_max > prev {
+                                    self.state.slot_freed.notify_waiters();
+                                }
+                            }
+                        }
+                    }
+                    if *remaining == 0 {
+                        let saw = *saw_max_streams;
+                        self.phase = SnoopPhase::Header {
+                            buf: [0; 9],
+                            filled: 0,
+                        };
+                        self.finish_settings(saw);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for H2FrameSnooper<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let filled = buf.filled();
+            if filled.len() > before {
+                self.feed(&filled[before..]);
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for H2FrameSnooper<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+fn try_acquire_slot(state: &Arc<ConnState>) -> Option<Arc<H2StreamPermit>> {
+    let mut cur = state.in_flight.load(Ordering::Acquire);
+    loop {
+        if state.goaway_received.load(Ordering::Acquire) {
+            return None;
+        }
+        let limit = state.max_streams.load(Ordering::Acquire);
+        if cur >= limit {
+            return None;
+        }
+        match state.in_flight.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                if state.goaway_received.load(Ordering::Acquire) {
+                    state.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    state.slot_freed.notify_one();
+                    return None;
+                }
+                return Some(Arc::new(H2StreamPermit {
+                    state: state.clone(),
+                }));
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 struct Active {
     generation: u64,
-    tx: SendRequest<Body>,
+    tx: SendRequest<PermitBody>,
+    state: Arc<ConnState>,
+}
+
+impl Active {
+    #[inline]
+    fn is_usable(&self) -> bool {
+        !self.tx.is_closed() && !self.state.goaway_received.load(Ordering::Acquire)
+    }
 }
 
 /// Per-upstream HTTP/2 cleartext (h2c) connection pool.
 ///
 /// Keyed strictly by `Upstream` rather than client request `:authority`, so wildcard
 /// or multi-host sites multiplex traffic over shared HTTP/2 connections instead of
-/// spawning one connection per distinct `Host` header. When all active connections
-/// reach the upstream's `SETTINGS_MAX_CONCURRENT_STREAMS` limit, the pool scales
-/// out to additional connections (up to `MAX_H2C_CONNS`) instead of blocking new
-/// streams behind long-lived gRPC/XHTTP tunnels.
-#[derive(Default)]
+/// spawning one connection per distinct `Host` header. Tracks exact per-connection
+/// in-flight stream counts against the peer's advertised `SETTINGS_MAX_CONCURRENT_STREAMS`
+/// (snooped passively at zero copy cost) and scales out to additional connections (up to
+/// `MAX_H2C_CONNS`) instead of blocking new streams behind long-lived gRPC/XHTTP tunnels.
 pub(crate) struct Pool {
     active: Mutex<Vec<Active>>,
-    next_generation: std::sync::atomic::AtomicU64,
-    next_wait_index: std::sync::atomic::AtomicUsize,
+    next_generation: AtomicU64,
+    last_peer_max_streams: Arc<AtomicUsize>,
+    slot_freed: Arc<Notify>,
     dial: tokio::sync::Mutex<()>,
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(Vec::new()),
+            next_generation: AtomicU64::new(0),
+            last_peer_max_streams: Arc::new(AtomicUsize::new(0)),
+            slot_freed: Arc::new(Notify::new()),
+            dial: tokio::sync::Mutex::new(()),
+        }
+    }
 }
 
 fn is_refused_stream(err: &hyper::Error) -> bool {
@@ -132,47 +502,182 @@ fn clone_empty_request_parts(request: &Request<Body>) -> Option<http::request::P
     Some(parts)
 }
 
-impl Pool {
-    fn snapshot(&self) -> Vec<(u64, SendRequest<Body>)> {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|active| !active.tx.is_closed());
-        guard
-            .iter()
-            .map(|active| (active.generation, active.tx.clone()))
-            .collect()
-    }
+fn wrap_request(request: Request<Body>, permit: &Arc<H2StreamPermit>) -> Request<PermitBody> {
+    let (parts, body) = request.into_parts();
+    Request::from_parts(
+        parts,
+        PermitBody {
+            inner: body,
+            _permit: permit.clone(),
+        },
+    )
+}
 
+fn unwrap_request(request: Request<PermitBody>) -> Request<Body> {
+    let (parts, body) = request.into_parts();
+    Request::from_parts(parts, body.into_inner())
+}
+
+type AcquiredConn = (
+    u64,
+    SendRequest<PermitBody>,
+    Arc<ConnState>,
+    Arc<H2StreamPermit>,
+);
+
+impl Pool {
     fn live_count(&self) -> usize {
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|active| !active.tx.is_closed());
+        guard.retain(Active::is_usable);
         guard.len()
+    }
+
+    fn has_unskipped_zero_limit_conn(&self, skip_generations: &[u64]) -> bool {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|active| {
+            active.is_usable()
+                && !skip_generations.contains(&active.generation)
+                && active.state.max_streams.load(Ordering::Acquire) == 0
+        })
+    }
+
+    fn has_unskipped_live(&self, skip_generations: &[u64]) -> bool {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(Active::is_usable);
+        guard
+            .iter()
+            .any(|active| !skip_generations.contains(&active.generation))
     }
 
     fn evict(&self, generation: u64) {
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|active| active.generation != generation && !active.tx.is_closed());
+        guard.retain(|active| active.generation != generation && active.is_usable());
+    }
+
+    #[cfg(test)]
+    fn active_in_flight(&self) -> Vec<(u64, usize, usize)> {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .map(|active| {
+                (
+                    active.generation,
+                    active.state.in_flight.load(Ordering::Acquire),
+                    active.state.max_streams.load(Ordering::Acquire),
+                )
+            })
+            .collect()
     }
 
     /// Probes active h2c connections non-blockingly and returns the first handle that
-    /// immediately has stream capacity (`Poll::Ready(Ok(()))`), evicting closed/GOAWAY
-    /// connections along the way and skipping saturated (`Poll::Pending`) ones.
-    async fn try_acquire_ready(
-        &self,
-        skip_generations: &[u64],
-    ) -> Option<(u64, SendRequest<Body>)> {
-        let candidates = self.snapshot();
-        for (generation, mut tx) in candidates {
-            if skip_generations.contains(&generation) {
-                continue;
-            }
+    /// immediately has both a free stream-limit permit and `Poll::Ready(Ok(()))`, evicting
+    /// closed/GOAWAY connections along the way and skipping saturated ones with zero heap
+    /// allocations on the fast path.
+    async fn try_acquire_ready(&self, skip_generations: &[u64]) -> Option<AcquiredConn> {
+        let mut local_skip: Option<Vec<u64>> = None;
+        loop {
+            let candidate = {
+                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                guard.retain(Active::is_usable);
+                guard.iter().find_map(|active| {
+                    if skip_generations.contains(&active.generation)
+                        || local_skip
+                            .as_ref()
+                            .is_some_and(|s| s.contains(&active.generation))
+                    {
+                        return None;
+                    }
+                    let permit = try_acquire_slot(&active.state)?;
+                    Some((
+                        active.generation,
+                        active.tx.clone(),
+                        active.state.clone(),
+                        permit,
+                    ))
+                })
+            };
+            let (generation, mut tx, state, permit) = candidate?;
             let status = poll_fn(|cx| Poll::Ready(tx.poll_ready(cx))).await;
             match status {
-                Poll::Ready(Ok(())) => return Some((generation, tx)),
-                Poll::Ready(Err(_)) => self.evict(generation),
-                Poll::Pending => continue,
+                Poll::Ready(Ok(())) => return Some((generation, tx, state, permit)),
+                Poll::Ready(Err(_)) => {
+                    drop(permit);
+                    self.evict(generation);
+                }
+                Poll::Pending => {
+                    drop(permit);
+                    local_skip.get_or_insert_with(Vec::new).push(generation);
+                }
             }
         }
-        None
+    }
+
+    async fn dial_new(
+        &self,
+        target: H2cTarget<'_>,
+        h2_config: H2Config,
+    ) -> Result<(u64, SendRequest<PermitBody>, Arc<ConnState>), BoxError> {
+        let is_unix = target.is_unix();
+        crate::metrics::global()
+            .total_pool_dials
+            .fetch_add(1, Ordering::Relaxed);
+        let initial_peer_max = self.last_peer_max_streams.load(Ordering::Acquire);
+        let wait_first_settings = initial_peer_max == 0;
+        let initial_limit = if initial_peer_max > 0 {
+            initial_peer_max
+        } else {
+            INITIAL_MAX_STREAMS
+        };
+        let state = Arc::new(ConnState {
+            in_flight: AtomicUsize::new(0),
+            max_streams: AtomicUsize::new(initial_limit),
+            goaway_received: AtomicBool::new(false),
+            slot_freed: self.slot_freed.clone(),
+            first_settings_seen: AtomicBool::new(false),
+            first_settings_notify: Arc::new(Notify::new()),
+        });
+        let stream = target.dial().await?;
+        let snooped =
+            H2FrameSnooper::new(stream, state.clone(), self.last_peer_max_streams.clone());
+        let (mut tx, conn) = h2_builder(h2_config, is_unix)
+            .handshake(TokioIo::new(snooped))
+            .await?;
+        let conn_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = conn.await {
+                tracing::debug!(%error, "h2c upstream connection closed");
+            }
+            conn_state.goaway_received.store(true, Ordering::Release);
+            conn_state.first_settings_notify.notify_waiters();
+            conn_state.slot_freed.notify_waiters();
+        });
+        tx.ready().await?;
+        if wait_first_settings {
+            let notified = state.first_settings_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !state.first_settings_seen.load(Ordering::Acquire)
+                && !state.goaway_received.load(Ordering::Acquire)
+            {
+                let _ = tokio::time::timeout(FIRST_SETTINGS_WAIT, notified).await;
+            }
+        }
+        let generation = self
+            .next_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if !tx.is_closed() && !state.goaway_received.load(Ordering::Acquire) {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(Active::is_usable);
+            if guard.len() < MAX_H2C_CONNS {
+                guard.push(Active {
+                    generation,
+                    tx: tx.clone(),
+                    state: state.clone(),
+                });
+            }
+        }
+        Ok((generation, tx, state))
     }
 
     async fn connect(
@@ -180,87 +685,48 @@ impl Pool {
         target: H2cTarget<'_>,
         h2_config: H2Config,
         skip_generations: &[u64],
-    ) -> Result<(u64, SendRequest<Body>, bool), BoxError> {
-        let is_unix = target.is_unix();
-        {
-            let _dial = self.dial.lock().await;
-            if let Some((generation, tx)) = self.try_acquire_ready(skip_generations).await {
-                return Ok((generation, tx, true));
+    ) -> Result<(AcquiredConn, bool), BoxError> {
+        loop {
+            if let Some(acquired) = self.try_acquire_ready(skip_generations).await {
+                return Ok((acquired, true));
             }
-            if self.live_count() < MAX_H2C_CONNS {
-                crate::metrics::global()
-                    .total_pool_dials
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let io = target.dial().await?;
-                let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
-                tokio::spawn(async move {
-                    if let Err(error) = conn.await {
-                        tracing::debug!(%error, "h2c upstream connection closed");
-                    }
-                });
-                tx.ready().await?;
-                let generation = self
-                    .next_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    .wrapping_add(1);
-                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-                guard.retain(|active| !active.tx.is_closed());
-                guard.push(Active {
-                    generation,
-                    tx: tx.clone(),
-                });
-                return Ok((generation, tx, false));
-            }
-        }
 
-        // Pool is at MAX_H2C_CONNS and all connections are currently saturated;
-        // wait on an existing connection for a stream slot to open.
-        let candidates = self.snapshot();
-        if !candidates.is_empty() {
-            let start = self
-                .next_wait_index
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % candidates.len();
-            for (generation, mut tx) in candidates[start..]
-                .iter()
-                .chain(&candidates[..start])
-                .cloned()
             {
-                if skip_generations.contains(&generation) {
-                    continue;
+                let _dial = self.dial.lock().await;
+                if let Some(acquired) = self.try_acquire_ready(skip_generations).await {
+                    return Ok((acquired, true));
                 }
-                if tx.ready().await.is_ok() {
-                    return Ok((generation, tx, true));
+                if (self.live_count() < MAX_H2C_CONNS || !self.has_unskipped_live(skip_generations))
+                    && !self.has_unskipped_zero_limit_conn(skip_generations)
+                {
+                    let (generation, tx, state) = self.dial_new(target, h2_config).await?;
+                    if let Some(permit) = try_acquire_slot(&state) {
+                        return Ok(((generation, tx, state, permit), false));
+                    }
+                    if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
+                        self.evict(generation);
+                        return Err("h2c upstream closed or sent GOAWAY during handshake".into());
+                    }
+                    // Server advertised SETTINGS_MAX_CONCURRENT_STREAMS = 0; wait for update.
                 }
-                self.evict(generation);
             }
-        }
 
-        // Fallback if every candidate closed while waiting.
-        crate::metrics::global()
-            .total_pool_dials
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let io = target.dial().await?;
-        let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
-        tokio::spawn(async move {
-            if let Err(error) = conn.await {
-                tracing::debug!(%error, "h2c upstream connection closed");
+            // Pool is at MAX_H2C_CONNS (or peer advertised max_streams=0) and all usable
+            // connections are currently saturated; wait for a stream slot, SETTINGS update,
+            // GOAWAY, or connection close instead of blindly queuing inside hyper's h2.
+            let notified = self.slot_freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(acquired) = self.try_acquire_ready(skip_generations).await {
+                return Ok((acquired, true));
             }
-        });
-        tx.ready().await?;
-        let generation = self
-            .next_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .wrapping_add(1);
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|active| !active.tx.is_closed());
-        if guard.len() < MAX_H2C_CONNS {
-            guard.push(Active {
-                generation,
-                tx: tx.clone(),
-            });
+            if (self.live_count() < MAX_H2C_CONNS || !self.has_unskipped_live(skip_generations))
+                && !self.has_unskipped_zero_limit_conn(skip_generations)
+            {
+                continue;
+            }
+            notified.await;
         }
-        Ok((generation, tx, false))
     }
 
     pub(crate) async fn request(
@@ -268,33 +734,41 @@ impl Pool {
         target: H2cTarget<'_>,
         mut request: Request<Body>,
         h2_config: H2Config,
-    ) -> Result<Response<Incoming>, BoxError> {
+    ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), BoxError> {
         let mut skip_generations: Vec<u64> = Vec::new();
         let replay_parts = clone_empty_request_parts(&request);
 
-        if let Some((generation, mut tx)) = self.try_acquire_ready(&skip_generations).await {
-            match tx.try_send_request(request).await {
+        if let Some((generation, mut tx, state, permit)) =
+            self.try_acquire_ready(&skip_generations).await
+        {
+            let wrapped = wrap_request(request, &permit);
+            match tx.try_send_request(wrapped).await {
                 Ok(response) => {
                     crate::metrics::global()
                         .total_pool_hits
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(response);
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok((response, permit));
                 }
                 Err(mut error) => match error.take_message() {
                     Some(unsent) => {
-                        request = unsent;
+                        request = unwrap_request(unsent);
+                        drop(permit);
                         let ready_state = poll_fn(|cx| Poll::Ready(tx.poll_ready(cx))).await;
-                        if !tx.is_closed() && matches!(ready_state, Poll::Ready(Ok(()))) {
-                            // Connection is still healthy with capacity (e.g., transient REFUSED_STREAM);
-                            // retry once on it without evicting the live connection.
-                            return match tx.send_request(request).await {
+                        if !tx.is_closed()
+                            && !state.goaway_received.load(Ordering::Acquire)
+                            && matches!(ready_state, Poll::Ready(Ok(())))
+                            && let Some(retry_permit) = try_acquire_slot(&state)
+                        {
+                            let wrapped = wrap_request(request, &retry_permit);
+                            return match tx.send_request(wrapped).await {
                                 Ok(response) => {
                                     crate::metrics::global()
                                         .total_pool_hits
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    Ok(response)
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    Ok((response, retry_permit))
                                 }
                                 Err(err) => {
+                                    drop(retry_permit);
                                     if tx.is_closed() {
                                         self.evict(generation);
                                     }
@@ -302,12 +776,16 @@ impl Pool {
                                 }
                             };
                         }
-                        if tx.is_closed() || matches!(ready_state, Poll::Ready(Err(_))) {
+                        if tx.is_closed()
+                            || state.goaway_received.load(Ordering::Acquire)
+                            || matches!(ready_state, Poll::Ready(Err(_)))
+                        {
                             self.evict(generation);
                         }
                         skip_generations.push(generation);
                     }
                     None => {
+                        drop(permit);
                         let err = error.into_error();
                         if tx.is_closed() {
                             self.evict(generation);
@@ -328,43 +806,62 @@ impl Pool {
         }
 
         for attempt in 0..4 {
-            let (generation, mut tx, reused) =
+            let ((generation, mut tx, state, permit), reused) =
                 self.connect(target, h2_config, &skip_generations).await?;
-            match tx.try_send_request(request).await {
+            let wrapped = wrap_request(request, &permit);
+            match tx.try_send_request(wrapped).await {
                 Ok(response) => {
                     if reused {
                         crate::metrics::global()
                             .total_pool_hits
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            .fetch_add(1, Ordering::Relaxed);
                     }
-                    return Ok(response);
+                    return Ok((response, permit));
                 }
                 Err(mut error) => match error.take_message() {
                     Some(unsent) if attempt < 3 => {
-                        request = unsent;
-                        if tx.is_closed() || tx.ready().await.is_err() {
+                        request = unwrap_request(unsent);
+                        drop(permit);
+                        if tx.is_closed()
+                            || state.goaway_received.load(Ordering::Acquire)
+                            || tx.ready().await.is_err()
+                        {
                             self.evict(generation);
                             skip_generations.push(generation);
-                        } else {
-                            return match tx.send_request(request).await {
+                        } else if let Some(retry_permit) = try_acquire_slot(&state) {
+                            let wrapped = wrap_request(request, &retry_permit);
+                            return match tx.send_request(wrapped).await {
                                 Ok(response) => {
                                     if reused {
                                         crate::metrics::global()
                                             .total_pool_hits
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
-                                    Ok(response)
+                                    Ok((response, retry_permit))
                                 }
                                 Err(err) => {
+                                    drop(retry_permit);
                                     if tx.is_closed() {
                                         self.evict(generation);
                                     }
                                     Err(err.into())
                                 }
                             };
+                        } else {
+                            skip_generations.push(generation);
                         }
                     }
-                    Some(_) | None => {
+                    Some(unsent) => {
+                        drop(unsent);
+                        drop(permit);
+                        let err = error.into_error();
+                        if tx.is_closed() {
+                            self.evict(generation);
+                        }
+                        return Err(err.into());
+                    }
+                    None => {
+                        drop(permit);
                         let err = error.into_error();
                         if tx.is_closed() {
                             self.evict(generation);
@@ -398,7 +895,7 @@ where
 {
     crate::metrics::global()
         .total_pool_dials
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(1, Ordering::Relaxed);
     let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
     tokio::spawn(async move {
         if let Err(error) = conn.await {
@@ -479,7 +976,7 @@ mod tests {
                     .version(Version::HTTP_2)
                     .body(empty_body())
                     .unwrap();
-                let resp = pool
+                let (resp, _permit) = pool
                     .request(
                         H2cTarget::Tcp(&connector, &target),
                         req,
@@ -546,7 +1043,7 @@ mod tests {
             .version(Version::HTTP_2)
             .body(empty_body())
             .unwrap();
-        let r1 = pool
+        let (r1, _p1) = pool
             .request(
                 H2cTarget::Tcp(&connector, &target),
                 req1,
@@ -555,6 +1052,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r1.into_body().collect().await.unwrap().to_bytes(), "conn-1");
+        drop(_p1);
 
         tokio::time::sleep(Duration::from_millis(120)).await;
 
@@ -562,7 +1060,7 @@ mod tests {
             .version(Version::HTTP_2)
             .body(empty_body())
             .unwrap();
-        let r2 = pool
+        let (r2, _p2) = pool
             .request(
                 H2cTarget::Tcp(&connector, &target),
                 req2,
@@ -646,7 +1144,7 @@ mod tests {
                 .version(Version::HTTP_2)
                 .body(empty_body())
                 .unwrap();
-            let resp = slow_pool
+            let (resp, _permit) = slow_pool
                 .request(
                     H2cTarget::Tcp(&slow_conn, &slow_target),
                     req,
@@ -671,7 +1169,7 @@ mod tests {
                     .version(Version::HTTP_2)
                     .body(empty_body())
                     .unwrap();
-                let resp = pool
+                let (resp, _permit) = pool
                     .request(
                         H2cTarget::Tcp(&connector, &target),
                         req,
@@ -747,7 +1245,7 @@ mod tests {
                     .version(Version::HTTP_2)
                     .body(empty_body())
                     .unwrap();
-                let resp = tokio::time::timeout(
+                let (resp, _permit) = tokio::time::timeout(
                     Duration::from_secs(5),
                     pool.request(
                         H2cTarget::Tcp(&connector, &target),
@@ -824,7 +1322,7 @@ mod tests {
                     .version(Version::HTTP_2)
                     .body(empty_body())
                     .unwrap();
-                let resp = pool
+                let (resp, _permit) = pool
                     .request(H2cTarget::Unix(&path, Duration::from_secs(2)), req, h2_cfg)
                     .await
                     .unwrap();
@@ -839,5 +1337,564 @@ mod tests {
         assert_eq!(accepts.load(Ordering::Relaxed), 1);
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_h2_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len();
+        let mut out = Vec::with_capacity(9 + len);
+        out.push(((len >> 16) & 0xff) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+        out.push(frame_type);
+        out.push(flags);
+        out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_settings_payload(pairs: &[(u16, u32)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(pairs.len() * 6);
+        for &(id, val) in pairs {
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(&val.to_be_bytes());
+        }
+        out
+    }
+
+    fn new_test_conn_state(initial: usize) -> (Arc<ConnState>, Arc<AtomicUsize>) {
+        let state = Arc::new(ConnState {
+            in_flight: AtomicUsize::new(0),
+            max_streams: AtomicUsize::new(initial),
+            goaway_received: AtomicBool::new(false),
+            slot_freed: Arc::new(Notify::new()),
+            first_settings_seen: AtomicBool::new(false),
+            first_settings_notify: Arc::new(Notify::new()),
+        });
+        (state, Arc::new(AtomicUsize::new(0)))
+    }
+
+    #[tokio::test]
+    async fn snooper_handles_1byte_fragmentation_settings_ack_zero_dynamic_data_and_goaway() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. 1-byte fragmented reads: SETTINGS ACK (ignored), large DATA (skipped),
+        //    SETTINGS with multiple pairs including MAX_CONCURRENT_STREAMS=250,
+        //    dynamic update to 0 (must not overwrite last_peer_max_streams),
+        //    dynamic update to 128 (must notify slot_freed), and GOAWAY.
+        let (state, last_peer) = new_test_conn_state(INITIAL_MAX_STREAMS);
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut snooper = H2FrameSnooper::new(reader, state.clone(), last_peer.clone());
+
+        let ack_frame = make_h2_frame(H2_FRAME_SETTINGS, H2_SETTINGS_ACK, 0, &[]);
+        let big_data = make_h2_frame(0x00, 0x00, 1, &vec![0xAB; 512]);
+        let settings_250 = make_h2_frame(
+            H2_FRAME_SETTINGS,
+            0x00,
+            0,
+            &make_settings_payload(&[
+                (0x0001, 4096),
+                (H2_SETTING_MAX_CONCURRENT_STREAMS, 250),
+                (0x0004, 65535),
+            ]),
+        );
+        let settings_zero = make_h2_frame(
+            H2_FRAME_SETTINGS,
+            0x00,
+            0,
+            &make_settings_payload(&[(H2_SETTING_MAX_CONCURRENT_STREAMS, 0)]),
+        );
+        let settings_128 = make_h2_frame(
+            H2_FRAME_SETTINGS,
+            0x00,
+            0,
+            &make_settings_payload(&[(H2_SETTING_MAX_CONCURRENT_STREAMS, 128)]),
+        );
+        let goaway = make_h2_frame(H2_FRAME_GOAWAY, 0x00, 0, &[0; 8]);
+
+        // Feed SETTINGS ACK 1 byte at a time -> must NOT mark first_settings_seen or change max_streams
+        writer.write_all(&ack_frame).await.unwrap();
+        let mut b = [0u8; 1];
+        for _ in 0..ack_frame.len() {
+            snooper.read_exact(&mut b).await.unwrap();
+        }
+        assert!(!state.first_settings_seen.load(Ordering::Acquire));
+        assert_eq!(
+            state.max_streams.load(Ordering::Acquire),
+            INITIAL_MAX_STREAMS
+        );
+
+        // Feed large DATA + SETTINGS(250) 1 byte at a time
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&big_data);
+        combined.extend_from_slice(&settings_250);
+        writer.write_all(&combined).await.unwrap();
+        for _ in 0..combined.len() {
+            snooper.read_exact(&mut b).await.unwrap();
+        }
+        assert!(state.first_settings_seen.load(Ordering::Acquire));
+        assert_eq!(state.max_streams.load(Ordering::Acquire), 250);
+        assert_eq!(last_peer.load(Ordering::Acquire), 250);
+
+        // Dynamic SETTINGS(0): max_streams becomes 0, last_peer stays 250, try_acquire_slot returns None
+        writer.write_all(&settings_zero).await.unwrap();
+        let mut buf = vec![0u8; settings_zero.len()];
+        snooper.read_exact(&mut buf).await.unwrap();
+        assert_eq!(state.max_streams.load(Ordering::Acquire), 0);
+        assert_eq!(last_peer.load(Ordering::Acquire), 250);
+        assert!(try_acquire_slot(&state).is_none());
+
+        // Dynamic SETTINGS(128): increases max_streams and notifies slot_freed
+        let slot_wait = state.slot_freed.notified();
+        tokio::pin!(slot_wait);
+        slot_wait.as_mut().enable();
+        writer.write_all(&settings_128).await.unwrap();
+        let mut buf = vec![0u8; settings_128.len()];
+        snooper.read_exact(&mut buf).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), slot_wait)
+            .await
+            .expect("SETTINGS increase must notify slot_freed");
+        assert_eq!(state.max_streams.load(Ordering::Acquire), 128);
+        assert_eq!(last_peer.load(Ordering::Acquire), 128);
+
+        // Subsequent SETTINGS without 0x0003 must NOT reset max_streams
+        let settings_other = make_h2_frame(
+            H2_FRAME_SETTINGS,
+            0x00,
+            0,
+            &make_settings_payload(&[(0x0004, 131_072)]),
+        );
+        writer.write_all(&settings_other).await.unwrap();
+        let mut buf = vec![0u8; settings_other.len()];
+        snooper.read_exact(&mut buf).await.unwrap();
+        assert_eq!(state.max_streams.load(Ordering::Acquire), 128);
+
+        // GOAWAY immediately marks goaway_received and wakes slot_freed
+        let goaway_wait = state.slot_freed.notified();
+        tokio::pin!(goaway_wait);
+        goaway_wait.as_mut().enable();
+        writer.write_all(&goaway).await.unwrap();
+        let mut buf = vec![0u8; goaway.len()];
+        snooper.read_exact(&mut buf).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), goaway_wait)
+            .await
+            .expect("GOAWAY must notify slot_freed");
+        assert!(state.goaway_received.load(Ordering::Acquire));
+        assert!(try_acquire_slot(&state).is_none());
+
+        // 2. Empty first SETTINGS frame defaults to DEFAULT_UNBOUNDED_MAX_STREAMS (256)
+        let (state2, last_peer2) = new_test_conn_state(INITIAL_MAX_STREAMS);
+        let (mut w2, r2) = tokio::io::duplex(256);
+        let mut snooper2 = H2FrameSnooper::new(r2, state2.clone(), last_peer2.clone());
+        let empty_settings = make_h2_frame(H2_FRAME_SETTINGS, 0x00, 0, &[]);
+        w2.write_all(&empty_settings).await.unwrap();
+        let mut buf2 = vec![0u8; empty_settings.len()];
+        snooper2.read_exact(&mut buf2).await.unwrap();
+        assert!(state2.first_settings_seen.load(Ordering::Acquire));
+        assert_eq!(
+            state2.max_streams.load(Ordering::Acquire),
+            DEFAULT_UNBOUNDED_MAX_STREAMS
+        );
+        assert_eq!(
+            last_peer2.load(Ordering::Acquire),
+            DEFAULT_UNBOUNDED_MAX_STREAMS
+        );
+    }
+
+    async fn run_ferrum_250_stream_scale_out_test(use_unix: bool) {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use tokio::sync::mpsc;
+
+        type HoldSenders = Arc<Mutex<Vec<mpsc::Sender<Result<Frame<Bytes>, Infallible>>>>>;
+
+        const PEER_MAX: usize = 250;
+        const EXTRA: usize = 10;
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let hold_senders: HoldSenders = Arc::new(Mutex::new(Vec::new()));
+
+        let make_service = |conn_id: usize, hold_senders: HoldSenders| {
+            service_fn(move |req: Request<Incoming>| {
+                let hold_senders = hold_senders.clone();
+                async move {
+                    if req.uri().path() == "/warmup" {
+                        return Ok::<_, Infallible>(Response::new(
+                            Full::new(Bytes::from(format!("warmup-{conn_id}")))
+                                .map_err(|e| match e {})
+                                .boxed(),
+                        ));
+                    }
+                    if req.uri().path().starts_with("/post-stream") {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        return Ok::<_, Infallible>(Response::new(
+                            Full::new(Bytes::from(format!(
+                                "conn-{conn_id}:{}",
+                                String::from_utf8_lossy(&body)
+                            )))
+                            .map_err(|e| match e {})
+                            .boxed(),
+                        ));
+                    }
+                    // Streaming response: send headers + first chunk immediately, then hold stream open!
+                    let (tx, mut rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
+                    tx.send(Ok(Frame::data(Bytes::from(format!("conn-{conn_id}")))))
+                        .await
+                        .unwrap();
+                    hold_senders.lock().unwrap().push(tx);
+                    let body_stream = stream::poll_fn(move |cx| rx.poll_recv(cx));
+                    Ok::<_, Infallible>(Response::new(StreamBody::new(body_stream).boxed()))
+                }
+            })
+        };
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-h2cpool-ferrum-{}-{}",
+            if use_unix { "unix" } else { "tcp" },
+            std::process::id()
+        ));
+        let sock_path = dir.join("ferrum.sock");
+        let target_uri: Uri;
+
+        let server = if use_unix {
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+                target_uri = Uri::from_static("http://ferrum.unix/");
+                let accepts_bg = accepts.clone();
+                let hold_bg = hold_senders.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((socket, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let conn_id = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                        let hold = hold_bg.clone();
+                        tokio::spawn(async move {
+                            let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                            builder.max_concurrent_streams(PEER_MAX as u32);
+                            let _ = builder
+                                .serve_connection(TokioIo::new(socket), make_service(conn_id, hold))
+                                .await;
+                        });
+                    }
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                return;
+            }
+        } else {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            target_uri = format!("http://{addr}/").parse().unwrap();
+            let accepts_bg = accepts.clone();
+            let hold_bg = hold_senders.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let conn_id = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                    let hold = hold_bg.clone();
+                    tokio::spawn(async move {
+                        let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                        builder.max_concurrent_streams(PEER_MAX as u32);
+                        let _ = builder
+                            .serve_connection(TokioIo::new(socket), make_service(conn_id, hold))
+                            .await;
+                    });
+                }
+            })
+        };
+
+        let pool = Arc::new(Pool::default());
+        let target = if use_unix {
+            #[cfg(unix)]
+            {
+                H2cTarget::Unix(&sock_path, Duration::from_secs(2))
+            }
+            #[cfg(not(unix))]
+            {
+                unreachable!()
+            }
+        } else {
+            H2cTarget::Tcp(&connector, &target_uri)
+        };
+
+        // 1. Warm up conn1 so SETTINGS_MAX_CONCURRENT_STREAMS=250 is already received.
+        let warmup_req = Request::get("http://ferrum.test/warmup")
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let (warmup_resp, warmup_permit) = pool
+            .request(target, warmup_req, H2Config::default())
+            .await
+            .unwrap();
+        assert_eq!(warmup_resp.status(), StatusCode::OK);
+        assert_eq!(
+            warmup_resp.into_body().collect().await.unwrap().to_bytes(),
+            "warmup-1"
+        );
+        drop(warmup_permit);
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+
+        // 2. Open exactly 250 simultaneous held-open streaming responses on conn1.
+        let mut held = Vec::with_capacity(PEER_MAX + EXTRA);
+        for i in 0..PEER_MAX {
+            let req = Request::get(format!("http://ferrum.test/hold/{i}"))
+                .version(Version::HTTP_2)
+                .body(empty_body())
+                .unwrap();
+            let (mut resp, permit) = tokio::time::timeout(
+                Duration::from_secs(5),
+                pool.request(target, req, H2Config::default()),
+            )
+            .await
+            .expect("initial 250 streams must not hang")
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let first = resp
+                .body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            assert_eq!(first, "conn-1");
+            held.push((resp, permit));
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.active_in_flight(), vec![(1, PEER_MAX, PEER_MAX)]);
+
+        // 3. Send streams #251..#260 (mix of held streaming GETs and streaming POST bodies).
+        //    ALL 10 MUST succeed immediately (< 2s) and scale out to conn2 (accepts == 2)!
+        for i in 0..EXTRA {
+            if i % 2 == 0 {
+                let req = Request::get(format!("http://ferrum.test/extra/{i}"))
+                    .version(Version::HTTP_2)
+                    .body(empty_body())
+                    .unwrap();
+                let (mut resp, permit) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    pool.request(target, req, H2Config::default()),
+                )
+                .await
+                .expect("stream #251+ must scale to conn2 instead of hanging!")
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let first = resp
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                assert_eq!(first, "conn-2");
+                held.push((resp, permit));
+            } else {
+                let chunks: Vec<Result<Frame<Bytes>, BoxError>> = vec![
+                    Ok(Frame::data(Bytes::from(format!("chunk-a-{i}-")))),
+                    Ok(Frame::data(Bytes::from("chunk-b"))),
+                ];
+                let req = Request::post(format!("http://ferrum.test/post-stream/{i}"))
+                    .version(Version::HTTP_2)
+                    .body(Body::Boxed(StreamBody::new(stream::iter(chunks)).boxed()))
+                    .unwrap();
+                let (resp, permit) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    pool.request(target, req, H2Config::default()),
+                )
+                .await
+                .expect("streaming POST #251+ must scale to conn2 instead of hanging!")
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let echoed = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(echoed, format!("conn-2:chunk-a-{i}-chunk-b"));
+                drop(permit);
+            }
+        }
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            2,
+            "expected exactly 2 connections for 260 streams with max_concurrent_streams=250"
+        );
+
+        // 4. Release all held streams and assert in_flight == 0 on every connection!
+        hold_senders.lock().unwrap().clear();
+        for (resp, permit) in held {
+            let _ = resp.into_body().collect().await.unwrap();
+            drop(permit);
+        }
+        // Yield briefly for PermitBody drops inside hyper's h2 background task.
+        for _ in 0..20 {
+            if pool
+                .active_in_flight()
+                .iter()
+                .all(|&(_, in_fl, _)| in_fl == 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for (generation, in_fl, max) in pool.active_in_flight() {
+            assert_eq!(
+                in_fl, 0,
+                "conn gen={generation} leaked in_flight={in_fl} (max={max})"
+            );
+        }
+
+        server.abort();
+        if use_unix {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn ferrum_250_streams_tcp_scales_to_conn2_and_releases_permits() {
+        run_ferrum_250_stream_scale_out_test(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ferrum_250_streams_unix_scales_to_conn2_and_releases_permits() {
+        run_ferrum_250_stream_scale_out_test(true).await;
+    }
+
+    #[tokio::test]
+    async fn settings_zero_suppresses_spin_dial_and_wakes_on_settings_increase() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    // 1. Read 24-byte HTTP/2 client connection preface
+                    let mut preface = [0u8; 24];
+                    if socket.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    // 2. Immediately send SETTINGS(MAX_CONCURRENT_STREAMS = 0)
+                    let s0 = make_h2_frame(
+                        H2_FRAME_SETTINGS,
+                        0x00,
+                        0,
+                        &make_settings_payload(&[(H2_SETTING_MAX_CONCURRENT_STREAMS, 0)]),
+                    );
+                    if socket.write_all(&s0).await.is_err() {
+                        return;
+                    }
+
+                    let (mut rd, mut wr) = socket.into_split();
+                    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+                    let writer_task = tokio::spawn(async move {
+                        while let Some(frame) = out_rx.recv().await {
+                            if wr.write_all(&frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    // 3. After 60ms (enough for all 5 concurrent callers to park without spin-dialing),
+                    //    raise SETTINGS_MAX_CONCURRENT_STREAMS to 10!
+                    let out_tx_raise = out_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let s10 = make_h2_frame(
+                            H2_FRAME_SETTINGS,
+                            0x00,
+                            0,
+                            &make_settings_payload(&[(H2_SETTING_MAX_CONCURRENT_STREAMS, 10)]),
+                        );
+                        let _ = out_tx_raise.send(s10).await;
+                    });
+
+                    // 4. Minimal HTTP/2 frame loop: ACK client SETTINGS and answer every HEADERS with 200 OK
+                    let mut hdr = [0u8; 9];
+                    while rd.read_exact(&mut hdr).await.is_ok() {
+                        let len = ((hdr[0] as usize) << 16)
+                            | ((hdr[1] as usize) << 8)
+                            | (hdr[2] as usize);
+                        let ftype = hdr[3];
+                        let flags = hdr[4];
+                        let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+                        let mut payload = vec![0u8; len];
+                        if len > 0 && rd.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        if ftype == H2_FRAME_SETTINGS && (flags & H2_SETTINGS_ACK) == 0 {
+                            let ack = make_h2_frame(H2_FRAME_SETTINGS, H2_SETTINGS_ACK, 0, &[]);
+                            let _ = out_tx.send(ack).await;
+                        } else if ftype == 0x01 && sid > 0 {
+                            // Static HPACK index 8 (0x88) == `:status: 200`, END_STREAM | END_HEADERS
+                            let resp = make_h2_frame(0x01, 0x05, sid, &[0x88]);
+                            let _ = out_tx.send(resp).await;
+                        }
+                    }
+                    drop(out_tx);
+                    let _ = writer_task.await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_nodelay(true);
+        let pool = Arc::new(Pool::default());
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..5 {
+            let pool = pool.clone();
+            let connector = connector.clone();
+            let target = target.clone();
+            tasks.spawn(async move {
+                let req = Request::get(format!("http://zero.test/{i}"))
+                    .version(Version::HTTP_2)
+                    .body(empty_body())
+                    .unwrap();
+                let (resp, permit) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    pool.request(
+                        H2cTarget::Tcp(&connector, &target),
+                        req,
+                        H2Config::default(),
+                    ),
+                )
+                .await
+                .expect("must wake and complete once peer raises SETTINGS(0) -> SETTINGS(10)")
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let _ = resp.into_body().collect().await.unwrap();
+                drop(permit);
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "SETTINGS(0) must NOT spin-dial extra connections"
+        );
+        for (generation, in_fl, _) in pool.active_in_flight() {
+            assert_eq!(in_fl, 0, "conn gen={generation} leaked in_flight={in_fl}");
+        }
+        server.abort();
     }
 }
