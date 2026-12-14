@@ -442,4 +442,118 @@ mod tests {
             std::mem::size_of_val(&fut)
         );
     }
+
+    #[tokio::test]
+    async fn adversarial_proxy_protocol_corpus_never_panics() {
+        // Deterministic xorshift64 PRNG for reproducible fuzz-style testing.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // 1) Pure parser fuzzing of `parse_v1` across 600 malformed/boundary inputs.
+        let fixed_v1: &[&[u8]] = &[
+            b"",
+            b"\r\n",
+            b"PROXY\r\n",
+            b"PROXY \r\n",
+            b"PROXY TCP4\r\n",
+            b"PROXY TCP4 1.2.3.4 5.6.7.8 80 443",
+            b"PROXY TCP4 1.2.3.4 5.6.7.8 80 443\n",
+            b"PROXY TCP4 1.2.3.4 5.6.7.8 65536 443\r\n",
+            b"PROXY TCP4 1.2.3.4 5.6.7.8 -1 443\r\n",
+            b"PROXY TCP4 ::1 ::2 80 443\r\n",
+            b"PROXY TCP6 1.2.3.4 5.6.7.8 80 443\r\n",
+            b"PROXY TCP4 1.2.3.4 5.6.7.8 80 443 extra\r\n",
+            b"PROXY TCP4 1.2.3.4\0 5.6.7.8 80 443\r\n",
+            b"PROXY UNKNOWN\x7f\r\n",
+            &[b'P'; 200],
+        ];
+        for sample in fixed_v1 {
+            let _ = parse_v1(sample);
+        }
+        for i in 0..600 {
+            let len = (next_u64() as usize) % 140;
+            let mut buf = Vec::with_capacity(len + 8);
+            match i % 4 {
+                0 => buf.extend_from_slice(b"PROXY TCP4 "),
+                1 => buf.extend_from_slice(b"PROXY TCP6 "),
+                2 => buf.extend_from_slice(b"PROXY UNKNOWN"),
+                _ => {}
+            }
+            for _ in 0..len {
+                buf.push((next_u64() & 0xFF) as u8);
+            }
+            if i % 2 == 0 {
+                buf.extend_from_slice(b"\r\n");
+            }
+            let _ = parse_v1(&buf);
+        }
+
+        // 2) Full async `read()` over TCP sockets with truncated, malformed, and 1-byte fragmented v1/v2 inputs.
+        let mut wire_cases: Vec<Vec<u8>> = vec![
+            vec![],
+            b"P".to_vec(),
+            b"PROXY ".to_vec(),
+            b"PROXY TCP4 1.2.3.4 5.6.7.8 80 443\r".to_vec(),
+            b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+            V2_SIGNATURE[..6].to_vec(),
+            V2_SIGNATURE.to_vec(),
+            // Invalid v2 version nibble
+            [&V2_SIGNATURE[..], &[0x31, 0x11, 0x00, 0x0C]].concat(),
+            // Invalid v2 command nibble
+            [&V2_SIGNATURE[..], &[0x22, 0x11, 0x00, 0x0C]].concat(),
+            // Oversized v2 payload length (> V2_MAX_PAYLOAD)
+            [&V2_SIGNATURE[..], &[0x21, 0x11, 0xFF, 0xFF]].concat(),
+            // Truncated TCP4 payload (claims 11 bytes instead of >= 12)
+            [&V2_SIGNATURE[..], &[0x21, 0x11, 0x00, 0x0B], &[0u8; 11]].concat(),
+            // Truncated TCP6 payload (claims 35 bytes instead of >= 36)
+            [&V2_SIGNATURE[..], &[0x21, 0x21, 0x00, 0x23], &[0u8; 35]].concat(),
+            // Unsupported address family 0x31 (AF_UNIX)
+            [&V2_SIGNATURE[..], &[0x21, 0x31, 0x00, 0x04, 1, 2, 3, 4]].concat(),
+        ];
+        // Add 40 pseudo-random v1/v2 wire payloads.
+        for i in 0..40 {
+            let mut payload = Vec::new();
+            if i % 2 == 0 {
+                payload.extend_from_slice(V2_SIGNATURE);
+                payload.push((next_u64() & 0xFF) as u8);
+                payload.push((next_u64() & 0xFF) as u8);
+                let declared_len = ((next_u64() % 64) as u16).to_be_bytes();
+                payload.extend_from_slice(&declared_len);
+                let actual = (next_u64() as usize) % 64;
+                for _ in 0..actual {
+                    payload.push((next_u64() & 0xFF) as u8);
+                }
+            } else {
+                payload.extend_from_slice(b"PROXY ");
+                let len = (next_u64() as usize) % 120;
+                for _ in 0..len {
+                    payload.push((next_u64() & 0xFF) as u8);
+                }
+            }
+            wire_cases.push(payload);
+        }
+
+        for (idx, payload) in wire_cases.into_iter().enumerate() {
+            let (mut client, mut server) = socket_pair().await;
+            let writer = tokio::spawn(async move {
+                if idx < 4 {
+                    for b in &payload {
+                        if client.write_all(&[*b]).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = client.write_all(&payload).await;
+                }
+                let _ = client.shutdown().await;
+            });
+            let _ = read(&mut server).await;
+            let _ = writer.await;
+        }
+    }
 }

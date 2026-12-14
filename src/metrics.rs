@@ -1,0 +1,759 @@
+use std::{
+    fmt::Write as _,
+    sync::{
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+};
+use tokio_util::sync::CancellationToken;
+
+const MAX_SCRAPE_REQUEST_BYTES: usize = 4096;
+const SCRAPE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_SCRAPES: usize = 64;
+
+static GLOBAL_METRICS: OnceLock<Metrics> = OnceLock::new();
+
+/// Returns the process-wide singleton [`Metrics`] instance (zero `Arc` cloning on hot paths).
+#[inline]
+pub fn global() -> &'static Metrics {
+    GLOBAL_METRICS.get_or_init(Metrics::new)
+}
+
+/// RAII guard that increments a gauge on creation and decrements it on drop.
+#[derive(Debug)]
+pub struct ActiveGaugeGuard {
+    counter: &'static AtomicI64,
+}
+
+impl ActiveGaugeGuard {
+    #[inline]
+    pub fn new(counter: &'static AtomicI64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveGaugeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Lock-free runtime metrics exported in Prometheus `0.0.4` text and JSON formats.
+#[derive(Debug)]
+pub struct Metrics {
+    pub active_http_conns: AtomicI64,
+    pub active_https_conns: AtomicI64,
+    pub active_stream_conns: AtomicI64,
+    pub active_ws_tunnels: AtomicI64,
+
+    pub total_http_requests_2xx: AtomicU64,
+    pub total_http_requests_3xx: AtomicU64,
+    pub total_http_requests_4xx: AtomicU64,
+    pub total_http_requests_5xx: AtomicU64,
+    pub total_rate_limited: AtomicU64,
+    pub total_per_ip_rejected: AtomicU64,
+    pub total_upstream_errors: AtomicU64,
+    pub total_pool_hits: AtomicU64,
+    pub total_pool_dials: AtomicU64,
+    pub total_static_hits: AtomicU64,
+    pub total_static_misses: AtomicU64,
+    pub total_stream_conns: AtomicU64,
+    pub total_stream_bytes_in: AtomicU64,
+    pub total_stream_bytes_out: AtomicU64,
+    pub total_reloads_ok: AtomicU64,
+    pub total_reloads_err: AtomicU64,
+
+    cert_expiries: RwLock<Vec<(String, i64)>>,
+    started_at: Instant,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        Self {
+            active_http_conns: AtomicI64::new(0),
+            active_https_conns: AtomicI64::new(0),
+            active_stream_conns: AtomicI64::new(0),
+            active_ws_tunnels: AtomicI64::new(0),
+            total_http_requests_2xx: AtomicU64::new(0),
+            total_http_requests_3xx: AtomicU64::new(0),
+            total_http_requests_4xx: AtomicU64::new(0),
+            total_http_requests_5xx: AtomicU64::new(0),
+            total_rate_limited: AtomicU64::new(0),
+            total_per_ip_rejected: AtomicU64::new(0),
+            total_upstream_errors: AtomicU64::new(0),
+            total_pool_hits: AtomicU64::new(0),
+            total_pool_dials: AtomicU64::new(0),
+            total_static_hits: AtomicU64::new(0),
+            total_static_misses: AtomicU64::new(0),
+            total_stream_conns: AtomicU64::new(0),
+            total_stream_bytes_in: AtomicU64::new(0),
+            total_stream_bytes_out: AtomicU64::new(0),
+            total_reloads_ok: AtomicU64::new(0),
+            total_reloads_err: AtomicU64::new(0),
+            cert_expiries: RwLock::new(Vec::new()),
+            started_at: Instant::now(),
+        }
+    }
+
+    #[inline]
+    pub fn track_http_conn(&'static self) -> ActiveGaugeGuard {
+        ActiveGaugeGuard::new(&self.active_http_conns)
+    }
+
+    #[inline]
+    pub fn track_https_conn(&'static self) -> ActiveGaugeGuard {
+        ActiveGaugeGuard::new(&self.active_https_conns)
+    }
+
+    #[inline]
+    pub fn track_stream_conn(&'static self) -> ActiveGaugeGuard {
+        ActiveGaugeGuard::new(&self.active_stream_conns)
+    }
+
+    #[inline]
+    pub fn track_ws_tunnel(&'static self) -> ActiveGaugeGuard {
+        ActiveGaugeGuard::new(&self.active_ws_tunnels)
+    }
+
+    /// Increments the status-class HTTP request counter using `Ordering::Relaxed`.
+    #[inline]
+    pub fn record_http_status(&self, status: u16) {
+        match status {
+            200..=299 => {
+                self.total_http_requests_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.total_http_requests_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.total_http_requests_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            500..=599 => {
+                self.total_http_requests_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Replaces the current certificate expiry map with `(host, not_after_unix_secs)` pairs.
+    pub fn set_cert_expiries(&self, mut entries: Vec<(String, i64)>) {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut guard = self
+            .cert_expiries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = entries;
+    }
+
+    /// Returns a snapshot of `(host, not_after_unix_secs)` entries.
+    pub fn cert_expiries(&self) -> Vec<(String, i64)> {
+        self.cert_expiries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Seconds elapsed since this metrics instance was created.
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    /// Renders all metrics in Prometheus text exposition format (`version=0.0.4`).
+    pub fn render_prometheus(&self) -> String {
+        let now_unix = current_unix_secs();
+        let active_http = self.active_http_conns.load(Ordering::Relaxed).max(0);
+        let active_https = self.active_https_conns.load(Ordering::Relaxed).max(0);
+        let active_stream = self.active_stream_conns.load(Ordering::Relaxed).max(0);
+        let active_ws = self.active_ws_tunnels.load(Ordering::Relaxed).max(0);
+
+        let r2xx = self.total_http_requests_2xx.load(Ordering::Relaxed);
+        let r3xx = self.total_http_requests_3xx.load(Ordering::Relaxed);
+        let r4xx = self.total_http_requests_4xx.load(Ordering::Relaxed);
+        let r5xx = self.total_http_requests_5xx.load(Ordering::Relaxed);
+        let rate_limited = self.total_rate_limited.load(Ordering::Relaxed);
+        let per_ip_rejected = self.total_per_ip_rejected.load(Ordering::Relaxed);
+        let upstream_errors = self.total_upstream_errors.load(Ordering::Relaxed);
+        let pool_hits = self.total_pool_hits.load(Ordering::Relaxed);
+        let pool_dials = self.total_pool_dials.load(Ordering::Relaxed);
+        let static_hits = self.total_static_hits.load(Ordering::Relaxed);
+        let static_misses = self.total_static_misses.load(Ordering::Relaxed);
+        let stream_conns = self.total_stream_conns.load(Ordering::Relaxed);
+        let stream_in = self.total_stream_bytes_in.load(Ordering::Relaxed);
+        let stream_out = self.total_stream_bytes_out.load(Ordering::Relaxed);
+        let reloads_ok = self.total_reloads_ok.load(Ordering::Relaxed);
+        let reloads_err = self.total_reloads_err.load(Ordering::Relaxed);
+        let uptime = self.uptime_secs();
+        let open_fds = process_open_fds();
+        let certs = self.cert_expiries();
+
+        let mut out = String::with_capacity(2048 + certs.len() * 64);
+        let _ = writeln!(
+            out,
+            "# HELP raddy_uptime_seconds Process uptime in seconds."
+        );
+        let _ = writeln!(out, "# TYPE raddy_uptime_seconds gauge");
+        let _ = writeln!(out, "raddy_uptime_seconds {uptime}");
+
+        if let Some(fds) = open_fds {
+            let _ = writeln!(
+                out,
+                "# HELP raddy_process_open_fds Number of open file descriptors."
+            );
+            let _ = writeln!(out, "# TYPE raddy_process_open_fds gauge");
+            let _ = writeln!(out, "raddy_process_open_fds {fds}");
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_active_connections Currently active connections and tunnels."
+        );
+        let _ = writeln!(out, "# TYPE raddy_active_connections gauge");
+        let _ = writeln!(
+            out,
+            "raddy_active_connections{{kind=\"http\"}} {active_http}"
+        );
+        let _ = writeln!(
+            out,
+            "raddy_active_connections{{kind=\"https\"}} {active_https}"
+        );
+        let _ = writeln!(
+            out,
+            "raddy_active_connections{{kind=\"stream\"}} {active_stream}"
+        );
+        let _ = writeln!(
+            out,
+            "raddy_active_connections{{kind=\"websocket\"}} {active_ws}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_http_requests_total Total HTTP responses grouped by status class."
+        );
+        let _ = writeln!(out, "# TYPE raddy_http_requests_total counter");
+        let _ = writeln!(out, "raddy_http_requests_total{{class=\"2xx\"}} {r2xx}");
+        let _ = writeln!(out, "raddy_http_requests_total{{class=\"3xx\"}} {r3xx}");
+        let _ = writeln!(out, "raddy_http_requests_total{{class=\"4xx\"}} {r4xx}");
+        let _ = writeln!(out, "raddy_http_requests_total{{class=\"5xx\"}} {r5xx}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_rate_limited_total Total HTTP requests rejected with 429."
+        );
+        let _ = writeln!(out, "# TYPE raddy_rate_limited_total counter");
+        let _ = writeln!(out, "raddy_rate_limited_total {rate_limited}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_per_ip_rejected_total Total connections rejected by max_connections_per_ip."
+        );
+        let _ = writeln!(out, "# TYPE raddy_per_ip_rejected_total counter");
+        let _ = writeln!(out, "raddy_per_ip_rejected_total {per_ip_rejected}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_upstream_errors_total Total upstream dial or proxy errors."
+        );
+        let _ = writeln!(out, "# TYPE raddy_upstream_errors_total counter");
+        let _ = writeln!(out, "raddy_upstream_errors_total {upstream_errors}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_pool_hits_total Total reused upstream connections from pools."
+        );
+        let _ = writeln!(out, "# TYPE raddy_pool_hits_total counter");
+        let _ = writeln!(out, "raddy_pool_hits_total {pool_hits}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_pool_dials_total Total new upstream connections dialed."
+        );
+        let _ = writeln!(out, "# TYPE raddy_pool_dials_total counter");
+        let _ = writeln!(out, "raddy_pool_dials_total {pool_dials}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_static_cache_hits_total Total static file cache hits."
+        );
+        let _ = writeln!(out, "# TYPE raddy_static_cache_hits_total counter");
+        let _ = writeln!(out, "raddy_static_cache_hits_total {static_hits}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_static_cache_misses_total Total static file cache misses."
+        );
+        let _ = writeln!(out, "# TYPE raddy_static_cache_misses_total counter");
+        let _ = writeln!(out, "raddy_static_cache_misses_total {static_misses}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_stream_connections_total Total Layer 4 stream connections handled."
+        );
+        let _ = writeln!(out, "# TYPE raddy_stream_connections_total counter");
+        let _ = writeln!(out, "raddy_stream_connections_total {stream_conns}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_stream_bytes_in_total Total Layer 4 stream bytes received from clients."
+        );
+        let _ = writeln!(out, "# TYPE raddy_stream_bytes_in_total counter");
+        let _ = writeln!(out, "raddy_stream_bytes_in_total {stream_in}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_stream_bytes_out_total Total Layer 4 stream bytes sent to clients."
+        );
+        let _ = writeln!(out, "# TYPE raddy_stream_bytes_out_total counter");
+        let _ = writeln!(out, "raddy_stream_bytes_out_total {stream_out}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_reloads_total Total configuration reloads by outcome."
+        );
+        let _ = writeln!(out, "# TYPE raddy_reloads_total counter");
+        let _ = writeln!(out, "raddy_reloads_total{{status=\"ok\"}} {reloads_ok}");
+        let _ = writeln!(out, "raddy_reloads_total{{status=\"error\"}} {reloads_err}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_cert_expiry_seconds Remaining lifetime in seconds until TLS certificate expiration."
+        );
+        let _ = writeln!(out, "# TYPE raddy_cert_expiry_seconds gauge");
+        for (host, not_after) in certs {
+            let remaining = not_after.saturating_sub(now_unix);
+            let escaped = escape_prom_label(&host);
+            let _ = writeln!(
+                out,
+                "raddy_cert_expiry_seconds{{host=\"{escaped}\"}} {remaining}"
+            );
+        }
+
+        out
+    }
+
+    /// Renders all metrics as a JSON document.
+    pub fn render_json(&self) -> String {
+        let now_unix = current_unix_secs();
+        let certs: serde_json::Map<String, serde_json::Value> = self
+            .cert_expiries()
+            .into_iter()
+            .map(|(host, not_after)| {
+                (
+                    host,
+                    serde_json::Value::from(not_after.saturating_sub(now_unix)),
+                )
+            })
+            .collect();
+        let value = serde_json::json!({
+            "uptime_seconds": self.uptime_secs(),
+            "open_fds": process_open_fds(),
+            "active_connections": {
+                "http": self.active_http_conns.load(Ordering::Relaxed).max(0),
+                "https": self.active_https_conns.load(Ordering::Relaxed).max(0),
+                "stream": self.active_stream_conns.load(Ordering::Relaxed).max(0),
+                "websocket": self.active_ws_tunnels.load(Ordering::Relaxed).max(0),
+            },
+            "http_requests": {
+                "2xx": self.total_http_requests_2xx.load(Ordering::Relaxed),
+                "3xx": self.total_http_requests_3xx.load(Ordering::Relaxed),
+                "4xx": self.total_http_requests_4xx.load(Ordering::Relaxed),
+                "5xx": self.total_http_requests_5xx.load(Ordering::Relaxed),
+            },
+            "rate_limited_total": self.total_rate_limited.load(Ordering::Relaxed),
+            "per_ip_rejected_total": self.total_per_ip_rejected.load(Ordering::Relaxed),
+            "upstream_errors_total": self.total_upstream_errors.load(Ordering::Relaxed),
+            "pool": {
+                "hits": self.total_pool_hits.load(Ordering::Relaxed),
+                "dials": self.total_pool_dials.load(Ordering::Relaxed),
+            },
+            "static_cache": {
+                "hits": self.total_static_hits.load(Ordering::Relaxed),
+                "misses": self.total_static_misses.load(Ordering::Relaxed),
+            },
+            "stream": {
+                "connections": self.total_stream_conns.load(Ordering::Relaxed),
+                "bytes_in": self.total_stream_bytes_in.load(Ordering::Relaxed),
+                "bytes_out": self.total_stream_bytes_out.load(Ordering::Relaxed),
+            },
+            "reloads": {
+                "ok": self.total_reloads_ok.load(Ordering::Relaxed),
+                "error": self.total_reloads_err.load(Ordering::Relaxed),
+            },
+            "cert_expiry_seconds": certs,
+        });
+        value.to_string()
+    }
+}
+
+/// Serves minimal HTTP/1.1 `/metrics`, `/metrics?format=json`, and `/healthz` endpoints
+/// from [`global()`] until `stop` is cancelled.
+pub async fn serve_metrics_listener(listener: TcpListener, stop: CancellationToken) {
+    serve_metrics_listener_with(listener, stop, global()).await;
+}
+
+async fn serve_metrics_listener_with(
+    listener: TcpListener,
+    stop: CancellationToken,
+    metrics: &'static Metrics,
+) {
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
+    loop {
+        let stream = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            }
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(SCRAPE_TIMEOUT, handle_scrape(stream, metrics)).await;
+        });
+    }
+}
+
+async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
+    let mut buf = [0u8; MAX_SCRAPE_REQUEST_BYTES];
+    let mut len = 0usize;
+    let header_end = loop {
+        if len >= buf.len() {
+            let _ = write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                b"request header too large\n",
+                false,
+            )
+            .await;
+            return;
+        }
+        let n = match stream.read(&mut buf[len..]).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        len += n;
+        if let Some(pos) = find_header_end(&buf[..len]) {
+            break pos;
+        }
+    };
+
+    let Ok(head) = std::str::from_utf8(&buf[..header_end]) else {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"bad request\n",
+            false,
+        )
+        .await;
+        return;
+    };
+    let Some(first_line) = head.lines().next() else {
+        return;
+    };
+    let mut parts = first_line.split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"bad request\n",
+            false,
+        )
+        .await;
+        return;
+    };
+    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"bad request\n",
+            false,
+        )
+        .await;
+        return;
+    }
+    let head_only = match method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => {
+            let _ = write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "text/plain; charset=utf-8",
+                b"method not allowed\n",
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    match path {
+        "/metrics" => {
+            let wants_json = query.split('&').any(|param| param == "format=json");
+            let rendered = tokio::task::spawn_blocking(move || {
+                if wants_json {
+                    metrics.render_json()
+                } else {
+                    metrics.render_prometheus()
+                }
+            })
+            .await;
+            let Ok(body) = rendered else {
+                let _ = write_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    b"metrics render error\n",
+                    head_only,
+                )
+                .await;
+                return;
+            };
+            let content_type = if wants_json {
+                "application/json"
+            } else {
+                "text/plain; version=0.0.4; charset=utf-8"
+            };
+            let _ = write_http_response(
+                &mut stream,
+                "200 OK",
+                content_type,
+                body.as_bytes(),
+                head_only,
+            )
+            .await;
+        }
+        "/healthz" => {
+            let _ = write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                b"ok\n",
+                head_only,
+            )
+            .await;
+        }
+        _ => {
+            let _ = write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                b"not found\n",
+                head_only,
+            )
+            .await;
+        }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| buf.windows(2).position(|window| window == b"\n\n"))
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(body).await?;
+    }
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn escape_prom_label(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn process_open_fds() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map(|entries| (entries.count() as u64).saturating_sub(1))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_prometheus_and_json_with_counters_and_cert_expiries() {
+        let metrics = Metrics::new();
+        metrics.active_http_conns.store(3, Ordering::Relaxed);
+        metrics.active_https_conns.store(7, Ordering::Relaxed);
+        metrics.active_stream_conns.store(2, Ordering::Relaxed);
+        metrics.active_ws_tunnels.store(11, Ordering::Relaxed);
+        metrics.record_http_status(200);
+        metrics.record_http_status(301);
+        metrics.record_http_status(404);
+        metrics.record_http_status(502);
+        metrics.total_rate_limited.fetch_add(4, Ordering::Relaxed);
+        metrics
+            .total_per_ip_rejected
+            .fetch_add(2, Ordering::Relaxed);
+        metrics
+            .total_upstream_errors
+            .fetch_add(1, Ordering::Relaxed);
+        metrics.total_pool_hits.fetch_add(9, Ordering::Relaxed);
+        metrics.total_pool_dials.fetch_add(5, Ordering::Relaxed);
+        metrics.total_static_hits.fetch_add(12, Ordering::Relaxed);
+        metrics.total_static_misses.fetch_add(3, Ordering::Relaxed);
+        metrics.total_stream_conns.fetch_add(6, Ordering::Relaxed);
+        metrics
+            .total_stream_bytes_in
+            .fetch_add(1024, Ordering::Relaxed);
+        metrics
+            .total_stream_bytes_out
+            .fetch_add(2048, Ordering::Relaxed);
+        metrics.total_reloads_ok.fetch_add(2, Ordering::Relaxed);
+        metrics.total_reloads_err.fetch_add(1, Ordering::Relaxed);
+        let future = current_unix_secs() + 3600;
+        metrics.set_cert_expiries(vec![
+            ("b.example.com".to_owned(), future),
+            ("a\"quoted\r\nline\\x.example.com".to_owned(), future),
+        ]);
+
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("raddy_active_connections{kind=\"http\"} 3\n"));
+        assert!(prom.contains("raddy_active_connections{kind=\"https\"} 7\n"));
+        assert!(prom.contains("raddy_active_connections{kind=\"stream\"} 2\n"));
+        assert!(prom.contains("raddy_active_connections{kind=\"websocket\"} 11\n"));
+        assert!(prom.contains("raddy_http_requests_total{class=\"2xx\"} 1\n"));
+        assert!(prom.contains("raddy_http_requests_total{class=\"3xx\"} 1\n"));
+        assert!(prom.contains("raddy_http_requests_total{class=\"4xx\"} 1\n"));
+        assert!(prom.contains("raddy_http_requests_total{class=\"5xx\"} 1\n"));
+        assert!(prom.contains("raddy_rate_limited_total 4\n"));
+        assert!(prom.contains("raddy_per_ip_rejected_total 2\n"));
+        assert!(prom.contains("raddy_upstream_errors_total 1\n"));
+        assert!(prom.contains("raddy_pool_hits_total 9\n"));
+        assert!(prom.contains("raddy_pool_dials_total 5\n"));
+        assert!(prom.contains("raddy_static_cache_hits_total 12\n"));
+        assert!(prom.contains("raddy_static_cache_misses_total 3\n"));
+        assert!(prom.contains("raddy_stream_connections_total 6\n"));
+        assert!(prom.contains("raddy_stream_bytes_in_total 1024\n"));
+        assert!(prom.contains("raddy_stream_bytes_out_total 2048\n"));
+        assert!(prom.contains("raddy_reloads_total{status=\"ok\"} 2\n"));
+        assert!(prom.contains("raddy_reloads_total{status=\"error\"} 1\n"));
+        assert!(prom.contains(
+            "raddy_cert_expiry_seconds{host=\"a\\\"quoted\\r\\nline\\\\x.example.com\"}"
+        ));
+        assert!(!prom.contains('\r'));
+        assert!(prom.contains("raddy_cert_expiry_seconds{host=\"b.example.com\"}"));
+
+        let parsed: serde_json::Value = serde_json::from_str(&metrics.render_json()).unwrap();
+        assert_eq!(parsed["active_connections"]["websocket"], 11);
+        assert_eq!(parsed["http_requests"]["2xx"], 1);
+        assert_eq!(parsed["rate_limited_total"], 4);
+        assert_eq!(parsed["stream"]["bytes_out"], 2048);
+        assert_eq!(parsed["reloads"]["ok"], 2);
+        let remaining = parsed["cert_expiry_seconds"]["b.example.com"]
+            .as_i64()
+            .unwrap();
+        assert!((3590..=3605).contains(&remaining), "{remaining}");
+    }
+
+    #[tokio::test]
+    async fn metrics_listener_serves_prometheus_json_healthz_and_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(serve_metrics_listener(listener, stop.clone()));
+
+        async fn fetch(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).await.unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
+        let prom = fetch(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(prom.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+        assert!(prom.contains("raddy_uptime_seconds "));
+
+        let json = fetch(
+            addr,
+            "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(json.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(json.contains("Content-Type: application/json\r\n"));
+        let (_, body) = json.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(parsed["uptime_seconds"].is_u64());
+
+        let health = fetch(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(health.ends_with("\r\n\r\nok\n"));
+
+        let missing = fetch(addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        let post = fetch(addr, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        stop.cancel();
+        server.await.unwrap();
+    }
+}

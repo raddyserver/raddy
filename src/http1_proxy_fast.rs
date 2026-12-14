@@ -1175,72 +1175,108 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
         ProxyPolicy::RoundRobin if upstreams.len() > 1 => proxy.next_upstream_index(),
         _ => 0,
     };
+    let fail_duration = settings.effective_fail_duration(upstreams.len());
+    let (now_ms, any_not_in_cooldown) = if fail_duration.is_some() {
+        let now_ms = crate::server::monotonic_ms();
+        let any = upstreams
+            .iter()
+            .any(|u| u.is_healthy() && !u.is_in_cooldown(now_ms));
+        (now_ms, any)
+    } else {
+        (0, false)
+    };
     let mut retries = if replayable { settings.lb_retries } else { 0 };
     let mut any_healthy = false;
     let mut last_error: Option<(&Upstream, io::Error)> = None;
+    let passes: &[bool] = if any_not_in_cooldown {
+        &[true, false]
+    } else {
+        &[false]
+    };
 
-    for upstream in upstreams[start..].iter().chain(&upstreams[..start]) {
-        if !upstream.is_healthy() {
-            continue;
+    'passes: for &skip_cooldown in passes {
+        if !skip_cooldown && any_healthy {
+            break;
         }
-        any_healthy = true;
-        let upstream_id = upstream as *const Upstream as usize;
-        let pool = upstream.raw_pool();
+        for upstream in upstreams[start..].iter().chain(&upstreams[..start]) {
+            if !upstream.is_healthy() || (skip_cooldown && upstream.is_in_cooldown(now_ms)) {
+                continue;
+            }
+            any_healthy = true;
+            let upstream_id = upstream as *const Upstream as usize;
+            let pool = upstream.raw_pool();
 
-        match send_and_read_headers(
-            upstream,
-            upstream_id,
-            pool,
-            held,
-            req_bytes,
-            up_read,
-            header_spans,
-            connect_timeout,
-            header_timeout,
-            replayable,
-            is_head,
-        )
-        .await
-        {
-            Ok((up_stream, resp)) => {
-                return relay_response(
-                    downstream,
-                    up_stream,
-                    upstream_id,
-                    pool,
-                    held,
-                    site.proxy_response_headers(),
-                    proxy.header_down(),
-                    up_read,
-                    down_write,
-                    header_spans,
-                    resp,
-                    stream_idle_timeout,
-                    close_downstream,
-                )
-                .await;
-            }
-            Err(SendError::Timeout) => {
-                write_error_response(
-                    downstream,
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upstream request timed out\n",
-                    is_head,
-                    close_downstream,
-                )
-                .await?;
-                return Ok(if close_downstream {
-                    ExchangeOutcome::CloseDownstream
-                } else {
-                    ExchangeOutcome::KeepAlive
-                });
-            }
-            Err(SendError::Io(err)) => {
-                last_error = Some((upstream, err));
-                if retries == 0 {
-                    break;
+            match send_and_read_headers(
+                upstream,
+                upstream_id,
+                pool,
+                held,
+                req_bytes,
+                up_read,
+                header_spans,
+                connect_timeout,
+                header_timeout,
+                replayable,
+                is_head,
+            )
+            .await
+            {
+                Ok((up_stream, resp)) => {
+                    if fail_duration.is_some() {
+                        upstream.clear_passive_unhealthy();
+                    }
+                    crate::metrics::global().record_http_status(resp.status);
+                    return relay_response(
+                        downstream,
+                        up_stream,
+                        upstream_id,
+                        pool,
+                        held,
+                        site.proxy_response_headers(),
+                        proxy.header_down(),
+                        up_read,
+                        down_write,
+                        header_spans,
+                        resp,
+                        stream_idle_timeout,
+                        close_downstream,
+                    )
+                    .await;
                 }
-                retries -= 1;
+                Err(SendError::Timeout) => {
+                    crate::metrics::global()
+                        .total_upstream_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(dur) = fail_duration {
+                        upstream.mark_passive_unhealthy(dur);
+                    }
+                    write_error_response(
+                        downstream,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream request timed out\n",
+                        is_head,
+                        close_downstream,
+                    )
+                    .await?;
+                    return Ok(if close_downstream {
+                        ExchangeOutcome::CloseDownstream
+                    } else {
+                        ExchangeOutcome::KeepAlive
+                    });
+                }
+                Err(SendError::Io(err)) => {
+                    crate::metrics::global()
+                        .total_upstream_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(dur) = fail_duration {
+                        upstream.mark_passive_unhealthy(dur);
+                    }
+                    last_error = Some((upstream, err));
+                    if retries == 0 {
+                        break 'passes;
+                    }
+                    retries -= 1;
+                }
             }
         }
     }
@@ -1256,6 +1292,9 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await?;
     } else if !any_healthy {
+        crate::metrics::global()
+            .total_upstream_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         write_error_response(
             downstream,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1349,6 +1388,9 @@ async fn send_and_read_headers(
                     return Err(SendError::Timeout);
                 }
                 let dial_timeout = connect_timeout.min(remaining);
+                crate::metrics::global()
+                    .total_pool_dials
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 upstream
                     .fast_target()
                     .connect(dial_timeout)
@@ -1425,7 +1467,14 @@ async fn send_and_read_headers(
         )
         .await
         {
-            Ok(Ok(resp)) => return Ok((stream, resp)),
+            Ok(Ok(resp)) => {
+                if reused {
+                    crate::metrics::global()
+                        .total_pool_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok((stream, resp));
+            }
             Ok(Err(ReadRespError::EarlyClosed(err))) if reused && replayable => {
                 let _ = err;
                 continue;
@@ -2080,6 +2129,7 @@ async fn write_error_response<S: AsyncWrite + Unpin>(
     is_head: bool,
     close: bool,
 ) -> io::Result<()> {
+    crate::metrics::global().record_http_status(status.as_u16());
     let reason = status.canonical_reason().unwrap_or("");
     let conn = if close { "connection: close\r\n" } else { "" };
     let payload = if is_head { "" } else { body };
@@ -2928,5 +2978,426 @@ mod tests {
         default_task.await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_request_and_response_parser_corpus_zero_panics_and_framing_safety() {
+        let mut spans = Vec::new();
+
+        // 1) Structured smuggling / malformed request cases MUST delegate (never Complete)
+        let smuggling_requests: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: +5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: -1\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 99999999999999999999999\r\n\r\n",
+            b"GET http://evil.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n",
+            b"GET / HTTP/1.0\r\nHost: a.test\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Bad: val\x00ue\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Bad: val\x7fue\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nExpect: 100-continue\r\n\r\n",
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"GET /a b HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            b"GET /a\x00b HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        ];
+        for raw in smuggling_requests {
+            assert!(
+                matches!(try_parse_request(raw, &mut spans), ParseAttempt::Delegate),
+                "smuggling/malformed request must delegate: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // 2) Upstream response framing edge cases (1xx, 204, 304, HEAD, bad TE/CL combos)
+        let bad_responses: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Ctl: bad\x01val\r\n\r\n",
+        ];
+        for raw in bad_responses {
+            assert!(
+                matches!(
+                    parse_upstream_response(raw, &mut spans, false),
+                    RespParse::Invalid(_)
+                ),
+                "malformed upstream response must be rejected: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        assert!(matches!(
+            parse_upstream_response(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 99\r\n\r\n",
+                &mut spans,
+                false
+            ),
+            RespParse::Complete(ParsedResponse {
+                status: 204,
+                body_mode: RespBodyMode::None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_upstream_response(
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 50\r\n\r\n",
+                &mut spans,
+                false
+            ),
+            RespParse::Complete(ParsedResponse {
+                status: 304,
+                body_mode: RespBodyMode::None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_upstream_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n",
+                &mut spans,
+                true
+            ),
+            RespParse::Complete(ParsedResponse {
+                status: 200,
+                body_mode: RespBodyMode::None,
+                ..
+            })
+        ));
+
+        // 3) Deterministic xorshift64 fuzz corpus across 512 random/mutated inputs (ZERO panics)
+        let mut state: u64 = 0x5EED_CAFE_BEEF_1234;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: &[u8] = b"GETPOSTHEAD /HTTP/1.1\r\nHost: a.b:80[::1]Content-LengthTransfer-Encodingchunked, ;+-\x00\x7f\xff0123456789abcdefABCDEF";
+        let mut buf = Vec::with_capacity(256);
+        for _ in 0..512 {
+            let len = (next_u64() as usize) % 240;
+            buf.clear();
+            for _ in 0..len {
+                let b = if (next_u64() & 3) == 0 {
+                    (next_u64() & 0xff) as u8
+                } else {
+                    alphabet[(next_u64() as usize) % alphabet.len()]
+                };
+                buf.push(b);
+            }
+            let _ = try_parse_request(&buf, &mut spans);
+            let _ = parse_fast_host_span(&buf);
+            let _ = parse_strict_content_length(&buf);
+            let _ = parse_upstream_response(&buf, &mut spans, (next_u64() & 1) == 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn adversarial_chunked_1byte_and_random_split_relay_and_1xx_204_304_head() {
+        use crate::config::{Config, SiteConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let (mut s, _) = upstream.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+
+            // Req 1: 100 Continue + 103 Early Hints + chunked response split 1 byte at a time!
+            let _ = s.read(&mut req).await.unwrap();
+            let wire1 = concat!(
+                "HTTP/1.1 100 Continue\r\n\r\n",
+                "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "5;ext=1\r\nhello\r\n",
+                "6\r\n world\r\n",
+                "0;last=yes\r\n",
+                "X-Trailer-Ok: kept\r\n",
+                "Host: stripped.evil\r\n",
+                "Content-Length: 999\r\n",
+                "\r\n"
+            );
+            for b in wire1.as_bytes() {
+                s.write_all(&[*b]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+
+            // Req 2: 204 No Content with bogus Content-Length (must be stripped, keep-alive intact)
+            let _ = s.read(&mut req).await.unwrap();
+            s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Case: 204\r\n\r\n")
+                .await
+                .unwrap();
+
+            // Req 3: 304 Not Modified split randomly with deterministic PRNG
+            let _ = s.read(&mut req).await.unwrap();
+            let wire3 = b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 42\r\n\r\n";
+            let mut pos = 0;
+            let mut seed: u64 = 0x1234_5678_9abc_def0;
+            while pos < wire3.len() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let step = ((seed as usize) % 7 + 1).min(wire3.len() - pos);
+                s.write_all(&wire3[pos..pos + step]).await.unwrap();
+                pos += step;
+                tokio::task::yield_now().await;
+            }
+
+            // Req 4: HEAD with Content-Length: 12345 (bodyless, keep-alive intact)
+            let _ = s.read(&mut req).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12345\r\nX-Head: yes\r\n\r\n")
+                .await
+                .unwrap();
+
+            // Req 5: Final GET after HEAD proves connection stayed perfectly framed!
+            let _ = s.read(&mut req).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+                .await
+                .unwrap();
+        });
+
+        let mut config = Config::default();
+        config.sites.push(SiteConfig {
+            hosts: vec!["frame.test".to_owned()],
+            tls: false,
+            upstreams: vec![format!("http://{up_addr}")],
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(config).unwrap());
+        let (mut client, server_io) = tokio::io::duplex(16 * 1024);
+        let conn = tokio::spawn(serve_connection_with_drain(
+            server_io,
+            server,
+            "127.0.0.1:44100".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+
+        async fn read_until(s: &mut tokio::io::DuplexStream, needle: &[u8]) -> String {
+            let mut out = Vec::new();
+            let mut tmp = [0u8; 256];
+            while !out.windows(needle.len()).any(|w| w == needle) {
+                let n = s.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF: {:?}", String::from_utf8_lossy(&out));
+                out.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        // 1) 1-byte split 1xx + chunked + trailer filtering
+        client
+            .write_all(b"GET /1 HTTP/1.1\r\nHost: frame.test\r\n\r\n")
+            .await
+            .unwrap();
+        let r1 = read_until(&mut client, b"X-Trailer-Ok: kept\r\n\r\n").await;
+        assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "got: {r1}");
+        assert!(r1.contains("hello") && r1.contains(" world"), "got: {r1}");
+        assert!(
+            !r1.contains("stripped.evil"),
+            "forbidden trailer leaked: {r1}"
+        );
+        assert!(
+            !r1.contains("Content-Length: 999"),
+            "forbidden CL trailer leaked: {r1}"
+        );
+
+        // 2) 204 No Content
+        client
+            .write_all(b"GET /2 HTTP/1.1\r\nHost: frame.test\r\n\r\n")
+            .await
+            .unwrap();
+        let r2 = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(r2.starts_with("HTTP/1.1 204 "), "got: {r2}");
+        assert!(
+            !r2.to_ascii_lowercase().contains("content-length:"),
+            "204 must strip Content-Length: {r2}"
+        );
+
+        // 3) 304 Not Modified
+        client
+            .write_all(b"GET /3 HTTP/1.1\r\nHost: frame.test\r\n\r\n")
+            .await
+            .unwrap();
+        let r3 = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(r3.starts_with("HTTP/1.1 304 "), "got: {r3}");
+
+        // 4) HEAD with Content-Length: 12345 (bodyless)
+        client
+            .write_all(b"HEAD /4 HTTP/1.1\r\nHost: frame.test\r\n\r\n")
+            .await
+            .unwrap();
+        let r4 = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(r4.starts_with("HTTP/1.1 200 OK\r\n"), "got: {r4}");
+        assert!(r4.contains("Content-Length: 12345\r\n"), "got: {r4}");
+
+        // 5) Final GET confirms keep-alive stream stayed aligned
+        client
+            .write_all(b"GET /5 HTTP/1.1\r\nHost: frame.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r5 = Vec::new();
+        client.read_to_end(&mut r5).await.unwrap();
+        assert!(String::from_utf8_lossy(&r5).ends_with("\r\n\r\ndone"));
+        drop(client);
+        conn.await.unwrap().unwrap();
+        up_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_proxy_passive_failover_cooldown_skips_dead_upstream_and_recovers() {
+        use crate::config::{Config, ProxySettings, SiteConfig};
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Reserve a closed port for dead upstream 0
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let live_task = tokio::spawn(async move {
+            let (mut s, _) = live_listener.accept().await.unwrap();
+            let mut req = [0u8; 2048];
+            for _ in 0..2 {
+                let n = s.read(&mut req).await.unwrap();
+                assert!(n > 0);
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut config = Config::default();
+        config.sites.push(SiteConfig {
+            hosts: vec!["failover.fast.test".to_owned()],
+            tls: false,
+            upstreams: vec![format!("http://{dead_addr}"), format!("http://{live_addr}")],
+            proxy: ProxySettings {
+                lb_policy: ProxyPolicy::First,
+                lb_retries: 1,
+                fail_duration_secs: Some(5),
+                ..ProxySettings::default()
+            },
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(config).unwrap());
+
+        let (mut client, server_io) = tokio::io::duplex(8192);
+        let conn = tokio::spawn(serve_connection_with_drain(
+            server_io,
+            server.clone(),
+            "127.0.0.1:44200".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+
+        let errs_before = crate::metrics::global()
+            .total_upstream_errors
+            .load(Ordering::Relaxed);
+        client
+            .write_all(b"GET /1 HTTP/1.1\r\nHost: failover.fast.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r1 = [0u8; 512];
+        let n1 = client.read(&mut r1).await.unwrap();
+        assert!(String::from_utf8_lossy(&r1[..n1]).ends_with("\r\n\r\nlive"));
+        let errs_after_first = crate::metrics::global()
+            .total_upstream_errors
+            .load(Ordering::Relaxed);
+        assert!(errs_after_first > errs_before);
+
+        // Request 2 must skip dead upstream 0 (in cooldown) with ZERO new upstream errors!
+        client
+            .write_all(b"GET /2 HTTP/1.1\r\nHost: failover.fast.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        client.read_to_end(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2).ends_with("\r\n\r\nlive"));
+        let errs_after_second = crate::metrics::global()
+            .total_upstream_errors
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            errs_after_second, errs_after_first,
+            "second request should skip dead upstream during passive cooldown"
+        );
+        drop(client);
+        conn.await.unwrap().unwrap();
+        live_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_proxy_timeout_marks_hung_upstream_in_passive_cooldown() {
+        use crate::config::{Config, ProxySettings, SiteConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung_addr = hung.local_addr().unwrap();
+        let hung_task = tokio::spawn(async move {
+            let (_s, _) = hung.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let live_task = tokio::spawn(async move {
+            let (mut s, _) = live.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive")
+                .await
+                .unwrap();
+        });
+
+        let mut config = Config::default();
+        config.sites.push(SiteConfig {
+            hosts: vec!["hung.fast.test".to_owned()],
+            tls: false,
+            upstreams: vec![format!("http://{hung_addr}"), format!("http://{live_addr}")],
+            proxy: ProxySettings {
+                lb_policy: ProxyPolicy::First,
+                response_header_timeout_secs: Some(1),
+                fail_duration_secs: Some(10),
+                ..ProxySettings::default()
+            },
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(config).unwrap());
+        let (mut client, server_io) = tokio::io::duplex(8192);
+        let conn = tokio::spawn(serve_connection_with_drain(
+            server_io,
+            server,
+            "127.0.0.1:44250".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+
+        // Request 1 hits hung upstream 0 -> 504 -> marks upstream 0 in passive cooldown
+        client
+            .write_all(b"GET /1 HTTP/1.1\r\nHost: hung.fast.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r1 = [0u8; 512];
+        let n1 = client.read(&mut r1).await.unwrap();
+        assert!(String::from_utf8_lossy(&r1[..n1]).starts_with("HTTP/1.1 504 "));
+
+        // Request 2 skips hung upstream 0 and immediately succeeds on live upstream 1
+        let t0 = Instant::now();
+        client
+            .write_all(b"GET /2 HTTP/1.1\r\nHost: hung.fast.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        client.read_to_end(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2).ends_with("\r\n\r\nlive"));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        drop(client);
+        conn.await.unwrap().unwrap();
+        hung_task.abort();
+        live_task.await.unwrap();
     }
 }

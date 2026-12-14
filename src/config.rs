@@ -46,6 +46,15 @@ impl TlsCipherPreference {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessLogMode {
+    #[default]
+    Off,
+    Stdout,
+    Stderr,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -73,6 +82,12 @@ pub struct Config {
     pub max_header_size: usize,
     #[serde(default)]
     pub max_connections: usize,
+    #[serde(default)]
+    pub max_connections_per_ip: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub access_log: AccessLogMode,
     #[serde(default = "default_static_cache_entries")]
     pub static_cache_entries: usize,
     #[serde(default = "default_static_cache_ttl")]
@@ -134,7 +149,7 @@ pub struct StreamConfig {
     pub max_handshake_bytes: usize,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamRouteConfig {
     #[serde(default)]
@@ -146,6 +161,33 @@ pub struct StreamRouteConfig {
     pub remote_ip: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_ip_file: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_duration_secs: Option<u64>,
+    #[serde(
+        default = "default_stream_max_fails",
+        skip_serializing_if = "is_default_stream_max_fails"
+    )]
+    pub max_fails: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_timeout_secs: Option<u64>,
+}
+
+impl Default for StreamRouteConfig {
+    fn default() -> Self {
+        Self {
+            sni: None,
+            upstreams: Vec::new(),
+            proxy_protocol: None,
+            remote_ip: Vec::new(),
+            remote_ip_file: Vec::new(),
+            fail_duration_secs: None,
+            max_fails: default_stream_max_fails(),
+            health_interval_secs: None,
+            health_timeout_secs: None,
+        }
+    }
 }
 
 impl StreamRouteConfig {
@@ -161,6 +203,17 @@ impl StreamRouteConfig {
             crate::ip_set::IpSet::from_cidrs(&self.remote_ip, &self.remote_ip_file)
                 .context("invalid stream remote_ip matcher")?,
         ))
+    }
+
+    pub fn effective_fail_duration(&self) -> Option<Duration> {
+        if self.upstreams.len() <= 1 {
+            return None;
+        }
+        match self.fail_duration_secs {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(Duration::from_secs(10)),
+        }
     }
 }
 
@@ -230,6 +283,7 @@ impl Default for ProxySettings {
             connect_timeout_secs: None,
             response_header_timeout_secs: None,
             stream_idle_timeout_secs: None,
+            fail_duration_secs: None,
             health_uri: None,
             health_interval_secs: None,
             health_timeout_secs: None,
@@ -252,6 +306,8 @@ pub struct ProxySettings {
     pub response_header_timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fail_duration_secs: Option<u64>,
     pub health_uri: Option<String>,
     pub health_interval_secs: Option<u64>,
     pub health_timeout_secs: Option<u64>,
@@ -276,6 +332,17 @@ pub struct ProxyHeader {
 }
 
 impl ProxySettings {
+    pub fn effective_fail_duration(&self, upstream_count: usize) -> Option<Duration> {
+        if upstream_count <= 1 {
+            return None;
+        }
+        match self.fail_duration_secs {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(Duration::from_secs(10)),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if [
             self.connect_timeout_secs,
@@ -388,6 +455,9 @@ impl Default for Config {
             request_timeout_secs: default_request_timeout(),
             max_header_size: default_max_header_size(),
             max_connections: 0,
+            max_connections_per_ip: 0,
+            metrics_addr: None,
+            access_log: AccessLogMode::Off,
             static_cache_entries: default_static_cache_entries(),
             static_cache_ttl_secs: default_static_cache_ttl(),
             h2_keepalive_interval_secs: None,
@@ -697,6 +767,17 @@ impl Config {
                 if route.upstreams.is_empty() {
                     bail!("streams[{index}] route requires at least one upstream");
                 }
+                if route.max_fails == 0 {
+                    bail!("streams[{index}] route max_fails must be at least 1");
+                }
+                if route.health_interval_secs == Some(0) || route.health_timeout_secs == Some(0) {
+                    bail!(
+                        "streams[{index}] route health_interval and health_timeout must be positive"
+                    );
+                }
+                if route.health_timeout_secs.is_some() && route.health_interval_secs.is_none() {
+                    bail!("streams[{index}] route health_timeout requires health_interval");
+                }
                 route
                     .compile_remote_ip()
                     .with_context(|| format!("invalid streams[{index}] route"))?;
@@ -807,6 +888,17 @@ impl Config {
                 bail!(
                     "streams[{index}] conflicts with another stream listener of the same mode on TCP port {port}"
                 );
+            }
+        }
+        if let Some(metrics_addr) = self.metrics_addr
+            && metrics_addr.port() != 0
+        {
+            let port = metrics_addr.port();
+            if (!self.sites.is_empty() && port == self.http_addr.port())
+                || by_port.contains_key(&port)
+                || streams.contains_key(&port)
+            {
+                bail!("metrics_addr conflicts with another listener on TCP port {port}");
             }
         }
         Ok(())
@@ -1179,6 +1271,12 @@ fn default_stream_handshake_timeout() -> u64 {
 }
 fn default_stream_handshake_limit() -> usize {
     16384
+}
+fn default_stream_max_fails() -> u32 {
+    1
+}
+fn is_default_stream_max_fails(value: &u32) -> bool {
+    *value == default_stream_max_fails()
 }
 fn default_cloudflare_timeout() -> u64 {
     30
@@ -1704,5 +1802,213 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metrics_addr_access_log_per_ip_and_failover_validate_and_round_trip() {
+        let mut config = Config {
+            http_addr: "127.0.0.1:8080".parse().unwrap(),
+            metrics_addr: Some("127.0.0.1:9100".parse().unwrap()),
+            max_connections_per_ip: 64,
+            access_log: AccessLogMode::Stdout,
+            sites: vec![SiteConfig {
+                upstreams: vec![
+                    "http://127.0.0.1:9001".to_owned(),
+                    "http://127.0.0.1:9002".to_owned(),
+                ],
+                proxy: ProxySettings {
+                    fail_duration_secs: Some(15),
+                    ..ProxySettings::default()
+                },
+                ..site(8080, false)
+            }],
+            streams: vec![StreamConfig {
+                routes: vec![StreamRouteConfig {
+                    upstreams: vec!["127.0.0.1:9001".to_owned(), "127.0.0.1:9002".to_owned()],
+                    fail_duration_secs: Some(12),
+                    max_fails: 3,
+                    health_interval_secs: Some(5),
+                    health_timeout_secs: Some(2),
+                    ..StreamRouteConfig::default()
+                }],
+                ..stream(9443)
+            }],
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(
+            config.sites[0].proxy.effective_fail_duration(2),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(config.sites[0].proxy.effective_fail_duration(1), None);
+        assert_eq!(
+            ProxySettings::default().effective_fail_duration(2),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            ProxySettings {
+                fail_duration_secs: Some(0),
+                ..ProxySettings::default()
+            }
+            .effective_fail_duration(2),
+            None
+        );
+        assert_eq!(
+            config.streams[0].routes[0].effective_fail_duration(),
+            Some(Duration::from_secs(12))
+        );
+
+        let decoded: Config =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            decoded.metrics_addr,
+            Some("127.0.0.1:9100".parse().unwrap())
+        );
+        assert_eq!(decoded.max_connections_per_ip, 64);
+        assert_eq!(decoded.access_log, AccessLogMode::Stdout);
+        assert_eq!(decoded.sites[0].proxy.fail_duration_secs, Some(15));
+        assert_eq!(decoded.streams[0].routes[0].max_fails, 3);
+        assert_eq!(decoded.streams[0].routes[0].health_interval_secs, Some(5));
+        assert_eq!(decoded.streams[0].routes[0].health_timeout_secs, Some(2));
+
+        // JSON default for omitted max_fails is 1.
+        let minimal_route: StreamRouteConfig =
+            serde_json::from_str(r#"{"upstreams":["127.0.0.1:9000"]}"#).unwrap();
+        assert_eq!(minimal_route.max_fails, 1);
+
+        // metrics_addr conflicts with HTTP and stream ports.
+        config.metrics_addr = Some("127.0.0.1:8080".parse().unwrap());
+        assert!(config.validate().is_err());
+        config.metrics_addr = Some("127.0.0.1:9443".parse().unwrap());
+        assert!(config.validate().is_err());
+        config.metrics_addr = Some("127.0.0.1:9100".parse().unwrap());
+
+        // Stream route validation catches invalid max_fails and health timings.
+        config.streams[0].routes[0].max_fails = 0;
+        assert!(config.validate().is_err());
+        config.streams[0].routes[0].max_fails = 1;
+        config.streams[0].routes[0].health_interval_secs = None;
+        assert!(config.validate().is_err()); // health_timeout without health_interval
+        config.streams[0].routes[0].health_interval_secs = Some(0);
+        assert!(config.validate().is_err());
+        config.streams[0].routes[0].health_interval_secs = Some(5);
+        config.streams[0].routes[0].health_timeout_secs = Some(0);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn ip_set_matches_naive_ipnet_reference_across_random_and_boundary_cidrs() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn next_u32(&mut self) -> u32 {
+                self.next_u64() as u32
+            }
+            fn next_u128(&mut self) -> u128 {
+                ((self.next_u64() as u128) << 64) | (self.next_u64() as u128)
+            }
+        }
+
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut specs = Vec::with_capacity(1300);
+        let mut reference: Vec<ipnet::IpNet> = Vec::with_capacity(1300);
+        let mut probes: Vec<IpAddr> = Vec::with_capacity(8000);
+
+        // 500 random IPv4 CIDRs + bare IPs
+        for i in 0..500 {
+            let addr = Ipv4Addr::from(rng.next_u32());
+            let prefix = if i % 10 == 0 {
+                32
+            } else {
+                (rng.next_u32() % 28 + 5) as u8
+            };
+            let net = ipnet::Ipv4Net::new(addr, prefix).unwrap();
+            if prefix == 32 && i % 20 == 0 {
+                specs.push(addr.to_string());
+            } else {
+                specs.push(net.to_string());
+            }
+            reference.push(ipnet::IpNet::V4(net));
+            let start = u32::from(net.network());
+            let end = u32::from(net.broadcast());
+            probes.push(IpAddr::V4(Ipv4Addr::from(start.saturating_sub(1))));
+            probes.push(IpAddr::V4(Ipv4Addr::from(start)));
+            probes.push(IpAddr::V4(Ipv4Addr::from(end)));
+            probes.push(IpAddr::V4(Ipv4Addr::from(end.saturating_add(1))));
+            probes.push(IpAddr::V6(Ipv4Addr::from(start).to_ipv6_mapped()));
+        }
+
+        // 250 random IPv4-mapped IPv6 CIDRs (::ffff:a.b.c.d/96..=128)
+        for _ in 0..250 {
+            let v4 = Ipv4Addr::from(rng.next_u32());
+            let v4_prefix = (rng.next_u32() % 24 + 9) as u8;
+            let mapped_v6 = v4.to_ipv6_mapped();
+            let v6_net = ipnet::Ipv6Net::new(mapped_v6, 96 + v4_prefix).unwrap();
+            specs.push(v6_net.to_string());
+            let canonical_v4 = ipnet::Ipv4Net::new(v4, v4_prefix).unwrap();
+            reference.push(ipnet::IpNet::V4(canonical_v4));
+            let start = u32::from(canonical_v4.network());
+            let end = u32::from(canonical_v4.broadcast());
+            probes.push(IpAddr::V4(Ipv4Addr::from(start)));
+            probes.push(IpAddr::V6(Ipv4Addr::from(end).to_ipv6_mapped()));
+            probes.push(IpAddr::V4(Ipv4Addr::from(end.saturating_add(1))));
+        }
+
+        // 500 random IPv6 CIDRs + bare IPs (avoiding ::ffff:0:0/96 overlap)
+        for i in 0..500 {
+            let raw = rng.next_u128() | (1u128 << 126); // 4000::/2
+            let addr = Ipv6Addr::from(raw);
+            let prefix = if i % 10 == 0 {
+                128
+            } else {
+                (rng.next_u32() % 112 + 17) as u8
+            };
+            let net = ipnet::Ipv6Net::new(addr, prefix).unwrap();
+            if prefix == 128 && i % 20 == 0 {
+                specs.push(addr.to_string());
+            } else {
+                specs.push(net.to_string());
+            }
+            reference.push(ipnet::IpNet::V6(net));
+            let start = u128::from(net.network());
+            let end = u128::from(net.broadcast());
+            probes.push(IpAddr::V6(Ipv6Addr::from(start.saturating_sub(1))));
+            probes.push(IpAddr::V6(Ipv6Addr::from(start)));
+            probes.push(IpAddr::V6(Ipv6Addr::from(end)));
+            probes.push(IpAddr::V6(Ipv6Addr::from(end.saturating_add(1))));
+        }
+
+        // Extra random probes + extreme boundaries
+        probes.extend([
+            IpAddr::V4(Ipv4Addr::from(0u32)),
+            IpAddr::V4(Ipv4Addr::from(u32::MAX)),
+            IpAddr::V6(Ipv6Addr::from(0u128)),
+            IpAddr::V6(Ipv6Addr::from(u128::MAX)),
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        ]);
+        for _ in 0..2000 {
+            probes.push(IpAddr::V4(Ipv4Addr::from(rng.next_u32())));
+            probes.push(IpAddr::V6(Ipv6Addr::from(rng.next_u128())));
+        }
+
+        let set = crate::ip_set::IpSet::from_specs(&specs).unwrap();
+        for ip in probes {
+            let canonical = ip.to_canonical();
+            let expected = reference.iter().any(|net| net.contains(&canonical));
+            let actual = set.contains(ip);
+            assert_eq!(
+                actual, expected,
+                "mismatch for probe {ip} (canonical {canonical})"
+            );
+        }
     }
 }

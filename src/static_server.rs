@@ -5,7 +5,7 @@ use std::{
     net::{Ipv6Addr, SocketAddr},
     ops::Range,
     os::fd::AsRawFd,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -870,6 +870,7 @@ async fn write_error(
         )
         .await?;
     }
+    crate::metrics::global().record_http_status(status.as_u16());
     Ok(())
 }
 
@@ -916,6 +917,9 @@ async fn send_redirect(
     }
     header.push_str("\r\n");
     write_inline_buffered(stream, &[header.as_bytes()], WRITE_TIMEOUT).await?;
+    crate::metrics::global()
+        .total_http_requests_3xx
+        .fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -945,6 +949,9 @@ async fn send_file(
                 WRITE_TIMEOUT,
             )
             .await?;
+            crate::metrics::global()
+                .total_http_requests_2xx
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
         write_inline_buffered(
@@ -958,6 +965,9 @@ async fn send_file(
             transfer_timeout(body.len() as u64),
         )
         .await?;
+        crate::metrics::global()
+            .total_http_requests_2xx
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(false);
     }
 
@@ -1027,6 +1037,9 @@ async fn send_file(
                 WRITE_TIMEOUT,
             )
             .await?;
+            crate::metrics::global()
+                .total_http_requests_2xx
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
         if let Some(body) = &active_file.body {
@@ -1041,6 +1054,9 @@ async fn send_file(
                 transfer_timeout(body.len() as u64),
             )
             .await?;
+            crate::metrics::global()
+                .total_http_requests_2xx
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
         let fd = active_fd.ok_or_else(|| io::Error::other("missing file descriptor"))?;
@@ -1052,6 +1068,9 @@ async fn send_file(
             active_file.length,
         )
         .await?;
+        crate::metrics::global()
+            .total_http_requests_2xx
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(false);
     }
 
@@ -1083,14 +1102,21 @@ async fn send_file(
                 let slice = &body[range.start as usize..range.end as usize];
                 write_inline_buffered(stream, &[header.as_bytes(), slice], transfer_timeout(len))
                     .await?;
+                crate::metrics::global()
+                    .total_http_requests_2xx
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(false);
             }
             let fd = active_fd.ok_or_else(|| io::Error::other("missing file descriptor"))?;
             sendfile(stream, &fd, [header.as_bytes(), &[], &[]], range.start, len).await?;
+            crate::metrics::global()
+                .total_http_requests_2xx
+                .fetch_add(1, Ordering::Relaxed);
             Ok(false)
         }
         FileReply::Status(_) => {
             write_inline_buffered(stream, &[header.as_bytes()], WRITE_TIMEOUT).await?;
+            crate::metrics::global().record_http_status(status.as_u16());
             Ok(false)
         }
         FileReply::Full => unreachable!(),
@@ -1873,6 +1899,329 @@ mod tests {
         })
         .await
         .expect("HEAD edit/403 test timed out");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn adversarial_http1_parser_corpus_no_panics_and_strict_smuggling_guards() {
+        // Must delegate (Err) on ambiguous, malformed, or smuggling-prone inputs.
+        let must_delegate: &[&[u8]] = &[
+            // Missing Host on HTTP/1.1
+            b"GET / HTTP/1.1\r\n\r\n",
+            // Duplicate Host
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n\r\n",
+            // Empty / invalid Host variants
+            b"GET / HTTP/1.1\r\nHost: \r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: ...\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local:99999\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local:abc\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local:80:80\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: [::1]:notaport\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: [not-ipv6]\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local/evil\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: user@a.local\r\n\r\n",
+            // Duplicate / signed / malformed Content-Length
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: +5\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: -1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: 5 5\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: 5, 5\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: 0x5\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: 99999999999999999999999\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: \r\n\r\n",
+            // Expect header must delegate
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nExpect: 100-continue\r\n\r\n",
+            // Non-origin targets & bad URI chars
+            b"GET //evil.com/a HTTP/1.1\r\nHost: a.local\r\n\r\n",
+            b"GET http://a.local/a HTTP/1.1\r\nHost: a.local\r\n\r\n",
+            b"OPTIONS * HTTP/1.1\r\nHost: a.local\r\n\r\n",
+            b"GET /a#frag HTTP/1.1\r\nHost: a.local\r\n\r\n",
+            b"GET /a\\b HTTP/1.1\r\nHost: a.local\r\n\r\n",
+            // NUL bytes & non-UTF8 in headers/target
+            b"GET /\x00a HTTP/1.1\r\nHost: a.local\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.\x00local\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: \xff\xfe\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nConnection: \xff\r\n\r\n",
+            // Weird whitespace / obs-fold
+            b"GET  / HTTP/1.1\r\nHost: a.local\r\n\r\n",
+            b"GET\t/\tHTTP/1.1\r\nHost: a.local\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.local\r\n X-Folded: 1\r\n\r\n",
+        ];
+        for raw in must_delegate {
+            assert!(
+                parse_request(raw).is_err(),
+                "expected Err (delegate) for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // Transfer-Encoding + Content-Length: 0 must flag has_body = true.
+        let te_cl = parse_request(
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(te_cl.has_body);
+
+        // Truncation sweep across every prefix of representative requests: never panic.
+        let sample = b"GET /path/to/file.txt?a=1&b=2 HTTP/1.1\r\nHost: Example.LOCAL:8080\r\nConnection: keep-alive\r\nIf-None-Match: \"abc\"\r\nRange: bytes=0-10\r\n\r\n";
+        for cut in 0..sample.len() {
+            let res = parse_request(&sample[..cut]);
+            assert!(
+                matches!(res, Ok(None) | Err(_)),
+                "truncated prefix len={cut} unexpectedly completed"
+            );
+        }
+        let parsed = parse_request(sample).unwrap().unwrap();
+        assert_eq!(parsed.host(sample), "example.local");
+        assert_eq!(parsed.path(sample), "/path/to/file.txt");
+        assert_eq!(parsed.query(sample), Some("a=1&b=2"));
+
+        // Deterministic PRNG corpus of 400 mutated/random HTTP/1.1 buffers: zero panics.
+        let mut seed: u64 = 0xDEAD_BEEF_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet: &[&[u8]] = &[
+            b"GET ",
+            b"HEAD ",
+            b"POST ",
+            b"/",
+            b"//",
+            b"/a?b=c",
+            b" HTTP/1.1\r\n",
+            b" HTTP/1.0\r\n",
+            b"\n",
+            b"\r\n",
+            b"\r\n\r\n",
+            b"Host: a.local\r\n",
+            b"Host: [::1]:80\r\n",
+            b"Content-Length: 0\r\n",
+            b"Content-Length: 10\r\n",
+            b"Content-Length: -5\r\n",
+            b"Transfer-Encoding: chunked\r\n",
+            b"Connection: close, keep-alive\r\n",
+            b"Expect: 100-continue\r\n",
+            b"Range: bytes=0-5\r\n",
+            b"If-Match: \"x\"\r\n",
+            b"\x00",
+            b"\xff\xfe",
+            b" \t ",
+        ];
+        for i in 0..400 {
+            let mut buf = Vec::with_capacity(256);
+            if i % 3 == 0 {
+                // Pure random bytes
+                let len = (next_u64() % 180) as usize;
+                for _ in 0..len {
+                    buf.push((next_u64() & 0xff) as u8);
+                }
+            } else if i % 3 == 1 {
+                // Spliced HTTP tokens
+                let parts = (next_u64() % 12) as usize + 1;
+                for _ in 0..parts {
+                    let tok = alphabet[(next_u64() as usize) % alphabet.len()];
+                    buf.extend_from_slice(tok);
+                }
+            } else {
+                // Bit-flipped valid request
+                buf.extend_from_slice(sample);
+                let flips = (next_u64() % 4) as usize + 1;
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % buf.len();
+                    buf[idx] ^= (1u8) << ((next_u64() % 8) as u8);
+                }
+            }
+            if let Ok(Some(req)) = parse_request(&buf) {
+                assert!(req.consumed <= buf.len());
+                let _ = req.path(&buf);
+                let _ = req.query(&buf);
+                let _ = req.host(&buf);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adversarial_pipelined_and_body_smuggling_edge_cases() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("raddy-static-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ok.txt"), "hello-world").unwrap();
+
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "http_addr": "127.0.0.1:0",
+            "static_cache_ttl_secs": 30,
+            "sites": [{"hosts": ["static.local"], "tls": false, "root": root}]
+        }))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            // 1. Pipelined GET + HEAD + 404 + GET(close) in a single TCP write.
+            let listener = Arc::new(listener);
+            let srv1 = {
+                let server = server.clone();
+                let listener = listener.clone();
+                tokio::spawn(async move {
+                    let (conn, peer) = listener.accept().await.unwrap();
+                    serve_connection(conn, server, peer).await.unwrap();
+                })
+            };
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(
+                    concat!(
+                        "GET /ok.txt HTTP/1.1\r\nHost: static.local\r\n\r\n",
+                        "HEAD /ok.txt HTTP/1.1\r\nHost: static.local\r\n\r\n",
+                        "GET /missing.txt HTTP/1.1\r\nHost: static.local\r\n\r\n",
+                        "GET /ok.txt HTTP/1.1\r\nHost: static.local\r\nConnection: close\r\n\r\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let text = std::str::from_utf8(&resp).unwrap();
+            assert_eq!(text.matches("HTTP/1.1 200 OK\r\n").count(), 3, "{text}");
+            assert_eq!(
+                text.matches("HTTP/1.1 404 Not Found\r\n").count(),
+                1,
+                "{text}"
+            );
+            assert_eq!(text.matches("hello-world").count(), 2, "{text}");
+            srv1.await.unwrap();
+
+            // 2. GET with body + smuggled second request must return 400 and close (second request NOT served).
+            let srv2 = {
+                let server = server.clone();
+                let listener = listener.clone();
+                tokio::spawn(async move {
+                    let (conn, peer) = listener.accept().await.unwrap();
+                    serve_connection(conn, server, peer).await.unwrap();
+                })
+            };
+            let mut client2 = TcpStream::connect(addr).await.unwrap();
+            client2
+                .write_all(
+                    concat!(
+                        "GET /ok.txt HTTP/1.1\r\nHost: static.local\r\nContent-Length: 5\r\n\r\n12345",
+                        "GET /ok.txt HTTP/1.1\r\nHost: static.local\r\nConnection: close\r\n\r\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut resp2 = Vec::new();
+            client2.read_to_end(&mut resp2).await.unwrap();
+            let text2 = std::str::from_utf8(&resp2).unwrap();
+            assert!(text2.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{text2}");
+            assert!(
+                !text2.contains("hello-world"),
+                "smuggled second request must not run: {text2}"
+            );
+            srv2.await.unwrap();
+
+            // 3. POST with body -> 405 with Allow: GET, HEAD and connection closed.
+            let srv3 = {
+                let listener = listener.clone();
+                tokio::spawn(async move {
+                    let (conn, peer) = listener.accept().await.unwrap();
+                    serve_connection(conn, server, peer).await.unwrap();
+                })
+            };
+            let mut client3 = TcpStream::connect(addr).await.unwrap();
+            client3
+                .write_all(
+                    b"POST /ok.txt HTTP/1.1\r\nHost: static.local\r\nContent-Length: 4\r\n\r\nabcd",
+                )
+                .await
+                .unwrap();
+            let mut resp3 = Vec::new();
+            client3.read_to_end(&mut resp3).await.unwrap();
+            let text3 = std::str::from_utf8(&resp3).unwrap();
+            assert!(
+                text3.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                "{text3}"
+            );
+            assert!(text3.contains("Allow: GET, HEAD\r\n"), "{text3}");
+            srv3.await.unwrap();
+        })
+        .await
+        .expect("pipelined/smuggling test timed out");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_server_records_2xx_3xx_4xx_metrics() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("raddy-static-smet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("ok.txt"), "ok").unwrap();
+        std::fs::write(root.join("dir/index.html"), "idx").unwrap();
+
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "http_addr": "127.0.0.1:0",
+            "static_cache_ttl_secs": 30,
+            "sites": [{"hosts": ["static.local"], "tls": false, "root": root}]
+        }))
+        .unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let metrics = crate::metrics::global();
+        let c2_before = metrics.total_http_requests_2xx.load(Ordering::Relaxed);
+        let c3_before = metrics.total_http_requests_3xx.load(Ordering::Relaxed);
+        let c4_before = metrics.total_http_requests_4xx.load(Ordering::Relaxed);
+
+        timeout(Duration::from_secs(5), async {
+            let srv = tokio::spawn(async move {
+                let (conn, peer) = listener.accept().await.unwrap();
+                serve_connection(conn, server, peer).await.unwrap();
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(
+                    concat!(
+                        "GET /ok.txt HTTP/1.1\r\nHost: static.local\r\n\r\n",
+                        "GET /dir HTTP/1.1\r\nHost: static.local\r\n\r\n",
+                        "GET /missing HTTP/1.1\r\nHost: static.local\r\nConnection: close\r\n\r\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            srv.await.unwrap();
+        })
+        .await
+        .expect("static_server metrics test timed out");
+
+        assert!(
+            metrics.total_http_requests_2xx.load(Ordering::Relaxed) > c2_before,
+            "200 must increment total_http_requests_2xx"
+        );
+        assert!(
+            metrics.total_http_requests_3xx.load(Ordering::Relaxed) > c3_before,
+            "301 must increment total_http_requests_3xx"
+        );
+        assert!(
+            metrics.total_http_requests_4xx.load(Ordering::Relaxed) > c4_before,
+            "404 must increment total_http_requests_4xx"
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }

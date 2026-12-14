@@ -24,7 +24,9 @@ use crate::{
     acme::CertificateStore,
     cloudflare::Cloudflare,
     config::{Config, StreamMode},
+    metrics,
     proxy_protocol::{self, Addresses},
+    rate_limit::{PerIpGuard, PerIpLimit},
     server::Server,
     stream::{
         BufferedStream, StreamProxy, configure_tcp_socket, is_resource_accept_error,
@@ -41,6 +43,12 @@ pub(crate) struct Connections {
     pub tasks: TaskTracker,
     pub(crate) addresses: Option<Addresses>,
     pub(crate) admission: Option<Admission>,
+    pub(crate) per_ip: Option<PerIpAdmission>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PerIpAdmission {
+    _guard: Arc<PerIpGuard>,
 }
 
 #[derive(Default)]
@@ -249,6 +257,7 @@ struct ListenerEndpoint {
     handler: Endpoint,
     trusted: Option<Arc<crate::config::ProxyTrust>>,
     max_connections: usize,
+    max_connections_per_ip: usize,
 }
 
 type Endpoints = HashMap<SocketAddr, ListenerEndpoint>;
@@ -259,15 +268,23 @@ struct ListenerGroup {
     stream: bool,
 }
 
+struct MetricsListenerGroup {
+    address: SocketAddr,
+    stop: CancellationToken,
+    tracker: TaskTracker,
+}
+
 pub struct Runtime {
     endpoints: watch::Sender<Endpoints>,
     listeners: HashMap<SocketAddr, ListenerGroup>,
+    metrics_listener: Option<MetricsListenerGroup>,
     workers: JoinSet<Result<()>>,
     generation: CancellationToken,
     renewals: CancellationToken,
     cert_store: Option<Arc<CertificateStore>>,
     connections: Connections,
     limit: Arc<ConnectionLimit>,
+    per_ip_limit: Arc<PerIpLimit>,
 }
 
 impl Runtime {
@@ -275,18 +292,22 @@ impl Runtime {
         Self {
             endpoints: watch::channel(HashMap::new()).0,
             listeners: HashMap::new(),
+            metrics_listener: None,
             workers: JoinSet::new(),
             generation: CancellationToken::new(),
             renewals: CancellationToken::new(),
             cert_store: None,
             connections: Connections::default(),
             limit: Arc::default(),
+            per_ip_limit: Arc::new(PerIpLimit::new()),
         }
     }
 
     pub async fn apply(&mut self, config: Config) -> Result<()> {
         let (
             max_connections,
+            max_connections_per_ip,
+            metrics_addr,
             http,
             https_listeners,
             addresses,
@@ -296,6 +317,8 @@ impl Runtime {
         ) = tokio::task::spawn_blocking(move || -> Result<_> {
             config.validate()?;
             let max_connections = config.max_connections;
+            let max_connections_per_ip = config.max_connections_per_ip;
+            let metrics_addr = config.metrics_addr;
             let http = (!config.sites.is_empty()).then_some(config.http_addr);
             let https_listeners = config.https_listeners();
             let mut addresses = BTreeMap::new();
@@ -339,6 +362,8 @@ impl Runtime {
 
             Ok((
                 max_connections,
+                max_connections_per_ip,
+                metrics_addr,
                 http,
                 https_listeners,
                 addresses,
@@ -385,7 +410,14 @@ impl Runtime {
             endpoints.insert(http, Endpoint::Http(server));
         }
 
+        let mut stream_health = Vec::new();
         for (address, mut endpoint) in stream_ports {
+            if let Some(proxy) = &endpoint.tcp {
+                stream_health.push(proxy.clone());
+            }
+            if let Some(proxy) = &endpoint.passthrough {
+                stream_health.push(proxy.clone());
+            }
             let endpoint = if endpoint.https.is_none()
                 && (endpoint.tcp.is_none() || endpoint.passthrough.is_none())
             {
@@ -404,6 +436,17 @@ impl Runtime {
 
         // Defer listener binding until after TLS provisioning succeeds so we never leave
         // unbound listening sockets hanging clients during slow ACME issuance.
+        let keep_metrics = self
+            .metrics_listener
+            .as_ref()
+            .is_some_and(|group| metrics_addr == Some(group.address) && group.address.port() != 0);
+        let removed_metrics_port = (!keep_metrics)
+            .then(|| {
+                self.metrics_listener
+                    .as_ref()
+                    .map(|group| group.address.port())
+            })
+            .flatten();
         let removed_ports: HashMap<u16, SocketAddr> = self
             .listeners
             .keys()
@@ -426,7 +469,9 @@ impl Runtime {
                 }
                 continue;
             }
-            if removed_ports.contains_key(&address.port()) {
+            if removed_ports.contains_key(&address.port())
+                || removed_metrics_port == Some(address.port())
+            {
                 conflicting_to_bind.push((address, stream));
             } else {
                 match bind_sockets(address, stream).await {
@@ -439,9 +484,10 @@ impl Runtime {
             }
         }
 
-        // For bind-IP changes on the same port (e.g. 0.0.0.0:443 -> 127.0.0.1:443), stop and
-        // await the conflicting old listener first so its fd is closed before rebinding.
+        // For bind-IP changes or port swaps between regular and metrics listeners on the same
+        // port, stop and await the conflicting old listener first so its fd is closed before rebinding.
         let mut stopped_conflicting = Vec::new();
+        let mut stopped_conflicting_metrics: Option<SocketAddr> = None;
         let mut bound_conflicting = Vec::new();
         for (new_addr, new_stream) in conflicting_to_bind {
             if let Some(&old_addr) = removed_ports.get(&new_addr.port())
@@ -450,6 +496,15 @@ impl Runtime {
                 group.stop.cancel();
                 group.tracker.wait().await;
                 stopped_conflicting.push((old_addr, group.stream));
+            }
+            if !keep_metrics
+                && let Some(old_metrics) = self
+                    .metrics_listener
+                    .take_if(|group| group.address.port() == new_addr.port())
+            {
+                old_metrics.stop.cancel();
+                old_metrics.tracker.wait().await;
+                stopped_conflicting_metrics = Some(old_metrics.address);
             }
             match bind_sockets(new_addr, new_stream).await {
                 Ok(sockets) => bound_conflicting.push((new_addr, new_stream, sockets)),
@@ -466,12 +521,78 @@ impl Runtime {
                             ),
                         }
                     }
+                    if let Some(old_metrics_addr) = stopped_conflicting_metrics {
+                        match crate::stream::bind_listener(old_metrics_addr, false).await {
+                            Ok(listener) => self.spawn_metrics_listener(old_metrics_addr, listener),
+                            Err(rebind_error) => tracing::error!(
+                                address = %old_metrics_addr,
+                                error = %format_args!("{rebind_error:#}"),
+                                "failed to restore previous metrics listener after reload bind error"
+                            ),
+                        }
+                    }
                     self.reap_finished_workers();
                     self.restart_renewals_if_needed(renewals_paused);
                     return Err(error);
                 }
             }
         }
+
+        // Bind new metrics listener before committing so bind errors preserve the active config.
+        let bound_metrics = if keep_metrics {
+            None
+        } else if let Some(new_metrics_addr) = metrics_addr {
+            if let Some(&old_addr) = removed_ports.get(&new_metrics_addr.port())
+                && let Some(group) = self.listeners.remove(&old_addr)
+            {
+                group.stop.cancel();
+                group.tracker.wait().await;
+                stopped_conflicting.push((old_addr, group.stream));
+            }
+            if let Some(old_group) = self
+                .metrics_listener
+                .take_if(|group| group.address.port() == new_metrics_addr.port())
+            {
+                old_group.stop.cancel();
+                old_group.tracker.wait().await;
+                stopped_conflicting_metrics = Some(old_group.address);
+            }
+            match crate::stream::bind_listener(new_metrics_addr, false)
+                .await
+                .with_context(|| format!("could not bind metrics listener on {new_metrics_addr}"))
+            {
+                Ok(listener) => Some((new_metrics_addr, listener)),
+                Err(error) => {
+                    drop(bound_conflicting);
+                    drop(bound_non_conflicting);
+                    for (old_addr, old_stream) in stopped_conflicting {
+                        match bind_sockets(old_addr, old_stream).await {
+                            Ok(sockets) => self.spawn_listener(old_addr, old_stream, sockets),
+                            Err(rebind_error) => tracing::error!(
+                                address = %old_addr,
+                                error = %format_args!("{rebind_error:#}"),
+                                "failed to restore previous listener after reload bind error"
+                            ),
+                        }
+                    }
+                    if let Some(old_metrics_addr) = stopped_conflicting_metrics {
+                        match crate::stream::bind_listener(old_metrics_addr, false).await {
+                            Ok(listener) => self.spawn_metrics_listener(old_metrics_addr, listener),
+                            Err(rebind_error) => tracing::error!(
+                                address = %old_metrics_addr,
+                                error = %format_args!("{rebind_error:#}"),
+                                "failed to restore previous metrics listener after reload bind error"
+                            ),
+                        }
+                    }
+                    self.reap_finished_workers();
+                    self.restart_renewals_if_needed(renewals_paused);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
 
         // Commit phase: stop remaining removed listeners and await socket teardown.
         let removed_groups: Vec<ListenerGroup> = self
@@ -485,6 +606,10 @@ impl Runtime {
         for group in removed_groups {
             group.tracker.wait().await;
         }
+        if !keep_metrics && let Some(old_metrics) = self.metrics_listener.take() {
+            old_metrics.stop.cancel();
+            old_metrics.tracker.wait().await;
+        }
         self.reap_finished_workers();
 
         self.endpoints.send_replace(
@@ -497,6 +622,7 @@ impl Runtime {
                             handler,
                             trusted: trusted.get(&address.port()).cloned(),
                             max_connections,
+                            max_connections_per_ip,
                         },
                     )
                 })
@@ -510,8 +636,15 @@ impl Runtime {
             self.spawn_listener(address, stream, sockets);
         }
 
+        if let Some((metrics_addr, listener)) = bound_metrics {
+            self.spawn_metrics_listener(metrics_addr, listener);
+        }
+
         if let Some(server) = health {
             server.spawn_health_checks(&generation);
+        }
+        for proxy in stream_health {
+            proxy.spawn_health_checks(&generation);
         }
 
         // Cancel old generation background tasks only (NOT active client connections).
@@ -521,12 +654,33 @@ impl Runtime {
         // Start ACME renewals ONLY AFTER the new HTTP/HTTPS endpoints and listeners are live.
         let next_renewals = CancellationToken::new();
         std::mem::replace(&mut self.renewals, next_renewals.clone()).cancel();
+        let had_certs = self.cert_store.is_some();
         self.cert_store = new_cert_store;
         if let Some(store) = &self.cert_store {
+            store.publish_cert_expiries();
             store.spawn_renewals(next_renewals);
+        } else if had_certs {
+            metrics::global().set_cert_expiries(Vec::new());
         }
 
         Ok(())
+    }
+
+    fn spawn_metrics_listener(&mut self, address: SocketAddr, listener: TcpListener) {
+        let stop = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let bound_addr = listener.local_addr().unwrap_or(address);
+        tracing::info!(address = %bound_addr, "metrics listener ready");
+        let task_stop = stop.clone();
+        tracker.spawn(async move {
+            metrics::serve_metrics_listener(listener, task_stop).await;
+        });
+        tracker.close();
+        self.metrics_listener = Some(MetricsListenerGroup {
+            address,
+            stop,
+            tracker,
+        });
     }
 
     fn spawn_listener(&mut self, address: SocketAddr, stream: bool, sockets: Vec<TcpListener>) {
@@ -539,9 +693,19 @@ impl Runtime {
             let stop = stop.clone();
             let connections = self.connections.clone();
             let limit = self.limit.clone();
+            let per_ip_limit = self.per_ip_limit.clone();
             self.workers.spawn(async move {
                 let _token = token;
-                accept(address, socket, endpoints, stop, connections, limit).await
+                accept(
+                    address,
+                    socket,
+                    endpoints,
+                    stop,
+                    connections,
+                    limit,
+                    per_ip_limit,
+                )
+                .await
             });
         }
         tracker.close();
@@ -592,6 +756,10 @@ impl Runtime {
     ) {
         for group in self.listeners.values() {
             group.stop.cancel();
+        }
+        if let Some(metrics_group) = self.metrics_listener.take() {
+            metrics_group.stop.cancel();
+            metrics_group.tracker.wait().await;
         }
         self.renewals.cancel();
         self.generation.cancel();
@@ -660,6 +828,7 @@ async fn accept(
     stop: CancellationToken,
     connections: Connections,
     limit: Arc<ConnectionLimit>,
+    per_ip_limit: Arc<PerIpLimit>,
 ) -> Result<()> {
     let mut last_warning: Option<Instant> = None;
     let mut cached_endpoint = endpoints.borrow_and_update().get(&address).cloned();
@@ -720,6 +889,33 @@ async fn accept(
                 Some(admission)
             };
             if endpoint.trusted.is_none() {
+                let per_ip = if endpoint.max_connections_per_ip == 0 {
+                    None
+                } else {
+                    match per_ip_limit.try_acquire(peer.ip(), endpoint.max_connections_per_ip) {
+                        Some(guard) => Some(PerIpAdmission {
+                            _guard: Arc::new(guard),
+                        }),
+                        None => {
+                            metrics::global()
+                                .total_per_ip_rejected
+                                .fetch_add(1, Ordering::Relaxed);
+                            if last_warning
+                                .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
+                            {
+                                tracing::warn!(
+                                    %address,
+                                    %peer,
+                                    max_connections_per_ip = endpoint.max_connections_per_ip,
+                                    "per-IP connection limit reached"
+                                );
+                                last_warning = Some(Instant::now());
+                            }
+                            drop(socket);
+                            continue;
+                        }
+                    }
+                };
                 match &endpoint.handler {
                     Endpoint::Stream(proxy) => {
                         let proxy = proxy.clone();
@@ -727,6 +923,7 @@ async fn accept(
                         let force = connections.force.clone();
                         connections.tasks.spawn(async move {
                             let _admission = admission;
+                            let _per_ip = per_ip;
                             let addresses = if proxy.needs_addresses() {
                                 local_destination(address, &socket).map(|destination| Addresses {
                                     source: peer,
@@ -751,6 +948,7 @@ async fn accept(
                         let server = server.clone();
                         let mut conn = connections.clone();
                         conn.admission = admission;
+                        conn.per_ip = per_ip;
                         conn.addresses =
                             local_destination(address, &socket).map(|destination| Addresses {
                                 source: peer,
@@ -766,18 +964,34 @@ async fn accept(
                         });
                         continue;
                     }
-                    Endpoint::Tls(_) => {}
+                    Endpoint::Tls(_) => {
+                        let endpoint = endpoint.clone();
+                        let mut conn = connections.clone();
+                        conn.admission = admission;
+                        conn.per_ip = per_ip;
+                        let force = connections.force.clone();
+                        connections.tasks.spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = force.cancelled() => {},
+                                _ = serve(address, endpoint, socket, peer, conn, None) => {},
+                            }
+                        });
+                        continue;
+                    }
                 }
             }
             let endpoint = endpoint.clone();
             let mut conn = connections.clone();
             conn.admission = admission;
+            let deferred_per_ip =
+                (endpoint.max_connections_per_ip > 0).then(|| per_ip_limit.clone());
             let force = connections.force.clone();
             connections.tasks.spawn(async move {
                 tokio::select! {
                     biased;
                     _ = force.cancelled() => {},
-                    _ = serve(address, endpoint, socket, peer, conn) => {},
+                    _ = serve(address, endpoint, socket, peer, conn, deferred_per_ip) => {},
                 }
             });
         }
@@ -799,9 +1013,13 @@ async fn serve(
     mut socket: TcpStream,
     mut peer: SocketAddr,
     mut connections: Connections,
+    per_ip_limit: Option<Arc<PerIpLimit>>,
 ) {
     let ListenerEndpoint {
-        handler, trusted, ..
+        handler,
+        trusted,
+        max_connections_per_ip,
+        ..
     } = endpoint;
     if let Some(destination) = local_destination(address, &socket) {
         connections.addresses = Some(Addresses {
@@ -842,6 +1060,28 @@ async fn serve(
         } else {
             tracing::debug!(%peer, "untrusted peer on PROXY protocol listener");
             return;
+        }
+    }
+    if max_connections_per_ip > 0
+        && let Some(limit) = per_ip_limit
+    {
+        match limit.try_acquire(peer.ip(), max_connections_per_ip) {
+            Some(guard) => {
+                connections.per_ip = Some(PerIpAdmission {
+                    _guard: Arc::new(guard),
+                });
+            }
+            None => {
+                metrics::global()
+                    .total_per_ip_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    %peer,
+                    max_connections_per_ip,
+                    "per-IP connection limit reached"
+                );
+                return;
+            }
         }
     }
     match handler {
@@ -892,6 +1132,7 @@ async fn serve(
                     let Connections {
                         addresses,
                         admission: _admission,
+                        per_ip: _per_ip,
                         ..
                     } = connections;
                     if let Err(error) = proxy
@@ -925,6 +1166,8 @@ mod tests {
 
     use super::*;
     use crate::config::{StreamConfig, StreamRouteConfig};
+
+    static CERT_METRICS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn tcp_stream_config(
         listen: SocketAddr,
@@ -1228,6 +1471,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_tls_port_reload_drops_previous_server_while_passthrough_tunnel_stays_open() {
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
         let cert = rcgen::generate_simple_self_signed(vec!["web.example.com".to_owned()]).unwrap();
         let temp_dir = std::env::temp_dir().join(format!(
             "raddy-shared-tls-reload-{}-{}",
@@ -1359,8 +1603,9 @@ mod tests {
             handler: Endpoint::Tls(Arc::new(TlsEndpoint::default())),
             trusted: None,
             max_connections: 0,
+            max_connections_per_ip: 0,
         };
-        let fut = serve(addr, endpoint, socket, peer, Connections::default());
+        let fut = serve(addr, endpoint, socket, peer, Connections::default(), None);
         let fut_size = std::mem::size_of_val(&fut);
         assert!(
             fut_size < 2048,
@@ -1370,6 +1615,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_tls_port_ip_filtered_passthrough_falls_back_to_https_for_non_matching_ip() {
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
         let cert = rcgen::generate_simple_self_signed(vec!["web.example.com".to_owned()]).unwrap();
         let temp_dir = std::env::temp_dir().join(format!(
             "raddy-shared-ip-fallback-{}-{}",
@@ -1626,5 +1872,367 @@ mod tests {
         mobile_task.await.unwrap();
         default_task.await.unwrap();
         runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn max_connections_per_ip_enforces_limit_with_proxy_protocol_and_cleans_up() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let port = free_port().await;
+        let listen = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let backend_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = backend.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = sock.write_all(b"ok").await;
+                    let mut buf = [0u8; 16];
+                    while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+                });
+            }
+        });
+
+        let mut proxy_protocol_accept = BTreeMap::new();
+        proxy_protocol_accept.insert(
+            port,
+            crate::config::ProxyAccept::Required(vec!["127.0.0.1/32".to_owned()]),
+        );
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                max_connections_per_ip: 1,
+                proxy_protocol_accept,
+                streams: vec![tcp_stream_config(listen, backend_addr, 2)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let connect_as = |src: &'static str| async move {
+            let header = proxy_protocol::encode(
+                proxy_protocol::Version::V2,
+                Some(Addresses {
+                    source: src.parse().unwrap(),
+                    destination: listen,
+                }),
+            );
+            let mut client = TcpStream::connect(listen).await.unwrap();
+            client.write_all(header.as_slice()).await.unwrap();
+            client
+        };
+
+        // First connection from 198.51.100.1 succeeds.
+        let mut c1 = connect_as("198.51.100.1:40001").await;
+        let mut ack = [0u8; 2];
+        c1.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+
+        // Second simultaneous connection from SAME PROXY source IP 198.51.100.1 is rejected!
+        let rejected_before = metrics::global()
+            .total_per_ip_rejected
+            .load(Ordering::Relaxed);
+        let mut c1_dup = connect_as("198.51.100.1:40002").await;
+        let mut buf = [0u8; 2];
+        assert!(
+            c1_dup.read_exact(&mut buf).await.is_err(),
+            "second concurrent connection from same IP must be rejected"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while metrics::global()
+            .total_per_ip_rejected
+            .load(Ordering::Relaxed)
+            == rejected_before
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Distinct PROXY source IP 198.51.100.2 (still arriving from trusted 127.0.0.1!) succeeds!
+        let mut c2 = connect_as("198.51.100.2:40003").await;
+        c2.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+
+        // Closing c1 releases its per-IP slot so 198.51.100.1 can connect again.
+        drop(c1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime
+            .per_ip_limit
+            .current_count("198.51.100.1".parse().unwrap())
+            > 0
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut c3 = connect_as("198.51.100.1:40004").await;
+        c3.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+
+        drop(c2);
+        drop(c3);
+        backend_task.await.unwrap();
+        runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn metrics_listener_starts_reloads_and_stops_cleanly() {
+        let port1 = free_port().await;
+        let port2 = free_port().await;
+        let addr1 = SocketAddr::from(([127, 0, 0, 1], port1));
+        let addr2 = SocketAddr::from(([127, 0, 0, 1], port2));
+        let stream_port = free_port().await;
+        let stream_addr = SocketAddr::from(([127, 0, 0, 1], stream_port));
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                metrics_addr: Some(addr1),
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let scrape = |addr: SocketAddr, path: &'static str| async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        let prom = scrape(addr1, "/metrics").await;
+        assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(prom.contains("raddy_active_connections{kind=\"stream\"}"));
+
+        let json = scrape(addr1, "/metrics?format=json").await;
+        assert!(json.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(json.contains("\"active_connections\""));
+
+        // Reload metrics_addr from addr1 -> addr2: addr1 closes and addr2 serves /healthz.
+        runtime
+            .apply(Config {
+                metrics_addr: Some(addr2),
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(TcpStream::connect(addr1).await.is_err());
+        let health = scrape(addr2, "/healthz").await;
+        assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // Reload metrics_addr -> None: addr2 closes cleanly.
+        runtime
+            .apply(Config {
+                metrics_addr: None,
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(TcpStream::connect(addr2).await.is_err());
+
+        runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn reload_swaps_ports_between_metrics_addr_and_regular_listener() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = backend.accept().await.unwrap();
+                let mut buf = [0u8; 4];
+                sock.read_exact(&mut buf).await.unwrap();
+                sock.write_all(b"pong").await.unwrap();
+            }
+        });
+
+        let port_a = free_port().await;
+        let port_b = free_port().await;
+        let addr_a = SocketAddr::from(([127, 0, 0, 1], port_a));
+        let addr_b = SocketAddr::from(([127, 0, 0, 1], port_b));
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                metrics_addr: Some(addr_b),
+                streams: vec![tcp_stream_config(addr_a, backend_addr, 2)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut s = TcpStream::connect(addr_a).await.unwrap();
+        s.write_all(b"ping").await.unwrap();
+        let mut out = [0u8; 4];
+        s.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"pong");
+        drop(s);
+
+        // Simultaneously swap ports: stream moves A -> B, metrics moves B -> A!
+        runtime
+            .apply(Config {
+                metrics_addr: Some(addr_a),
+                streams: vec![tcp_stream_config(addr_b, backend_addr, 2)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // New stream listener on addr_b works.
+        let mut s2 = TcpStream::connect(addr_b).await.unwrap();
+        s2.write_all(b"ping").await.unwrap();
+        s2.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"pong");
+        drop(s2);
+
+        // New metrics listener on addr_a serves /healthz.
+        let mut m = TcpStream::connect(addr_a).await.unwrap();
+        m.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        m.read_to_end(&mut resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp)
+                .unwrap()
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+
+        echo.await.unwrap();
+        runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn cert_expiry_metrics_clear_on_https_removal_and_survive_failed_reload() {
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
+        let host_v1 = "cert-metrics-v1.example.com";
+        let host_rejected = "cert-metrics-rejected.example.com";
+        let cert1 = rcgen::generate_simple_self_signed(vec![host_v1.to_owned()]).unwrap();
+        let cert2 = rcgen::generate_simple_self_signed(vec![host_rejected.to_owned()]).unwrap();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "raddy-cert-metrics-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cert1_path = temp_dir.join("cert1.pem");
+        let key1_path = temp_dir.join("key1.pem");
+        let cert2_path = temp_dir.join("cert2.pem");
+        let key2_path = temp_dir.join("key2.pem");
+        std::fs::write(&cert1_path, cert1.cert.pem()).unwrap();
+        std::fs::write(&key1_path, cert1.signing_key.serialize_pem()).unwrap();
+        std::fs::write(&cert2_path, cert2.cert.pem()).unwrap();
+        std::fs::write(&key2_path, cert2.signing_key.serialize_pem()).unwrap();
+
+        let http_port = free_port().await;
+        let https_port = free_port().await;
+        let http_addr = SocketAddr::from(([127, 0, 0, 1], http_port));
+        let https_addr = SocketAddr::from(([127, 0, 0, 1], https_port));
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                http_addr,
+                https_addr,
+                data_dir: temp_dir.clone(),
+                sites: vec![crate::config::SiteConfig {
+                    hosts: vec![host_v1.to_owned()],
+                    tls: true,
+                    certificate_file: Some(cert1_path),
+                    private_key_file: Some(key1_path),
+                    upstreams: vec!["http://127.0.0.1:9".to_owned()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            metrics::global()
+                .cert_expiries()
+                .iter()
+                .any(|(h, _)| h == host_v1),
+            "initial apply must publish cert expiry after commit"
+        );
+
+        // Hold an occupied port so the next reload fails to bind `metrics_addr` AFTER provisioning cert2.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let failed = runtime
+            .apply(Config {
+                http_addr,
+                https_addr,
+                metrics_addr: Some(occupied_addr),
+                data_dir: temp_dir.clone(),
+                sites: vec![crate::config::SiteConfig {
+                    hosts: vec![host_rejected.to_owned()],
+                    tls: true,
+                    certificate_file: Some(cert2_path),
+                    private_key_file: Some(key2_path),
+                    upstreams: vec!["http://127.0.0.1:9".to_owned()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            failed.is_err(),
+            "reload with occupied metrics_addr must fail"
+        );
+        let expiries_after_fail = metrics::global().cert_expiries();
+        assert!(
+            expiries_after_fail.iter().any(|(h, _)| h == host_v1),
+            "failed reload must preserve active cert expiry metrics"
+        );
+        assert!(
+            expiries_after_fail.iter().all(|(h, _)| h != host_rejected),
+            "failed reload must not publish rejected config's cert expiries"
+        );
+        drop(occupied);
+
+        // Successful reload removing all HTTPS sites must clear stale cert expiry metrics.
+        let stream_port = free_port().await;
+        runtime
+            .apply(Config {
+                streams: vec![tcp_stream_config(
+                    SocketAddr::from(([127, 0, 0, 1], stream_port)),
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            metrics::global()
+                .cert_expiries()
+                .iter()
+                .all(|(h, _)| h != host_v1),
+            "removing all HTTPS sites on reload must clear stale cert expiry entries"
+        );
+
+        runtime.shutdown(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1671,3 +1671,120 @@ tls://vpn.example.test:9443 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parses_metrics_per_ip_access_log_rate_limit_and_failover_directives() {
+    let config = parse(
+        r#"
+{
+    metrics_addr 127.0.0.1:9100
+    max_connections_per_ip 32
+    access_log stderr
+}
+http://app.example.test:8080 {
+    @api path /api/*
+    reverse_proxy 127.0.0.1:9001 127.0.0.1:9002 {
+        fail_duration 15s
+    }
+    rate_limit @api 20 1s
+    rate_limit 100 1m
+}
+http://no-cooldown.example.test:8080 {
+    reverse_proxy 127.0.0.1:9001 127.0.0.1:9002 {
+        fail_duration off
+    }
+}
+tls://vpn.example.test:9443 {
+    handle remote_ip 185.0.0.0/16 {
+        proxy 127.0.0.1:8441 127.0.0.1:8442 {
+            fail_duration 12s
+            max_fails 3
+            health_interval 5s
+            health_timeout 2s
+        }
+    }
+    proxy 127.0.0.1:8443 127.0.0.1:8444 {
+        fail_duration off
+    }
+}
+tcp://127.0.0.1:5432 {
+    proxy 127.0.0.1:5433 127.0.0.1:5434 {
+        fail_duration 20s
+        max_fails 2
+        health_interval 10s
+        health_timeout 3s
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(config.metrics_addr, Some("127.0.0.1:9100".parse().unwrap()));
+    assert_eq!(config.max_connections_per_ip, 32);
+    assert_eq!(config.access_log, crate::config::AccessLogMode::Stderr);
+
+    // RateLimit routes sort before ReverseProxy regardless of declared order.
+    let routes = &config.sites[0].routes;
+    assert_eq!(routes.len(), 3);
+    assert!(matches!(
+        routes[0].action,
+        crate::routes::HttpAction::RateLimit(crate::routes::RateLimitConfig {
+            requests: 20,
+            window_secs: 1
+        })
+    ));
+    assert_eq!(routes[0].matcher.paths, ["/api/*"]);
+    assert!(matches!(
+        routes[1].action,
+        crate::routes::HttpAction::RateLimit(crate::routes::RateLimitConfig {
+            requests: 100,
+            window_secs: 60
+        })
+    ));
+    assert!(routes[1].matcher.is_empty());
+    match &routes[2].action {
+        crate::routes::HttpAction::ReverseProxy { proxy, .. } => {
+            assert_eq!(proxy.fail_duration_secs, Some(15));
+        }
+        other => panic!("expected ReverseProxy, got {other:?}"),
+    }
+    assert_eq!(config.sites[1].proxy.fail_duration_secs, Some(0));
+
+    let tls_routes = &config.streams[0].routes;
+    assert_eq!(tls_routes[0].fail_duration_secs, Some(12));
+    assert_eq!(tls_routes[0].max_fails, 3);
+    assert_eq!(tls_routes[0].health_interval_secs, Some(5));
+    assert_eq!(tls_routes[0].health_timeout_secs, Some(2));
+    assert_eq!(tls_routes[1].fail_duration_secs, Some(0));
+    assert_eq!(tls_routes[1].max_fails, 1);
+
+    let tcp_route = &config.streams[1].routes[0];
+    assert_eq!(tcp_route.fail_duration_secs, Some(20));
+    assert_eq!(tcp_route.max_fails, 2);
+    assert_eq!(tcp_route.health_interval_secs, Some(10));
+    assert_eq!(tcp_route.health_timeout_secs, Some(3));
+
+    // JSON round-trip of full parsed config.
+    let decoded: crate::config::Config =
+        serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+    decoded.validate().unwrap();
+    assert_eq!(decoded.metrics_addr, config.metrics_addr);
+    assert_eq!(decoded.access_log, config.access_log);
+    assert_eq!(decoded.max_connections_per_ip, 32);
+
+    for invalid in [
+        "{ metrics_addr 127.0.0.1:0 }\nhttp://a:8080 { respond ok }",
+        "{ metrics_addr 127.0.0.1:8080 }\nhttp://a:8080 { respond ok }",
+        "{ access_log file }\nhttp://a:8080 { respond ok }",
+        "http://a:8080 { rate_limit 0 1m }",
+        "http://a:8080 { rate_limit 10 0s }",
+        "http://a:8080 { rate_limit 10 500ms }",
+        "http://a:8080 { rate_limit 10 }",
+        "http://a:8080 { reverse_proxy 127.0.0.1:9000 { fail_duration 5s\n fail_duration 10s } }",
+        "tls://a.test:9443 { proxy 127.0.0.1:8443 { max_fails 0 } }",
+        "tls://a.test:9443 { proxy 127.0.0.1:8443 { health_timeout 2s } }",
+        "tls://a.test:9443 { proxy 127.0.0.1:8443 { health_interval 0s } }",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}

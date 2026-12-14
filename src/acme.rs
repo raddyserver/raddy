@@ -412,7 +412,41 @@ impl CertificateStore {
         if let Some(error) = first_error {
             return Err(error);
         }
+        if renewal && !stop.is_some_and(CancellationToken::is_cancelled) {
+            self.publish_cert_expiries();
+        }
         Ok(complete)
+    }
+
+    fn cert_expiry_snapshot(&self) -> Vec<(String, i64)> {
+        let mut expiries: BTreeMap<String, i64> = BTreeMap::new();
+        for (index, site) in self.config.sites.iter().enumerate() {
+            if !site.tls {
+                continue;
+            }
+            let Some(certificate) = self
+                .certificates
+                .get(index)
+                .and_then(|slot| read_lock(slot).clone())
+            else {
+                continue;
+            };
+            let Ok(validity) = inspect_certificate_validity(&certificate) else {
+                continue;
+            };
+            for host in &site.hosts {
+                let normalized = normalize_host(host);
+                expiries
+                    .entry(normalized)
+                    .and_modify(|existing| *existing = (*existing).min(validity.not_after_unix))
+                    .or_insert(validity.not_after_unix);
+            }
+        }
+        expiries.into_iter().collect()
+    }
+
+    pub(crate) fn publish_cert_expiries(&self) {
+        crate::metrics::global().set_cert_expiries(self.cert_expiry_snapshot());
     }
 
     fn any_automatic_cert_needs_renewal(&self) -> bool {
@@ -909,6 +943,11 @@ impl CertificateStore {
         };
 
         drop(presented);
+        self.cleanup_dns_challenges(cleanup).await;
+        result
+    }
+
+    async fn cleanup_dns_challenges(&self, cleanup: Vec<(PathBuf, PendingChallenge)>) {
         if let Some(cloudflare) = &self.cloudflare
             && !cleanup.is_empty()
         {
@@ -927,7 +966,6 @@ impl CertificateStore {
                 warn!("ACME DNS cleanup timed out during grace window; deferred to journal");
             }
         }
-        result
     }
 
     async fn wait_for_txt_records(
@@ -1350,6 +1388,7 @@ async fn load_pem_pair_with_validity(
 struct CertificateValidity {
     remaining: Duration,
     renew_before: Duration,
+    not_after_unix: i64,
 }
 
 impl CertificateValidity {
@@ -1360,6 +1399,7 @@ impl CertificateValidity {
         Self {
             remaining: Duration::from_secs(remaining_secs),
             renew_before: Duration::from_secs(renew_before_secs),
+            not_after_unix: not_after,
         }
     }
 
@@ -1662,6 +1702,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_existing_falls_back_to_legacy_v052_certificate_directory() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let root = std::env::temp_dir().join(format!("raddy-acme-legacy-{}", std::process::id()));
         let raw_hosts = vec!["www.example.test".to_owned(), "example.test".to_owned()];
@@ -1829,6 +1870,7 @@ mod tests {
 
     #[tokio::test]
     async fn has_pending_http01_skips_bootstrap_when_cached_certs_are_fresh() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let root = std::env::temp_dir().join(format!("raddy-acme-pending-{}", std::process::id()));
         let mut config = Config {
@@ -2066,5 +2108,329 @@ mod tests {
         write_atomic(&path, b"public", false).await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"public");
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    static METRICS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn self_signed_with_days(hosts: &[&str], valid_days: i64) -> (String, String, i64) {
+        let mut params = rcgen::CertificateParams::new(
+            hosts.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let not_before = SystemTime::now() - Duration::from_secs(3600);
+        let not_after = SystemTime::now() + Duration::from_secs((valid_days as u64) * 86_400);
+        params.not_before = not_before.into();
+        params.not_after = not_after.into();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_pem = cert.pem();
+        let key_pem = key.serialize_pem();
+        let parsed = parse_certified_key(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+        let expected_not_after = inspect_certificate_validity(&parsed)
+            .unwrap()
+            .not_after_unix;
+        (cert_pem, key_pem, expected_not_after)
+    }
+
+    #[tokio::test]
+    async fn cert_expiry_metrics_update_on_pem_load_and_renewal() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!(
+            "raddy-acme-metrics-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (pem_cert_90, pem_key_90, pem_exp_90) =
+            self_signed_with_days(&["pem.metrics.test"], 90);
+        let (pem_cert_15, pem_key_15, pem_exp_15) =
+            self_signed_with_days(&["pem.metrics.test"], 15);
+        let pem_cert_90_path = root.join("pem90.crt");
+        let pem_key_90_path = root.join("pem90.key");
+        let pem_cert_15_path = root.join("pem15.crt");
+        let pem_key_15_path = root.join("pem15.key");
+        std::fs::write(&pem_cert_90_path, &pem_cert_90).unwrap();
+        std::fs::write(&pem_key_90_path, &pem_key_90).unwrap();
+        std::fs::write(&pem_cert_15_path, &pem_cert_15).unwrap();
+        std::fs::write(&pem_key_15_path, &pem_key_15).unwrap();
+
+        let (acme_cert_20, acme_key_20, acme_exp_20) =
+            self_signed_with_days(&["acme.metrics.test"], 20);
+
+        let config = Config {
+            data_dir: root.clone(),
+            sites: vec![
+                SiteConfig {
+                    hosts: vec!["PEM.METRICS.TEST.".to_owned()],
+                    tls: true,
+                    certificate_file: Some(pem_cert_90_path),
+                    private_key_file: Some(pem_key_90_path),
+                    ..Default::default()
+                },
+                // Same host on a secondary HTTPS port with an earlier expiry: snapshot must keep min!
+                SiteConfig {
+                    listen: Some("127.0.0.1:9443".parse().unwrap()),
+                    hosts: vec!["pem.metrics.test".to_owned()],
+                    tls: true,
+                    certificate_file: Some(pem_cert_15_path),
+                    private_key_file: Some(pem_key_15_path),
+                    ..Default::default()
+                },
+                SiteConfig {
+                    hosts: vec!["acme.metrics.test".to_owned()],
+                    tls: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let store = CertificateStore::new(Arc::new(config), None);
+        let acme_dir = store.certificate_directory(&["acme.metrics.test".to_owned()]);
+        create_secret_dir_all(&root, &acme_dir).await.unwrap();
+        let initial_bundle = format!("{acme_cert_20}\n{acme_key_20}");
+        write_atomic(
+            &acme_dir.join("bundle.pem"),
+            initial_bundle.as_bytes(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // 1) Initial provision loads PEM + cached ACME certs without clobbering global metrics
+        //    before listener bindings commit; explicit publish_cert_expiries() exports deduplicated min expiries.
+        let pre_provision_sentinel = vec![("pre.commit.test".to_owned(), 7_777_777_777_i64)];
+        crate::metrics::global().set_cert_expiries(pre_provision_sentinel.clone());
+        store.provision().await.unwrap();
+        assert_eq!(
+            crate::metrics::global().cert_expiries(),
+            pre_provision_sentinel,
+            "provision() must not overwrite global metrics before Runtime::apply commits"
+        );
+        let snapshot = store.cert_expiry_snapshot();
+        assert_eq!(
+            snapshot,
+            vec![
+                ("acme.metrics.test".to_owned(), acme_exp_20),
+                ("pem.metrics.test".to_owned(), pem_exp_15),
+            ]
+        );
+        assert!(pem_exp_15 < pem_exp_90);
+        store.publish_cert_expiries();
+        let prom = crate::metrics::global().render_prometheus();
+        assert!(
+            prom.contains("raddy_cert_expiry_seconds{host=\"acme.metrics.test\"}"),
+            "{prom}"
+        );
+        assert!(
+            prom.contains("raddy_cert_expiry_seconds{host=\"pem.metrics.test\"}"),
+            "{prom}"
+        );
+
+        // 2) Simulate renewal replacing the cached ACME bundle with a fresh 120-day cert.
+        let (acme_cert_120, acme_key_120, acme_exp_120) =
+            self_signed_with_days(&["acme.metrics.test"], 120);
+        assert!(acme_exp_120 > acme_exp_20);
+        let renewed_bundle = format!("{acme_cert_120}\n{acme_key_120}");
+        write_atomic(
+            &acme_dir.join("bundle.pem"),
+            renewed_bundle.as_bytes(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let complete = store.refresh(true, None).await.unwrap();
+        assert!(complete);
+        let renewed_snapshot = store.cert_expiry_snapshot();
+        assert_eq!(
+            renewed_snapshot,
+            vec![
+                ("acme.metrics.test".to_owned(), acme_exp_120),
+                ("pem.metrics.test".to_owned(), pem_exp_15),
+            ]
+        );
+        assert_eq!(crate::metrics::global().cert_expiries(), renewed_snapshot);
+
+        // 3) A cancelled old-generation renewal must NOT overwrite global cert expiry metrics.
+        let sentinel = vec![("sentinel.newgen.test".to_owned(), 9_999_999_999_i64)];
+        crate::metrics::global().set_cert_expiries(sentinel.clone());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let _ = store.refresh(true, Some(&cancelled)).await.unwrap();
+        assert_eq!(crate::metrics::global().cert_expiries(), sentinel);
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_partial_failure_cancels_siblings_and_cleans_up_dns01() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use serde_json::json;
+        use std::sync::Mutex as StdMutex;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!(
+            "raddy-acme-partial-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deleted = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let deleted_bg = deleted.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let deleted = deleted_bg.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(
+                        move |request: hyper::Request<hyper::body::Incoming>| {
+                            let deleted = deleted.clone();
+                            async move {
+                                let (status, success, result) = match (
+                                    request.method().as_str(),
+                                    request.uri().path(),
+                                ) {
+                                    ("GET", "/zones") => (
+                                        hyper::StatusCode::OK,
+                                        true,
+                                        json!([{"id":"z1","name":"example.test","status":"active"}]),
+                                    ),
+                                    ("GET", "/zones/z1/dns_records") => (
+                                        hyper::StatusCode::OK,
+                                        true,
+                                        json!([
+                                            {"id":"rec-ok-1","type":"TXT","name":"_acme-challenge.a.example.test","content":"\"tok-a\""},
+                                            {"id":"rec-ok-2","type":"TXT","name":"_acme-challenge.b.example.test","content":"\"tok-b\""},
+                                            {"id":"rec-fail","type":"TXT","name":"_acme-challenge.c.example.test","content":"\"tok-c\""}
+                                        ]),
+                                    ),
+                                    ("DELETE", "/zones/z1/dns_records/rec-ok-1") => {
+                                        deleted.lock().unwrap().push("rec-ok-1".to_owned());
+                                        (hyper::StatusCode::OK, true, json!({"id":"rec-ok-1"}))
+                                    }
+                                    ("DELETE", "/zones/z1/dns_records/rec-ok-2") => {
+                                        deleted.lock().unwrap().push("rec-ok-2".to_owned());
+                                        (hyper::StatusCode::OK, true, json!({"id":"rec-ok-2"}))
+                                    }
+                                    ("DELETE", "/zones/z1/dns_records/rec-fail") => {
+                                        (hyper::StatusCode::FORBIDDEN, false, json!(null))
+                                    }
+                                    _ => (hyper::StatusCode::NOT_FOUND, false, json!(null)),
+                                };
+                                let body = if success {
+                                    json!({"success": true, "errors": [], "result": result})
+                                } else {
+                                    json!({"success": false, "errors": [{"code": 10000, "message": "denied"}], "result": null})
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(bytes::Bytes::from(body.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let mut cf_cfg = crate::cloudflare::CloudflareConfig::new("a".repeat(40));
+        cf_cfg.api_base = format!("http://{addr}");
+        cf_cfg.retries = 0;
+        let cf = Arc::new(Cloudflare::new(cf_cfg).unwrap());
+
+        // Site 0 has an invalid PEM path (fails immediately); Site 1 is an ACME DNS-01 site
+        // whose exclusive per-cert lock we hold so it blocks until sibling_stop cancels it!
+        let config = Config {
+            data_dir: root.clone(),
+            sites: vec![
+                SiteConfig {
+                    hosts: vec!["aaa-fail.example.test".to_owned()],
+                    tls: true,
+                    certificate_file: Some(root.join("missing.crt")),
+                    private_key_file: Some(root.join("missing.key")),
+                    ..Default::default()
+                },
+                SiteConfig {
+                    hosts: vec!["zzz-sibling.example.test".to_owned()],
+                    tls: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let store = CertificateStore::new(Arc::new(config), Some(cf));
+
+        // Hold exclusive lock on sibling cert so it cannot progress until cancelled by sibling_stop.
+        let sibling_lock_path =
+            store.certificate_lock_path(&["zzz-sibling.example.test".to_owned()]);
+        let _held_lock = acquire_file_lock(&root, &sibling_lock_path, LockMode::Exclusive, None)
+            .await
+            .unwrap();
+
+        let sentinel = vec![("live.generation.test".to_owned(), 8_888_888_888_i64)];
+        crate::metrics::global().set_cert_expiries(sentinel.clone());
+
+        // Partial failure must cancel the blocked sibling promptly (well under 5s, vs 300s lock timeout)
+        // and must NOT clobber the live generation's cert expiry metrics!
+        let refresh_res = tokio::time::timeout(Duration::from_secs(5), store.refresh(false, None))
+            .await
+            .expect("sibling cancellation must unblock refresh promptly");
+        assert!(refresh_res.is_err());
+        assert_eq!(crate::metrics::global().cert_expiries(), sentinel);
+        drop(_held_lock);
+
+        // Verify concurrent DNS-01 cleanup deletes all succeeded records + journals
+        // while keeping failed records' journal files for deferred recovery.
+        let mut pending_batch = Vec::new();
+        for (sub, tok) in [("a", "tok-a"), ("b", "tok-b"), ("c", "tok-c")] {
+            let pending = PendingChallenge {
+                zone: "example.test".to_owned(),
+                record: DnsRecord::txt(format!("_acme-challenge.{sub}.example.test"), tok),
+            };
+            let path = store.remember_challenge(&pending).await.unwrap();
+            pending_batch.push((path, pending));
+        }
+        let path_a = pending_batch[0].0.clone();
+        let path_b = pending_batch[1].0.clone();
+        let path_c = pending_batch[2].0.clone();
+        store.cleanup_dns_challenges(pending_batch).await;
+
+        assert!(
+            !path_a.exists(),
+            "cleaned challenge A journal must be removed"
+        );
+        assert!(
+            !path_b.exists(),
+            "cleaned challenge B journal must be removed"
+        );
+        assert!(
+            path_c.exists(),
+            "failed challenge C journal must remain for retry_cleanup"
+        );
+        let mut got = deleted.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(got, vec!["rec-ok-1", "rec-ok-2"]);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

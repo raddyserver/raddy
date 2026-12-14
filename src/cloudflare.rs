@@ -1621,4 +1621,177 @@ mod tests {
         assert!(!paths.iter().any(|p| p.ends_with("/dns_records/")));
         server.abort();
     }
+
+    #[tokio::test]
+    async fn pagination_mixed_zone_statuses_and_malformed_txt_coexistence_on_delete() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pages_fetched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let task_deleted = deleted_ids.clone();
+        let task_pages = pages_fetched.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let deleted_ids = task_deleted.clone();
+                let pages_fetched = task_pages.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: hyper::Request<Incoming>| {
+                        let deleted_ids = deleted_ids.clone();
+                        let pages_fetched = pages_fetched.clone();
+                        async move {
+                            let path = request.uri().path().to_owned();
+                            let query = request.uri().query().unwrap_or_default().to_owned();
+                            let method = request.method().as_str().to_owned();
+                            let page_param = query.split('&').find_map(|p| p.strip_prefix("page="));
+                            let (result, info) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/zones") if query.contains("name=multi.example.com") => (
+                                    json!([
+                                        {"id": "z-pending", "name": "multi.example.com", "status": "pending"},
+                                        {"id": "z-moved", "name": "multi.example.com", "status": "moved"},
+                                        {"id": "z-active", "name": "multi.example.com", "status": "active"}
+                                    ]),
+                                    Value::Null,
+                                ),
+                                ("GET", "/zones") if query.contains("name=dup.example.com") => (
+                                    json!([
+                                        {"id": "z-dup-1", "name": "dup.example.com", "status": "active"},
+                                        {"id": "z-dup-2", "name": "dup.example.com", "status": "active"}
+                                    ]),
+                                    Value::Null,
+                                ),
+                                ("GET", "/zones") if page_param == Some("1") => (
+                                    json!([
+                                        {"id": "z1", "name": "one.example", "status": "pending"},
+                                        {"id": "z2", "name": "two.example", "status": "moved"}
+                                    ]),
+                                    json!({"page": 1, "per_page": 2, "total_count": 4}),
+                                ),
+                                ("GET", "/zones") if page_param == Some("2") => (
+                                    json!([
+                                        {"id": "z3", "name": "three.example", "status": "active"},
+                                        {"id": "z4", "name": "four.example", "status": "active"}
+                                    ]),
+                                    json!({"page": 2, "per_page": 2, "total_count": 4}),
+                                ),
+                                ("GET", "/zones/z-active/dns_records") => {
+                                    pages_fetched.lock().await.push(query.clone());
+                                    if page_param == Some("1") {
+                                        (
+                                            json!([
+                                                {"id": "bad-unterm", "type": "TXT", "name": "_acme-challenge.multi.example.com", "content": "\"unterminated"},
+                                                {"id": "bad-escape", "type": "TXT", "name": "_acme-challenge.multi.example.com", "content": "\"\\999\""},
+                                                {"id": "keep-1", "type": "TXT", "name": "_acme-challenge.multi.example.com", "content": "\"keep-me-1\""}
+                                            ]),
+                                            json!({"page": 1, "per_page": 3, "total_count": 8}),
+                                        )
+                                    } else if page_param == Some("2") {
+                                        (
+                                            json!([
+                                                {"id": "bad-slash", "type": "TXT", "name": "_acme-challenge.multi.example.com", "content": "\"trailing\\"},
+                                                {"id": "match-chunked", "type": "TXT", "name": "_acme-challenge.multi.example.com", "content": "\"acme-\" \"token-42\""},
+                                                {"id": "bad-utf8", "type": "TXT", "name": "_acme-challenge.multi.example.com", "content": "\"\\255\""}
+                                            ]),
+                                            json!({"page": 2, "per_page": 3, "total_count": 8}),
+                                        )
+                                    } else {
+                                        (
+                                            json!([
+                                                {"id": "match-plain", "type": "TXT", "name": "_acme-challenge.multi.example.com", "content": "\"acme-token-42\""},
+                                                {"id": "keep-2", "type": "TXT", "name": "_acme-challenge.multi.example.com", "content": "\"keep-me-2\""}
+                                            ]),
+                                            json!({"page": 3, "per_page": 3, "total_count": 8}),
+                                        )
+                                    }
+                                }
+                                ("DELETE", p) if p.starts_with("/zones/z-active/dns_records/") => {
+                                    let id = p.rsplit('/').next().unwrap().to_owned();
+                                    deleted_ids.lock().await.push(id.clone());
+                                    (json!({"id": id}), Value::Null)
+                                }
+                                _ => (json!([]), Value::Null),
+                            };
+                            Ok::<_, Infallible>(json_response(
+                                StatusCode::OK,
+                                json!({"success": true, "errors": [], "result": result, "result_info": info}),
+                            ))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let mut config = CloudflareConfig::new("abcdefghijklmnopqrstuvwxyzABCDEFGHI");
+        config.api_base = format!("http://{address}");
+        config.retries = 0;
+        let client = Cloudflare::new(config).unwrap();
+
+        // 1) Paginated list_zones fetches all pages across mixed statuses.
+        let zones = client.list_zones().await.unwrap();
+        assert_eq!(zones.len(), 4);
+        assert_eq!(zones[0].status, "pending");
+        assert_eq!(zones[3].name, "four.example");
+
+        // 2) Duplicate active zones are rejected as ZoneNotUnique { count: 2 }.
+        assert!(matches!(
+            client.zone("dup.example.com").await,
+            Err(CloudflareError::ZoneNotUnique { count: 2, .. })
+        ));
+
+        // 3) get_records paginates across all 3 pages and survives malformed TXT coexistence.
+        let all = client.get_records("multi.example.com").await.unwrap();
+        assert_eq!(all.len(), 8);
+        assert_eq!(
+            all.iter()
+                .find(|r| r.id == "match-chunked")
+                .unwrap()
+                .content,
+            "acme-token-42"
+        );
+        // Malformed TXT is preserved verbatim rather than failing get_records.
+        assert_eq!(
+            all.iter().find(|r| r.id == "bad-unterm").unwrap().content,
+            "\"unterminated"
+        );
+
+        // 4) delete_records paginates all 3 pages, skips malformed/unrelated TXT, and deletes both matches.
+        pages_fetched.lock().await.clear();
+        let deleted = client
+            .delete_records(
+                "multi.example.com",
+                vec![DnsRecord::txt("_acme-challenge", "acme-token-42")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(pages_fetched.lock().await.len(), 3);
+        let mut ids: Vec<String> = deleted.into_iter().map(|r| r.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["match-chunked", "match-plain"]);
+        let mut api_ids = deleted_ids.lock().await.clone();
+        api_ids.sort();
+        assert_eq!(api_ids, vec!["match-chunked", "match-plain"]);
+
+        // 5) Adversarial decode_txt corpus must never panic.
+        for sample in [
+            "",
+            "\"",
+            "\"\"",
+            "\"\\\"",
+            "\"\\1",
+            "\"\\12\"",
+            "\"\\256\"",
+            "\"\\999\"",
+            "\"\\255\"",
+            "\"ok\" junk",
+            "\"a\"   \t  \"b\"",
+            "plain text without quotes",
+        ] {
+            let _ = decode_txt(sample);
+        }
+
+        server.abort();
+    }
 }

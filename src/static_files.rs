@@ -859,10 +859,17 @@ impl StaticFiles {
         if self.protected.contains(relative) {
             return None;
         }
-        self.cache
+        let hit = self
+            .cache
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(relative, trailing_slash, self.ttl)
+            .get(relative, trailing_slash, self.ttl);
+        if hit.is_some() {
+            crate::metrics::global()
+                .total_static_hits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        hit
     }
 
     pub async fn resolve(self: &Arc<Self>, uri_path: &str) -> Result<Arc<CachedFile>, StaticError> {
@@ -880,6 +887,9 @@ impl StaticFiles {
                 && self.capacity > 0
                 && let Some(file) = self.cached(relative_ref, trailing)?
             {
+                crate::metrics::global()
+                    .total_static_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(file);
             }
             (Some(relative_ref.to_path_buf()), trailing)
@@ -892,8 +902,15 @@ impl StaticFiles {
             && self.capacity > 0
             && let Some(file) = self.cached(&relative, trailing_slash)?
         {
+            crate::metrics::global()
+                .total_static_hits
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(file);
         }
+
+        crate::metrics::global()
+            .total_static_misses
+            .fetch_add(1, Ordering::Relaxed);
 
         let key = CacheKey {
             path: relative,
@@ -2341,5 +2358,334 @@ mod tests {
         let meta = std::fs::metadata(&external_data).unwrap();
         assert!(protected.contains_metadata(&meta));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adversarial_protected_paths_and_traversal_corpus() {
+        let base = std::env::temp_dir().join(format!("raddy-static-adv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("public/sub")).unwrap();
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::create_dir_all(root.join("certs")).unwrap();
+        std::fs::create_dir_all(root.join("data/acme")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_file = outside.join("secret_outside.txt");
+        std::fs::write(&outside_file, "OUTSIDE_SECRET").unwrap();
+        std::fs::write(root.join("public/index.html"), "PUBLIC_INDEX").unwrap();
+        std::fs::write(root.join("public/sub/index.html"), "SUB_INDEX").unwrap();
+        std::fs::write(root.join("public/hello.txt"), "HELLO").unwrap();
+        std::fs::write(root.join("Caddyfile"), "PROTECTED_CONFIG").unwrap();
+        std::fs::write(root.join("nested/secret.key"), "PROTECTED_KEY").unwrap();
+        std::fs::write(root.join("certs/priv.pem"), "PROTECTED_PEM").unwrap();
+        std::fs::write(root.join("data/acme/account.key"), "PROTECTED_ACME").unwrap();
+
+        // Backslash-named directory on Unix to exercise redirect encoding against protocol-relative redirects.
+        let bs_dir = root.join(format!("{}evil.com", '\\'));
+        std::fs::create_dir_all(&bs_dir).unwrap();
+        std::fs::write(bs_dir.join("index.html"), "BS_DIR").unwrap();
+
+        // Symlinks pointing outside root and to protected files/dirs.
+        std::os::unix::fs::symlink(&outside_file, root.join("escape_link")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("dir_link")).unwrap();
+        std::os::unix::fs::symlink(root.join("Caddyfile"), root.join("protected_link")).unwrap();
+        std::os::unix::fs::symlink(root.join("data/acme/account.key"), root.join("data_link"))
+            .unwrap();
+
+        let mut cfg = config(root.clone(), 30);
+        cfg.data_dir = root.join("data");
+        cfg.source_files = vec![root.join("Caddyfile"), root.join("nested/secret.key")];
+        cfg.sites[0].private_key_file = Some(root.join("certs/priv.pem"));
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+
+        let forbidden_or_missing = [
+            "/../outside/secret_outside.txt",
+            "/..",
+            "/..%2foutside/secret_outside.txt",
+            "/%2e%2e/outside/secret_outside.txt",
+            "/%2E%2e/outside/secret_outside.txt",
+            "/public/../../outside/secret_outside.txt",
+            "/public/%2e%2e/%2e%2e/outside/secret_outside.txt",
+            "/public/.%2e/..%2foutside/secret_outside.txt",
+            "/%2e%2e%5coutside/secret_outside.txt",
+            "/..%5coutside/secret_outside.txt",
+            "/public/hello.txt%00.png",
+            "/%00",
+            "/public/hello.txt\0",
+            "/public/%0d%0a",
+            "/%",
+            "/%2",
+            "/%ZZ",
+            "/%c0%af../outside/secret_outside.txt",
+            "/%ff%fe",
+            "/Caddyfile",
+            "/%43addyfile",
+            "/nested/secret.key",
+            "/nested/%73ecret.key",
+            "/certs/priv.pem",
+            "/data",
+            "/data/",
+            "/data/acme/account.key",
+            "/%64ata/acme/account.key",
+            "/escape_link",
+            "/dir_link/secret_outside.txt",
+            "/protected_link",
+            "/data_link",
+            "//Caddyfile",
+            "//data/acme/account.key",
+            "///etc/passwd",
+        ];
+        for path in forbidden_or_missing {
+            assert!(
+                files.resolve(path).await.is_err(),
+                "adversarial path must be rejected: {path:?}"
+            );
+            assert!(
+                files.resolve_cached(path).is_none(),
+                "adversarial path must not hit cache: {path:?}"
+            );
+        }
+
+        // Double-slash directory request must normalize redirect to single leading `/` (never `//`).
+        let dbl_dir = files.resolve("//public").await.unwrap();
+        assert_eq!(dbl_dir.redirect_location(), Some("/public/"));
+
+        // Case-insensitive protection on macOS (APFS/HFS+).
+        #[cfg(target_os = "macos")]
+        for path in [
+            "/CADDYFILE",
+            "/caddyfile",
+            "/DATA/acme/account.key",
+            "/DaTa",
+        ] {
+            assert!(
+                files.resolve(path).await.is_err(),
+                "case-folded protected path must be rejected on macOS: {path:?}"
+            );
+        }
+
+        // Backslash directory redirect must never emit raw backslash or protocol-relative `//`.
+        let bs = files.resolve(r"/\evil.com").await.unwrap();
+        let loc = bs.redirect_location().expect("directory redirect");
+        assert!(loc.starts_with('/') && !loc.starts_with("//"), "{loc:?}");
+        assert!(!loc.contains('\\') && !loc.contains('\r') && !loc.contains('\n'));
+        assert_eq!(loc, "/%5Cevil.com/");
+
+        // Deterministic PRNG corpus of 300 adversarial paths: zero panics, zero protected/outside leaks,
+        // and safe redirect locations.
+        let tokens = [
+            "/",
+            "//",
+            "..",
+            ".",
+            "%2e",
+            "%2E",
+            "%2f",
+            "%2F",
+            "%5c",
+            "%5C",
+            "%00",
+            "\\",
+            "Caddyfile",
+            "CADDYFILE",
+            "data",
+            "DATA",
+            "acme",
+            "account.key",
+            "secret.key",
+            "priv.pem",
+            "public",
+            "sub",
+            "hello.txt",
+            "escape_link",
+            "dir_link",
+            "protected_link",
+            "data_link",
+            "evil.com",
+            "%ZZ",
+            "%2",
+            "%c0%af",
+            "\r\n",
+        ];
+        let mut seed: u64 = 0x57A7_1C00_F00D_CAFE;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..300 {
+            let depth = (next_u64() % 6) as usize + 1;
+            let mut candidate = String::with_capacity(64);
+            if next_u64() % 5 != 0 {
+                candidate.push('/');
+            }
+            for i in 0..depth {
+                if i > 0 && next_u64() % 3 != 0 {
+                    candidate.push('/');
+                }
+                let tok = tokens[(next_u64() as usize) % tokens.len()];
+                candidate.push_str(tok);
+            }
+            let _ = files.resolve_cached(&candidate);
+            if let Ok(entry) = files.resolve(&candidate).await {
+                if let Some(loc) = entry.redirect_location() {
+                    assert!(
+                        loc.starts_with('/') && !loc.starts_with("//"),
+                        "unsafe redirect {loc:?} for {candidate:?}"
+                    );
+                    assert!(
+                        !loc.contains('\\') && !loc.contains('\r') && !loc.contains('\n'),
+                        "unsafe redirect chars {loc:?} for {candidate:?}"
+                    );
+                } else if let Some(body) = &entry.body {
+                    assert!(
+                        !body.starts_with(b"OUTSIDE_") && !body.starts_with(b"PROTECTED_"),
+                        "leaked protected/outside content via {candidate:?}"
+                    );
+                }
+            }
+        }
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn high_concurrency_single_flight_expiring_cache_stampede() {
+        let root = std::env::temp_dir().join(format!("raddy-static-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("hot.txt"), "v1-payload").unwrap();
+        std::fs::write(root.join("big.bin"), vec![b'X'; MAX_CACHED_BODY + 128]).unwrap();
+
+        // TTL = 1s so we can test genuine concurrent expiration stampede cleanly.
+        let cfg = config(root.clone(), 1);
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+
+        const WORKERS: usize = 64;
+
+        // Wave 1: 64 concurrent tasks hit cold `/hot.txt` simultaneously.
+        let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+        let mut handles = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let files = files.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                files.resolve("/hot.txt").await.unwrap()
+            }));
+        }
+        let mut first_v1: Option<Arc<CachedFile>> = None;
+        for h in handles {
+            let entry = h.await.unwrap();
+            assert_eq!(entry.body.as_deref(), Some(b"v1-payload".as_slice()));
+            if let Some(ref f) = first_v1 {
+                assert!(Arc::ptr_eq(f, &entry), "cold stampede must coalesce");
+            } else {
+                first_v1 = Some(entry);
+            }
+        }
+        assert!(files.inflight.lock().unwrap().is_empty());
+
+        // Wait for TTL expiry and atomically update content on disk.
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        std::fs::write(root.join("hot.txt"), "v2-updated-payload").unwrap();
+
+        // Wave 2: 64 concurrent tasks hit the expired `/hot.txt`, plus 16 hitting `/big.bin` and 16 hitting `/missing.txt`.
+        let total = WORKERS + 32;
+        let barrier2 = Arc::new(tokio::sync::Barrier::new(total));
+        let mut hot_handles = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let files = files.clone();
+            let barrier2 = barrier2.clone();
+            hot_handles.push(tokio::spawn(async move {
+                barrier2.wait().await;
+                files.resolve("/hot.txt").await.unwrap()
+            }));
+        }
+        let mut big_handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let files = files.clone();
+            let barrier2 = barrier2.clone();
+            big_handles.push(tokio::spawn(async move {
+                barrier2.wait().await;
+                files.resolve("/big.bin").await.unwrap()
+            }));
+        }
+        let mut miss_handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let files = files.clone();
+            let barrier2 = barrier2.clone();
+            miss_handles.push(tokio::spawn(async move {
+                barrier2.wait().await;
+                files.resolve("/missing.txt").await
+            }));
+        }
+
+        let mut first_v2: Option<Arc<CachedFile>> = None;
+        for h in hot_handles {
+            let entry = h.await.unwrap();
+            assert_eq!(
+                entry.body.as_deref(),
+                Some(b"v2-updated-payload".as_slice())
+            );
+            if let Some(ref f) = first_v2 {
+                assert!(
+                    Arc::ptr_eq(f, &entry),
+                    "expired stampede must coalesce onto one refreshed entry"
+                );
+            } else {
+                first_v2 = Some(entry);
+            }
+        }
+        for h in big_handles {
+            let entry = h.await.unwrap();
+            assert_eq!(entry.length as usize, MAX_CACHED_BODY + 128);
+        }
+        for h in miss_handles {
+            assert!(matches!(h.await.unwrap(), Err(StaticError::NotFound)));
+        }
+        assert!(
+            files.inflight.lock().unwrap().is_empty(),
+            "inflight map must be empty after stampede"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_cache_metrics_track_hits_and_misses() {
+        let root = std::env::temp_dir().join(format!("raddy-static-met-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("m.txt"), "metrics").unwrap();
+
+        let cfg = config(root.clone(), 30);
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+        let metrics = crate::metrics::global();
+
+        let misses_before = metrics.total_static_misses.load(Ordering::Relaxed);
+        let hits_before = metrics.total_static_hits.load(Ordering::Relaxed);
+
+        assert!(files.resolve_cached("/m.txt").is_none());
+        let _ = files.resolve("/m.txt").await.unwrap();
+        assert!(
+            metrics.total_static_misses.load(Ordering::Relaxed) > misses_before,
+            "cold resolve must increment total_static_misses"
+        );
+
+        assert!(files.resolve_cached("/m.txt").is_some());
+        let _ = files.resolve("/m.txt").await.unwrap();
+        assert!(
+            metrics.total_static_hits.load(Ordering::Relaxed) >= hits_before + 2,
+            "cached resolves must increment total_static_hits"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

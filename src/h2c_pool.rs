@@ -188,6 +188,9 @@ impl Pool {
                 return Ok((generation, tx, true));
             }
             if self.live_count() < MAX_H2C_CONNS {
+                crate::metrics::global()
+                    .total_pool_dials
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let io = target.dial().await?;
                 let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
                 tokio::spawn(async move {
@@ -234,6 +237,9 @@ impl Pool {
         }
 
         // Fallback if every candidate closed while waiting.
+        crate::metrics::global()
+            .total_pool_dials
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let io = target.dial().await?;
         let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
         tokio::spawn(async move {
@@ -268,7 +274,12 @@ impl Pool {
 
         if let Some((generation, mut tx)) = self.try_acquire_ready(&skip_generations).await {
             match tx.try_send_request(request).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    crate::metrics::global()
+                        .total_pool_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(response);
+                }
                 Err(mut error) => match error.take_message() {
                     Some(unsent) => {
                         request = unsent;
@@ -277,7 +288,12 @@ impl Pool {
                             // Connection is still healthy with capacity (e.g., transient REFUSED_STREAM);
                             // retry once on it without evicting the live connection.
                             return match tx.send_request(request).await {
-                                Ok(response) => Ok(response),
+                                Ok(response) => {
+                                    crate::metrics::global()
+                                        .total_pool_hits
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    Ok(response)
+                                }
                                 Err(err) => {
                                     if tx.is_closed() {
                                         self.evict(generation);
@@ -315,7 +331,14 @@ impl Pool {
             let (generation, mut tx, reused) =
                 self.connect(target, h2_config, &skip_generations).await?;
             match tx.try_send_request(request).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    if reused {
+                        crate::metrics::global()
+                            .total_pool_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Ok(response);
+                }
                 Err(mut error) => match error.take_message() {
                     Some(unsent) if attempt < 3 && reused => {
                         request = unsent;
@@ -324,7 +347,12 @@ impl Pool {
                             skip_generations.push(generation);
                         } else {
                             return match tx.send_request(request).await {
-                                Ok(response) => Ok(response),
+                                Ok(response) => {
+                                    crate::metrics::global()
+                                        .total_pool_hits
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    Ok(response)
+                                }
                                 Err(err) => {
                                     if tx.is_closed() {
                                         self.evict(generation);
@@ -366,6 +394,9 @@ pub(crate) async fn request_once<I>(
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
+    crate::metrics::global()
+        .total_pool_dials
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
     tokio::spawn(async move {
         if let Err(error) = conn.await {

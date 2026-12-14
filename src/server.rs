@@ -8,11 +8,11 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -48,7 +48,7 @@ use tracing::{info, warn};
 
 use crate::{
     acme::CertificateStore,
-    config::{Config, ProxyHeader, ProxyPolicy, ProxySettings, SiteConfig},
+    config::{AccessLogMode, Config, ProxyHeader, ProxyPolicy, ProxySettings, SiteConfig},
     proxy_protocol::{self, Addresses, Version as ProxyVersion},
     routes::{HttpAction, HttpRoute, RequestMatcher, TryFilesPolicy},
     static_files::{FileLookup, StaticFiles},
@@ -1227,6 +1227,7 @@ enum Action {
     Respond(Respond),
     Proxy(Arc<ProxyHandler>),
     Files(Arc<StaticFiles>),
+    RateLimit(Arc<crate::rate_limit::RateLimiter>),
 }
 
 impl Route {
@@ -1284,6 +1285,13 @@ impl Route {
                                 format!("could not open file_server root {}", root.display())
                             })?,
                     ),
+                    HttpAction::RateLimit(limit) => {
+                        limit.validate()?;
+                        Action::RateLimit(Arc::new(crate::rate_limit::RateLimiter::new(
+                            limit.requests,
+                            Duration::from_secs(limit.window_secs),
+                        )))
+                    }
                 };
                 Ok(Self { matcher, action })
             })
@@ -1818,6 +1826,12 @@ fn h2_config_from(config: &Config) -> crate::h2c_pool::H2Config {
     }
 }
 
+pub(crate) fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(std::time::Instant::now).elapsed();
+    elapsed.as_millis().min((u64::MAX - 1) as u128) as u64 + 1
+}
+
 pub(crate) struct Upstream {
     scheme: http::uri::Scheme,
     authority: http::uri::Authority,
@@ -1829,6 +1843,7 @@ pub(crate) struct Upstream {
     host_header: HeaderValue,
     h2c: bool,
     healthy: AtomicBool,
+    unhealthy_until_ms: AtomicU64,
     h2c_pool: std::sync::OnceLock<crate::h2c_pool::Pool>,
     http1_pool: std::sync::OnceLock<Arc<crate::http1_pool::Pool>>,
     raw_pool: std::sync::OnceLock<Arc<crate::http1_proxy_fast::RawTcpPool>>,
@@ -1856,6 +1871,7 @@ impl Upstream {
                 host_header: HeaderValue::from_static("localhost"),
                 h2c,
                 healthy: AtomicBool::new(true),
+                unhealthy_until_ms: AtomicU64::new(0),
                 h2c_pool: Default::default(),
                 http1_pool: Default::default(),
                 raw_pool: Default::default(),
@@ -1889,6 +1905,7 @@ impl Upstream {
             host_header: HeaderValue::from_str(authority_str)?,
             h2c,
             healthy: AtomicBool::new(true),
+            unhealthy_until_ms: AtomicU64::new(0),
             h2c_pool: Default::default(),
             http1_pool: Default::default(),
             raw_pool: Default::default(),
@@ -1905,6 +1922,26 @@ impl Upstream {
 
     pub(crate) fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_in_cooldown(&self, now_ms: u64) -> bool {
+        let until = self.unhealthy_until_ms.load(Ordering::Relaxed);
+        until != 0 && now_ms < until
+    }
+
+    pub(crate) fn mark_passive_unhealthy(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let until =
+            monotonic_ms().saturating_add(duration.as_millis().min(u64::MAX as u128) as u64);
+        self.unhealthy_until_ms.store(until, Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear_passive_unhealthy(&self) {
+        if self.unhealthy_until_ms.load(Ordering::Relaxed) != 0 {
+            self.unhealthy_until_ms.store(0, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn authority_str(&self) -> &str {
@@ -2460,6 +2497,7 @@ impl Server {
                 .collect::<Result<Vec<_>>>()?;
         let mut http_routes = HostRoutes::default();
         let mut https_routes = HostRoutes::default();
+        let fast_paths_enabled = config.access_log == AccessLogMode::Off;
         let mut has_static_http = false;
         let mut has_fast_http_proxy = false;
         let mut has_fast_https_proxy = false;
@@ -2468,15 +2506,15 @@ impl Server {
                 if site.config.listen.unwrap_or(config.https_addr) != config.https_addr {
                     continue;
                 }
-                if site_has_fast_proxy(site) {
+                if fast_paths_enabled && site_has_fast_proxy(site) {
                     has_fast_https_proxy = true;
                 }
                 &mut https_routes
             } else {
-                if site.static_files.is_some() {
+                if fast_paths_enabled && site.static_files.is_some() && site.routes.is_empty() {
                     has_static_http = true;
                 }
-                if site_has_fast_proxy(site) {
+                if fast_paths_enabled && site_has_fast_proxy(site) {
                     has_fast_http_proxy = true;
                 }
                 &mut http_routes
@@ -2680,11 +2718,12 @@ impl Server {
             } else {
                 let mut routes = HostRoutes::default();
                 let mut view_fast_https = false;
+                let fast_paths_enabled = self.config.access_log == AccessLogMode::Off;
                 for (index, site) in self.sites.iter().enumerate().filter(|(_, site)| {
                     site.config.tls
                         && site.config.listen.unwrap_or(self.config.https_addr) == address
                 }) {
-                    if site_has_fast_proxy(site) {
+                    if fast_paths_enabled && site_has_fast_proxy(site) {
                         view_fast_https = true;
                     }
                     for host in &site.config.hosts {
@@ -2765,11 +2804,16 @@ impl Server {
         host: &str,
         path: &str,
     ) -> Option<&Arc<crate::static_files::StaticFiles>> {
-        if path.starts_with(crate::acme::HTTP01_PREFIX) {
+        if self.config.access_log != AccessLogMode::Off
+            || path.starts_with(crate::acme::HTTP01_PREFIX)
+        {
             return None;
         }
         let site = self.site(host, false)?;
-        if site.config.tls && self.config.redirect_http || !site.error_routes.is_empty() {
+        if site.config.tls && self.config.redirect_http
+            || !site.error_routes.is_empty()
+            || !site.routes.is_empty()
+        {
             return None;
         }
         let files = site.static_files.as_ref()?;
@@ -2793,7 +2837,9 @@ impl Server {
         direct_ip: IpAddr,
         client_ip: IpAddr,
     ) -> Option<(&Site, &Arc<ProxyHandler>)> {
-        if !secure && raw_path.starts_with(crate::acme::HTTP01_PREFIX) {
+        if self.config.access_log != AccessLogMode::Off
+            || (!secure && raw_path.starts_with(crate::acme::HTTP01_PREFIX))
+        {
             return None;
         }
         let site = self.site(host, secure)?;
@@ -2821,10 +2867,77 @@ impl Server {
         secure: bool,
         connections: &crate::runtime::Connections,
     ) -> Result<Response<Body>, Infallible> {
+        let log_mode = self.config.access_log;
+        if log_mode == AccessLogMode::Off {
+            let response = self
+                .handle_inner(request, peer, secure, connections, None)
+                .await;
+            crate::metrics::global().record_http_status(response.status().as_u16());
+            return Ok(response);
+        }
+        let start = Instant::now();
+        let method = request.method().as_str().to_owned();
+        let host = request_host_parts(&request)
+            .map(Cow::into_owned)
+            .unwrap_or_default();
+        let path = request.uri().path().to_owned();
+        let proto = match request.version() {
+            http::Version::HTTP_2 => "HTTP/2.0",
+            http::Version::HTTP_10 => "HTTP/1.0",
+            _ => "HTTP/1.1",
+        };
+        let ips = peer.map(|p| {
+            let direct_ip = p.address.ip().to_canonical();
+            let (client_ip, trusted) = resolve_client_ip(
+                direct_ip,
+                self.trusted_proxies.as_deref(),
+                request.headers(),
+                &self.client_ip_headers,
+            );
+            ClientIpInfo {
+                direct_ip,
+                client_ip,
+                trusted,
+            }
+        });
+        let client_ip = ips
+            .map(|info| info.client_ip.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let response = self
+            .handle_inner(request, peer, secure, connections, Some(ips))
+            .await;
+        let status = response.status().as_u16();
+        crate::metrics::global().record_http_status(status);
+        let ts_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let line = format_access_log_line(
+            ts_secs,
+            &client_ip,
+            &method,
+            &host,
+            &path,
+            status,
+            duration_ms,
+            proto,
+        );
+        emit_access_log(log_mode, line);
+        Ok(response)
+    }
+
+    async fn handle_inner(
+        &self,
+        request: Request<Option<Incoming>>,
+        peer: Option<&Peer>,
+        secure: bool,
+        connections: &crate::runtime::Connections,
+        precomputed_ips: Option<Option<ClientIpInfo>>,
+    ) -> Response<Body> {
         let host = match validate_request_host(&request) {
             Ok(host) => host,
             Err(message) => {
-                return Ok(text_response(StatusCode::BAD_REQUEST, message));
+                return text_response(StatusCode::BAD_REQUEST, message);
             }
         };
         if !secure
@@ -2835,17 +2948,17 @@ impl Server {
                 .strip_prefix(crate::acme::HTTP01_PREFIX)
             && let Some(value) = self.http_challenges.get(&host, token)
         {
-            return Ok(text_response(StatusCode::OK, &value));
+            return text_response(StatusCode::OK, &value);
         }
         let Some(site) = self.site(&host, secure) else {
-            return Ok(text_response(
+            return text_response(
                 StatusCode::NOT_FOUND,
                 "no site is configured for this host\n",
-            ));
+            );
         };
         if !secure && site.config.tls && self.config.redirect_http {
             if host.is_empty() {
-                return Ok(text_response(StatusCode::BAD_REQUEST, "missing Host\n"));
+                return text_response(StatusCode::BAD_REQUEST, "missing Host\n");
             }
             let mut target = if self.config.https_addr.port() == 443 {
                 format!("https://{host}")
@@ -2864,39 +2977,41 @@ impl Server {
             if let Ok(location) = HeaderValue::from_str(&target) {
                 response.headers_mut().insert(LOCATION, location);
             }
-            return Ok(response);
+            return response;
         }
         drop(host);
-        let ips = peer.map(|peer| {
-            let direct_ip = peer.address.ip().to_canonical();
-            let (client_ip, trusted) = resolve_client_ip(
-                direct_ip,
-                self.trusted_proxies.as_deref(),
-                request.headers(),
-                &self.client_ip_headers,
-            );
-            ClientIpInfo {
-                direct_ip,
-                client_ip,
-                trusted,
-            }
+        let ips = precomputed_ips.unwrap_or_else(|| {
+            peer.map(|peer| {
+                let direct_ip = peer.address.ip().to_canonical();
+                let (client_ip, trusted) = resolve_client_ip(
+                    direct_ip,
+                    self.trusted_proxies.as_deref(),
+                    request.headers(),
+                    &self.client_ip_headers,
+                );
+                ClientIpInfo {
+                    direct_ip,
+                    client_ip,
+                    trusted,
+                }
+            })
         });
         if !site.routes.is_empty() || !site.error_routes.is_empty() {
-            return Ok(self
+            return self
                 .route_request(request, site, peer, ips, secure, connections)
-                .await);
+                .await;
         }
         if let Some(rule) = site.respond(request.uri().path()) {
-            return Ok(rule.response(&request, None, None, ips));
+            return rule.response(&request, None, None, ips);
         }
-        Ok(if let Some(proxy) = &site.proxy {
+        if let Some(proxy) = &site.proxy {
             self.proxy_response(request, site, proxy, peer, ips, secure, connections)
                 .await
         } else if let Some(files) = &site.static_files {
             Self::static_response(request, files).await
         } else {
             route_empty_response()
-        })
+        }
     }
 
     async fn route_request(
@@ -3192,6 +3307,23 @@ impl Server {
                         .then_some(context.stripped_prefix.as_str());
                     break Self::try_static_response(request, files, stripped).await?;
                 }
+                Action::RateLimit(limiter) => {
+                    if let Some(ip) = context.ips.map(|info| info.client_ip)
+                        && let Err(retry_after) = limiter.check(ip)
+                    {
+                        crate::metrics::global()
+                            .total_rate_limited
+                            .fetch_add(1, Ordering::Relaxed);
+                        let secs =
+                            retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
+                        let mut response =
+                            text_response(StatusCode::TOO_MANY_REQUESTS, "too many requests\n");
+                        if let Ok(value) = HeaderValue::from_str(&secs.max(1).to_string()) {
+                            response.headers_mut().insert(header::RETRY_AFTER, value);
+                        }
+                        break response;
+                    }
+                }
             }
         };
         for name in context.immediate_headers.keys() {
@@ -3348,113 +3480,160 @@ impl Server {
         } else {
             0
         };
+        let fail_duration = proxy
+            .settings
+            .effective_fail_duration(proxy.upstreams.len());
+        let (now_ms, any_not_in_cooldown) = if fail_duration.is_some() {
+            let now_ms = monotonic_ms();
+            let any = proxy.upstreams.iter().any(|u| {
+                u.healthy.load(Ordering::Relaxed)
+                    && (!u.h2c || websocket.is_none())
+                    && !u.is_in_cooldown(now_ms)
+            });
+            (now_ms, any)
+        } else {
+            (0, false)
+        };
         let mut last_error = None;
         let mut response = None;
-        for upstream in proxy.upstreams[start..]
-            .iter()
-            .chain(&proxy.upstreams[..start])
-        {
-            if !upstream.healthy.load(Ordering::Relaxed) || upstream.h2c && websocket.is_some() {
-                continue;
+        let mut attempted = false;
+        let passes: &[bool] = if any_not_in_cooldown {
+            &[true, false]
+        } else {
+            &[false]
+        };
+        'passes: for &skip_cooldown in passes {
+            if !skip_cooldown && attempted {
+                break;
             }
-            let mut attempt = if retries == 0 {
-                parts
-                    .take()
-                    .expect("request parts exist before final attempt")
-            } else {
-                parts
-                    .as_ref()
-                    .expect("request parts exist before a retry")
-                    .clone()
-            };
-            let use_http1_pool = proxy.settings.http1_pool
-                && upstream.scheme == http::uri::Scheme::HTTP
-                && !upstream.h2c
-                && websocket.is_none()
-                && proxy.settings.proxy_protocol.is_none()
-                && attempt.method != Method::CONNECT
-                && attempt.uri.path() != "*";
-            if !use_http1_pool {
-                attempt.uri = upstream.uri(
-                    attempt
-                        .uri
-                        .path_and_query()
-                        .cloned()
-                        .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
-                )?;
-            }
-            if upstream.h2c {
-                attempt.version = http::Version::HTTP_2;
-                if trailers {
+            for upstream in proxy.upstreams[start..]
+                .iter()
+                .chain(&proxy.upstreams[..start])
+            {
+                if !upstream.healthy.load(Ordering::Relaxed)
+                    || (upstream.h2c && websocket.is_some())
+                    || (skip_cooldown && upstream.is_in_cooldown(now_ms))
+                {
+                    continue;
+                }
+                attempted = true;
+                let mut attempt = if retries == 0 {
+                    parts
+                        .take()
+                        .expect("request parts exist before final attempt")
+                } else {
+                    parts
+                        .as_ref()
+                        .expect("request parts exist before a retry")
+                        .clone()
+                };
+                let use_http1_pool = proxy.settings.http1_pool
+                    && upstream.scheme == http::uri::Scheme::HTTP
+                    && !upstream.h2c
+                    && websocket.is_none()
+                    && proxy.settings.proxy_protocol.is_none()
+                    && attempt.method != Method::CONNECT
+                    && attempt.uri.path() != "*";
+                if !use_http1_pool {
+                    attempt.uri = upstream.uri(
+                        attempt
+                            .uri
+                            .path_and_query()
+                            .cloned()
+                            .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
+                    )?;
+                }
+                if upstream.h2c {
+                    attempt.version = http::Version::HTTP_2;
+                    if trailers {
+                        attempt
+                            .headers
+                            .insert(header::TE, HeaderValue::from_static("trailers"));
+                    }
+                } else {
+                    attempt.version = http::Version::HTTP_11;
+                    if trailers && upstream.scheme == http::uri::Scheme::HTTPS {
+                        attempt
+                            .headers
+                            .insert(header::TE, HeaderValue::from_static("trailers"));
+                    }
+                }
+                upstream.apply_host(&mut attempt.headers);
+                HeaderOperation::apply_all(&proxy.header_up, &mut attempt.headers);
+                if let Some((_, ws_key, _)) = &websocket {
+                    set_websocket_upgrade(&mut attempt.headers);
+                    attempt.headers.insert(SEC_WEBSOCKET_KEY, ws_key.clone());
                     attempt
                         .headers
-                        .insert(header::TE, HeaderValue::from_static("trailers"));
+                        .insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
                 }
-            } else {
-                attempt.version = http::Version::HTTP_11;
-                if trailers && upstream.scheme == http::uri::Scheme::HTTPS {
-                    attempt
-                        .headers
-                        .insert(header::TE, HeaderValue::from_static("trailers"));
-                }
-            }
-            upstream.apply_host(&mut attempt.headers);
-            HeaderOperation::apply_all(&proxy.header_up, &mut attempt.headers);
-            if let Some((_, ws_key, _)) = &websocket {
-                set_websocket_upgrade(&mut attempt.headers);
-                attempt.headers.insert(SEC_WEBSOCKET_KEY, ws_key.clone());
-                attempt
-                    .headers
-                    .insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
-            }
-            let request = Request::from_parts(attempt, body.take().unwrap_or_else(empty_body));
-            let clients = proxy.clients.as_deref().unwrap_or(&self.clients);
-            let result = response_deadline(
-                async {
-                    if use_http1_pool {
-                        let pool = upstream.http1_pool.get_or_init(Default::default);
-                        let (response, lease) = pool
-                            .request(
-                                upstream.http1_target(&clients.connector, clients.connect_timeout),
+                let request = Request::from_parts(attempt, body.take().unwrap_or_else(empty_body));
+                let clients = proxy.clients.as_deref().unwrap_or(&self.clients);
+                let result = response_deadline(
+                    async {
+                        if use_http1_pool {
+                            let pool = upstream.http1_pool.get_or_init(Default::default);
+                            let (response, lease) = pool
+                                .request(
+                                    upstream
+                                        .http1_target(&clients.connector, clients.connect_timeout),
+                                    request,
+                                    replayable,
+                                )
+                                .await?;
+                            return Ok((response, Some(lease)));
+                        }
+                        let response = clients
+                            .request_upstream(
+                                upstream,
+                                websocket.is_some(),
+                                proxy.settings.proxy_protocol,
+                                proxy_addresses,
                                 request,
-                                replayable,
+                                h2_config,
                             )
                             .await?;
-                        return Ok((response, Some(lease)));
+                        Ok((response, None))
+                    },
+                    proxy
+                        .settings
+                        .response_header_timeout_secs
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| self.config.request_timeout()),
+                    start_time,
+                    progress.as_ref(),
+                )
+                .await;
+                match result {
+                    Ok(winner) => {
+                        if fail_duration.is_some() {
+                            upstream.clear_passive_unhealthy();
+                        }
+                        response = Some(winner);
+                        break 'passes;
                     }
-                    let response = clients
-                        .request_upstream(
-                            upstream,
-                            websocket.is_some(),
-                            proxy.settings.proxy_protocol,
-                            proxy_addresses,
-                            request,
-                            h2_config,
-                        )
-                        .await?;
-                    Ok((response, None))
-                },
-                proxy
-                    .settings
-                    .response_header_timeout_secs
-                    .map(Duration::from_secs)
-                    .unwrap_or_else(|| self.config.request_timeout()),
-                start_time,
-                progress.as_ref(),
-            )
-            .await;
-            match result {
-                Ok(winner) => {
-                    response = Some(winner);
-                    break;
-                }
-                Err(error) if error.is::<UpstreamTimeout>() => return Err(error),
-                Err(error) => {
-                    last_error = Some((upstream, error));
-                    if retries == 0 {
-                        break;
+                    Err(error) if error.is::<UpstreamTimeout>() => {
+                        crate::metrics::global()
+                            .total_upstream_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(dur) = fail_duration {
+                            upstream.mark_passive_unhealthy(dur);
+                        }
+                        return Err(error);
                     }
-                    retries -= 1;
+                    Err(error) => {
+                        crate::metrics::global()
+                            .total_upstream_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(dur) = fail_duration {
+                            upstream.mark_passive_unhealthy(dur);
+                        }
+                        last_error = Some((upstream, error));
+                        if retries == 0 {
+                            break 'passes;
+                        }
+                        retries -= 1;
+                    }
                 }
             }
         }
@@ -3465,9 +3644,15 @@ impl Server {
                 return Err(format!("{}: {error:#}", upstream.display).into());
             }
             _ if websocket.is_some() && proxy.upstreams.iter().all(|upstream| upstream.h2c) => {
+                crate::metrics::global()
+                    .total_upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
                 return Err("HTTP/1.1 WebSocket upgrade is not supported by h2c upstreams".into());
             }
             _ => {
+                crate::metrics::global()
+                    .total_upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "no healthy upstream available\n",
@@ -3501,14 +3686,17 @@ impl Server {
             let peer = peer.map(|peer| peer.address);
             let force = connections.force.clone();
             let admission = connections.admission.clone();
+            let per_ip = connections.per_ip.clone();
             connections.tasks.spawn(async move {
                 let _admission = admission;
+                let _per_ip = per_ip;
                 tokio::select! {
                     biased;
                     _ = force.cancelled() => {},
                     _ = async {
                         match timeout(Duration::from_secs(15), downstream).await {
                             Ok(Ok(downstream)) => {
+                                let _ws_guard = crate::metrics::global().track_ws_tunnel();
                                 if let Err(error) = relay_websocket(
                                     TokioIo::new(downstream),
                                     TokioIo::new(upstream),
@@ -3595,6 +3783,7 @@ impl Server {
                 return;
             }
             None => {
+                let _conn_guard = crate::metrics::global().track_http_conn();
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     if !self.has_static_http && self.has_fast_http_proxy {
@@ -3647,6 +3836,7 @@ impl Server {
     ) where
         I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        let _conn_guard = crate::metrics::global().track_https_conn();
         let handshake = tokio::select! {
             biased;
             _ = connections.drain.cancelled() => return,
@@ -3695,6 +3885,97 @@ fn log_connection_result(peer: SocketAddr, result: std::result::Result<(), BoxEr
             warn!(%peer, %error, "HTTP connection ended with an error");
         }
     }
+}
+
+fn write_json_escaped(out: &mut String, text: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_access_log_line(
+    ts: u64,
+    client_ip: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    status: u16,
+    duration_ms: f64,
+    proto: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(128 + host.len() + path.len());
+    let _ = write!(out, "{{\"ts\":{ts},\"client_ip\":");
+    write_json_escaped(&mut out, client_ip);
+    out.push_str(",\"method\":");
+    write_json_escaped(&mut out, method);
+    out.push_str(",\"host\":");
+    write_json_escaped(&mut out, host);
+    out.push_str(",\"path\":");
+    write_json_escaped(&mut out, path);
+    let _ = write!(
+        out,
+        ",\"status\":{status},\"duration_ms\":{duration_ms:.3},\"proto\":"
+    );
+    write_json_escaped(&mut out, proto);
+    out.push_str("}\n");
+    out
+}
+
+struct AccessLogWriter {
+    tx: std::sync::mpsc::SyncSender<(AccessLogMode, String)>,
+}
+
+fn access_log_writer() -> &'static AccessLogWriter {
+    const ACCESS_LOG_QUEUE_CAPACITY: usize = 4096;
+    static WRITER: OnceLock<AccessLogWriter> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<(AccessLogMode, String)>(ACCESS_LOG_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("raddy-access-log".into())
+            .spawn(move || {
+                use std::io::Write as _;
+                while let Ok((mode, line)) = rx.recv() {
+                    match mode {
+                        AccessLogMode::Off => {}
+                        AccessLogMode::Stdout => {
+                            let stdout = std::io::stdout();
+                            let mut lock = stdout.lock();
+                            let _ = lock.write_all(line.as_bytes());
+                        }
+                        AccessLogMode::Stderr => {
+                            let stderr = std::io::stderr();
+                            let mut lock = stderr.lock();
+                            let _ = lock.write_all(line.as_bytes());
+                        }
+                    }
+                }
+            });
+        AccessLogWriter { tx }
+    })
+}
+
+fn emit_access_log(mode: AccessLogMode, line: String) {
+    if mode == AccessLogMode::Off {
+        return;
+    }
+    // Non-blocking send: drop silently when the log pipe is saturated so async proxy workers never stall.
+    let _ = access_log_writer().tx.try_send((mode, line));
 }
 
 async fn accept_loop(
@@ -6604,5 +6885,482 @@ mod tests {
             resolve_client_ip(cf_peer, Some(&trusted), &h6, &xff_only),
             ("173.245.48.2".parse().unwrap(), true)
         );
+    }
+
+    #[tokio::test]
+    async fn http_rate_limit_route_enforces_429_retry_after_trusted_client_ip_and_window_reset() {
+        let mut config = Config {
+            trusted_proxies: vec!["cloudflare".to_owned()],
+            client_ip_headers: vec!["CF-Connecting-IP".to_owned()],
+            ..Config::default()
+        };
+        config.sites.push(SiteConfig {
+            hosts: vec!["rl.test".to_owned()],
+            tls: false,
+            routes: vec![
+                HttpRoute {
+                    matcher: RequestMatcher::default(),
+                    action: HttpAction::RateLimit(crate::routes::RateLimitConfig {
+                        requests: 2,
+                        window_secs: 1,
+                    }),
+                },
+                HttpRoute {
+                    matcher: RequestMatcher::default(),
+                    action: HttpAction::Respond {
+                        response: crate::config::RespondConfig {
+                            path: None,
+                            status: 200,
+                            implicit_status: false,
+                            body: "allowed".to_owned(),
+                            close: false,
+                        },
+                    },
+                },
+            ],
+            ..SiteConfig::default()
+        });
+        let server = Server::new(config).unwrap();
+        let cf_peer = Peer::new("173.245.48.1:45001".parse().unwrap()).unwrap();
+        let conns = crate::runtime::Connections::default();
+
+        let make_req = |client_ip: &str| {
+            Request::builder()
+                .uri("/api")
+                .header(HOST, "rl.test")
+                .header("cf-connecting-ip", client_ip)
+                .body(None)
+                .unwrap()
+        };
+
+        // Client A: 2 allowed, 3rd rejected with 429 + Retry-After
+        let rl_before = crate::metrics::global()
+            .total_rate_limited
+            .load(Ordering::Relaxed);
+        let r1 = server
+            .handle(make_req("203.0.113.10"), Some(&cf_peer), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r2 = server
+            .handle(make_req("203.0.113.10"), Some(&cf_peer), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let r3 = server
+            .handle(make_req("203.0.113.10"), Some(&cf_peer), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            r3.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert!(
+            crate::metrics::global()
+                .total_rate_limited
+                .load(Ordering::Relaxed)
+                > rl_before
+        );
+
+        // Client B behind SAME Cloudflare peer is NOT affected by Client A's limit!
+        let rb = server
+            .handle(make_req("203.0.113.11"), Some(&cf_peer), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(rb.status(), StatusCode::OK);
+
+        // After 1s window expires, Client A is allowed again
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        let r4 = server
+            .handle(make_req("203.0.113.10"), Some(&cf_peer), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn access_log_json_format_escapes_control_chars_and_disables_fast_paths() {
+        let line = format_access_log_line(
+            1_734_139_200,
+            "203.0.113.5",
+            "GET",
+            "ex\"ample.test",
+            "/a\\b\r\n\x00c",
+            200,
+            1.2345,
+            "HTTP/2.0",
+        );
+        assert!(line.ends_with('\n'));
+        assert!(!line[..line.len() - 1].contains('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(parsed["ts"], 1_734_139_200);
+        assert_eq!(parsed["client_ip"], "203.0.113.5");
+        assert_eq!(parsed["method"], "GET");
+        assert_eq!(parsed["host"], "ex\"ample.test");
+        assert_eq!(parsed["path"], "/a\\b\r\n\0c");
+        assert_eq!(parsed["status"], 200);
+        assert_eq!(parsed["proto"], "HTTP/2.0");
+
+        let mut cfg = Config {
+            access_log: AccessLogMode::Stdout,
+            ..Config::default()
+        };
+        cfg.sites.push(SiteConfig {
+            hosts: vec!["log.test".to_owned()],
+            tls: false,
+            upstreams: vec!["http://127.0.0.1:8080".to_owned()],
+            ..SiteConfig::default()
+        });
+        let server = Server::new(cfg).unwrap();
+        assert!(!server.has_static_http);
+        assert!(!server.has_fast_http_proxy);
+        assert!(!server.has_fast_https_proxy);
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(
+            server
+                .resolve_fast_proxy("log.test", "GET", "/", false, ip, ip)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_multi_upstream_passive_failover_cooldown_and_metrics_counters() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let live_task = tokio::spawn(async move {
+            let (mut s, _) = live_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            for _ in 0..3 {
+                let n = s.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut config = Config::default();
+        config.sites.push(SiteConfig {
+            hosts: vec!["cooldown.test".to_owned()],
+            tls: false,
+            upstreams: vec![format!("http://{dead_addr}"), format!("http://{live_addr}")],
+            proxy: ProxySettings {
+                lb_policy: ProxyPolicy::First,
+                lb_retries: 1,
+                fail_duration_secs: Some(5),
+                ..ProxySettings::default()
+            },
+            ..SiteConfig::default()
+        });
+        let server = Server::new(config).unwrap();
+        let peer = Peer::new("127.0.0.1:45100".parse().unwrap()).unwrap();
+        let conns = crate::runtime::Connections::default();
+
+        let ok_before = crate::metrics::global()
+            .total_http_requests_2xx
+            .load(Ordering::Relaxed);
+        let err_before = crate::metrics::global()
+            .total_upstream_errors
+            .load(Ordering::Relaxed);
+
+        let req1 = Request::builder()
+            .uri("/1")
+            .header(HOST, "cooldown.test")
+            .body(None)
+            .unwrap();
+        let resp1 = server
+            .handle(req1, Some(&peer), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let _ = resp1.into_body().collect().await.unwrap();
+        let err_after_1 = crate::metrics::global()
+            .total_upstream_errors
+            .load(Ordering::Relaxed);
+        assert!(err_after_1 > err_before);
+
+        // Request 2 skips dead upstream 0 in cooldown (zero new upstream errors, hits http1_pool!)
+        let hits_before = crate::metrics::global()
+            .total_pool_hits
+            .load(Ordering::Relaxed);
+        let req2 = Request::builder()
+            .uri("/2")
+            .header(HOST, "cooldown.test")
+            .body(None)
+            .unwrap();
+        let resp2 = server
+            .handle(req2, Some(&peer), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let _ = resp2.into_body().collect().await.unwrap();
+        assert_eq!(
+            crate::metrics::global()
+                .total_upstream_errors
+                .load(Ordering::Relaxed),
+            err_after_1
+        );
+        assert!(
+            crate::metrics::global()
+                .total_pool_hits
+                .load(Ordering::Relaxed)
+                > hits_before
+        );
+
+        // Even if ALL upstreams are in cooldown, recovery attempt still succeeds!
+        let proxy = server.sites[0].proxy.as_ref().unwrap();
+        for u in &proxy.upstreams {
+            u.mark_passive_unhealthy(Duration::from_secs(60));
+        }
+        let req3 = Request::builder()
+            .uri("/3")
+            .header(HOST, "cooldown.test")
+            .body(None)
+            .unwrap();
+        let resp3 = server
+            .handle(req3, Some(&peer), false, &conns)
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let _ = resp3.into_body().collect().await.unwrap();
+        assert!(!proxy.upstreams[1].is_in_cooldown(monotonic_ms()));
+        assert!(
+            crate::metrics::global()
+                .total_http_requests_2xx
+                .load(Ordering::Relaxed)
+                >= ok_before + 3
+        );
+        live_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_holds_per_ip_limit_until_tunnel_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            // Connection 1: WebSocket echo tunnel
+            let (mut s, _) = backend.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = websocket_accept(&key);
+            let reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            s.write_all(reply.as_bytes()).await.unwrap();
+            let mut frame = [0u8; 32];
+            let n = s.read(&mut frame).await.unwrap();
+            assert_eq!(&frame[..n], b"ping");
+            s.write_all(b"pong").await.unwrap();
+            // Wait until client closes the tunnel, then close upstream half too.
+            let _ = s.read(&mut frame).await;
+            drop(s);
+
+            // Connection 2: normal HTTP request after WS closes
+            let (mut s2, _) = backend.accept().await.unwrap();
+            let mut req2 = [0u8; 1024];
+            let _ = s2.read(&mut req2).await.unwrap();
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let mut config = Config {
+            http_addr,
+            max_connections_per_ip: 1,
+            ..Config::default()
+        };
+        config.sites.push(SiteConfig {
+            hosts: vec!["ws.limit.test".to_owned()],
+            tls: false,
+            upstreams: vec![format!("http://{backend_addr}")],
+            ..SiteConfig::default()
+        });
+
+        let mut runtime = crate::runtime::Runtime::new();
+        runtime.apply(config).await.unwrap();
+
+        // 1) Open WebSocket tunnel (consumes the sole per-IP slot for 127.0.0.1)
+        let mut ws = TcpStream::connect(http_addr).await.unwrap();
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        ws.write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: ws.limit.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = ws.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            resp.extend_from_slice(&tmp[..n]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101 "));
+        // Exchange a frame so serve_http1_with_drain has exited and only the WS task holds per_ip
+        ws.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        ws.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"pong");
+
+        // 2) Second connection from 127.0.0.1 MUST be rejected while WS tunnel is open!
+        let rejected_before = crate::metrics::global()
+            .total_per_ip_rejected
+            .load(Ordering::Relaxed);
+        let mut extra = TcpStream::connect(http_addr).await.unwrap();
+        let _ = extra
+            .write_all(b"GET / HTTP/1.1\r\nHost: ws.limit.test\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut extra_buf = Vec::new();
+        let _ = extra.read_to_end(&mut extra_buf).await;
+        assert!(
+            extra_buf.is_empty(),
+            "second connection should be rejected while WS tunnel holds per-IP slot, got: {:?}",
+            String::from_utf8_lossy(&extra_buf)
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::metrics::global()
+            .total_per_ip_rejected
+            .load(Ordering::Relaxed)
+            == rejected_before
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 3) Closing WS tunnel releases the per-IP slot so a subsequent request succeeds!
+        drop(ws);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut c3 = TcpStream::connect(http_addr).await.unwrap();
+            let _ = c3
+                .write_all(
+                    b"GET /after HTTP/1.1\r\nHost: ws.limit.test\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let mut out = Vec::new();
+            let _ = c3.read_to_end(&mut out).await;
+            if String::from_utf8_lossy(&out).ends_with("\r\n\r\nok") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "per-IP slot was not released after WS tunnel closed"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        backend_task.await.unwrap();
+        runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn hung_upstream_timeout_triggers_passive_failover_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Upstream 0 accepts TCP and hangs without replying (triggers UpstreamTimeout)
+        let hung = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung_addr = hung.local_addr().unwrap();
+        let hung_task = tokio::spawn(async move {
+            let (_s, _) = hung.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let live_task = tokio::spawn(async move {
+            let (mut s, _) = live.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive")
+                .await
+                .unwrap();
+        });
+
+        let mut config = Config::default();
+        config.sites.push(SiteConfig {
+            hosts: vec!["hung.test".to_owned()],
+            tls: false,
+            upstreams: vec![format!("http://{hung_addr}"), format!("http://{live_addr}")],
+            proxy: ProxySettings {
+                lb_policy: ProxyPolicy::First,
+                response_header_timeout_secs: Some(1),
+                fail_duration_secs: Some(10),
+                ..ProxySettings::default()
+            },
+            ..SiteConfig::default()
+        });
+        let server = Server::new(config).unwrap();
+        let peer = Peer::new("127.0.0.1:45200".parse().unwrap()).unwrap();
+        let conns = crate::runtime::Connections::default();
+
+        // Request 1 hits hung upstream 0 -> 504 -> marks upstream 0 in passive cooldown
+        let r1 = server
+            .handle(
+                Request::builder()
+                    .uri("/1")
+                    .header(HOST, "hung.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            server.sites[0].proxy.as_ref().unwrap().upstreams[0].is_in_cooldown(monotonic_ms())
+        );
+
+        // Request 2 skips hung upstream 0 and immediately succeeds on live upstream 1
+        let t0 = Instant::now();
+        let r2 = server
+            .handle(
+                Request::builder()
+                    .uri("/2")
+                    .header(HOST, "hung.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert_eq!(r2.into_body().collect().await.unwrap().to_bytes(), "live");
+        hung_task.abort();
+        live_task.await.unwrap();
     }
 }

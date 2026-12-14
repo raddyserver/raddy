@@ -158,6 +158,9 @@ impl Pool {
             }
             match tx.try_send_request(request).await {
                 Ok(response) => {
+                    crate::metrics::global()
+                        .total_pool_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok((
                         response,
                         Lease {
@@ -186,6 +189,9 @@ impl Pool {
                 },
             }
         }
+        crate::metrics::global()
+            .total_pool_dials
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let io = match target {
             Http1Target::Tcp(connector, origin) => {
                 let socket = connector.clone().call(origin.clone()).await?;

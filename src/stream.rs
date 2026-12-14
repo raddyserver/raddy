@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
@@ -276,6 +276,7 @@ pub struct StreamProxy {
     routes: Arc<[StreamRoute]>,
     needs_addresses: bool,
     dns_cache: DnsCache,
+    created_at: std::time::Instant,
 }
 
 enum RelayStream {
@@ -417,12 +418,60 @@ impl fmt::Display for UpstreamTarget {
     }
 }
 
+struct UpstreamState {
+    target: UpstreamTarget,
+    consecutive_fails: AtomicU32,
+    unhealthy_until_ms: AtomicU64,
+    active_healthy: AtomicBool,
+}
+
+impl UpstreamState {
+    fn new(target: UpstreamTarget) -> Self {
+        Self {
+            target,
+            consecutive_fails: AtomicU32::new(0),
+            unhealthy_until_ms: AtomicU64::new(0),
+            active_healthy: AtomicBool::new(true),
+        }
+    }
+
+    #[inline]
+    fn is_healthy(&self, now_ms: u64) -> bool {
+        self.active_healthy.load(Ordering::Relaxed)
+            && self.unhealthy_until_ms.load(Ordering::Relaxed) <= now_ms
+    }
+
+    #[inline]
+    fn record_success(&self) {
+        self.consecutive_fails.store(0, Ordering::Relaxed);
+        self.unhealthy_until_ms.store(0, Ordering::Relaxed);
+        self.active_healthy.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_failure(&self, max_fails: u32, fail_duration: Option<Duration>, now_ms: u64) {
+        if let Some(fail_dur) = fail_duration {
+            let fails = self.consecutive_fails.fetch_add(1, Ordering::Relaxed) + 1;
+            if fails >= max_fails {
+                let dur_ms = fail_dur.as_millis().min(u64::MAX as u128) as u64;
+                let until = now_ms.saturating_add(dur_ms).max(1);
+                self.unhealthy_until_ms.store(until, Ordering::Relaxed);
+                self.consecutive_fails.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub(crate) struct StreamRoute {
     sni: Option<String>,
     remote_ip: Option<IpSet>,
-    upstreams: Vec<UpstreamTarget>,
+    upstreams: Vec<UpstreamState>,
     next_upstream: AtomicUsize,
     proxy_protocol: Option<Version>,
+    fail_duration: Option<Duration>,
+    max_fails: u32,
+    health_interval: Option<Duration>,
+    health_timeout: Duration,
 }
 
 impl StreamProxy {
@@ -439,10 +488,17 @@ impl StreamProxy {
                 upstreams: route
                     .upstreams
                     .iter()
-                    .map(|raw| UpstreamTarget::parse(raw))
+                    .map(|raw| UpstreamState::new(UpstreamTarget::parse(raw)))
                     .collect(),
                 next_upstream: AtomicUsize::new(0),
                 proxy_protocol: route.proxy_protocol,
+                fail_duration: route.effective_fail_duration(),
+                max_fails: route.max_fails.max(1),
+                health_interval: route
+                    .health_interval_secs
+                    .filter(|&secs| secs > 0)
+                    .map(Duration::from_secs),
+                health_timeout: Duration::from_secs(route.health_timeout_secs.unwrap_or(3).max(1)),
             });
         }
         let needs_addresses = routes.iter().any(|route| route.proxy_protocol.is_some());
@@ -451,7 +507,81 @@ impl StreamProxy {
             routes: routes.into(),
             needs_addresses,
             dns_cache: DnsCache::default(),
+            created_at: std::time::Instant::now(),
         })
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub(crate) fn spawn_health_checks(self: &Arc<Self>, cancel: &CancellationToken) {
+        for (route_idx, route) in self.routes.iter().enumerate() {
+            if route.upstreams.len() <= 1 {
+                continue;
+            }
+            let Some(interval) = route.health_interval else {
+                continue;
+            };
+            let proxy = self.clone();
+            let cancel = cancel.clone();
+            let probe_timeout = route.health_timeout;
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = ticker.tick() => {}
+                    }
+                    let count = proxy.routes[route_idx].upstreams.len();
+                    let mut probes = JoinSet::new();
+                    for upstream_idx in 0..count {
+                        let proxy = proxy.clone();
+                        let cancel = cancel.clone();
+                        probes.spawn(async move {
+                            let upstream = &proxy.routes[route_idx].upstreams[upstream_idx];
+                            let ok = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return,
+                                result = upstream.target.connect(&proxy.dns_cache, probe_timeout) => {
+                                    result.is_ok()
+                                }
+                            };
+                            let prev = upstream.active_healthy.swap(ok, Ordering::Relaxed);
+                            if ok {
+                                upstream.consecutive_fails.store(0, Ordering::Relaxed);
+                                upstream.unhealthy_until_ms.store(0, Ordering::Relaxed);
+                            }
+                            if prev != ok {
+                                debug!(
+                                    upstream = %upstream.target,
+                                    healthy = ok,
+                                    "stream upstream active health state changed"
+                                );
+                            }
+                        });
+                    }
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                probes.abort_all();
+                                while probes.join_next().await.is_some() {}
+                                return;
+                            }
+                            res = probes.join_next() => {
+                                if res.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     pub fn new(config: StreamConfig) -> Self {
@@ -677,10 +807,15 @@ impl StreamProxy {
         sni: Option<String>,
         addresses: Option<Addresses>,
     ) -> Result<()> {
+        let metrics = crate::metrics::global();
+        metrics.total_stream_conns.fetch_add(1, Ordering::Relaxed);
+        let _active_stream = metrics.track_stream_conn();
+
         configure_tcp_socket(&client);
         let (mut upstream, upstream_address) = self.connect_upstream(route).await?;
         upstream.configure_socket();
         let idle = Duration::from_secs(self.listener.idle_timeout_secs);
+        let prefix_len = prefix.len() as u64;
         if route.proxy_protocol.is_some() || !prefix.is_empty() {
             timeout(idle, async {
                 match (route.proxy_protocol, prefix.is_empty()) {
@@ -706,7 +841,7 @@ impl StreamProxy {
             "stream connected"
         );
         drop(sni);
-        copy_bidirectional_relay(&mut client, &mut upstream, idle).await?;
+        copy_bidirectional_relay(&mut client, &mut upstream, idle, prefix_len).await?;
         Ok(())
     }
 
@@ -719,47 +854,91 @@ impl StreamProxy {
             bail!("stream route has no upstreams");
         }
         let total_budget = Duration::from_secs(self.listener.connect_timeout_secs);
-        if count == 1 {
-            let target = &route.upstreams[0];
-            return match target.connect(&self.dns_cache, total_budget).await {
-                Ok(stream) => Ok((stream, target)),
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                    Err(anyhow!("timed out connecting to upstream {target}"))
-                }
-                Err(error) => Err(anyhow::Error::new(error)
-                    .context(format!("failed to connect to upstream {target}"))),
-            };
-        }
-        let start = route.next_upstream.fetch_add(1, Ordering::Relaxed) % count;
+        let (now_ms, healthy_count, start) = if count == 1 {
+            (0, 0, 0)
+        } else {
+            let now_ms = self.elapsed_ms();
+            let healthy_count = route
+                .upstreams
+                .iter()
+                .filter(|upstream| upstream.is_healthy(now_ms))
+                .count();
+            let start = route.next_upstream.fetch_add(1, Ordering::Relaxed) % count;
+            (now_ms, healthy_count, start)
+        };
         let deadline = Instant::now() + total_budget;
         let mut last_error: Option<anyhow::Error> = None;
-        for attempt in 0..count {
-            let target = &route.upstreams[(start + attempt) % count];
-            let remaining = if attempt == 0 {
-                total_budget
-            } else {
-                deadline.saturating_duration_since(Instant::now())
-            };
-            if remaining.is_zero() {
-                return Err(last_error
-                    .unwrap_or_else(|| anyhow!("timed out connecting to upstream {target}")));
-            }
-            let left = (count - attempt) as u32;
-            let per_attempt = remaining / left;
-            match target.connect(&self.dns_cache, per_attempt).await {
-                Ok(stream) => return Ok((stream, target)),
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                    debug!(upstream = %target, attempt = attempt + 1, count, "stream upstream connect timed out");
-                    last_error = Some(anyhow!("timed out connecting to upstream {target}"));
+        let mut only_healthy = healthy_count > 0;
+
+        loop {
+            let total_attempts = if only_healthy { healthy_count } else { count };
+            let mut attempt = 0usize;
+            for offset in 0..count {
+                let upstream = &route.upstreams[(start + offset) % count];
+                if only_healthy && !upstream.is_healthy(now_ms) {
+                    continue;
                 }
-                Err(error) => {
-                    debug!(upstream = %target, %error, attempt = attempt + 1, count, "stream upstream connect failed");
-                    last_error = Some(
-                        anyhow::Error::new(error)
-                            .context(format!("failed to connect to upstream {target}")),
-                    );
+                let remaining = if attempt == 0 && last_error.is_none() {
+                    total_budget
+                } else {
+                    deadline.saturating_duration_since(Instant::now())
+                };
+                if remaining.is_zero() {
+                    return Err(last_error.unwrap_or_else(|| {
+                        anyhow!("timed out connecting to upstream {}", upstream.target)
+                    }));
+                }
+                let left = (total_attempts - attempt).max(1) as u32;
+                let per_attempt = remaining / left;
+                attempt += 1;
+                match upstream.target.connect(&self.dns_cache, per_attempt).await {
+                    Ok(stream) => {
+                        if count > 1 {
+                            upstream.record_success();
+                        }
+                        return Ok((stream, &upstream.target));
+                    }
+                    Err(error) => {
+                        if count > 1 {
+                            upstream.record_failure(
+                                route.max_fails,
+                                route.fail_duration,
+                                self.elapsed_ms(),
+                            );
+                        }
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            debug!(
+                                upstream = %upstream.target,
+                                attempt,
+                                total_attempts,
+                                "stream upstream connect timed out"
+                            );
+                            last_error = Some(anyhow!(
+                                "timed out connecting to upstream {}",
+                                upstream.target
+                            ));
+                        } else {
+                            debug!(
+                                upstream = %upstream.target,
+                                %error,
+                                attempt,
+                                total_attempts,
+                                "stream upstream connect failed"
+                            );
+                            last_error = Some(anyhow::Error::new(error).context(format!(
+                                "failed to connect to upstream {}",
+                                upstream.target
+                            )));
+                        }
+                    }
                 }
             }
+            // Only fall back to trying all upstreams if the `only_healthy` pass skipped every
+            // candidate due to a concurrent unhealthy flip between the pre-scan and loop.
+            if attempt > 0 || !only_healthy {
+                break;
+            }
+            only_healthy = false;
         }
         Err(last_error.unwrap_or_else(|| anyhow!("failed to connect to any upstream")))
     }
@@ -1159,7 +1338,7 @@ fn poll_direction<R, W>(
     writer: &mut W,
     cx: &mut TaskContext<'_>,
     scratch: &mut [MaybeUninit<u8>; SCRATCH_BUF_SIZE],
-    activity: &mut bool,
+    bytes_written: &mut u64,
 ) -> io::Result<DirOutcome>
 where
     R: AsyncRead + Unpin,
@@ -1175,7 +1354,7 @@ where
                 Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(n)) => {
                     dir.written += n;
-                    *activity = true;
+                    *bytes_written += n as u64;
                 }
                 Poll::Ready(Err(err)) => return Err(err),
                 Poll::Pending => return Ok(DirOutcome::Pending),
@@ -1229,7 +1408,7 @@ where
                         Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                         Poll::Ready(Ok(n)) => {
                             offset += n;
-                            *activity = true;
+                            *bytes_written += n as u64;
                         }
                         Poll::Ready(Err(err)) => return Err(err),
                         Poll::Pending => {
@@ -1489,7 +1668,7 @@ mod linux_splice {
         reader: &mut TcpStream,
         writer: &mut TcpStream,
         cx: &mut TaskContext<'_>,
-        activity: &mut bool,
+        bytes_written: &mut u64,
     ) -> io::Result<SpliceOutcome> {
         if dir.write_shutdown {
             return Ok(SpliceOutcome::Dir(DirOutcome::Done));
@@ -1503,7 +1682,7 @@ mod linux_splice {
                     Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                     Poll::Ready(Ok(n)) => {
                         dir.written += n;
-                        *activity = true;
+                        *bytes_written += n as u64;
                     }
                     Poll::Ready(Err(err)) => return Err(err),
                     Poll::Pending => return Ok(SpliceOutcome::Dir(DirOutcome::Pending)),
@@ -1583,7 +1762,7 @@ mod linux_splice {
                             }
                             Ok(written) => {
                                 in_pipe -= written;
-                                *activity = true;
+                                *bytes_written += written as u64;
                             }
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                                 drain_pipe_to_vec(pipe_read_fd, in_pipe, &mut dir.pending)?;
@@ -1643,16 +1822,41 @@ mod linux_splice {
     }
 }
 
+#[inline]
+fn flush_stream_bytes(bytes_in: &mut u64, bytes_out: &mut u64) {
+    let metrics = crate::metrics::global();
+    if *bytes_in > 0 {
+        metrics
+            .total_stream_bytes_in
+            .fetch_add(*bytes_in, Ordering::Relaxed);
+        *bytes_in = 0;
+    }
+    if *bytes_out > 0 {
+        metrics
+            .total_stream_bytes_out
+            .fetch_add(*bytes_out, Ordering::Relaxed);
+        *bytes_out = 0;
+    }
+}
+
 struct BiCopy<'a, A, B> {
     client: &'a mut A,
     upstream: &'a mut B,
     c2u: Direction,
     u2c: Direction,
+    bytes_in: u64,
+    bytes_out: u64,
     tick: Duration,
     max_quiet_ticks: u32,
     quiet_ticks: u32,
     activity: bool,
     sleep: Pin<&'a mut Sleep>,
+}
+
+impl<A, B> Drop for BiCopy<'_, A, B> {
+    fn drop(&mut self) {
+        flush_stream_bytes(&mut self.bytes_in, &mut self.bytes_out);
+    }
 }
 
 impl<A, B> Future for BiCopy<'_, A, B>
@@ -1665,7 +1869,7 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let mut scratch = [MaybeUninit::<u8>::uninit(); SCRATCH_BUF_SIZE];
-        let mut made_progress = false;
+        let before = this.bytes_in.wrapping_add(this.bytes_out);
 
         let c2u = poll_direction(
             &mut this.c2u,
@@ -1673,7 +1877,7 @@ where
             this.upstream,
             cx,
             &mut scratch,
-            &mut made_progress,
+            &mut this.bytes_in,
         )?;
         let u2c = poll_direction(
             &mut this.u2c,
@@ -1681,14 +1885,18 @@ where
             this.client,
             cx,
             &mut scratch,
-            &mut made_progress,
+            &mut this.bytes_out,
         )?;
+
+        let made_progress = this.bytes_in.wrapping_add(this.bytes_out) != before;
 
         finish_bicopy_poll(
             c2u,
             u2c,
             &mut this.c2u,
             &mut this.u2c,
+            &mut this.bytes_in,
+            &mut this.bytes_out,
             made_progress,
             &mut this.activity,
             &mut this.quiet_ticks,
@@ -1718,6 +1926,8 @@ struct BiCopyTcp<'a> {
     upstream: &'a mut TcpStream,
     c2u: Direction,
     u2c: Direction,
+    bytes_in: u64,
+    bytes_out: u64,
     splice: SpliceState,
     tick: Duration,
     max_quiet_ticks: u32,
@@ -1727,12 +1937,19 @@ struct BiCopyTcp<'a> {
 }
 
 #[cfg(target_os = "linux")]
+impl Drop for BiCopyTcp<'_> {
+    fn drop(&mut self) {
+        flush_stream_bytes(&mut self.bytes_in, &mut self.bytes_out);
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Future for BiCopyTcp<'_> {
     type Output = Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let mut made_progress = false;
+        let before = this.bytes_in.wrapping_add(this.bytes_out);
 
         let (c2u, u2c) = if matches!(this.splice, SpliceState::Active { .. }) {
             let c2u = match linux_splice::poll_direction_splice(
@@ -1740,7 +1957,7 @@ impl Future for BiCopyTcp<'_> {
                 this.client,
                 this.upstream,
                 cx,
-                &mut made_progress,
+                &mut this.bytes_in,
             )? {
                 linux_splice::SpliceOutcome::Dir(outcome) => outcome,
                 linux_splice::SpliceOutcome::Fallback => {
@@ -1752,7 +1969,7 @@ impl Future for BiCopyTcp<'_> {
                         this.upstream,
                         cx,
                         &mut scratch,
-                        &mut made_progress,
+                        &mut this.bytes_in,
                     )?
                 }
             };
@@ -1764,7 +1981,7 @@ impl Future for BiCopyTcp<'_> {
                     this.client,
                     cx,
                     &mut scratch,
-                    &mut made_progress,
+                    &mut this.bytes_out,
                 )?
             } else {
                 match linux_splice::poll_direction_splice(
@@ -1772,7 +1989,7 @@ impl Future for BiCopyTcp<'_> {
                     this.upstream,
                     this.client,
                     cx,
-                    &mut made_progress,
+                    &mut this.bytes_out,
                 )? {
                     linux_splice::SpliceOutcome::Dir(outcome) => outcome,
                     linux_splice::SpliceOutcome::Fallback => {
@@ -1784,7 +2001,7 @@ impl Future for BiCopyTcp<'_> {
                             this.client,
                             cx,
                             &mut scratch,
-                            &mut made_progress,
+                            &mut this.bytes_out,
                         )?
                     }
                 }
@@ -1798,7 +2015,7 @@ impl Future for BiCopyTcp<'_> {
                 this.upstream,
                 cx,
                 &mut scratch,
-                &mut made_progress,
+                &mut this.bytes_in,
             )?;
             let u2c = poll_direction(
                 &mut this.u2c,
@@ -1806,7 +2023,7 @@ impl Future for BiCopyTcp<'_> {
                 this.client,
                 cx,
                 &mut scratch,
-                &mut made_progress,
+                &mut this.bytes_out,
             )?;
             if matches!(this.splice, SpliceState::Userspace)
                 && (this.c2u.full_reads >= SPLICE_PROMOTE_READS
@@ -1819,11 +2036,15 @@ impl Future for BiCopyTcp<'_> {
             (c2u, u2c)
         };
 
+        let made_progress = this.bytes_in.wrapping_add(this.bytes_out) != before;
+
         finish_bicopy_poll(
             c2u,
             u2c,
             &mut this.c2u,
             &mut this.u2c,
+            &mut this.bytes_in,
+            &mut this.bytes_out,
             made_progress,
             &mut this.activity,
             &mut this.quiet_ticks,
@@ -1842,6 +2063,8 @@ fn finish_bicopy_poll(
     u2c: DirOutcome,
     c2u_dir: &mut Direction,
     u2c_dir: &mut Direction,
+    bytes_in: &mut u64,
+    bytes_out: &mut u64,
     made_progress: bool,
     activity: &mut bool,
     quiet_ticks: &mut u32,
@@ -1864,6 +2087,7 @@ fn finish_bicopy_poll(
     }
 
     while sleep.as_mut().poll(cx).is_ready() {
+        flush_stream_bytes(bytes_in, bytes_out);
         if *activity {
             *activity = false;
             *quiet_ticks = 0;
@@ -1900,6 +2124,7 @@ async fn copy_bidirectional_relay(
     client: &mut TcpStream,
     upstream: &mut RelayStream,
     idle: Duration,
+    initial_bytes_in: u64,
 ) -> Result<()> {
     let (tick, max_quiet_ticks) = idle_tick_schedule(idle);
     let sleep = tokio::time::sleep(tick);
@@ -1913,6 +2138,8 @@ async fn copy_bidirectional_relay(
                     upstream,
                     c2u: Direction::new(),
                     u2c: Direction::new(),
+                    bytes_in: initial_bytes_in,
+                    bytes_out: 0,
                     splice: SpliceState::Userspace,
                     tick,
                     max_quiet_ticks,
@@ -1929,6 +2156,8 @@ async fn copy_bidirectional_relay(
                     upstream,
                     c2u: Direction::new(),
                     u2c: Direction::new(),
+                    bytes_in: initial_bytes_in,
+                    bytes_out: 0,
                     tick,
                     max_quiet_ticks,
                     quiet_ticks: 0,
@@ -1945,6 +2174,8 @@ async fn copy_bidirectional_relay(
                 upstream,
                 c2u: Direction::new(),
                 u2c: Direction::new(),
+                bytes_in: initial_bytes_in,
+                bytes_out: 0,
                 tick,
                 max_quiet_ticks,
                 quiet_ticks: 0,
@@ -1972,6 +2203,8 @@ async fn copy_bidirectional_idle(
             upstream,
             c2u: Direction::new(),
             u2c: Direction::new(),
+            bytes_in: 0,
+            bytes_out: 0,
             splice: SpliceState::Userspace,
             tick,
             max_quiet_ticks,
@@ -1988,6 +2221,8 @@ async fn copy_bidirectional_idle(
             upstream,
             c2u: Direction::new(),
             u2c: Direction::new(),
+            bytes_in: 0,
+            bytes_out: 0,
             tick,
             max_quiet_ticks,
             quiet_ticks: 0,
@@ -2653,7 +2888,7 @@ mod tests {
         client.write_all(&[0x11; 1024]).await.unwrap();
         let mut dir = Direction::new();
         let mut scratch = [MaybeUninit::<u8>::uninit(); SCRATCH_BUF_SIZE];
-        let mut activity = false;
+        let mut bytes_written = 0u64;
         let waker = std::task::Waker::noop();
         let mut cx = TaskContext::from_waker(waker);
         let mut received = [0u8; 1024];
@@ -2663,7 +2898,7 @@ mod tests {
         });
         // Poll until the 1024 bytes are forwarded.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !activity {
+        while bytes_written == 0 {
             assert!(Instant::now() < deadline);
             poll_direction(
                 &mut dir,
@@ -2671,7 +2906,7 @@ mod tests {
                 &mut writer,
                 &mut cx,
                 &mut scratch,
-                &mut activity,
+                &mut bytes_written,
             )
             .unwrap();
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2699,7 +2934,7 @@ mod tests {
                 &mut writer,
                 &mut cx,
                 &mut scratch,
-                &mut activity,
+                &mut bytes_written,
             )
             .unwrap();
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2715,12 +2950,293 @@ mod tests {
                 &mut writer,
                 &mut cx,
                 &mut scratch,
-                &mut activity,
+                &mut bytes_written,
             )
             .unwrap();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(drain_bulk.await.unwrap(), bulk);
+    }
+
+    #[tokio::test]
+    async fn adversarial_tls_client_hello_corpus_never_panics() {
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // 1) Pure parser fuzzing across 600 truncated/malformed/boundary ClientHello bodies.
+        let valid = build_client_hello_with_extensions(&sni_extension_bytes(b"fuzz.example.com"));
+        for cut in 0..valid.len() {
+            let _ = parse_client_hello(&valid[..cut]);
+        }
+        for i in 0..600 {
+            let len = (next_u64() as usize) % 256;
+            let mut buf = Vec::with_capacity(len + 8);
+            if i % 3 == 0 {
+                // Handshake type ClientHello (1) + 3-byte length matching `len`
+                buf.push(1);
+                buf.extend_from_slice(&(len as u32).to_be_bytes()[1..]);
+            }
+            for _ in 0..len {
+                buf.push((next_u64() & 0xFF) as u8);
+            }
+            let _ = parse_client_hello(&buf);
+        }
+
+        // 2) Full async `read_sni` over TCP sockets with malformed/truncated/1-byte-fragmented records.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for i in 0..40 {
+            let mut wire = Vec::new();
+            match i % 5 {
+                0 => {
+                    let body_len = ((next_u64() as usize) % 128).max(1);
+                    wire.extend_from_slice(&[22, 3, (next_u64() % 5) as u8]);
+                    wire.extend_from_slice(&(body_len as u16).to_be_bytes());
+                    for _ in 0..body_len {
+                        wire.push((next_u64() & 0xFF) as u8);
+                    }
+                }
+                1 => {
+                    wire.extend_from_slice(&[22, 3, 1, 0, 100, 1, 0, 0, 96, 3, 3, 0, 0, 0, 0]);
+                }
+                2 => {
+                    wire.extend_from_slice(&[22, 3, 3, 0xFF, 0xFF, 1, 0, 0, 0]);
+                }
+                3 => {
+                    let cut = ((next_u64() as usize) % valid.len()).max(1);
+                    wire.extend_from_slice(&[22, 3, 1]);
+                    wire.extend_from_slice(&(cut as u16).to_be_bytes());
+                    wire.extend_from_slice(&valid[..cut]);
+                }
+                _ => {
+                    let len = (next_u64() as usize) % 64;
+                    for _ in 0..len {
+                        wire.push((next_u64() & 0xFF) as u8);
+                    }
+                }
+            }
+            let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut client, (mut server, _)) = (client.unwrap(), accepted.unwrap());
+            let writer = tokio::spawn(async move {
+                if i < 5 {
+                    for b in &wire {
+                        if client.write_all(&[*b]).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = client.write_all(&wire).await;
+                }
+                let _ = client.shutdown().await;
+            });
+            let mut prefix = BytesMut::new();
+            let _ = read_sni(&mut server, &mut prefix, 16384).await;
+            let _ = writer.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_circuit_breaker_skips_dead_upstream_and_recovers_after_cooldown() {
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = live.accept().await.unwrap();
+                let mut buf = [0u8; 4];
+                sock.read_exact(&mut buf).await.unwrap();
+                sock.write_all(b"live").await.unwrap();
+            }
+        });
+
+        let proxy = StreamProxy::try_new(StreamConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: StreamMode::Tcp,
+            routes: vec![crate::config::StreamRouteConfig {
+                upstreams: vec![dead_addr.to_string(), live_addr.to_string()],
+                fail_duration_secs: Some(1),
+                max_fails: 1,
+                ..Default::default()
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 5,
+            max_handshake_bytes: 16384,
+        })
+        .unwrap();
+
+        let route = &proxy.routes[0];
+        let (mut s1, target1) = proxy.connect_upstream(route).await.unwrap();
+        assert_eq!(target1.to_string(), live_addr.to_string());
+        assert!(
+            !route.upstreams[0].is_healthy(proxy.elapsed_ms()),
+            "dead upstream should enter passive cooldown after max_fails=1"
+        );
+        s1.write_all(b"ping").await.unwrap();
+        let mut out = [0u8; 4];
+        s1.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"live");
+        drop(s1);
+
+        for _ in 0..2 {
+            let (mut s, target) = proxy.connect_upstream(route).await.unwrap();
+            assert_eq!(target.to_string(), live_addr.to_string());
+            s.write_all(b"ping").await.unwrap();
+            s.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"live");
+        }
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(route.upstreams[0].is_healthy(proxy.elapsed_ms()));
+
+        let future_until = proxy.elapsed_ms() + 60_000;
+        for u in &route.upstreams {
+            u.unhealthy_until_ms.store(future_until, Ordering::Relaxed);
+        }
+        let (mut s_recover, target_recover) = proxy.connect_upstream(route).await.unwrap();
+        assert_eq!(target_recover.to_string(), live_addr.to_string());
+        assert!(
+            route.upstreams[1].is_healthy(proxy.elapsed_ms()),
+            "successful connect must clear cooldown"
+        );
+        s_recover.write_all(b"ping").await.unwrap();
+        s_recover.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"live");
+
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_health_checks_track_upstream_availability_and_stop_on_cancel() {
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let live_accept = tokio::spawn(async move {
+            loop {
+                if live.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let proxy = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                mode: StreamMode::Tcp,
+                routes: vec![crate::config::StreamRouteConfig {
+                    upstreams: vec![dead_addr.to_string(), live_addr.to_string()],
+                    health_interval_secs: Some(1),
+                    health_timeout_secs: Some(1),
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 5,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap(),
+        );
+
+        let cancel = CancellationToken::new();
+        proxy.spawn_health_checks(&cancel);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while proxy.routes[0].upstreams[0]
+            .active_healthy
+            .load(Ordering::Relaxed)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "active health check did not mark dead upstream unhealthy"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            proxy.routes[0].upstreams[1]
+                .active_healthy
+                .load(Ordering::Relaxed)
+        );
+
+        cancel.cancel();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&proxy) > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "health check task did not exit on cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        live_accept.abort();
+    }
+
+    #[tokio::test]
+    async fn active_health_checks_probe_upstreams_concurrently() {
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let live_accept = tokio::spawn(async move {
+            loop {
+                if live.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let proxy = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                mode: StreamMode::Tcp,
+                routes: vec![crate::config::StreamRouteConfig {
+                    upstreams: vec![dead_addr.to_string(), live_addr.to_string()],
+                    health_interval_secs: Some(1),
+                    health_timeout_secs: Some(1),
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 5,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap(),
+        );
+        proxy.routes[0].upstreams[1]
+            .active_healthy
+            .store(false, Ordering::Relaxed);
+
+        let cancel = CancellationToken::new();
+        proxy.spawn_health_checks(&cancel);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !proxy.routes[0].upstreams[1]
+            .active_healthy
+            .load(Ordering::Relaxed)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "concurrent health probe did not restore healthy upstream"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&proxy) > 1 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        live_accept.abort();
     }
 
     #[cfg(target_os = "linux")]

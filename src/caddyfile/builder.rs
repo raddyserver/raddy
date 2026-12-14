@@ -14,8 +14,8 @@ use crate::config::{
 };
 
 use crate::routes::{
-    ErrorRoute, HttpAction, HttpRoute, RegexpMatcher, RequestMatcher, ResponseCondition,
-    ResponseHeader, TryFilesPolicy, validate_match_path,
+    ErrorRoute, HttpAction, HttpRoute, RateLimitConfig, RegexpMatcher, RequestMatcher,
+    ResponseCondition, ResponseHeader, TryFilesPolicy, validate_match_path,
 };
 
 use super::{
@@ -211,6 +211,40 @@ impl Builder {
                 no_children(directive)?;
                 one_arg(directive)?;
                 self.config.max_connections = parse_number(args[0], &directive.args[0])?;
+            }
+            "max_connections_per_ip" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.max_connections_per_ip = parse_number(args[0], &directive.args[0])?;
+            }
+            "metrics_addr" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                let addr = parse_listen(args[0], &directive.args[0])?;
+                if addr.port() == 0 {
+                    return Err(at(
+                        &directive.args[0],
+                        "metrics_addr port must be in 1..65535",
+                    ));
+                }
+                self.config.metrics_addr = Some(addr);
+            }
+            "access_log" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.access_log = match args[0] {
+                    "off" => crate::config::AccessLogMode::Off,
+                    "stdout" => crate::config::AccessLogMode::Stdout,
+                    "stderr" => crate::config::AccessLogMode::Stderr,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported access_log mode {other:?}; expected off, stdout, or stderr"
+                            ),
+                        ));
+                    }
+                };
             }
             "request_timeout" => {
                 no_children(directive)?;
@@ -543,11 +577,15 @@ impl Builder {
                             "only one proxy is allowed per stream block",
                         ));
                     }
-                    let (upstreams, proxy_protocol) = layer4_upstreams(child)?;
+                    let parsed = layer4_upstreams(child)?;
                     default_route = Some(StreamRouteConfig {
                         sni: address.sni.clone(),
-                        upstreams,
-                        proxy_protocol,
+                        upstreams: parsed.upstreams,
+                        proxy_protocol: parsed.proxy_protocol,
+                        fail_duration_secs: parsed.fail_duration_secs,
+                        max_fails: parsed.max_fails,
+                        health_interval_secs: parsed.health_interval_secs,
+                        health_timeout_secs: parsed.health_timeout_secs,
                         ..StreamRouteConfig::default()
                     });
                 }
@@ -753,6 +791,28 @@ impl Builder {
                     HttpAction::Rewrite {
                         to: target.text.clone(),
                     }
+                }
+                "rate_limit" => {
+                    no_children(directive)?;
+                    let [requests_tok, window_tok] = args else {
+                        return Err(at(
+                            &directive.name,
+                            "rate_limit expects [<matcher>] <requests> <window>",
+                        ));
+                    };
+                    let requests: u32 = parse_number(&requests_tok.text, requests_tok)?;
+                    let duration = parse_duration(&window_tok.text)
+                        .map_err(|message| at(window_tok, message))?;
+                    if duration.subsec_nanos() != 0 {
+                        return Err(at(
+                            window_tok,
+                            "rate_limit window requires a whole number of seconds",
+                        ));
+                    }
+                    HttpAction::RateLimit(RateLimitConfig {
+                        requests,
+                        window_secs: duration.as_secs(),
+                    })
                 }
                 "try_files" => {
                     let policy = match directive.children.as_slice() {
@@ -1072,6 +1132,18 @@ impl Builder {
                             no_children(child)?;
                             site.proxy.health_timeout_secs = Some(duration_arg(child)?);
                         }
+                        "fail_duration" => {
+                            no_children(child)?;
+                            one_arg(child)?;
+                            let secs = if child_args[0] == "off" {
+                                0
+                            } else {
+                                duration_arg(child)?
+                            };
+                            if site.proxy.fail_duration_secs.replace(secs).is_some() {
+                                return Err(at(&child.name, "duplicate fail_duration"));
+                            }
+                        }
                         "proxy_protocol" => {
                             set_proxy_protocol(child, &mut site.proxy.proxy_protocol)?
                         }
@@ -1302,7 +1374,7 @@ impl Builder {
                             ));
                         }
                     };
-                    let (upstreams, proxy_protocol) = layer4_upstreams(proxy)?;
+                    let proxy_cfg = layer4_upstreams(proxy)?;
                     if let Some(matcher_name) = matcher {
                         let parsed = matchers.get(matcher_name).ok_or_else(|| {
                             anyhow!(
@@ -1316,26 +1388,38 @@ impl Builder {
                             for pattern in &parsed.sni {
                                 stream.routes.push(StreamRouteConfig {
                                     sni: Some(pattern.clone()),
-                                    upstreams: upstreams.clone(),
-                                    proxy_protocol,
+                                    upstreams: proxy_cfg.upstreams.clone(),
+                                    proxy_protocol: proxy_cfg.proxy_protocol,
                                     remote_ip: parsed.remote_ip.clone(),
                                     remote_ip_file: parsed.remote_ip_file.clone(),
+                                    fail_duration_secs: proxy_cfg.fail_duration_secs,
+                                    max_fails: proxy_cfg.max_fails,
+                                    health_interval_secs: proxy_cfg.health_interval_secs,
+                                    health_timeout_secs: proxy_cfg.health_timeout_secs,
                                 });
                             }
                         } else {
                             stream.routes.push(StreamRouteConfig {
                                 sni: None,
-                                upstreams,
-                                proxy_protocol,
+                                upstreams: proxy_cfg.upstreams,
+                                proxy_protocol: proxy_cfg.proxy_protocol,
                                 remote_ip: parsed.remote_ip.clone(),
                                 remote_ip_file: parsed.remote_ip_file.clone(),
+                                fail_duration_secs: proxy_cfg.fail_duration_secs,
+                                max_fails: proxy_cfg.max_fails,
+                                health_interval_secs: proxy_cfg.health_interval_secs,
+                                health_timeout_secs: proxy_cfg.health_timeout_secs,
                             });
                         }
                     } else {
                         stream.routes.push(StreamRouteConfig {
                             sni: None,
-                            upstreams,
-                            proxy_protocol,
+                            upstreams: proxy_cfg.upstreams,
+                            proxy_protocol: proxy_cfg.proxy_protocol,
+                            fail_duration_secs: proxy_cfg.fail_duration_secs,
+                            max_fails: proxy_cfg.max_fails,
+                            health_interval_secs: proxy_cfg.health_interval_secs,
+                            health_timeout_secs: proxy_cfg.health_timeout_secs,
                             ..StreamRouteConfig::default()
                         });
                     }
@@ -1434,9 +1518,7 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
             ));
         }
     }
-    let mut upstreams = Vec::new();
-    let mut proxy_protocol = None;
-    let mut proxy_seen = false;
+    let mut parsed_proxy: Option<ParsedLayer4Proxy> = None;
     for child in &directive.children {
         let child_args = strings(&child.args);
         match child.name.text.as_str() {
@@ -1456,14 +1538,13 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
                 remote_ip_file.push(resolve_source_path(&child.args[0]));
             }
             "proxy" => {
-                if proxy_seen {
+                if parsed_proxy.is_some() {
                     return Err(at(
                         &child.name,
                         "only one proxy is allowed per stream handle block",
                     ));
                 }
-                proxy_seen = true;
-                (upstreams, proxy_protocol) = layer4_upstreams(child)?;
+                parsed_proxy = Some(layer4_upstreams(child)?);
             }
             option => {
                 return Err(at(
@@ -1473,7 +1554,10 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
             }
         }
     }
-    if !proxy_seen || upstreams.is_empty() {
+    let Some(proxy_cfg) = parsed_proxy else {
+        return Err(at(&directive.name, "stream handle block requires proxy"));
+    };
+    if proxy_cfg.upstreams.is_empty() {
         return Err(at(&directive.name, "stream handle block requires proxy"));
     }
     if remote_ip.is_empty() && remote_ip_file.is_empty() {
@@ -1484,10 +1568,14 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
     }
     Ok(StreamRouteConfig {
         sni,
-        upstreams,
-        proxy_protocol,
+        upstreams: proxy_cfg.upstreams,
+        proxy_protocol: proxy_cfg.proxy_protocol,
         remote_ip,
         remote_ip_file,
+        fail_duration_secs: proxy_cfg.fail_duration_secs,
+        max_fails: proxy_cfg.max_fails,
+        health_interval_secs: proxy_cfg.health_interval_secs,
+        health_timeout_secs: proxy_cfg.health_timeout_secs,
     })
 }
 
@@ -1611,9 +1699,16 @@ fn parse_tls_matcher_rule(
     Ok(names)
 }
 
-fn layer4_upstreams(
-    directive: &Directive,
-) -> Result<(Vec<String>, Option<crate::proxy_protocol::Version>)> {
+struct ParsedLayer4Proxy {
+    upstreams: Vec<String>,
+    proxy_protocol: Option<crate::proxy_protocol::Version>,
+    fail_duration_secs: Option<u64>,
+    max_fails: u32,
+    health_interval_secs: Option<u64>,
+    health_timeout_secs: Option<u64>,
+}
+
+fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
     if directive.name.text != "proxy" {
         return Err(at(
             &directive.name,
@@ -1625,6 +1720,10 @@ fn layer4_upstreams(
         .map(|upstream| tcp_upstream(upstream, &directive.name))
         .collect::<Result<Vec<_>>>()?;
     let mut proxy_protocol = None;
+    let mut fail_duration_secs = None;
+    let mut max_fails: Option<u32> = None;
+    let mut health_interval_secs = None;
+    let mut health_timeout_secs = None;
     for child in &directive.children {
         let args = strings(&child.args);
         match child.name.text.as_str() {
@@ -1657,6 +1756,49 @@ fn layer4_upstreams(
                 }
             }
             "proxy_protocol" => set_proxy_protocol(child, &mut proxy_protocol)?,
+            "fail_duration" => {
+                no_children(child)?;
+                one_arg(child)?;
+                let secs = if args[0] == "off" {
+                    0
+                } else {
+                    duration_arg(child)?
+                };
+                if fail_duration_secs.replace(secs).is_some() {
+                    return Err(at(&child.name, "duplicate fail_duration"));
+                }
+            }
+            "max_fails" => {
+                no_children(child)?;
+                one_arg(child)?;
+                let count: u32 = parse_number(args[0], &child.args[0])?;
+                if count == 0 {
+                    return Err(at(&child.args[0], "max_fails must be at least 1"));
+                }
+                if max_fails.replace(count).is_some() {
+                    return Err(at(&child.name, "duplicate max_fails"));
+                }
+            }
+            "health_interval" => {
+                no_children(child)?;
+                let secs = duration_arg(child)?;
+                if secs == 0 {
+                    return Err(at(&child.args[0], "health_interval must be positive"));
+                }
+                if health_interval_secs.replace(secs).is_some() {
+                    return Err(at(&child.name, "duplicate health_interval"));
+                }
+            }
+            "health_timeout" => {
+                no_children(child)?;
+                let secs = duration_arg(child)?;
+                if secs == 0 {
+                    return Err(at(&child.args[0], "health_timeout must be positive"));
+                }
+                if health_timeout_secs.replace(secs).is_some() {
+                    return Err(at(&child.name, "duplicate health_timeout"));
+                }
+            }
             "lb_policy" if args == ["round_robin"] && child.children.is_empty() => {}
             option => {
                 return Err(at(
@@ -1669,7 +1811,14 @@ fn layer4_upstreams(
     if upstreams.is_empty() {
         return Err(at(&directive.name, "proxy requires at least one upstream"));
     }
-    Ok((upstreams, proxy_protocol))
+    Ok(ParsedLayer4Proxy {
+        upstreams,
+        proxy_protocol,
+        fail_duration_secs,
+        max_fails: max_fails.unwrap_or(1),
+        health_interval_secs,
+        health_timeout_secs,
+    })
 }
 
 fn set_proxy_protocol(
@@ -2152,6 +2301,7 @@ fn needs_http_routes(directive: &Directive) -> bool {
                 | "rewrite"
                 | "try_files"
                 | "error"
+                | "rate_limit"
         )
         || name == "header"
             && (directive.args.len() > 2
@@ -2475,15 +2625,16 @@ fn route_headers(directive: &Directive, args: &[Token]) -> Result<HttpAction> {
 
 fn route_order(action: &HttpAction) -> u8 {
     match action {
-        HttpAction::Header { .. } => 0,
-        HttpAction::Rewrite { .. } => 1,
-        HttpAction::TryFiles { .. } => 2,
-        HttpAction::Handle { .. } => 3,
-        HttpAction::Route { .. } => 4,
-        HttpAction::Error { .. } => 5,
-        HttpAction::Respond { .. } => 6,
-        HttpAction::ReverseProxy { .. } => 7,
-        HttpAction::FileServer { .. } => 8,
+        HttpAction::RateLimit(_) => 0,
+        HttpAction::Header { .. } => 1,
+        HttpAction::Rewrite { .. } => 2,
+        HttpAction::TryFiles { .. } => 3,
+        HttpAction::Handle { .. } => 4,
+        HttpAction::Route { .. } => 5,
+        HttpAction::Error { .. } => 6,
+        HttpAction::Respond { .. } => 7,
+        HttpAction::ReverseProxy { .. } => 8,
+        HttpAction::FileServer { .. } => 9,
     }
 }
 

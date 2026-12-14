@@ -279,8 +279,18 @@ async fn run_server(path: &Path, config: Config, grace: Duration) -> Result<()> 
                     _ = reload.recv() => {
                         let result = async { runtime.apply(Config::load(path).await?).await }.await;
                         match result {
-                            Ok(()) => tracing::info!(config = %path.display(), "configuration reloaded"),
-                            Err(error) => tracing::warn!(config = %path.display(), error = %format_args!("{error:#}"), "reload rejected; keeping active configuration"),
+                            Ok(()) => {
+                                raddy::metrics::global()
+                                    .total_reloads_ok
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                tracing::info!(config = %path.display(), "configuration reloaded");
+                            }
+                            Err(error) => {
+                                raddy::metrics::global()
+                                    .total_reloads_err
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                tracing::warn!(config = %path.display(), error = %format_args!("{error:#}"), "reload rejected; keeping active configuration");
+                            }
                         }
                     }
                 }

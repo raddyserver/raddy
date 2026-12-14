@@ -388,9 +388,28 @@ pub struct HttpRoute {
     pub action: HttpAction,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RateLimitConfig {
+    pub requests: u32,
+    pub window_secs: u64,
+}
+
+impl RateLimitConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.requests == 0 {
+            bail!("rate_limit requests must be at least 1");
+        }
+        if self.window_secs == 0 {
+            bail!("rate_limit window_secs must be at least 1");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HttpAction {
+    RateLimit(RateLimitConfig),
     Handle {
         routes: Vec<HttpRoute>,
         strip_prefix: Option<String>,
@@ -556,6 +575,7 @@ pub(crate) fn validate_routes(routes: &[HttpRoute], depth: usize) -> Result<()> 
     for route in routes {
         route.matcher.validate()?;
         match &route.action {
+            HttpAction::RateLimit(cfg) => cfg.validate()?,
             HttpAction::Handle {
                 routes,
                 strip_prefix,
@@ -888,5 +908,54 @@ mod tests {
         assert!(invalid.validate().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rate_limit_action_validates_and_round_trips_through_json() {
+        let route = HttpRoute {
+            matcher: RequestMatcher {
+                paths: vec!["/api/*".to_owned()],
+                ..RequestMatcher::default()
+            },
+            action: HttpAction::RateLimit(RateLimitConfig {
+                requests: 100,
+                window_secs: 60,
+            }),
+        };
+        validate_routes(std::slice::from_ref(&route), 0).unwrap();
+
+        let json = serde_json::to_string(&route).unwrap();
+        assert!(json.contains("\"type\":\"rate_limit\""), "{json}");
+        let decoded: HttpRoute = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.matcher.paths, vec!["/api/*"]);
+        match decoded.action {
+            HttpAction::RateLimit(cfg) => {
+                assert_eq!(
+                    cfg,
+                    RateLimitConfig {
+                        requests: 100,
+                        window_secs: 60
+                    }
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        for bad in [
+            RateLimitConfig {
+                requests: 0,
+                window_secs: 60,
+            },
+            RateLimitConfig {
+                requests: 10,
+                window_secs: 0,
+            },
+        ] {
+            let route = HttpRoute {
+                matcher: RequestMatcher::default(),
+                action: HttpAction::RateLimit(bad),
+            };
+            assert!(validate_routes(&[route], 0).is_err(), "{bad:?}");
+        }
     }
 }
