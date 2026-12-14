@@ -4,6 +4,34 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.2] - 2026-12-14
+
+### Added
+
+- **Dynamic `header_up` / `header_down` placeholder expansion**: Expanded Caddy-compatible placeholders (`{client_ip}`, `{http.vars.client_ip}`, `{remote_host}`, `{http.request.remote.host}`, `{host}`, `{http.request.host}`, `{scheme}`, `{http.request.scheme}`, `{method}`, `{http.request.method}`, `{path}`, `{http.request.uri.path}`, `{query}`, `{http.request.uri.query}`, `{uri}`, `{http.request.uri}`, `{upstream_hostport}`, `{http.reverse_proxy.upstream.hostport}`, and `{http.request.header.<Name>}`) in `header_up` and `header_down` across HTTP/1.1, `h2c`, and WebSocket upgrades, keeping `{client_ip}` and `{remote_host}` on the `http1_proxy_fast` path and rejecting unknown or unterminated `{...}` placeholders at config validation.
+- **Caddy v2 portability aliases**:
+  - Accepted global `{ servers { trusted_proxies ...; trusted_proxies_file ...; client_ip_headers ... } }` block syntax alongside top-level global options.
+  - Accepted `flush_interval -1` (as well as `0` / `0s`) as a no-op inside `reverse_proxy` (Raddy always streams unbuffered; positive buffered intervals are rejected).
+  - Accepted `transport http { versions h2c 2 }` and `versions 2 h2c` alongside `versions h2c`.
+  - Accepted `0s` / `0` (JSON `0`) identically to `off` for `h2_keepalive_interval`, `response_header_timeout`, and Layer 4 `idle_timeout` / global `stream_idle_timeout`.
+
+### Changed
+
+- **Caddy-compatible long-lived tunnel timeouts**:
+  - Changed HTTP `reverse_proxy` `stream_idle_timeout` default to **`off`** (disabled once upstream response headers arrive, so quiet XHTTP, gRPC, and SSE tunnels never disconnect at 60s), while `response_header_timeout` continues to default to global `request_timeout` (`60s`) and now also accepts `off` / `0s`. When an explicit `stream_idle_timeout` is configured, active upload traffic on the same exchange still extends it.
+  - Enabled disabling Layer 4 `idle_timeout` (`off` / `0s`, JSON `idle_timeout_secs: 0`; default remains `300s`), backed by TCP `SO_KEEPALIVE` (`60s` idle / `15s` interval / `4` retries on Linux and macOS) on both client and upstream sockets as well as outbound HTTP upstream sockets.
+- **Trusted proxy `max_connections_per_ip` exemption & forwarding**:
+  - Automatically exempted `trusted_proxies` edge IPs (such as Cloudflare) from `max_connections_per_ip` on HTTP and HTTPS listeners so proxied traffic is not capped at the edge IP while end-users remain capped individually via HTTP `rate_limit`.
+  - Synthesized `X-Forwarded-For: <client_ip>, <peer_ip>` when a trusted proxy sends a configured `client_ip_headers` value (e.g., `CF-Connecting-IP`) without `X-Forwarded-For`, and preserved a valid single incoming `X-Forwarded-Proto` (`http` or `https`) from trusted proxies.
+- **Transport & shutdown resilience**:
+  - Added single unsent-request retry on fresh connections in `h2c_pool` when a pooled HTTP/2 connection resets before the request is sent.
+  - Wired graceful shutdown drain into `proxy_protocol::read` so idle pre-header peers on `proxy_protocol_accept` ports exit promptly during `SIGTERM`/`SIGINT` drain.
+
+### Security
+
+- **Untrusted `client_ip_headers` stripping & `trusted_proxies` validation**: When `trusted_proxies` is configured, requests from untrusted direct peers now have all configured `client_ip_headers` (e.g., `CF-Connecting-IP`) stripped before forwarding upstream while `X-Forwarded-For` is overwritten with the direct peer IP. Config validation now rejects `client_ip_headers` when neither `trusted_proxies` nor `trusted_proxies_file` is configured, and rejects wildcard `/0` CIDRs (including `::ffff:0:0/96` and split `/1` pairs covering all IPv4 or IPv6 space) in both inline and file-backed `trusted_proxies`.
+- **Immediate IP-allowlist rejection & HTTP/2 stream cap**: Rejected non-matching peers on IP-filtered Layer 4 `tls://` listeners immediately before peeking TLS `ClientHello` bytes, and configured inbound HTTP/2 `max_concurrent_streams(512)` to bound per-connection stream fan-out.
+
 ## [0.6.0-rc.1] - 2026-12-14
 
 ### Added
@@ -129,6 +157,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.0-rc.2]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.1...v0.6.0-rc.2
 [0.6.0-rc.1]: https://github.com/rawtls/raddy/compare/v0.5.3...v0.6.0-rc.1
 [0.5.3]: https://github.com/rawtls/raddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/rawtls/raddy/compare/v0.5.1...v0.5.2

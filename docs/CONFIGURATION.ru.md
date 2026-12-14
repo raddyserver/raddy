@@ -142,7 +142,7 @@ CF_API_TOKEN=ваш_токен_Cloudflare
 - `acme_ca`: URL ACME directory; по умолчанию production Let's Encrypt. Для тестирования используйте `https://acme-staging-v02.api.letsencrypt.org/directory`.
 - `data_dir`: ACME accounts и сертификаты, по умолчанию `./raddy-data`.
 - `redirect_http`: перенаправление HTTP на HTTPS, по умолчанию `true`.
-- `request_timeout_secs`: максимальное ожидание заголовков upstream без продвижения загрузки тела запроса, а затем максимальная пауза при чтении тела ответа (по умолчанию `60`). Передача порций тела запроса продлевает ожидание заголовков; после завершения загрузки у upstream есть этот интервал на ответ. TCP-подключение к HTTP-upstream имеет отдельный лимит 10 секунд. Если заголовки уже отправлены клиенту, таймаут прерывает тело вместо отправки нового статуса `504`.
+- `request_timeout_secs`: значение по умолчанию для ожидания заголовков upstream (`response_header_timeout`, по умолчанию `60`). Передача порций тела запроса продлевает ожидание заголовков; после завершения загрузки у upstream есть этот интервал на ответ (`504` при таймауте). После получения заголовков ответа потоковая передача тела по умолчанию **не ограничена по простою** (`stream_idle_timeout off`), если не задан явный `stream_idle_timeout`. TCP-подключение к HTTP-upstream имеет отдельный лимит 10 секунд.
 - `max_header_size`: максимум для HTTP/1 буфера заголовков, по умолчанию `65536`.
 - `max_connections`: общий лимит принятых клиентских TCP-соединений на процесс, включая HTTPS, passthrough и WebSocket после Upgrade. `0` (по умолчанию) отключает лимит. В Raddyfile — глобальная опция `max_connections 4096`. При превышении новые соединения закрываются без HTTP-ответа; reload не прерывает уже принятые потоки и не сбрасывает счётчик. Это не лимит файловых дескрипторов или HTTP/2-потоков; оставляйте запас для соединений к backend. При `EMFILE`/`ENFILE` и временных ошибках нехватки буферов приём новых соединений повторяется после паузы.
 - `static_cache_entries`: максимум записей на один файловый кэш, по умолчанию `1024`; `0` отключает кэш. На Unix запись может содержать тело файла до 16 КиБ: при настройках по умолчанию это до 16 МиБ тел на кэш, без учёта метаданных и активных ответов. Общее число закэшированных дескрипторов файлов ограничено общепроцессным бюджетом FD. Большие файлы передаются потоком.
@@ -208,7 +208,7 @@ tcp://:5432 {
 
 `tls://` — **passthrough**, а не HTTPS termination: Raddy читает ClientHello, выбирает backend и передаёт исходные TLS-байты (подходит для Xray REALITY и других сквозных TLS-бэкендов). Приоритет на общем порту: точный SNI, wildcard на одну DNS-метку, затем `tls://*:port`, затем `tcp://`. Внутри каждого уровня SNI маршруты с фильтром IP (`handle remote_ip` / `remote_ip_file`) проверяются в порядке объявления раньше безусловного маршрута. Одинаковый безусловный шаблон одновременно в `tls://` и HTTPS запрещён, но `tls://` маршрут с IP-фильтром может разделять SNI с HTTPS-сайтом: клиенты с несовпадающим IP переходят на HTTPS-терминацию (и используют быстрый путь `HttpsDirect` без `peek`, если ни один passthrough/TCP-маршрут не подходит для их IP). Обычный TCP или полноценный ClientHello без подходящего маршрута попадает в TCP fallback, если он настроен. Невалидный или незавершённый ClientHello не переключается на TCP. Если клиент ничего не отправляет, TCP fallback получает соединение после таймаута распознавания TLS (по умолчанию 10 с); для протоколов, где сервер говорит первым, лучше использовать отдельный порт.
 
-Внутри `proxy` (в `tls://`, `tcp://` и `layer4`) можно перечислять несколько upstream в одной строке (`proxy addr1 addr2`) или внутри блока через `to` / `upstream` (`proxy { to addr1 addr2 }` или несколько строк `to`). Несколько upstream балансируются по round-robin с автоматическим failover на следующий backend при ошибке подключения. Для доменных upstream используется TTL-кэш DNS, а на клиентских и upstream-сокетах включается `SO_KEEPALIVE` (`60s` / `15s`).
+Внутри `proxy` (в `tls://`, `tcp://` и `layer4`) можно перечислять несколько upstream в одной строке (`proxy addr1 addr2`) или внутри блока через `to` / `upstream` (`proxy { to addr1 addr2 }` или несколько строк `to`). Несколько upstream балансируются по round-robin с автоматическим failover на следующий backend при ошибке подключения. Для доменных upstream используется TTL-кэш DNS, а на клиентских и upstream-сокетах включается TCP `SO_KEEPALIVE` (`60s` idle / `15s` interval / `4` повтора на Linux/macOS).
 
 Для Layer 4 маршрутов с несколькими backend (TCP или Unix) внутри блока `proxy` поддерживаются пассивный circuit breaker и активные проверки подключения:
 
@@ -234,7 +234,7 @@ tcp://:443 {
 
 Для HTTPS укажите Cloudflare DNS-01 или PEM, как в обычном HTTPS-сайте. `tcp://` необязателен: без него обычный TCP и неизвестные TLS-имена не передаются backend.
 
-Поля внутри блока: `proxy`, `bind`, `connect_timeout`, `idle_timeout`, `handshake_timeout`, `max_handshake_bytes`. Для TCP доступны только `proxy`, `bind`, `connect_timeout` и `idle_timeout`: handshake-настройки относятся только к TLS. Значения по умолчанию: `10s`, `5m`, `10s` и `16384` (до `65536` для крупных постквантовых ClientHello).
+Поля внутри блока: `proxy`, `bind`, `connect_timeout`, `idle_timeout`, `handshake_timeout`, `max_handshake_bytes`. Для TCP доступны только `proxy`, `bind`, `connect_timeout` и `idle_timeout`: handshake-настройки относятся только к TLS. Значения по умолчанию: `10s`, `5m`, `10s` и `16384` (до `65536` для крупных постквантовых ClientHello). `idle_timeout` (и глобальный `stream_idle_timeout`) также принимает `off` / `0s` для отключения таймаута простоя на долгоживущих тихих туннелях (обрыв полуоткрытых соединений контролируется через `SO_KEEPALIVE`).
 
 Синтаксис `layer4` также поддерживается; для общего порта проще использовать отдельные `tls://` и `tcp://` блоки. Полный пример — `Raddyfile`.
 
@@ -266,7 +266,7 @@ tcp://:443 {
 - `type: "tls_passthrough"`: Raddy читает только TLS ClientHello, выбирает route по SNI и отправляет исходные байты upstream. Сертификаты backend используются напрямую: Raddy их не расшифровывает и не подменяет.
 - SNI: точное имя, `*.example.com` на один DNS-label, `"*"` для fallback. Без SNI и без fallback соединение закрывается.
 - `connect_timeout_secs`: подключение к upstream, по умолчанию `10`.
-- `idle_timeout_secs`: отсутствие данных в любую сторону, по умолчанию `300`.
+- `idle_timeout_secs`: отсутствие данных в любую сторону, по умолчанию `300` (`0` отключает таймаут простоя, полагаясь на `SO_KEEPALIVE`).
 - `handshake_timeout_secs`: чтение ClientHello, по умолчанию `10`.
 - `max_handshake_bytes`: максимум данных ClientHello, по умолчанию `16384` (до `65536`).
 
@@ -278,28 +278,30 @@ SNI — не аутентификация: клиент может указат�
 reverse_proxy http://127.0.0.1:10001 {
     http1_pool on
     connect_timeout 10s
-    response_header_timeout 30s
-    stream_idle_timeout 5m
+    response_header_timeout 60s
+    stream_idle_timeout off
+    flush_interval -1
 }
 ```
 
 По умолчанию (`http1_pool on`) `reverse_proxy` переиспользует соединения с незашифрованным HTTP/1.1-бэкендом через выделенный пул на каждый upstream (до 128 свободных соединений до 90 секунд) и обслуживает подходящие keep-alive маршруты через прямой однозадачный быстрый путь HTTP/1.1 reverse proxy. Для HTTPS, `h2c`, WebSocket Upgrade, `CONNECT`, запросов к `*` и исходящего PROXY protocol автоматически используются соответствующие транспорты. Чтобы вернуться к стандартному пулу клиента Hyper для конкретного маршрута, укажите `http1_pool off` внутри `reverse_proxy` или `"http1_pool": false` в JSON-объекте `proxy`.
 
-Опции таймаутов принимают положительные интервалы в целых секундах:
+Опции таймаутов и потоковой передачи внутри `reverse_proxy`:
 
-- `connect_timeout`: лимит TCP-подключения (по умолчанию `10s`, не таймаут TLS).
-- `response_header_timeout`: ожидание заголовков upstream с учётом повторов; продвижение upload продлевает ожидание.
-- `stream_idle_timeout`: пауза при ожидании кадров тела ответа после заголовков; активная отправка тела **того же HTTP-запроса** также продлевает ожидание. Активность разных запросов XHTTP не суммируется; к WebSocket после Upgrade этот таймер не применяется.
+- `connect_timeout`: положительный лимит TCP-подключения в целых секундах (по умолчанию `10s`, не таймаут TLS).
+- `response_header_timeout`: ожидание заголовков upstream с учётом повторов (по умолчанию равно глобальному `request_timeout`, т. е. `60s`; также принимает `off` / `0s`, в JSON `0`, для отключения). Активная отправка тела запроса продлевает ожидание.
+- `stream_idle_timeout`: пауза между кадрами тела ответа после заголовков. По умолчанию **`off`** (отключено после получения заголовков ответа, как в Caddy — тихие туннели XHTTP, gRPC и SSE не разрываются через 60 секунд). Если задан явный положительный интервал, активная отправка тела **того же HTTP-запроса** также продлевает ожидание (активность разных запросов XHTTP не суммируется; к WebSocket после Upgrade этот таймер не применяется).
+- `flush_interval`: директива совместимости с Caddy v2; принимает `-1`, `0` или `0s` как no-op (Raddy всегда передаёт ответы потоково без буферизации; положительные интервалы буферизации отклоняются).
 - `fail_duration <duration>|off` (JSON: `fail_duration_secs`): пассивный cooldown для `reverse_proxy` с несколькими upstream (по умолчанию `10s` при `upstreams.len() > 1`; `0s` / `off` отключает). Срабатывает как при ошибках транспорта, так и при таймаутах подключения/заголовков (`504`), сразу пропуская недоступный backend при наличии живых (и возвращаясь к перебору всех при cooldown всех backend).
 
-Без переопределений действует глобальный `request_timeout`. JSON: `connect_timeout_secs`, `response_header_timeout_secs`, `stream_idle_timeout_secs` в `proxy`.
+JSON: `connect_timeout_secs`, `response_header_timeout_secs` (`0` отключает) и `stream_idle_timeout_secs` (отсутствие/`null`/`0` отключает) в `proxy`.
 
 ### Unix domain socket upstream
 
 На Unix-платформах (Linux/macOS) Raddy поддерживает Unix domain socket upstream для HTTP/1.1, WebSocket, `h2c` (Xray XHTTP/gRPC), активных health checks и Layer 4 (`tls://`, `tcp://`, `layer4`), включая списки `to` и исходящий `proxy_protocol v1|v2`:
 
 - **Синтаксис HTTP/1.1, WebSocket и Layer 4:** `unix//abs/path.sock`, `unix:///abs/path.sock`, `unix:/abs/path.sock` или относительный путь `unix/rel.sock` (`unix:./rel.sock`, `unix:../rel.sock`).
-- **Синтаксис `h2c` (HTTP/2 cleartext):** `h2c+unix//abs/path.sock`, `h2c://unix//abs/path.sock` (или любой вариант `unix` выше), либо блок в стиле Caddy `transport http { versions h2c }` внутри `reverse_proxy` (преобразует `unix//...` в `h2c+unix//...` и `http://...` в `h2c://...` как на уровне сайта, так и внутри `handle` / `handle_path` / `route`).
+- **Синтаксис `h2c` (HTTP/2 cleartext):** `h2c+unix//abs/path.sock`, `h2c://unix//abs/path.sock` (или любой вариант `unix` выше), либо блок в стиле Caddy `transport http { versions h2c }` (а также `versions h2c 2` / `versions 2 h2c`) внутри `reverse_proxy` (преобразует `unix//...` в `h2c+unix//...` и `http://...` в `h2c://...` как на уровне сайта, так и внутри `handle` / `handle_path` / `route`).
 - **Сохранение `Host` / `:authority`:** для Unix upstream клиентский заголовок `Host` / `:authority` сохраняется по умолчанию (подстановка `localhost` используется только если заголовок отсутствует, например в HTTP/1.0 или при health check; явное переопределение — через `header_up Host ...`).
 
 ```caddyfile
@@ -363,20 +365,32 @@ app.example.com {
 
 ### Доверенные прокси и реальный IP клиента
 
-Если Raddy стоит за Cloudflare или другим обратным прокси, задайте `trusted_proxies` / `trusted_proxies_file` и `client_ip_headers` в глобальном блоке (или одноимённые поля верхнего уровня в JSON):
+Если Raddy стоит за Cloudflare или другим обратным прокси, задайте `trusted_proxies` / `trusted_proxies_file` и `client_ip_headers` в глобальном блоке (также поддерживается совместимый с Caddy v2 блок `{ servers { ... } }` и одноимённые поля верхнего уровня в JSON):
 
 ```caddyfile
 {
-    trusted_proxies static cloudflare
-    # Или загрузка из файла:
-    # trusted_proxies_file /etc/raddy/trusted-proxies.cidr
-    client_ip_headers CF-Connecting-IP X-Forwarded-For
+    servers {
+        trusted_proxies static cloudflare
+        # Или загрузка из файла:
+        # trusted_proxies_file /etc/raddy/trusted-proxies.cidr
+        client_ip_headers CF-Connecting-IP X-Forwarded-For
+    }
+}
+
+app.example.com {
+    reverse_proxy http://127.0.0.1:10001 {
+        header_up X-Real-IP {client_ip}
+        header_up X-Forwarded-For {client_ip}
+    }
 }
 ```
 
-- **Анти-спуфинг справа налево:** заголовки клиентского IP учитываются **только** если непосредственный TCP-пир (или принятый источник `proxy_protocol_accept`) входит в `trusted_proxies`. Цепочка значений разбирается справа налево по всем экземплярам заголовка и элементам через запятую (поддерживаются обычные IP, `IP:port` и `[IPv6]:port`), останавливаясь на первом недоверенном IP или некорректном токене — поддельные префиксы клиента игнорируются.
-- **Пересылка `X-Forwarded-For`:** для доверенного прокси адрес непосредственного пира дописывается в конец существующего `X-Forwarded-For`; для недоверенного пира `X-Forwarded-For` перезаписывается адресом пира.
-- **Подстановки, CEL и исходящий `proxy_protocol`:** `{client_ip}` / `{http.vars.client_ip}` подставляют реальный IP клиента, а `{remote_host}` / `{http.request.remote.host}` сохраняют непосредственный адрес пира. Если `reverse_proxy` отправляет `proxy_protocol v1|v2` для запроса от доверенного прокси, исходящий заголовок PROXY содержит реальный `client_ip` (включая IPv6-клиентов за IPv4 и dual-stack слушателями). По умолчанию `client_ip_headers` равен `X-Forwarded-For`.
+- **Анти-спуфинг справа налево и валидация:** заголовки клиентского IP учитываются **только** если непосредственный TCP-пир (или принятый источник `proxy_protocol_accept`) входит в `trusted_proxies`. Цепочка значений разбирается справа налево по всем экземплярам заголовка и элементам через запятую (поддерживаются обычные IP, `IP:port` и `[IPv6]:port`), останавливаясь на первом недоверенном IP или некорректном токене — поддельные префиксы клиента игнорируются. Валидация отклоняет `client_ip_headers`, если и `trusted_proxies`, и `trusted_proxies_file` пусты, а также запрещает wildcard-сети `/0` (включая `::ffff:0:0/96` и пары `/1`, покрывающие весь IPv4 или IPv6) как в инлайне, так и в файле.
+- **Очистка заголовков от недоверенных пиров, синтез `X-Forwarded-For` и `X-Forwarded-Proto`:**
+  - Если `trusted_proxies` настроен, а запрос пришёл от **недоверенного** прямого пира, Raddy **удаляет** настроенные `client_ip_headers` (например, `CF-Connecting-IP`) перед отправкой в upstream и перезаписывает `X-Forwarded-For` адресом прямого пира.
+  - Для **доверенного** прокси адрес пира дописывается к существующему `X-Forwarded-For`; если доверенный прокси передал заголовок из `client_ip_headers` (например, `CF-Connecting-IP`) **без** `X-Forwarded-For`, Raddy синтезирует `X-Forwarded-For: <client_ip>, <peer_ip>`.
+  - Валидный одиночный входящий `X-Forwarded-Proto` (`http` или `https`) от доверенного прокси сохраняется; для недоверенных пиров, некорректных или отсутствующих значений записывается схема слушателя.
+- **Динамические подстановки `header_up` / `header_down`, CEL и исходящий `proxy_protocol`:** `header_up` и `header_down` раскрывают динамические плейсхолдеры для HTTP/1.1, `h2c` и WebSocket Upgrade (неизвестные или незакрытые `{...}` отклоняются при загрузке конфига): `{client_ip}`, `{http.vars.client_ip}`, `{remote_host}`, `{http.request.remote.host}`, `{host}`, `{http.request.host}`, `{scheme}`, `{http.request.scheme}`, `{method}`, `{http.request.method}`, `{path}`, `{http.request.uri.path}`, `{query}`, `{http.request.uri.query}`, `{uri}`, `{http.request.uri}`, `{upstream_hostport}`, `{http.reverse_proxy.upstream.hostport}` и `{http.request.header.<Name>}`. Подстановки `{client_ip}` и `{remote_host}` в `header_up` сохраняют быстрый путь `http1_proxy_fast`. Если `reverse_proxy` отправляет `proxy_protocol v1|v2` для запроса от доверенного прокси, исходящий заголовок PROXY содержит реальный `client_ip` (включая IPv6-клиентов за IPv4 и dual-stack слушателями). По умолчанию `client_ip_headers` равен `X-Forwarded-For`.
 
 ### Настройка HTTP/2
 
@@ -390,9 +404,9 @@ app.example.com {
 }
 ```
 
-- `h2_keepalive_interval`: `off` (по умолчанию) или положительный интервал в целых секундах (например, `30s`). При значении `off` Raddy отправляет **ноль незапрошенных HTTP/2 `PING`-кадров**, что экономит батарею мобильных клиентов и не мешает простаивающим туннелям XHTTP/gRPC. При включении периодические PING применяются к TCP HTTP/2 соединениям (и пропускаются на локальных Unix-сокетах `h2c`).
+- `h2_keepalive_interval`: `off` / `0` / `0s` (по умолчанию `off`; в JSON `null` или `0`) или положительный интервал в целых секундах (например, `30s`). При отключении Raddy отправляет **ноль незапрошенных HTTP/2 `PING`-кадров**, что экономит батарею мобильных клиентов и не мешает простаивающим туннелям XHTTP/gRPC. При включении периодические PING применяются к TCP HTTP/2 соединениям (и пропускаются на локальных Unix-сокетах `h2c`).
 - `h2_keepalive_timeout`: таймаут ожидания `PING ACK` при включённом `h2_keepalive_interval` (по умолчанию `10s`).
-- `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` в байтах (`16384..=16777215`, по умолчанию `16384`), применяется к входящим HTTP/2-серверам и исходящим HTTP/2 / `h2c`-клиентам.
+- `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` в байтах (`16384..=16777215`, по умолчанию `16384`), применяется к входящим HTTP/2-серверам и исходящим HTTP/2 / `h2c`-клиентам. Входящие HTTP/2-соединения также объявляют `max_concurrent_streams` равным `512` для ограничения разветвления потоков на одном соединении.
 
 ### Наблюдаемость, rate limiting и защита по IP
 
@@ -421,7 +435,7 @@ app.example.com {
   - `GET /metrics` — текстовый формат Prometheus (`version=0.0.4`): `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}` и `raddy_cert_expiry_seconds{host="..."}` (обновляется при запуске, продлении и успешном `SIGUSR1`; очищается при удалении всех HTTPS-сайтов).
   - `GET /metrics?format=json` — структурированный JSON-снимок тех же метрик.
   - `GET /healthz` — ответ `200 OK` (`ok\n`) для проверок живости контейнера или балансировщика.
-- **Лимит соединений на IP (`max_connections_per_ip`):** глобальная опция `max_connections_per_ip <N>` (JSON: `"max_connections_per_ip"`, по умолчанию `0` — отключено с нулевыми накладными расходами) ограничивает число одновременных соединений с одного канонического клиентского IP для HTTP, HTTPS, активных WebSocket-туннелей и Layer 4 TCP/TLS-потоков. На портах с `proxy_protocol_accept` учёт ведётся по декодированному исходному IP, поэтому доверенный балансировщик не блокируется как один клиент; отказы увеличивают `raddy_per_ip_rejected_total`.
+- **Лимит соединений на IP (`max_connections_per_ip`):** глобальная опция `max_connections_per_ip <N>` (JSON: `"max_connections_per_ip"`, по умолчанию `0` — отключено с нулевыми накладными расходами) ограничивает число одновременных соединений с одного канонического клиентского IP для HTTP, HTTPS, активных WebSocket-туннелей и Layer 4 TCP/TLS-потоков. На портах с `proxy_protocol_accept` учёт ведётся по декодированному исходному IP, поэтому доверенный балансировщик не блокируется как один клиент; на HTTP/HTTPS-слушателях адреса из `trusted_proxies` (например, edge-узлы Cloudflare) автоматически освобождаются от `max_connections_per_ip`, а конечные клиенты продолжают ограничиваться индивидуально через HTTP `rate_limit`. Отказы увеличивают `raddy_per_ip_rejected_total`.
 - **HTTP `rate_limit` по маршрутам:** `rate_limit [<matcher>] <requests> <window>` внутри сайта или блока `handle`/`route` (в JSON: `{"type": "rate_limit", "requests": 100, "window_secs": 60}`). Учёт ведётся по реальному `client_ip` (автоматически работает с `trusted_proxies` / `client_ip_headers`) в 64-шардовом лимитере с жёстким потолком 65 536 IP (с вытеснением истёкших/старых записей для защиты памяти). Разрешённые запросы продолжают маршрутизацию; при превышении сразу возвращается `429 Too Many Requests` с заголовком `Retry-After` и инкрементируется `raddy_rate_limited_total`.
 - **Опциональный JSON `access_log`:** глобальная директива `access_log off | stdout | stderr` (JSON: `"access_log": "off"|"stdout"|"stderr"`, по умолчанию `off`). В режиме `off` форматирование и замер времени полностью пропускаются (нулевые накладные расходы). При включении завершённые HTTP/HTTPS-запросы пишутся компактными JSON-строками (`ts`, `client_ip`, `method`, `host`, `path`, `status`, `duration_ms`, `proto`) через неблокирующий буферизованный фоновый поток, чтобы медленный лог-канал не тормозил обработку запросов.
 
@@ -480,13 +494,13 @@ python3 tests/caddy_parity.py target/release/raddy
 
 Raddy умеет завершать HTTPS на нескольких портах в одном процессе. Например, `*.example.com` и `https://*.example.com:9443` с `bind 127.0.0.1` во втором блоке используют независимые маршруты и сертификаты; `tls://pass.example.com:443` влияет только на порт 443. В JSON адрес задаётся полем `listen` сайта HTTPS (`IP:порт`, по умолчанию `https_addr`). На одном порту разрешён один адрес привязки; одинаковый шаблон имени на разных портах допустим. При нескольких портах автоматические HTTP-редиректы используют только сайты основного HTTPS-слушателя и не перенаправляют на дополнительный внутренний порт. Для обычного HTTP сохраняется один слушатель. В Caddyfile `root` только задаёт каталог, для раздачи нужен `file_server`. В JSON-формате поле сайта `root` включает раздачу напрямую.
 
-Для HTTP reverse proxy без настроенного `trusted_proxies` заголовок `X-Forwarded-For` перезаписывается адресом непосредственного пира: Raddy не доверяет произвольным цепочкам от клиентов. Если пир входит в `trusted_proxies`, Raddy дописывает адрес пира в `X-Forwarded-For` и извлекает реальный `client_ip` справа налево. Все подключённые CIDR-файлы (`trusted_proxies_file`, `remote_ip_file`, `client_ip_file`) автоматически защищены от раздачи статикой. Запускайте Raddy под выделенной учётной записью и не открывайте наружу TCP listener для внутренних сервисов.
+Для HTTP reverse proxy без совпадения с `trusted_proxies` заголовок `X-Forwarded-For` перезаписывается адресом непосредственного пира, а при настроенном `trusted_proxies` настроенные `client_ip_headers` (например, `CF-Connecting-IP`) от недоверенных пиров удаляются перед отправкой в upstream. Если пир входит в `trusted_proxies`, Raddy извлекает реальный `client_ip` справа налево, дописывает адрес пира в `X-Forwarded-For` (или синтезирует `X-Forwarded-For: <client_ip>, <peer_ip>`, если заголовок отсутствовал) и сохраняет валидный `X-Forwarded-Proto`. Все подключённые CIDR-файлы (`trusted_proxies_file`, `remote_ip_file`, `client_ip_file`) автоматически защищены от раздачи статикой. Запускайте Raddy под выделенной учётной записью и не открывайте наружу TCP listener для внутренних сервисов.
 
 На Unix `SIGUSR1` перечитывает исходный конфиг и импортированные файлы (`docker compose kill -s SIGUSR1 raddy` для Docker Compose). При ошибке конфига, сертификата или привязки нового порта старый конфиг остаётся активным. Незавершённые TLS-рукопожатия, текущие HTTP-запросы, WebSocket и TCP/TLS passthrough сохраняются при перезагрузке. `SIGTERM`/`SIGINT` прекращают принимать соединения и дают активному трафику до 30 секунд на завершение (повторный сигнал завершает процесс немедленно). Срок можно задать через `run --grace-period-secs`; настройте и таймаут остановки контейнера (`stop_grace_period`), иначе Docker может принудительно завершить процесс раньше.
 
 ## Границы совместимости
 
-Caddyfile-поддержка ограничена существующим движком Raddy. Для сайтов поддерживаются адреса `http://`, `https://`, `host[:port]`, `root`, `file_server` с `root`/`index`, `reverse_proxy` (включая Unix-сокеты, `fail_duration` и `transport http { versions h2c }`) и `upstream`, `rate_limit`, `respond`, `header`, `tls` с PEM, email, `ca` и `dns cloudflare`. Глобальные опции: `email`, `acme_ca`, `data_dir`, `default_bind`, `http_port`, `https_port`, `http_addr`, `https_addr`, `auto_https off|disable_redirects`, `tls_cipher_preference`, `h2_keepalive_interval`, `h2_keepalive_timeout`, `h2_max_frame_size`, `trusted_proxies`, `trusted_proxies_file`, `client_ip_headers`, `metrics_addr`, `max_connections_per_ip`, `access_log`, `cloudflare`, `dns cloudflare`, `layer4`, `proxy_protocol_accept` и настройки таймаутов/кэша из JSON.
+Caddyfile-поддержка ограничена существующим движком Raddy. Для сайтов поддерживаются адреса `http://`, `https://`, `host[:port]`, `root`, `file_server` с `root`/`index`, `reverse_proxy` (включая Unix-сокеты, `fail_duration`, `flush_interval -1|0|0s` и `transport http { versions h2c | h2c 2 | 2 h2c }`) и `upstream`, `rate_limit`, `respond`, `header`, `tls` с PEM, email, `ca` и `dns cloudflare`. Глобальные опции: `email`, `acme_ca`, `data_dir`, `default_bind`, `http_port`, `https_port`, `http_addr`, `https_addr`, `auto_https off|disable_redirects`, `tls_cipher_preference`, `h2_keepalive_interval`, `h2_keepalive_timeout`, `h2_max_frame_size`, `trusted_proxies`, `trusted_proxies_file`, `client_ip_headers` (также внутри блока `servers { ... }`), `metrics_addr`, `max_connections_per_ip`, `access_log`, `cloudflare`, `dns cloudflare`, `layer4`, `proxy_protocol_accept` и настройки таймаутов/кэша из JSON.
 
 ```caddyfile
 :80 {
@@ -497,7 +511,7 @@ Caddyfile-поддержка ограничена существующим дв�
 
 `respond` принимает тело, конечный статус `200`–`599` или тело и статус. Можно указать точный путь, префикс (`/api/*`) или `*` для всех путей. Путь проверяется без учёта регистра и query; более длинные совпадения идут раньше, точное совпадение выигрывает у префикса той же длины. Совпавший `respond` выполняется до `reverse_proxy` и `file_server`, а вариант без пути перехватывает весь сайт. Для блока `respond` доступны `body` и `close` (`close` применяется только для HTTP/1.x). В теле можно использовать перечисленные ниже подстановки запроса и захваты. Эквивалент в JSON: `"responses": [{"path":"/healthz","status":200,"body":"ok"}]` внутри сайта.
 
-У `reverse_proxy` есть `to` (или `upstream`), `http1_pool on|off`, `lb_policy round_robin|first`, `health_uri`, `health_interval` и `health_timeout`. Активная проверка ожидает статус `2xx`; неисправный backend исключается до успешной проверки. `lb_retries` ограничивает число дополнительных попыток при ошибке транспорта, только для `GET`/`HEAD`/`OPTIONS` без тела и без Upgrade; запрос не посылается повторно на тот же backend. `header_up` и `header_down` принимают литеральные значения, префикс `+` для добавления или `-` для удаления. По умолчанию `https://` upstream получает свой `Host`, а `X-Forwarded-Host` содержит исходное имя клиента; `header_up Host` позволяет явно переопределить значение.
+У `reverse_proxy` есть `to` (или `upstream`), `http1_pool on|off`, `lb_policy round_robin|first`, `health_uri`, `health_interval`, `health_timeout` и `flush_interval -1|0|0s`. Активная проверка ожидает статус `2xx`; неисправный backend исключается до успешной проверки. `lb_retries` ограничивает число дополнительных попыток при ошибке транспорта, только для `GET`/`HEAD`/`OPTIONS` без тела и без Upgrade; запрос не посылается повторно на тот же backend. `header_up` и `header_down` поддерживают литеральные значения и динамические плейсхолдеры (`{client_ip}`, `{remote_host}`, `{host}`, `{scheme}`, `{method}`, `{path}`, `{query}`, `{uri}`, `{upstream_hostport}`, `{http.request.header.<Name>}` и эквиваленты `{http.*}`), префикс `+` для добавления или `-` для удаления (HTTP/1.1, `h2c` и WebSocket Upgrade). По умолчанию `https://` upstream получает свой `Host`, а `X-Forwarded-Host` содержит исходное имя клиента; `header_up Host` позволяет явно переопределить значение.
 
 Для именованного адреса без схемы, например `app.example.com:8443`, используется HTTPS, кроме настроенного HTTP-порта. Для HTTP на нестандартном порту явно укажите `http://`. Точное имя имеет приоритет перед `*.example.com` (ровно одна метка) и сайтом без имени.
 
@@ -542,4 +556,4 @@ http://localhost:8080 {
 
 `reverse_proxy` поддерживает WebSocket Upgrade по HTTP/1.1 без дополнительных директив. Например, для `wss://` с завершением TLS на Raddy укажите `reverse_proxy http://127.0.0.1:10000` и настройте на этом порту WebSocket-бэкенд без TLS. Raddy сохраняет путь запроса и использует zero-heap в простое `WsRelay`. WebSocket поверх HTTP/2 (`CONNECT` по RFC 8441) не поддерживается.
 
-Для gRPC и XHTTP с завершением TLS на Raddy используйте `reverse_proxy h2c://127.0.0.1:10000`, `reverse_proxy h2c+unix//run/xray/xhttp.sock` или `reverse_proxy unix//run/xray/xhttp.sock { transport http { versions h2c } }`. Клиент подключается к Raddy по HTTP/2 поверх TLS, а Raddy направляет запросы в многосоединительный пул HTTP/2-бэкенда без TLS (prior knowledge), сохраняя `:authority`, путь и трейлеры ответа. Обычный `http://` или `unix//` upstream без `h2c` использует HTTP/1.1; для WebSocket Upgrade указывайте его, а не `h2c://`.
+Для gRPC и XHTTP с завершением TLS на Raddy используйте `reverse_proxy h2c://127.0.0.1:10000`, `reverse_proxy h2c+unix//run/xray/xhttp.sock` или `reverse_proxy unix//run/xray/xhttp.sock { transport http { versions h2c } }` (также поддерживаются `versions h2c 2` и `versions 2 h2c`). Клиент подключается к Raddy по HTTP/2 поверх TLS, а Raddy направляет запросы в многосоединительный пул HTTP/2-бэкенда без TLS (prior knowledge), сохраняя `:authority`, путь и трейлеры ответа. Обычный `http://` или `unix//` upstream без `h2c` использует HTTP/1.1; для WebSocket Upgrade указывайте его, а не `h2c://`.
