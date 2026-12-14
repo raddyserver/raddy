@@ -126,6 +126,35 @@ CF_API_TOKEN=ваш_токен_Cloudflare
 
 При выпуске через DNS-01 Raddy сначала создаёт все нужные TXT-записи (устраняя коллизии кэша для совместных заказов `example.com` + `*.example.com`), затем проверяет их распространение напрямую на авторитетных NS-серверах зоны и только после этого запускает проверку у CA. Продление выполняется автоматически при остатке срока меньше `min(30 дней, срок действия / 3)` (работает и с обычными 90-дневными, и с короткоживущими сертификатами).
 
+### HostUp DNS-01
+
+Raddy включает встроенный клиент **HostUp API v2** (`https://cloud.hostup.se/api/v2`, Bearer-токен с правами `read:dns` и `write:dns`, чтение `HOSTUP_API_KEY` из окружения по умолчанию). Поддерживаются курсорная пагинация зон, сериализация изменений по зоне (для совместного выпуска `example.com` + `*.example.com`), ограничение TTL в диапазоне `60..=86400` секунд, ошибки RFC 7807 Problem Details, повторы с учётом `Retry-After` и отказоустойчивый журнал очистки TXT с привязкой к провайдеру.
+
+HostUp можно задать глобально (`acme_dns hostup`, `dns hostup` или `hostup { ... }`) либо на уровне сайта (`tls { dns hostup ... }`). В одном экземпляре Raddy можно свободно комбинировать сайты с Cloudflare DNS-01, HostUp DNS-01 и HTTP-01:
+
+```caddyfile
+{
+    # Глобальный провайдер по умолчанию (берёт HOSTUP_API_KEY из окружения):
+    acme_dns hostup
+    # Или явный токен / имя переменной окружения:
+    # hostup {
+    #     api_token {env.HOSTUP_API_KEY}
+    #     api_token_env HOSTUP_API_KEY
+    # }
+}
+
+app.example.se, *.app.example.se {
+    tls {
+        dns hostup {
+            api_token {env.HOSTUP_API_KEY}
+        }
+    }
+    reverse_proxy http://127.0.0.1:10001
+}
+```
+
+В JSON задаются `"hostup": {"api_token": "...", "api_token_env": "HOSTUP_API_KEY"}`, опциональный `"default_dns_provider": "hostup"` и `"dns_provider": "hostup" | "cloudflare"` в объекте сайта.
+
 Минимальная конфигурация для HTTP без Cloudflare:
 
 ```json
@@ -432,12 +461,62 @@ app.example.com {
 ```
 
 - **Метрики Prometheus + JSON и `/healthz` (`metrics_addr`):** глобальная директива `metrics_addr <ip:port>` (JSON: `"metrics_addr"`, по умолчанию выключено) поднимает отдельный лёгкий HTTP/1.1-эндпоинт (привязывайте к `127.0.0.1`, если порт не закрыт файрволом):
-  - `GET /metrics` — текстовый формат Prometheus (`version=0.0.4`): `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}` и `raddy_cert_expiry_seconds{host="..."}` (обновляется при запуске, продлении и успешном `SIGUSR1`; очищается при удалении всех HTTPS-сайтов).
+  - `GET /metrics` — текстовый формат Prometheus (`version=0.0.4`): `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_waf_blocked_total`, `raddy_waf_detected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}` и `raddy_cert_expiry_seconds{host="..."}` (обновляется при запуске, продлении и успешном `SIGUSR1`; очищается при удалении всех HTTPS-сайтов).
   - `GET /metrics?format=json` — структурированный JSON-снимок тех же метрик.
   - `GET /healthz` — ответ `200 OK` (`ok\n`) для проверок живости контейнера или балансировщика.
 - **Лимит соединений на IP (`max_connections_per_ip`):** глобальная опция `max_connections_per_ip <N>` (JSON: `"max_connections_per_ip"`, по умолчанию `0` — отключено с нулевыми накладными расходами) ограничивает число одновременных соединений с одного канонического клиентского IP для HTTP, HTTPS, активных WebSocket-туннелей и Layer 4 TCP/TLS-потоков. На портах с `proxy_protocol_accept` учёт ведётся по декодированному исходному IP, поэтому доверенный балансировщик не блокируется как один клиент; на HTTP/HTTPS-слушателях адреса из `trusted_proxies` (например, edge-узлы Cloudflare) автоматически освобождаются от `max_connections_per_ip`, а конечные клиенты продолжают ограничиваться индивидуально через HTTP `rate_limit`. Отказы увеличивают `raddy_per_ip_rejected_total`.
-- **HTTP `rate_limit` по маршрутам:** `rate_limit [<matcher>] <requests> <window>` внутри сайта или блока `handle`/`route` (в JSON: `{"type": "rate_limit", "requests": 100, "window_secs": 60}`). Учёт ведётся по реальному `client_ip` (автоматически работает с `trusted_proxies` / `client_ip_headers`) в 64-шардовом лимитере с жёстким потолком 65 536 IP (с вытеснением истёкших/старых записей для защиты памяти). Разрешённые запросы продолжают маршрутизацию; при превышении сразу возвращается `429 Too Many Requests` с заголовком `Retry-After` и инкрементируется `raddy_rate_limited_total`.
+- **Многозонный скользящий HTTP `rate_limit`:** поддерживается как однострочная форма `rate_limit [<matcher>] <events> <window>`, так и полный блок с зонами (также принимается глобальная директива совместимости `{ order rate_limit ... }`):
+  ```caddyfile
+  rate_limit {
+      zone per_subnet {
+          key {client_ip}
+          ipv4_prefix 24
+          ipv6_prefix 64
+          events 100
+          window 1m
+      }
+      zone api_keys {
+          match {
+              path /api/*
+          }
+          key {http.request.header.X-API-Key}
+          events 30
+          window 10s
+      }
+      jitter 0.1
+      log_key
+  }
+  ```
+  Каждая зона использует двухкорзинный скользящий счётчик за `O(1)` на 64 шардах с потолком 1 024 записи/шард (`65 536` ключей на зону), без выделений памяти для IP (`{client_ip}`, `{remote_host}`, `{http.request.remote.ip}`) и `static` и с фиксированными 16-байтными SHA-256 ключами для произвольных шаблонов/заголовков (защита от амплификации RAM). При превышении возвращается `429 Too Many Requests` с заголовком `Retry-After` (с опциональным `jitter` `0..=1`, сохраняется в `handle_errors 429`) и инкрементируется `raddy_rate_limited_total`. JSON поддерживает и старый формат `{"type": "rate_limit", "requests": 100, "window_secs": 60}`, и многозонный `{"type": "rate_limit", "zones": [...], "jitter": 0.1, "log_key": false}`.
 - **Опциональный JSON `access_log`:** глобальная директива `access_log off | stdout | stderr` (JSON: `"access_log": "off"|"stdout"|"stderr"`, по умолчанию `off`). В режиме `off` форматирование и замер времени полностью пропускаются (нулевые накладные расходы). При включении завершённые HTTP/HTTPS-запросы пишутся компактными JSON-строками (`ts`, `client_ip`, `method`, `host`, `path`, `status`, `duration_ms`, `proto`) через неблокирующий буферизованный фоновый поток, чтобы медленный лог-канал не тормозил обработку запросов.
+
+### Встроенный WAF (`waf` и `coraza_waf`)
+
+Raddy включает нативный Rust WAF на линейных DFA `RegexSet` (гарантированное `O(n)` без ReDoS) с **нулевыми накладными расходами, когда не используется** — сайты без `waf`/`coraza_waf` полностью сохраняют быстрые пути статики и `http1_proxy_fast`.
+
+- **Встроенный пресет OWASP (`preset owasp` / `load_owasp_crs`):** 22 выверенных правила по 6 категориям (`protocol`, `lfi`, `rce`, `sqli`, `xss`, `scanner`) с накопительным anomaly scoring (`anomaly_threshold`, по умолчанию `5`).
+- **Режимы, исключения и проверка тела:** `mode on | detect | off` (`detect` логирует и инкрементирует `raddy_waf_detected_total` без блокировки), `status <400..599>` (по умолчанию `403`, проходит через `handle_errors 403/413`), `inspect_body on | off` (JSON/form/text/XML/multipart до `max_body_bytes`, по умолчанию `128 КиБ`, с побайтовым воспроизведением чистого тела в upstream и автоматическим пропуском WebSocket Upgrade, `application/grpc` и бинарных потоков), `body_limit_action reject | skip` (по умолчанию `skip`), `exclude_path` (с защитой от обхода через `..`), `exclude_rule`, `exclude_category`, `exclude_ip`, пользовательские `rule <id> { target ...; regex ...; action deny|log|pass; score ...; status ...; msg ... }` и внешние `rules_file` (защищены от раздачи `file_server` и перечитываются по `SIGUSR1`). Блокировки увеличивают `raddy_waf_blocked_total`.
+- **Совместимая обёртка `coraza_waf`:** принимает `{ order coraza_waf first }` и `coraza_waf { load_owasp_crs; directives `...`; include <path> }` с поддержкой базовых директив SecLang (`SecRuleEngine`, `SecRequestBodyAccess`, `SecRequestBodyLimit`, `SecRequestBodyLimitAction`, `SecRuleRemoveById`, `Include` и `SecRule`).
+
+```caddyfile
+{
+    order coraza_waf first
+}
+
+app.example.com {
+    waf {
+        mode on
+        preset owasp
+        anomaly_threshold 5
+        inspect_body on
+        max_body_bytes 131072
+        body_limit_action skip
+        exclude_path /xhttp/* /ws/*
+        exclude_ip 127.0.0.1/32
+    }
+    reverse_proxy unix//run/app/http.sock
+}
+```
 
 ## PROXY protocol
 
@@ -494,13 +573,13 @@ python3 tests/caddy_parity.py target/release/raddy
 
 Raddy умеет завершать HTTPS на нескольких портах в одном процессе. Например, `*.example.com` и `https://*.example.com:9443` с `bind 127.0.0.1` во втором блоке используют независимые маршруты и сертификаты; `tls://pass.example.com:443` влияет только на порт 443. В JSON адрес задаётся полем `listen` сайта HTTPS (`IP:порт`, по умолчанию `https_addr`). На одном порту разрешён один адрес привязки; одинаковый шаблон имени на разных портах допустим. При нескольких портах автоматические HTTP-редиректы используют только сайты основного HTTPS-слушателя и не перенаправляют на дополнительный внутренний порт. Для обычного HTTP сохраняется один слушатель. В Caddyfile `root` только задаёт каталог, для раздачи нужен `file_server`. В JSON-формате поле сайта `root` включает раздачу напрямую.
 
-Для HTTP reverse proxy без совпадения с `trusted_proxies` заголовок `X-Forwarded-For` перезаписывается адресом непосредственного пира, а при настроенном `trusted_proxies` настроенные `client_ip_headers` (например, `CF-Connecting-IP`) от недоверенных пиров удаляются перед отправкой в upstream. Если пир входит в `trusted_proxies`, Raddy извлекает реальный `client_ip` справа налево, дописывает адрес пира в `X-Forwarded-For` (или синтезирует `X-Forwarded-For: <client_ip>, <peer_ip>`, если заголовок отсутствовал) и сохраняет валидный `X-Forwarded-Proto`. Все подключённые CIDR-файлы (`trusted_proxies_file`, `remote_ip_file`, `client_ip_file`) автоматически защищены от раздачи статикой. Запускайте Raddy под выделенной учётной записью и не открывайте наружу TCP listener для внутренних сервисов.
+Для HTTP reverse proxy без совпадения с `trusted_proxies` заголовок `X-Forwarded-For` перезаписывается адресом непосредственного пира, а при настроенном `trusted_proxies` настроенные `client_ip_headers` (например, `CF-Connecting-IP`) от недоверенных пиров удаляются перед отправкой в upstream. Если пир входит в `trusted_proxies`, Raddy извлекает реальный `client_ip` справа налево, дописывает адрес пира в `X-Forwarded-For` (или синтезирует `X-Forwarded-For: <client_ip>, <peer_ip>`, если заголовок отсутствовал) и сохраняет валидный `X-Forwarded-Proto`. Все подключённые CIDR-файлы (`trusted_proxies_file`, `remote_ip_file`, `client_ip_file`) и внешние файлы правил WAF (`rules_file`, SecLang `Include`) автоматически защищены от раздачи статикой. Запускайте Raddy под выделенной учётной записью и не открывайте наружу TCP listener для внутренних сервисов.
 
 На Unix `SIGUSR1` перечитывает исходный конфиг и импортированные файлы (`docker compose kill -s SIGUSR1 raddy` для Docker Compose). При ошибке конфига, сертификата или привязки нового порта старый конфиг остаётся активным. Незавершённые TLS-рукопожатия, текущие HTTP-запросы, WebSocket и TCP/TLS passthrough сохраняются при перезагрузке. `SIGTERM`/`SIGINT` прекращают принимать соединения и дают активному трафику до 30 секунд на завершение (повторный сигнал завершает процесс немедленно). Срок можно задать через `run --grace-period-secs`; настройте и таймаут остановки контейнера (`stop_grace_period`), иначе Docker может принудительно завершить процесс раньше.
 
 ## Границы совместимости
 
-Caddyfile-поддержка ограничена существующим движком Raddy. Для сайтов поддерживаются адреса `http://`, `https://`, `host[:port]`, `root`, `file_server` с `root`/`index`, `reverse_proxy` (включая Unix-сокеты, `fail_duration`, `flush_interval -1|0|0s` и `transport http { versions h2c | h2c 2 | 2 h2c }`) и `upstream`, `rate_limit`, `respond`, `header`, `tls` с PEM, email, `ca` и `dns cloudflare`. Глобальные опции: `email`, `acme_ca`, `data_dir`, `default_bind`, `http_port`, `https_port`, `http_addr`, `https_addr`, `auto_https off|disable_redirects`, `tls_cipher_preference`, `h2_keepalive_interval`, `h2_keepalive_timeout`, `h2_max_frame_size`, `trusted_proxies`, `trusted_proxies_file`, `client_ip_headers` (также внутри блока `servers { ... }`), `metrics_addr`, `max_connections_per_ip`, `access_log`, `cloudflare`, `dns cloudflare`, `layer4`, `proxy_protocol_accept` и настройки таймаутов/кэша из JSON.
+Caddyfile-поддержка ограничена существующим движком Raddy. Для сайтов поддерживаются адреса `http://`, `https://`, `host[:port]`, `root`, `file_server` с `root`/`index`, `reverse_proxy` (включая Unix-сокеты, `fail_duration`, `flush_interval -1|0|0s` и `transport http { versions h2c | h2c 2 | 2 h2c }`) и `upstream`, `rate_limit` (однострочный и многозонный блок), `waf`, `coraza_waf`, `respond`, `header`, `tls` с PEM, email, `ca`, `dns cloudflare` и `dns hostup`. Глобальные опции: `email`, `acme_ca`, `acme_dns`, `data_dir`, `default_bind`, `http_port`, `https_port`, `http_addr`, `https_addr`, `auto_https off|disable_redirects`, `tls_cipher_preference`, `h2_keepalive_interval`, `h2_keepalive_timeout`, `h2_max_frame_size`, `trusted_proxies`, `trusted_proxies_file`, `client_ip_headers` (также внутри блока `servers { ... }`), `metrics_addr`, `max_connections_per_ip`, `access_log`, `order`, `cloudflare`, `hostup`, `dns cloudflare|hostup`, `layer4`, `proxy_protocol_accept` и настройки таймаутов/кэша из JSON.
 
 ```caddyfile
 :80 {
@@ -550,7 +629,7 @@ http://localhost:8080 {
 
 `import` подключает файл или glob относительно файла, в котором записана директива. Внутри сайта можно подключать именованные snippets `(name) { ... }`, объявленные ранее. Аргументы доступны как `{args[0]}`, списки — отдельным токеном `{args[:]}` или `{args[1:]}`. `{$VAR:default}` подставляется до разбора конфига; `{env.NAME}` остаётся доступным. При `SIGUSR1` перечитываются и подключённые файлы. Рекурсивные импорты отклоняются; `import` с блоком и glob `**` пока не поддерживаются.
 
-Это не бинарная замена `caddy`: нет admin API, Caddy plugins и полной поддержки матчеров и директив Caddy. `file_server browse`, TLS internal/on-demand, HTTP/3, ACME TLS-ALPN-01 и UDP не реализованы. Для автоматического выпуска поддерживаются HTTP-01 и Cloudflare DNS-01.
+Это не бинарная замена `caddy`: нет admin API, Caddy plugins и полной поддержки матчеров и директив Caddy. `file_server browse`, TLS internal/on-demand, HTTP/3, ACME TLS-ALPN-01 и UDP не реализованы. Для автоматического выпуска поддерживаются HTTP-01, Cloudflare DNS-01 и HostUp DNS-01.
 
 `file_server` возвращает `ETag`, `Last-Modified` и `Accept-Ranges: bytes`. Поддерживаются условные `GET`/`HEAD`, один диапазон в `GET`, `If-Range`, `206` и `416`. Запрос с несколькими диапазонами получает полный ответ. Запросы с одним диапазоном используют тот же обработчик, что и полная отдача. На быстром пути HTTP/1.x большие файлы передаются через `sendfile` и целиком, и по диапазону.
 

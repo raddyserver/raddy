@@ -103,7 +103,36 @@ docker compose up -d
 
 Validation compiles the HTTP handlers, checks their filesystem roots, and validates configured PEM files. It neither binds ports nor contacts the certificate authority. Before deploying, test issuance against ACME staging (`acme_ca https://acme-staging-v02.api.letsencrypt.org/directory`) and keep a backup of `data_dir` outside the source tree. To use existing PEM files instead of ACME, set `tls /path/to/cert.pem /path/to/key.pem` in the site block.
 
-Automatic DNS-01 issuance creates all required TXT records in two phases before waiting for propagation—avoiding recursive-cache collisions on combined apex + wildcard orders—and verifies visibility directly against authoritative nameservers before notifying the CA. Certificates renew automatically when remaining lifetime drops below `min(30 days, validity / 3)` (supporting both 90-day and short-lived ACME profiles). Pending DNS-01 TXT cleanup is journaled to `data_dir` (stored with `0700` directories and `0600` secret bundles) and retried on start and renewal when Cloudflare credentials are configured. Certificate caches are isolated by ACME directory URL.
+Automatic DNS-01 issuance creates all required TXT records in two phases before waiting for propagation—avoiding recursive-cache collisions on combined apex + wildcard orders—and verifies visibility directly against authoritative nameservers before notifying the CA. Certificates renew automatically when remaining lifetime drops below `min(30 days, validity / 3)` (supporting both 90-day and short-lived ACME profiles). Pending DNS-01 TXT cleanup is journaled to `data_dir` (stored with `0700` directories and `0600` secret bundles) and retried on start and renewal when DNS provider credentials are configured. Certificate caches are isolated by ACME directory URL.
+
+### HostUp DNS-01
+
+Raddy includes a native **HostUp API v2** DNS-01 provider (`https://cloud.hostup.se/api/v2`, Bearer token with `read:dns` and `write:dns`, falling back to `HOSTUP_API_KEY` when no inline token is given). It supports cursor-paginated zone discovery, per-zone mutex serialization so combined apex + wildcard challenges (`example.com` + `*.example.com`) coexist safely, TTL clamping to `60..=86400` seconds, RFC 7807 Problem Details errors, `Retry-After` retries, and crash-safe provider-tagged cleanup journals.
+
+Configure HostUp globally (`acme_dns hostup`, `dns hostup`, or `hostup { ... }`) or per site (`tls { dns hostup ... }`). A single Raddy instance can freely mix Cloudflare DNS-01, HostUp DNS-01, and HTTP-01 sites:
+
+```caddyfile
+{
+    # Global default (reads HOSTUP_API_KEY from env if token omitted):
+    acme_dns hostup
+    # Or explicit token / custom env var:
+    # hostup {
+    #     api_token {env.HOSTUP_API_KEY}
+    #     api_token_env HOSTUP_API_KEY
+    # }
+}
+
+app.example.se, *.app.example.se {
+    tls {
+        dns hostup {
+            api_token {env.HOSTUP_API_KEY}
+        }
+    }
+    reverse_proxy http://127.0.0.1:10001
+}
+```
+
+In JSON, configure top-level `"hostup": {"api_token": "...", "api_token_env": "HOSTUP_API_KEY"}`, optional `"default_dns_provider": "hostup"`, and per-site `"dns_provider": "hostup" | "cloudflare"`.
 
 ## Routing, TLS passthrough, and PROXY protocol
 
@@ -305,12 +334,62 @@ app.example.com {
 ```
 
 - **Prometheus + JSON metrics and `/healthz` (`metrics_addr`):** Set global `metrics_addr <ip:port>` (JSON: `"metrics_addr"`, default disabled) to serve a dedicated lightweight HTTP/1.1 endpoint (bind to `127.0.0.1` unless protected by a firewall):
-  - `GET /metrics` — Prometheus text exposition (`version=0.0.4`), exporting `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}`, and `raddy_cert_expiry_seconds{host="..."}` (updated on startup, renewal, and `SIGUSR1` reload commit; cleared when HTTPS sites are removed).
+  - `GET /metrics` — Prometheus text exposition (`version=0.0.4`), exporting `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_waf_blocked_total`, `raddy_waf_detected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}`, and `raddy_cert_expiry_seconds{host="..."}` (updated on startup, renewal, and `SIGUSR1` reload commit; cleared when HTTPS sites are removed).
   - `GET /metrics?format=json` — structured JSON snapshot of the same metrics.
   - `GET /healthz` — returns `200 OK` (`ok\n`) for load-balancer / container liveness probes.
 - **Per-IP connection cap (`max_connections_per_ip`):** Global `max_connections_per_ip <N>` (JSON: `"max_connections_per_ip"`, default `0` = disabled with zero hot-path overhead) limits concurrent open connections per canonical client IP across HTTP, HTTPS, live upgraded WebSocket tunnels, and Layer 4 TCP/TLS streams. On `proxy_protocol_accept` listeners, enforcement runs against the decoded PROXY source IP so trusted load balancers are never capped as a single IP; on HTTP/HTTPS listeners, peer IPs matching `trusted_proxies` (such as Cloudflare edges) are automatically exempt from `max_connections_per_ip` while end-users remain capped individually via HTTP `rate_limit`. Rejected connections increment `raddy_per_ip_rejected_total`.
-- **HTTP route rate limiting (`rate_limit`):** Use `rate_limit [<matcher>] <requests> <window>` inside a site or `handle`/`route` block (JSON route action: `{"type": "rate_limit", "requests": 100, "window_secs": 60}`). Requests are counted per resolved `client_ip` (integrating automatically with `trusted_proxies` / `client_ip_headers`) inside a 64-shard fixed-window limiter capped at 65,536 tracked IPs (evicting expired/oldest entries so spoofed IP floods cannot exhaust memory). Allowed requests continue to subsequent directives; exceeded limits immediately return `429 Too Many Requests` with a `Retry-After` header and increment `raddy_rate_limited_total`.
+- **Multi-zone sliding-window HTTP `rate_limit`:** Supports both 1-line shorthand `rate_limit [<matcher>] <events> <window>` and full multi-zone blocks (with Caddyfile `{ order rate_limit ... }` accepted as a portability no-op):
+  ```caddyfile
+  rate_limit {
+      zone per_subnet {
+          key {client_ip}
+          ipv4_prefix 24
+          ipv6_prefix 64
+          events 100
+          window 1m
+      }
+      zone api_keys {
+          match {
+              path /api/*
+          }
+          key {http.request.header.X-API-Key}
+          events 30
+          window 10s
+      }
+      jitter 0.1
+      log_key
+  }
+  ```
+  Each zone runs an `O(1)` two-bucket sliding-window counter across 64 shards capped at 1,024 entries/shard (`65,536` keys/zone max), with zero heap allocations for IP (`{client_ip}`, `{remote_host}`, `{http.request.remote.ip}`) and `static` keys and fixed 16-byte SHA-256 digests for arbitrary text/template keys (immune to header RAM amplification). Exceeded limits return `429 Too Many Requests` with `Retry-After` (with optional `jitter` in `0..=1`, preserved across `handle_errors 429`) and increment `raddy_rate_limited_total`. JSON accepts both legacy `{"type": "rate_limit", "requests": 100, "window_secs": 60}` and multi-zone `{"type": "rate_limit", "zones": [...], "jitter": 0.1, "log_key": false}`.
 - **Opt-in structured JSON access log (`access_log`):** Global `access_log off | stdout | stderr` (JSON: `"access_log": "off"|"stdout"|"stderr"`, default `off`). When `off`, Raddy skips timestamps and log formatting completely (zero hot-path overhead). When enabled, completed HTTP/HTTPS requests emit compact escaped JSON lines (`ts`, `client_ip`, `method`, `host`, `path`, `status`, `duration_ms`, `proto`) via a bounded non-blocking background writer so a slow log pipe never stalls request handling.
+
+### Native WAF (`waf` and `coraza_waf`)
+
+Raddy includes a native linear-time Rust WAF engine compiled into per-target DFA `RegexSet`s (guaranteed `O(n)` matching, ReDoS-proof) with **zero hot-path overhead when unused**—sites without `waf`/`coraza_waf` stay on the static and `http1_proxy_fast` fast paths.
+
+- **Built-in OWASP preset (`preset owasp` / `load_owasp_crs`):** 22 curated low-false-positive rules across `protocol`, `lfi`, `rce`, `sqli`, `xss`, and `scanner` with cross-phase anomaly scoring (`anomaly_threshold`, default `5`).
+- **Modes, exclusions & body inspection:** `mode on | detect | off` (`detect` logs and increments `raddy_waf_detected_total` without blocking), `status <400..599>` (default `403`, routed through `handle_errors 403/413`), `inspect_body on | off` (JSON/form/text/XML/multipart up to `max_body_bytes`, default `128 KiB`, replaying clean bodies byte-for-byte to upstream and automatically bypassing WebSocket upgrades, `application/grpc`, and binary streams), `body_limit_action reject | skip` (default `skip`), `exclude_path` (dot-segment traversal safe), `exclude_rule`, `exclude_category`, `exclude_ip`, custom `rule <id> { target ...; regex ...; action deny|log|pass; score ...; status ...; msg ... }`, and external `rules_file` (automatically protected from `file_server` and reloaded on `SIGUSR1`). Blocked requests increment `raddy_waf_blocked_total`.
+- **Drop-in `coraza_waf` Caddyfile shim:** Accepts `{ order coraza_waf first }` and `coraza_waf { load_owasp_crs; directives `...`; include <path> }` supporting common SecLang directives (`SecRuleEngine`, `SecRequestBodyAccess`, `SecRequestBodyLimit`, `SecRequestBodyLimitAction`, `SecRuleRemoveById`, `Include`, and `SecRule`).
+
+```caddyfile
+{
+    order coraza_waf first
+}
+
+app.example.com {
+    waf {
+        mode on
+        preset owasp
+        anomaly_threshold 5
+        inspect_body on
+        max_body_bytes 131072
+        body_limit_action skip
+        exclude_path /xhttp/* /ws/*
+        exclude_ip 127.0.0.1/32
+    }
+    reverse_proxy unix//run/app/http.sock
+}
+```
 
 ## Operating Raddy
 
@@ -323,7 +402,7 @@ On HTTPS termination listeners, connections closed before TLS completes, invalid
 - **Graceful shutdown:** On `SIGTERM` or `SIGINT`, Raddy stops accepting new connections and gives active traffic up to 30 seconds to finish by default. Use `run --grace-period-secs` to adjust this and give the container a longer `stop_grace_period`. A second `SIGINT`/`SIGTERM` exits immediately.
 - **Connection limits:** The global `max_connections` option limits total accepted client TCP connections across ports (`0` disables the limit), and `max_connections_per_ip` caps concurrent connections per client IP (`0` disables it). Neither limits HTTP/2 streams or accounts for upstream file descriptors. Set host file-descriptor limits and load-test with your expected workload.
 - **Static file cache:** Static files support conditional requests (`ETag`, `Last-Modified`) and single byte ranges (`206`, `416`, `If-Range`). On Unix, cached entries can hold small file bodies up to 16 KiB (default 1,024 entries, 30-second TTL) with a process-wide file-descriptor budget; large files stream via zero-copy `sendfile` on Linux/macOS. Set `static_cache_ttl 0s` in the global block to reopen paths on every request.
-- **Security:** Keep production configuration, tokens, certificates, and ACME storage outside your static file root. Without a trusted `proxy_protocol_accept` listener or matching `trusted_proxies` entry, Raddy overwrites `X-Forwarded-For` with the immediate socket peer (and strips configured `client_ip_headers` when `trusted_proxies` is set) rather than trusting client-supplied chains. All referenced CIDR files (`trusted_proxies_file`, `remote_ip_file`, `client_ip_file`) are automatically blocked from static file serving.
+- **Security:** Keep production configuration, tokens, certificates, and ACME storage outside your static file root. Without a trusted `proxy_protocol_accept` listener or matching `trusted_proxies` entry, Raddy overwrites `X-Forwarded-For` with the immediate socket peer (and strips configured `client_ip_headers` when `trusted_proxies` is set) rather than trusting client-supplied chains. All referenced CIDR files (`trusted_proxies_file`, `remote_ip_file`, `client_ip_file`) and external WAF rule files (`rules_file`, SecLang `Include`) are automatically blocked from static file serving.
 
 Linux builds use jemalloc with `background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0` to release unused pages after bursts of connections. Set `_RJEM_MALLOC_CONF` in the process or container environment to override these settings at startup (for example, `_RJEM_MALLOC_CONF=confirm_conf:true` logs the effective startup options).
 
@@ -342,4 +421,4 @@ python3 tests/caddy_parity.py target/release/raddy
 
 ## Compatibility
 
-Raddy supports common Caddyfile directives including `respond`, `reverse_proxy`, `root`, `file_server`, `handle`, `handle_path`, `route`, `rewrite`, `try_files`, `header`, `handle_errors`, and `import`, as well as `tls://`, `tcp://`, and `layer4` blocks, but full Caddy parity is not guaranteed. Unsupported directives are rejected at configuration time. There is no Caddy admin API, plugin loading, HTTP/3, UDP proxying, `file_server browse`, internal or on-demand TLS, or ACME TLS-ALPN-01. WebSocket upgrades use HTTP/1.1; extended `CONNECT` over HTTP/2 (RFC 8441) is not supported. See the [detailed compatibility notes (Russian)](CONFIGURATION.ru.md#границы-совместимости).
+Raddy supports common Caddyfile directives including `respond`, `reverse_proxy`, `root`, `file_server`, `handle`, `handle_path`, `route`, `rewrite`, `try_files`, `header`, `handle_errors`, `rate_limit`, `waf`, `coraza_waf`, and `import`, as well as `tls://`, `tcp://`, and `layer4` blocks, and native Cloudflare and HostUp DNS-01 providers, but full Caddy parity is not guaranteed. Unsupported directives are rejected at configuration time. There is no Caddy admin API, plugin loading, HTTP/3, UDP proxying, `file_server browse`, internal or on-demand TLS, or ACME TLS-ALPN-01. WebSocket upgrades use HTTP/1.1; extended `CONNECT` over HTTP/2 (RFC 8441) is not supported. See the [detailed compatibility notes (Russian)](CONFIGURATION.ru.md#границы-совместимости).

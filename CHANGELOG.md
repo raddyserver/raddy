@@ -4,6 +4,21 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.3] - 2026-12-14
+
+### Added
+
+- **Native HostUp API v2 DNS-01 provider (`src/hostup.rs`)**: Added first-class HostUp DNS-01 ACME support (`https://cloud.hostup.se/api/v2`, Bearer token with `read:dns` / `write:dns`, `HOSTUP_API_KEY` env fallback, cursor-paginated zone discovery, bounded positive/negative zone caches, per-zone mutex serialization for concurrent apex + wildcard coexistence, TTL clamping to `60..=86400`, RFC 7807 Problem Details errors, `Retry-After` retries, and backwards-compatible provider-tagged cleanup journals). Supports global `{ acme_dns hostup [<token>] }`, `{ dns hostup [<token>] }`, `{ hostup { api_token ...; api_token_env ... } }`, and per-site `tls { dns hostup ... }` so Cloudflare DNS-01, HostUp DNS-01, and HTTP-01 sites can coexist in a single Raddy instance.
+- **Native linear-time Rust WAF engine (`src/waf.rs`)**: Added ReDoS-proof per-target DFA `RegexSet` WAF inspection with **zero hot-path overhead when unused** (sites without `waf` stay on the static and `http1_proxy_fast` fast paths).
+  - Curated 22-rule OWASP-inspired preset (`preset owasp` / `load_owasp_crs`) covering `protocol`, `lfi`, `rce`, `sqli`, `xss`, and `scanner` with cross-phase anomaly scoring (`anomaly_threshold`, default `5`), `mode on | detect | off`, custom `rule <id> { ... }` (`deny` / `log` / `pass`), traversal-safe `exclude_path`, `exclude_rule`, `exclude_category`, `exclude_ip`, and reloadable/static-protected `rules_file`.
+  - Optional bounded body inspection (`inspect_body on | off`, `max_body_bytes` default `128 KiB`, `body_limit_action reject | skip`) for JSON/form/text/XML/multipart requests with zero-loss byte-for-byte replay to upstream and automatic bypass for WebSocket upgrades, `application/grpc`, and binary streams.
+  - Drop-in `coraza_waf` Caddyfile shim (`{ order coraza_waf first }`, `coraza_waf { load_owasp_crs; directives `...`; include ... }`) supporting common SecLang directives (`SecRuleEngine`, `SecRequestBodyAccess`, `SecRequestBodyLimit`, `SecRequestBodyLimitAction`, `SecRuleRemoveById`, `Include`, `SecRule`).
+  - Exported `raddy_waf_blocked_total` and `raddy_waf_detected_total` in Prometheus and JSON `/metrics`, and routed `403`/`413` WAF responses through `handle_errors`.
+
+### Changed
+
+- **Multi-zone `O(1)` sliding-window HTTP `rate_limit` (`src/rate_limit.rs`)**: Upgraded `RateLimiter` / `ZoneLimiter` to an `O(1)` two-bucket sliding window across 64 shards (1,024 entries/shard = 65,536 keys/zone cap), using zero heap allocations for IP/static keys and fixed 16-byte SHA-256 digests for arbitrary template/header keys (immune to header RAM amplification). Added full multi-zone Caddyfile block syntax (`zone <name> { key ...; events ...; window ...; ipv4_prefix ...; ipv6_prefix ...; match { ... } }`, `jitter`, `log_key`) alongside 1-line shorthand, `{ order rate_limit ... }` portability alias, and `Retry-After` preservation across `handle_errors 429`.
+
 ## [0.6.0-rc.2] - 2026-12-14
 
 ### Added
@@ -157,6 +172,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.0-rc.3]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.2...v0.6.0-rc.3
 [0.6.0-rc.2]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.1...v0.6.0-rc.2
 [0.6.0-rc.1]: https://github.com/rawtls/raddy/compare/v0.5.3...v0.6.0-rc.1
 [0.5.3]: https://github.com/rawtls/raddy/compare/v0.5.2...v0.5.3
