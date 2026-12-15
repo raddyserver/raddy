@@ -2142,7 +2142,7 @@ pub(crate) struct HeaderOperation {
 struct ProxyPlaceholderCtx<'a> {
     method: &'a Method,
     uri: &'a Uri,
-    headers: &'a HeaderMap,
+    headers: Option<&'a HeaderMap>,
     ips: Option<ClientIpInfo>,
     secure: bool,
     upstream_hostport: &'a str,
@@ -2199,7 +2199,11 @@ fn expand_proxy_header_template<'a>(
                 }
                 "host" | "http.request.host" => {
                     if let Some(authority) = ctx.uri.authority().map_or_else(
-                        || ctx.headers.get(HOST).and_then(|v| v.to_str().ok()),
+                        || {
+                            ctx.headers
+                                .and_then(|h| h.get(HOST))
+                                .and_then(|v| v.to_str().ok())
+                        },
                         |a| Some(a.as_str()),
                     ) && let Some(host) = parse_authority_host(authority)
                     {
@@ -2230,9 +2234,9 @@ fn expand_proxy_header_template<'a>(
                         && let Some(authority) = ctx.uri.authority()
                     {
                         out.push_str(authority.as_str());
-                    } else {
+                    } else if let Some(headers) = ctx.headers {
                         let mut first_val = true;
-                        for value in ctx.headers.get_all(field) {
+                        for value in headers.get_all(field) {
                             if !first_val {
                                 out.push(',');
                             }
@@ -3776,7 +3780,7 @@ impl Server {
                                 let ctx = ProxyPlaceholderCtx {
                                     method: request.method(),
                                     uri: request.uri(),
-                                    headers: request.headers(),
+                                    headers: Some(request.headers()),
                                     ips: context.ips,
                                     secure: context.secure,
                                     upstream_hostport: "",
@@ -4132,9 +4136,17 @@ impl Server {
         } else {
             request.headers().clone()
         };
-        let start_time = Instant::now();
-        let mut progress = None;
-        let mut upload_eof: Option<Arc<AtomicBool>> = None;
+        let header_timeout = proxy
+            .settings
+            .effective_response_header_timeout(self.config.request_timeout());
+        let stream_idle_timeout = proxy.settings.effective_stream_idle_timeout();
+        let track_upload = header_timeout.is_some() || stream_idle_timeout.is_some();
+        let start_ms = if header_timeout.is_some() {
+            monotonic_ms()
+        } else {
+            0
+        };
+        let mut progress: Option<Arc<UploadProgress>> = None;
         let mut body = match buffered_body {
             Some(BufferedRequestBody::Complete(bytes)) => {
                 let _ = request.body_mut().take();
@@ -4147,15 +4159,12 @@ impl Server {
                     .filter(|body| !body.is_end_stream())
                 {
                     Some(body) => {
-                        let (sender, receiver) = tokio::sync::watch::channel(start_time);
-                        let eof = Arc::new(AtomicBool::new(false));
-                        progress = Some(receiver);
-                        upload_eof = Some(eof.clone());
+                        let state = Arc::new(UploadProgress::new(start_ms, track_upload));
+                        progress = Some(state.clone());
                         Some(Body::Upload(UploadBody {
                             prefix: (!prefix.is_empty()).then_some(prefix),
                             body,
-                            progress: sender,
-                            eof,
+                            progress: state,
                         }))
                     }
                     None => (!prefix.is_empty()).then(|| Body::from_bytes(prefix)),
@@ -4166,15 +4175,12 @@ impl Server {
                 .take()
                 .filter(|body| !body.is_end_stream())
                 .map(|body| {
-                    let (sender, receiver) = tokio::sync::watch::channel(start_time);
-                    let eof = Arc::new(AtomicBool::new(false));
-                    progress = Some(receiver);
-                    upload_eof = Some(eof.clone());
+                    let state = Arc::new(UploadProgress::new(start_ms, track_upload));
+                    progress = Some(state.clone());
                     Body::Upload(UploadBody {
                         prefix: None,
                         body,
-                        progress: sender,
-                        eof,
+                        progress: state,
                     })
                 }),
         };
@@ -4188,6 +4194,11 @@ impl Server {
             secure,
         )?;
         let header_up_dynamic = proxy.header_up.iter().any(HeaderOperation::is_dynamic);
+        let header_up_needs_req_snapshot = header_up_dynamic
+            && !proxy
+                .header_up
+                .iter()
+                .all(HeaderOperation::is_fast_proxy_up_compatible);
         let header_down_dynamic = proxy.header_down.iter().any(HeaderOperation::is_dynamic);
         let req_meta_for_down = header_down_dynamic.then(|| {
             (
@@ -4198,9 +4209,6 @@ impl Server {
         });
         let proxy_addresses = rewrite_proxy_addresses(ips, connections.addresses);
         let h2_config = self.h2_config();
-        let header_timeout = proxy
-            .settings
-            .effective_response_header_timeout(self.config.request_timeout());
         let mut parts = Some(parts);
         let mut retries = if replayable {
             proxy.settings.lb_retries
@@ -4254,7 +4262,7 @@ impl Server {
                         .expect("request parts exist before a retry")
                         .clone()
                 };
-                let orig_uri_for_up = header_up_dynamic.then(|| attempt.uri.clone());
+                let orig_uri_for_up = header_up_needs_req_snapshot.then(|| attempt.uri.clone());
                 let is_asterisk_options =
                     attempt.method == Method::OPTIONS && attempt.uri.path() == "*";
                 let use_http1_pool = proxy.settings.http1_pool
@@ -4291,13 +4299,14 @@ impl Server {
                             .insert(header::TE, HeaderValue::from_static("trailers"));
                     }
                 }
-                let orig_headers_for_up = header_up_dynamic.then(|| attempt.headers.clone());
+                let orig_headers_for_up =
+                    header_up_needs_req_snapshot.then(|| attempt.headers.clone());
                 upstream.apply_host(&mut attempt.headers);
-                if let Some(orig_headers) = &orig_headers_for_up {
+                if header_up_dynamic {
                     let ctx = ProxyPlaceholderCtx {
                         method: &attempt.method,
                         uri: orig_uri_for_up.as_ref().unwrap_or(&attempt.uri),
-                        headers: orig_headers,
+                        headers: orig_headers_for_up.as_ref(),
                         ips,
                         secure,
                         upstream_hostport: upstream.authority.as_str(),
@@ -4330,10 +4339,12 @@ impl Server {
                 }
                 let request = Request::from_parts(attempt, body.take().unwrap_or_else(empty_body));
                 let clients = proxy.clients.as_deref().unwrap_or(&self.clients);
-                let attempt_start = if progress.is_some() {
-                    start_time
+                let attempt_start_ms = if header_timeout.is_none() {
+                    0
+                } else if progress.is_some() {
+                    start_ms
                 } else {
-                    Instant::now()
+                    monotonic_ms()
                 };
                 let result = response_deadline(
                     async {
@@ -4363,8 +4374,8 @@ impl Server {
                         Ok((response, None, h2_permit))
                     },
                     header_timeout,
-                    attempt_start,
-                    progress.as_ref(),
+                    attempt_start_ms,
+                    progress.as_deref(),
                 )
                 .await;
                 match result {
@@ -4436,7 +4447,7 @@ impl Server {
                 .map(|(method, uri, headers)| ProxyPlaceholderCtx {
                     method,
                     uri,
-                    headers,
+                    headers: Some(headers),
                     ips,
                     secure,
                     upstream_hostport: winning_upstream.authority.as_str(),
@@ -4514,14 +4525,23 @@ impl Server {
         strip_hop_by_hop_headers(&mut parts.headers);
         site.apply_proxy_response_headers(&mut parts.headers);
         HeaderOperation::apply_all_with(&proxy.header_down, &mut parts.headers, down_ctx.as_ref());
+        if stream_idle_timeout.is_none()
+            && let Some(p) = &progress
+        {
+            p.stop_tracking();
+        }
+        let body_progress = if stream_idle_timeout.is_some() || lease.is_some() {
+            progress
+        } else {
+            None
+        };
         Ok(Response::from_parts(
             parts,
             upstream_body(
                 body,
-                proxy.settings.effective_stream_idle_timeout(),
-                progress,
-                upload_eof,
-                lease,
+                stream_idle_timeout,
+                body_progress,
+                lease.map(Box::new),
                 h2_permit,
             ),
         ))
@@ -4843,12 +4863,14 @@ where
     let session = Arc::new((server, connections, Peer::new(peer)?));
     let service = service_fn(move |request: Request<Incoming>| {
         let session = session.clone();
-        async move {
+        // Box the request-handling future so hyper's long-lived `H2Stream` task does not retain
+        // the full `Server::handle` state machine inline after transitioning to `Body` streaming.
+        Box::pin(async move {
             session
                 .0
                 .handle(request.map(Some), Some(&session.2), secure, &session.1)
                 .await
-        }
+        })
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
@@ -5042,12 +5064,14 @@ where
     let session = Arc::new((server, connections, Peer::new(peer)?));
     let service = service_fn(move |request: Request<Incoming>| {
         let session = session.clone();
-        async move {
+        // Box the request-handling future so hyper's long-lived `H2Stream` task does not retain
+        // the full `Server::handle` state machine inline after transitioning to `Body` streaming.
+        Box::pin(async move {
             session
                 .0
                 .handle(request.map(Some), Some(&session.2), secure, &session.1)
                 .await
-        }
+        })
     });
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     builder
@@ -5529,11 +5553,56 @@ fn format_waf_matches(matches: &[crate::waf::WafMatch]) -> (String, String) {
     (ids, cats)
 }
 
+struct UploadProgress {
+    last_ms: AtomicU64,
+    tracking: AtomicBool,
+    eof_clean: AtomicBool,
+    dropped: AtomicBool,
+}
+
+impl UploadProgress {
+    fn new(start_ms: u64, tracking: bool) -> Self {
+        Self {
+            last_ms: AtomicU64::new(start_ms),
+            tracking: AtomicBool::new(tracking),
+            eof_clean: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn stop_tracking(&self) {
+        self.tracking.store(false, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn note_progress(&self) {
+        if self.tracking.load(Ordering::Relaxed) {
+            self.last_ms.store(monotonic_ms(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn last_activity_ms(&self) -> u64 {
+        self.last_ms.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_finished_cleanly(&self) -> bool {
+        self.eof_clean.load(Ordering::Acquire) && self.dropped.load(Ordering::Acquire)
+    }
+}
+
 pub struct UploadBody {
     prefix: Option<Bytes>,
     body: Incoming,
-    progress: tokio::sync::watch::Sender<Instant>,
-    eof: Arc<AtomicBool>,
+    progress: Arc<UploadProgress>,
+}
+
+impl Drop for UploadBody {
+    fn drop(&mut self) {
+        self.progress.dropped.store(true, Ordering::Release);
+    }
 }
 
 impl hyper::body::Body for UploadBody {
@@ -5547,23 +5616,27 @@ impl hyper::body::Body for UploadBody {
         if let Some(prefix) = self.prefix.take()
             && !prefix.is_empty()
         {
-            self.progress.send_replace(Instant::now());
+            self.progress.note_progress();
             return Poll::Ready(Some(Ok(Frame::data(prefix))));
         }
         match Pin::new(&mut self.body).poll_frame(context) {
             Poll::Ready(Some(Ok(frame))) => {
-                if self.body.is_end_stream() {
-                    self.eof.store(true, Ordering::Release);
+                let ended = self.body.is_end_stream();
+                if ended {
+                    self.progress.eof_clean.store(true, Ordering::Release);
                 }
-                if frame.data_ref().is_none_or(|data| !data.is_empty()) || self.body.is_end_stream()
+                if self.progress.tracking.load(Ordering::Relaxed)
+                    && (ended || frame.data_ref().is_none_or(|data| !data.is_empty()))
                 {
-                    self.progress.send_replace(Instant::now());
+                    self.progress
+                        .last_ms
+                        .store(monotonic_ms(), Ordering::Relaxed);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
-                self.eof.store(true, Ordering::Release);
-                self.progress.send_replace(Instant::now());
+                self.progress.eof_clean.store(true, Ordering::Release);
+                self.progress.note_progress();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
@@ -5574,7 +5647,7 @@ impl hyper::body::Body for UploadBody {
     fn is_end_stream(&self) -> bool {
         let ended = self.prefix.as_ref().is_none_or(Bytes::is_empty) && self.body.is_end_stream();
         if ended {
-            self.eof.store(true, Ordering::Release);
+            self.progress.eof_clean.store(true, Ordering::Release);
         }
         ended
     }
@@ -5595,11 +5668,11 @@ impl hyper::body::Body for UploadBody {
 async fn response_deadline<T>(
     future: impl Future<Output = Result<T, BoxError>>,
     idle: Option<Duration>,
-    started: Instant,
-    progress: Option<&tokio::sync::watch::Receiver<Instant>>,
+    started_ms: u64,
+    progress: Option<&UploadProgress>,
 ) -> Result<T, BoxError> {
     match idle {
-        Some(idle) => with_idle_timeout(future, idle, started, progress).await?,
+        Some(idle) => with_idle_timeout(future, idle, started_ms, progress).await?,
         None => future.await,
     }
 }
@@ -5607,22 +5680,34 @@ async fn response_deadline<T>(
 async fn with_idle_timeout<T>(
     future: impl Future<Output = T>,
     idle: Duration,
-    started: Instant,
-    progress: Option<&tokio::sync::watch::Receiver<Instant>>,
+    started_ms: u64,
+    progress: Option<&UploadProgress>,
 ) -> Result<T, UpstreamTimeout> {
     let mut future = std::pin::pin!(future);
-    let mut last = started;
+    let idle_ms = idle.as_millis().min(u64::MAX as u128) as u64;
+    let mut last_ms = started_ms;
     loop {
-        let Some(deadline) = last.checked_add(idle) else {
+        let elapsed_ms = monotonic_ms().saturating_sub(last_ms);
+        if elapsed_ms >= idle_ms {
+            let updated_ms = progress.map_or(0, UploadProgress::last_activity_ms);
+            if updated_ms > last_ms && monotonic_ms().saturating_sub(updated_ms) < idle_ms {
+                last_ms = updated_ms;
+                continue;
+            }
+            return Err(UpstreamTimeout);
+        }
+        let remaining = Duration::from_millis(idle_ms - elapsed_ms);
+        let Some(deadline) = Instant::now().checked_add(remaining) else {
             return Ok(future.await);
         };
         match timeout_at(deadline, future.as_mut()).await {
             Ok(result) => return Ok(result),
             Err(_) => {
-                let updated = progress.map(|receiver| *receiver.borrow());
-                match updated {
-                    Some(updated) if updated > last && updated.elapsed() < idle => last = updated,
-                    _ => return Err(UpstreamTimeout),
+                let updated_ms = progress.map_or(0, UploadProgress::last_activity_ms);
+                if updated_ms > last_ms && monotonic_ms().saturating_sub(updated_ms) < idle_ms {
+                    last_ms = updated_ms;
+                } else {
+                    return Err(UpstreamTimeout);
                 }
             }
         }
@@ -5632,21 +5717,17 @@ async fn with_idle_timeout<T>(
 pub struct UpstreamBody {
     body: Incoming,
     idle: Option<Duration>,
-    progress: Option<tokio::sync::watch::Receiver<Instant>>,
-    upload_eof: Option<Arc<AtomicBool>>,
-    lease: Option<crate::http1_pool::Lease>,
+    progress: Option<Arc<UploadProgress>>,
+    lease: Option<Box<crate::http1_pool::Lease>>,
     h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    last_activity: Option<Instant>,
+    last_activity_ms: u64,
     done: bool,
 }
 
-fn upload_finished(
-    progress: Option<&tokio::sync::watch::Receiver<Instant>>,
-    upload_eof: Option<&Arc<AtomicBool>>,
-) -> bool {
-    let eof_clean = upload_eof.is_none_or(|eof| eof.load(Ordering::Acquire));
-    eof_clean && progress.is_none_or(|rx| rx.has_changed().is_err())
+#[inline]
+fn upload_finished(progress: Option<&Arc<UploadProgress>>) -> bool {
+    progress.is_none_or(|state| state.is_finished_cleanly())
 }
 
 impl Drop for UpstreamBody {
@@ -5673,13 +5754,13 @@ impl hyper::body::Body for UpstreamBody {
         }
         match Pin::new(&mut this.body).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                this.last_activity = None;
+                this.last_activity_ms = 0;
                 if this.body.is_end_stream() {
                     this.done = true;
                     this.sleep = None;
                     this.h2_permit = None;
                     if let Some(lease) = this.lease.take()
-                        && upload_finished(this.progress.as_ref(), this.upload_eof.as_ref())
+                        && upload_finished(this.progress.as_ref())
                     {
                         lease.recycle();
                     }
@@ -5700,7 +5781,7 @@ impl hyper::body::Body for UpstreamBody {
                 this.sleep = None;
                 this.h2_permit = None;
                 if let Some(lease) = this.lease.take()
-                    && upload_finished(this.progress.as_ref(), this.upload_eof.as_ref())
+                    && upload_finished(this.progress.as_ref())
                 {
                     lease.recycle();
                 }
@@ -5710,24 +5791,23 @@ impl hyper::body::Body for UpstreamBody {
                 let Some(idle) = this.idle else {
                     return Poll::Pending;
                 };
+                let idle_ms = idle.as_millis().min(u64::MAX as u128) as u64;
                 loop {
-                    let last = match this.last_activity {
-                        Some(last) => last,
-                        None => {
-                            let now = Instant::now();
-                            this.last_activity = Some(now);
-                            match now.checked_add(idle) {
-                                Some(deadline) => match &mut this.sleep {
-                                    Some(sleep) => sleep.as_mut().reset(deadline),
-                                    None => {
-                                        this.sleep =
-                                            Some(Box::pin(tokio::time::sleep_until(deadline)))
-                                    }
-                                },
-                                None => this.sleep = None,
-                            }
-                            now
+                    let last_ms = if this.last_activity_ms != 0 {
+                        this.last_activity_ms
+                    } else {
+                        let now_ms = monotonic_ms();
+                        this.last_activity_ms = now_ms;
+                        match Instant::now().checked_add(idle) {
+                            Some(deadline) => match &mut this.sleep {
+                                Some(sleep) => sleep.as_mut().reset(deadline),
+                                None => {
+                                    this.sleep = Some(Box::pin(tokio::time::sleep_until(deadline)))
+                                }
+                            },
+                            None => this.sleep = None,
                         }
+                        now_ms
                     };
                     let Some(sleep) = this.sleep.as_mut() else {
                         return Poll::Pending;
@@ -5735,31 +5815,35 @@ impl hyper::body::Body for UpstreamBody {
                     match sleep.as_mut().poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(()) => {
-                            let updated = this.progress.as_ref().map(|receiver| *receiver.borrow());
-                            match updated {
-                                Some(updated) if updated > last && updated.elapsed() < idle => {
-                                    this.last_activity = Some(updated);
-                                    match updated.checked_add(idle) {
-                                        Some(deadline) => sleep.as_mut().reset(deadline),
-                                        None => {
-                                            this.sleep = None;
-                                            return Poll::Pending;
-                                        }
+                            let now_ms = monotonic_ms();
+                            let updated_ms = this
+                                .progress
+                                .as_deref()
+                                .map_or(0, UploadProgress::last_activity_ms);
+                            if updated_ms > last_ms && now_ms.saturating_sub(updated_ms) < idle_ms {
+                                this.last_activity_ms = updated_ms;
+                                let rem = Duration::from_millis(
+                                    idle_ms - now_ms.saturating_sub(updated_ms),
+                                );
+                                match Instant::now().checked_add(rem) {
+                                    Some(deadline) => sleep.as_mut().reset(deadline),
+                                    None => {
+                                        this.sleep = None;
+                                        return Poll::Pending;
                                     }
                                 }
-                                _ => {
-                                    this.done = true;
-                                    this.sleep = None;
-                                    this.lease = None;
-                                    if let Some(p) = this.h2_permit.take() {
-                                        p.mark_discard();
-                                    }
-                                    return Poll::Ready(Some(Err(std::io::Error::new(
-                                        std::io::ErrorKind::TimedOut,
-                                        "upstream response body timed out",
-                                    )
-                                    .into())));
+                            } else {
+                                this.done = true;
+                                this.sleep = None;
+                                this.lease = None;
+                                if let Some(p) = this.h2_permit.take() {
+                                    p.mark_discard();
                                 }
+                                return Poll::Ready(Some(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "upstream response body timed out",
+                                )
+                                .into())));
                             }
                         }
                     }
@@ -5780,16 +5864,15 @@ impl hyper::body::Body for UpstreamBody {
 fn upstream_body(
     body: Incoming,
     idle: Option<Duration>,
-    progress: Option<tokio::sync::watch::Receiver<Instant>>,
-    upload_eof: Option<Arc<AtomicBool>>,
-    mut lease: Option<crate::http1_pool::Lease>,
+    progress: Option<Arc<UploadProgress>>,
+    mut lease: Option<Box<crate::http1_pool::Lease>>,
     h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
 ) -> Body {
     if body.is_end_stream() {
         drop(body);
         drop(h2_permit);
         if let Some(lease) = lease.take()
-            && upload_finished(progress.as_ref(), upload_eof.as_ref())
+            && upload_finished(progress.as_ref())
         {
             lease.recycle();
         }
@@ -5799,11 +5882,10 @@ fn upstream_body(
         body,
         idle,
         progress,
-        upload_eof,
         lease,
         h2_permit,
         sleep: None,
-        last_activity: None,
+        last_activity_ms: 0,
         done: false,
     })
 }
@@ -9162,7 +9244,7 @@ mod tests {
         let ctx = ProxyPlaceholderCtx {
             method: &Method::GET,
             uri: &uri,
-            headers: &orig_headers,
+            headers: Some(&orig_headers),
             ips: None,
             secure: true,
             upstream_hostport: upstream.authority.as_str(),

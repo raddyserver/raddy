@@ -4,6 +4,16 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.7] - 2026-12-15
+
+### Changed
+
+- **HTTP/2 & `h2c` streaming CPU, latency, and tunnel memory optimization (`src/server.rs`, `src/h2c_pool.rs`, `src/main.rs`)**:
+  - **Eliminated per-frame `watch` lock & clock overhead on upload (`src/server.rs`)**: Replaced `tokio::sync::watch::channel<Instant>` + `Arc<AtomicBool>` in `UploadBody`/`UpstreamBody` with a single lock-free `Arc<UploadProgress>` and disabled per-frame timestamping as soon as response headers arrive when `stream_idle_timeout` is `off` (default), eliminating ~90k `RwLock` + `clock_gettime` operations/sec on high-throughput `stream-up` uploads.
+  - **Eliminated `H2FrameSnooper` & unused per-connection allocations in `Exclusive` `h2c` mode (`src/h2c_pool.rs`)**: Switched `max_streams_per_conn = 1` from `Active` + `ConnState` + `H2FrameSnooper` (5 heap `Arc`s + per-read frame parsing) to lightweight `ExclusiveConn` (1 `Arc<AtomicBool>`, direct `TokioIo` without snooping), synchronous `ExclusiveIdle::take_ready`, `header_table_size(0)` (saving ~4–8 KiB per tunnel), and skipped `clone_empty_request_parts` on fresh dials.
+  - **Eliminated redundant `HeaderMap`/`Uri` cloning on `header_up {client_ip}` (`src/server.rs`)**: Skipped cloning `attempt.headers` and `attempt.uri` whenever dynamic `header_up` rules only reference IP placeholders (`{client_ip}`, `{remote_ip}`, `{remote_host}`).
+  - **Cut 1,500-tunnel HTTP/2 memory footprint dramatically (`src/server.rs`, `src/main.rs`)**: Boxed the HTTP/2 service future in `serve_http2_ready` so hyper's long-lived `H2Stream` tasks drop the `Server::handle` state machine immediately upon transitioning to body streaming, boxed `http1_pool::Lease` inside `UpstreamBody`, and tuned Linux jemalloc (`narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`), cutting startup and 1,500-tunnel RSS substantially across multi-core servers.
+
 ## [0.6.0-rc.6] - 2026-12-15
 
 ### Added
@@ -220,6 +230,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.0-rc.7]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.6...v0.6.0-rc.7
 [0.6.0-rc.6]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.5...v0.6.0-rc.6
 [0.6.0-rc.5]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.4...v0.6.0-rc.5
 [0.6.0-rc.4]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.3...v0.6.0-rc.4

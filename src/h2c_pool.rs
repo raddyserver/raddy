@@ -112,7 +112,11 @@ impl H2cTarget<'_> {
     }
 }
 
-fn h2_builder(config: H2Config, is_unix: bool) -> http2::Builder<TokioExecutor> {
+fn h2_builder(
+    config: H2Config,
+    is_unix: bool,
+    is_exclusive: bool,
+) -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
@@ -120,6 +124,12 @@ fn h2_builder(config: H2Config, is_unix: bool) -> http2::Builder<TokioExecutor> 
         .initial_stream_window_size(INITIAL_STREAM_WINDOW)
         .initial_connection_window_size(INITIAL_CONN_WINDOW)
         .max_frame_size(Some(config.max_frame_size));
+    if is_exclusive {
+        // Dedicated 1-stream-per-connection mode does not benefit from a 4 KiB per-connection
+        // HPACK dynamic decoder table (status/standard headers use the static table); disabling
+        // it saves ~4-8 KiB per concurrent tunnel.
+        builder.header_table_size(0);
+    }
     if !is_unix && let Some(interval) = config.keepalive_interval {
         builder
             .keep_alive_interval(interval)
@@ -166,8 +176,20 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+struct ExclusiveConn {
+    tx: SendRequest<PermitBody>,
+    closed: Arc<AtomicBool>,
+}
+
+impl ExclusiveConn {
+    #[inline]
+    fn is_usable(&self) -> bool {
+        !self.tx.is_closed() && self.tx.is_ready() && !self.closed.load(Ordering::Acquire)
+    }
+}
+
 struct ExclusiveIdle {
-    idle: Mutex<VecDeque<(u64, Active)>>,
+    idle: Mutex<VecDeque<(u64, ExclusiveConn)>>,
     sweeper: OnceLock<JoinHandle<()>>,
 }
 
@@ -190,92 +212,64 @@ impl Drop for ExclusiveIdle {
 
 impl ExclusiveIdle {
     #[inline]
-    fn is_idle_usable(active: &Active) -> bool {
-        active.is_usable() && active.state.max_streams.load(Ordering::Acquire) > 0
-    }
-
-    async fn take_ready(&self) -> Option<Active> {
-        loop {
-            let candidate = {
-                let mut evicted = Vec::new();
-                let picked = {
-                    let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                    let now_ms = monotonic_ms();
-                    while idle.front().is_some_and(|(since_ms, conn)| {
-                        now_ms.saturating_sub(*since_ms) >= IDLE_EVICT_MS
-                            || !Self::is_idle_usable(conn)
-                    }) {
-                        if let Some((_, conn)) = idle.pop_front() {
-                            evicted.push(conn);
-                        }
-                    }
-                    let mut found = None;
-                    while let Some((since_ms, conn)) = idle.pop_back() {
-                        if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS
-                            && Self::is_idle_usable(&conn)
-                        {
-                            found = Some(conn);
-                            break;
-                        }
-                        evicted.push(conn);
-                    }
-                    found
-                };
-                drop(evicted);
-                picked
-            };
-            let mut active = candidate?;
-            match poll_fn(|cx| Poll::Ready(active.tx.poll_ready(cx))).await {
-                Poll::Ready(Ok(())) => return Some(active),
-                Poll::Ready(Err(_)) => drop(active),
-                Poll::Pending => {
-                    // Yield once in case the h2 driver task is finishing stream cleanup
-                    // immediately after the previous sequential request released its permit.
-                    tokio::task::yield_now().await;
-                    match poll_fn(|cx| Poll::Ready(active.tx.poll_ready(cx))).await {
-                        Poll::Ready(Ok(())) => return Some(active),
-                        Poll::Ready(Err(_)) | Poll::Pending => drop(active),
-                    }
-                }
-            }
-        }
-    }
-
-    fn put(self: &Arc<Self>, active: Active) {
-        if !Self::is_idle_usable(&active) {
-            return;
-        }
-        let now_ms = monotonic_ms();
-        active.state.last_used_ms.store(now_ms, Ordering::Relaxed);
+    fn take_ready(&self) -> Option<ExclusiveConn> {
         let mut evicted = Vec::new();
-        {
+        let picked = {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ms = monotonic_ms();
             while idle.front().is_some_and(|(since_ms, conn)| {
-                now_ms.saturating_sub(*since_ms) >= IDLE_EVICT_MS || !Self::is_idle_usable(conn)
+                now_ms.saturating_sub(*since_ms) >= IDLE_EVICT_MS || !conn.is_usable()
             }) {
                 if let Some((_, conn)) = idle.pop_front() {
                     evicted.push(conn);
                 }
             }
+            let mut found = None;
+            while let Some((since_ms, conn)) = idle.pop_back() {
+                if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS && conn.is_usable() {
+                    found = Some(conn);
+                    break;
+                }
+                evicted.push(conn);
+            }
+            found
+        };
+        drop(evicted);
+        picked
+    }
+
+    fn put(self: &Arc<Self>, conn: ExclusiveConn) {
+        if !conn.is_usable() {
+            return;
+        }
+        let now_ms = monotonic_ms();
+        let mut evicted = Vec::new();
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            while idle.front().is_some_and(|(since_ms, existing)| {
+                now_ms.saturating_sub(*since_ms) >= IDLE_EVICT_MS || !existing.is_usable()
+            }) {
+                if let Some((_, existing)) = idle.pop_front() {
+                    evicted.push(existing);
+                }
+            }
             if idle.len() >= MAX_IDLE_H2C_CONNS {
                 let mut kept = VecDeque::with_capacity(idle.len());
-                while let Some((since_ms, conn)) = idle.pop_front() {
-                    if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS
-                        && Self::is_idle_usable(&conn)
-                    {
-                        kept.push_back((since_ms, conn));
+                while let Some((since_ms, existing)) = idle.pop_front() {
+                    if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS && existing.is_usable() {
+                        kept.push_back((since_ms, existing));
                     } else {
-                        evicted.push(conn);
+                        evicted.push(existing);
                     }
                 }
                 *idle = kept;
                 if idle.len() >= MAX_IDLE_H2C_CONNS
-                    && let Some((_, conn)) = idle.pop_front()
+                    && let Some((_, existing)) = idle.pop_front()
                 {
-                    evicted.push(conn);
+                    evicted.push(existing);
                 }
             }
-            idle.push_back((now_ms, active));
+            idle.push_back((now_ms, conn));
         }
         drop(evicted);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -289,13 +283,13 @@ impl ExclusiveIdle {
                             let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
                             let now_ms = monotonic_ms();
                             let mut kept = VecDeque::with_capacity(idle.len());
-                            while let Some((since_ms, conn)) = idle.pop_front() {
+                            while let Some((since_ms, existing)) = idle.pop_front() {
                                 if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS
-                                    && Self::is_idle_usable(&conn)
+                                    && existing.is_usable()
                                 {
-                                    kept.push_back((since_ms, conn));
+                                    kept.push_back((since_ms, existing));
                                 } else {
-                                    evicted.push(conn);
+                                    evicted.push(existing);
                                 }
                             }
                             *idle = kept;
@@ -321,7 +315,7 @@ enum PermitInner {
     },
     Exclusive {
         idle: Weak<ExclusiveIdle>,
-        active: Option<Active>,
+        conn: Option<ExclusiveConn>,
         discard: AtomicBool,
     },
 }
@@ -362,15 +356,15 @@ impl Drop for H2StreamPermit {
             }
             PermitInner::Exclusive {
                 idle,
-                active,
+                conn,
                 discard,
             } => {
                 if discard.load(Ordering::Acquire) {
-                    let _ = active.take();
+                    let _ = conn.take();
                     return;
                 }
-                if let Some(conn) = active.take()
-                    && ExclusiveIdle::is_idle_usable(&conn)
+                if let Some(conn) = conn.take()
+                    && conn.is_usable()
                     && let Some(pool) = idle.upgrade()
                 {
                     pool.put(conn);
@@ -763,10 +757,7 @@ impl MultiplexedPool {
 }
 
 enum PoolInner {
-    Exclusive {
-        idle: Arc<ExclusiveIdle>,
-        next_generation: AtomicU64,
-    },
+    Exclusive { idle: Arc<ExclusiveIdle> },
     Multiplexed(MultiplexedPool),
 }
 
@@ -806,7 +797,6 @@ impl Pool {
             1 => Self {
                 inner: PoolInner::Exclusive {
                     idle: Arc::new(ExclusiveIdle::default()),
-                    next_generation: AtomicU64::new(0),
                 },
             },
             0 => Self {
@@ -837,46 +827,27 @@ impl Pool {
     }
 
     async fn dial_exclusive(
-        next_generation: &AtomicU64,
         target: H2cTarget<'_>,
         h2_config: H2Config,
-    ) -> Result<Active, BoxError> {
+    ) -> Result<ExclusiveConn, BoxError> {
         let is_unix = target.is_unix();
         crate::metrics::global()
             .total_pool_dials
             .fetch_add(1, Ordering::Relaxed);
-        let state = Arc::new(ConnState {
-            in_flight: AtomicUsize::new(0),
-            max_streams: AtomicUsize::new(1),
-            configured_max_streams: Some(1),
-            goaway_received: AtomicBool::new(false),
-            last_used_ms: AtomicU64::new(monotonic_ms()),
-            waiters: Arc::new(AtomicUsize::new(0)),
-            slot_freed: Arc::new(Notify::new()),
-            first_settings_seen: AtomicBool::new(false),
-            first_settings_notify: Arc::new(Notify::new()),
-        });
         let stream = target.dial().await?;
-        let snooped = H2FrameSnooper::new(stream, state.clone(), Arc::new(AtomicUsize::new(0)));
-        let (mut tx, conn) = h2_builder(h2_config, is_unix)
-            .handshake(TokioIo::new(snooped))
+        let (mut tx, conn) = h2_builder(h2_config, is_unix, true)
+            .handshake(TokioIo::new(stream))
             .await?;
-        let conn_state = state.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let conn_closed = closed.clone();
         tokio::spawn(async move {
             if let Err(error) = conn.await {
                 tracing::debug!(%error, "h2c exclusive upstream connection closed");
             }
-            conn_state.goaway_received.store(true, Ordering::Release);
+            conn_closed.store(true, Ordering::Release);
         });
         tx.ready().await?;
-        let generation = next_generation
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        Ok(Active {
-            generation,
-            tx,
-            state,
-        })
+        Ok(ExclusiveConn { tx, closed })
     }
 
     pub(crate) async fn request(
@@ -887,26 +858,20 @@ impl Pool {
     ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), BoxError> {
         match &self.inner {
             PoolInner::Multiplexed(pool) => pool.request(target, request, h2_config).await,
-            PoolInner::Exclusive {
-                idle,
-                next_generation,
-            } => {
-                let replay_parts = clone_empty_request_parts(&request);
+            PoolInner::Exclusive { idle } => {
+                let mut replay_parts: Option<http::request::Parts> = None;
                 for attempt in 0..4 {
-                    let (active, reused) = if attempt == 0 {
-                        match idle.take_ready().await {
+                    let (conn, reused) = if attempt == 0 {
+                        match idle.take_ready() {
                             Some(conn) => (conn, true),
-                            None => (
-                                Self::dial_exclusive(next_generation, target, h2_config).await?,
-                                false,
-                            ),
+                            None => (Self::dial_exclusive(target, h2_config).await?, false),
                         }
                     } else {
-                        (
-                            Self::dial_exclusive(next_generation, target, h2_config).await?,
-                            false,
-                        )
+                        (Self::dial_exclusive(target, h2_config).await?, false)
                     };
+                    if reused && replay_parts.is_none() {
+                        replay_parts = clone_empty_request_parts(&request);
+                    }
                     struct DiscardOnDrop<'a> {
                         permit: &'a H2StreamPermit,
                         armed: bool,
@@ -919,11 +884,11 @@ impl Pool {
                         }
                     }
 
-                    let mut tx = active.tx.clone();
+                    let mut tx = conn.tx.clone();
                     let permit = Arc::new(H2StreamPermit {
                         inner: PermitInner::Exclusive {
                             idle: Arc::downgrade(idle),
-                            active: Some(active),
+                            conn: Some(conn),
                             discard: AtomicBool::new(false),
                         },
                     });
@@ -1220,7 +1185,7 @@ impl MultiplexedPool {
         let stream = target.dial().await?;
         let snooped =
             H2FrameSnooper::new(stream, state.clone(), self.last_peer_max_streams.clone());
-        let (mut tx, conn) = h2_builder(h2_config, is_unix)
+        let (mut tx, conn) = h2_builder(h2_config, is_unix, false)
             .handshake(TokioIo::new(snooped))
             .await?;
         let conn_state = state.clone();
@@ -1447,7 +1412,7 @@ where
     crate::metrics::global()
         .total_pool_dials
         .fetch_add(1, Ordering::Relaxed);
-    let (mut tx, conn) = h2_builder(h2_config, is_unix).handshake(io).await?;
+    let (mut tx, conn) = h2_builder(h2_config, is_unix, true).handshake(io).await?;
     tokio::spawn(async move {
         if let Err(error) = conn.await {
             tracing::debug!(%error, "h2c proxy-protocol upstream connection closed");
