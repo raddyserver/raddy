@@ -9,8 +9,9 @@ use anyhow::{Result, anyhow};
 use http::{HeaderName, HeaderValue};
 
 use crate::config::{
-    CloudflareSettings, Config, DnsChallengeProvider, HostupSettings, ProxyHeader, ProxyPolicy,
-    RespondConfig, SiteConfig, StreamConfig, StreamMode, StreamRouteConfig,
+    CloudflareSettings, Config, DnsChallengeProvider, H2Profile, HostupSettings, ProxyHeader,
+    ProxyPolicy, RespondConfig, SiteConfig, StreamConfig, StreamMode, StreamRouteConfig,
+    TcpKeepaliveConfig, TlsAlpnMode, TlsMinVersion,
 };
 
 use crate::routes::{
@@ -45,9 +46,10 @@ struct Builder {
     directive_order: Vec<&'static str>,
 }
 
-const DEFAULT_DIRECTIVE_ORDER: [&str; 11] = [
+const DEFAULT_DIRECTIVE_ORDER: [&str; 12] = [
     "waf",
     "rate_limit",
+    "access_log",
     "header",
     "rewrite",
     "try_files",
@@ -88,6 +90,7 @@ impl Builder {
         let key = match action {
             HttpAction::Waf(_) => "waf",
             HttpAction::RateLimit(_) => "rate_limit",
+            HttpAction::AccessLog { .. } => "access_log",
             HttpAction::Header { .. } => "header",
             HttpAction::Rewrite { .. } => "rewrite",
             HttpAction::TryFiles { .. } => "try_files",
@@ -317,6 +320,189 @@ impl Builder {
                     ));
                 }
                 self.config.h2_keepalive_timeout_secs = secs;
+            }
+            "log_level" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                let level = args[0].to_ascii_lowercase();
+                if !matches!(
+                    level.as_str(),
+                    "error" | "warn" | "info" | "debug" | "trace"
+                ) {
+                    return Err(at(
+                        &directive.args[0],
+                        format!(
+                            "unsupported log_level {:?}; expected error, warn, info, debug, or trace",
+                            args[0]
+                        ),
+                    ));
+                }
+                self.config.log_level = Some(level);
+            }
+            "tls_min_version" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.tls_min_version = match args[0].to_ascii_lowercase().as_str() {
+                    "1.2" | "tls1.2" | "tls12" => TlsMinVersion::Tls12,
+                    "1.3" | "tls1.3" | "tls13" => TlsMinVersion::Tls13,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!("unsupported tls_min_version {other:?}; expected 1.2 or 1.3"),
+                        ));
+                    }
+                };
+            }
+            "tls_session_tickets" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.tls_session_tickets = match args[0] {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported tls_session_tickets {other:?}; expected on or off"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "tls_alpn_mode" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.tls_alpn_mode = match args[0] {
+                    "nginx" => TlsAlpnMode::Nginx,
+                    "strict" => TlsAlpnMode::Strict,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported tls_alpn_mode {other:?}; expected nginx or strict"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "tcp_keepalive" => {
+                no_children(directive)?;
+                match args.as_slice() {
+                    ["off"] => self.config.tcp_keepalive = TcpKeepaliveConfig::disabled(),
+                    [idle] => {
+                        let idle_secs = parse_duration_secs(idle, &directive.args[0])?;
+                        if idle_secs == 0 {
+                            return Err(at(
+                                &directive.args[0],
+                                "tcp_keepalive idle must be positive",
+                            ));
+                        }
+                        self.config.tcp_keepalive = TcpKeepaliveConfig {
+                            enabled: true,
+                            idle_secs,
+                            ..TcpKeepaliveConfig::default()
+                        };
+                    }
+                    [idle, interval] => {
+                        let idle_secs = parse_duration_secs(idle, &directive.args[0])?;
+                        let interval_secs = parse_duration_secs(interval, &directive.args[1])?;
+                        if idle_secs == 0 || interval_secs == 0 {
+                            return Err(at(
+                                &directive.name,
+                                "tcp_keepalive idle and interval must be positive",
+                            ));
+                        }
+                        self.config.tcp_keepalive = TcpKeepaliveConfig {
+                            enabled: true,
+                            idle_secs,
+                            interval_secs,
+                            ..TcpKeepaliveConfig::default()
+                        };
+                    }
+                    [idle, interval, retries] => {
+                        let idle_secs = parse_duration_secs(idle, &directive.args[0])?;
+                        let interval_secs = parse_duration_secs(interval, &directive.args[1])?;
+                        let retries: u32 = parse_number(retries, &directive.args[2])?;
+                        if idle_secs == 0 || interval_secs == 0 || retries == 0 {
+                            return Err(at(
+                                &directive.name,
+                                "tcp_keepalive idle, interval, and retries must be positive",
+                            ));
+                        }
+                        self.config.tcp_keepalive = TcpKeepaliveConfig {
+                            enabled: true,
+                            idle_secs,
+                            interval_secs,
+                            retries,
+                        };
+                    }
+                    _ => {
+                        return Err(at(
+                            &directive.name,
+                            "tcp_keepalive expects off or <idle> [<interval> [<retries>]]",
+                        ));
+                    }
+                }
+            }
+            "h2_profile" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.h2_profile = match args[0] {
+                    "default" => H2Profile::Default,
+                    "nginx" => H2Profile::Nginx,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!("unsupported h2_profile {other:?}; expected default or nginx"),
+                        ));
+                    }
+                };
+            }
+            "h2_max_concurrent_streams" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                let max: u32 = parse_number(args[0], &directive.args[0])?;
+                if !(1..=65_535).contains(&max) {
+                    return Err(at(
+                        &directive.args[0],
+                        "h2_max_concurrent_streams must be between 1 and 65535",
+                    ));
+                }
+                self.config.h2_max_concurrent_streams = Some(max);
+            }
+            "h2_initial_stream_window_size"
+            | "h2_initial_connection_window_size"
+            | "h2c_initial_stream_window_size"
+            | "h2c_initial_connection_window_size" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                let size: u32 = parse_size_bytes(args[0], &directive.args[0])?
+                    .try_into()
+                    .map_err(|_| at(&directive.args[0], "window size exceeds 2147483647 bytes"))?;
+                if !(65_535..=2_147_483_647).contains(&size) {
+                    return Err(at(
+                        &directive.args[0],
+                        format!(
+                            "{} must be between 65535 and 2147483647 bytes",
+                            directive.name.text
+                        ),
+                    ));
+                }
+                match directive.name.text.as_str() {
+                    "h2_initial_stream_window_size" => {
+                        self.config.h2_initial_stream_window_size = Some(size);
+                    }
+                    "h2_initial_connection_window_size" => {
+                        self.config.h2_initial_connection_window_size = Some(size);
+                    }
+                    "h2c_initial_stream_window_size" => {
+                        self.config.h2c_initial_stream_window_size = size;
+                    }
+                    "h2c_initial_connection_window_size" => {
+                        self.config.h2c_initial_connection_window_size = size;
+                    }
+                    _ => unreachable!(),
+                }
             }
             "h2_max_frame_size" => {
                 no_children(directive)?;
@@ -1026,6 +1212,25 @@ impl Builder {
                     };
                     HttpAction::Error { status, message }
                 }
+                "access_log" => {
+                    no_children(directive)?;
+                    if args.len() != 1 {
+                        return Err(at(&directive.name, "access_log expects on or off"));
+                    }
+                    let enabled = match args[0].text.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        other => {
+                            return Err(at(
+                                &args[0],
+                                format!(
+                                    "unsupported access_log value {other:?}; expected on or off"
+                                ),
+                            ));
+                        }
+                    };
+                    HttpAction::AccessLog { enabled }
+                }
                 "respond" => HttpAction::Respond {
                     response: respond_body(directive, None, args)?,
                 },
@@ -1259,6 +1464,22 @@ impl Builder {
                                             parse_max_streams_per_conn(opt)?;
                                         max_streams_seen = true;
                                     }
+                                    "tls_insecure_skip_verify" => {
+                                        no_children(opt)?;
+                                        site.proxy.tls_insecure_skip_verify =
+                                            parse_optional_bool_flag(opt)?;
+                                    }
+                                    "tls_trusted_ca_certs" => {
+                                        no_children(opt)?;
+                                        one_arg(opt)?;
+                                        site.proxy.tls_trusted_ca_certs =
+                                            Some(resolve_source_path(&opt.args[0]));
+                                    }
+                                    "tls_server_name" => {
+                                        no_children(opt)?;
+                                        one_arg(opt)?;
+                                        site.proxy.tls_server_name = Some(opt_args[0].to_owned());
+                                    }
                                     other => {
                                         return Err(at(
                                             &opt.name,
@@ -1289,6 +1510,21 @@ impl Builder {
                             site.proxy.h2c_max_streams_per_conn =
                                 parse_max_streams_per_conn(child)?;
                             max_streams_seen = true;
+                        }
+                        "tls_insecure_skip_verify" => {
+                            no_children(child)?;
+                            site.proxy.tls_insecure_skip_verify = parse_optional_bool_flag(child)?;
+                        }
+                        "tls_trusted_ca_certs" => {
+                            no_children(child)?;
+                            one_arg(child)?;
+                            site.proxy.tls_trusted_ca_certs =
+                                Some(resolve_source_path(&child.args[0]));
+                        }
+                        "tls_server_name" => {
+                            no_children(child)?;
+                            one_arg(child)?;
+                            site.proxy.tls_server_name = Some(child_args[0].to_owned());
                         }
                         "lb_policy" => {
                             no_children(child)?;
@@ -1433,6 +1669,20 @@ impl Builder {
                         response_header(site, &child.name, &values)?;
                     }
                 }
+            }
+            "access_log" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                site.access_log = Some(match args[0] {
+                    "on" => true,
+                    "off" => false,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!("unsupported access_log value {other:?}; expected on or off"),
+                        ));
+                    }
+                });
             }
             "tls" => {
                 let is_off = args.as_slice() == ["off"] && directive.children.is_empty();
@@ -3057,6 +3307,40 @@ fn site_address(
             port: None,
         });
     }
+    if rest == "*" {
+        let tls = site_tls(
+            scheme,
+            None,
+            false,
+            automatic_https,
+            http_port,
+            https_port,
+            token,
+        )?;
+        return Ok(SiteAddress {
+            host: "*".to_owned(),
+            tls,
+            explicit_http,
+            port: None,
+        });
+    }
+    if let Some(port) = rest.strip_prefix("*:") {
+        let port = parse_port(port, token)?;
+        return Ok(SiteAddress {
+            host: "*".to_owned(),
+            tls: site_tls(
+                scheme,
+                Some(port),
+                false,
+                automatic_https,
+                http_port,
+                https_port,
+                token,
+            )?,
+            explicit_http,
+            port: Some(port),
+        });
+    }
     if let Some(port) = rest.strip_prefix(':') {
         let port = parse_port(port, token)?;
         return Ok(SiteAddress {
@@ -3600,6 +3884,7 @@ fn respond_body(
         }
     };
     let mut close = false;
+    let mut headers = BTreeMap::new();
     for option in &directive.children {
         no_children(option)?;
         match option.name.text.as_str() {
@@ -3615,6 +3900,20 @@ fn respond_body(
                     "respond close takes no arguments and may appear only once",
                 ));
             }
+            "header" => {
+                if option.args.len() != 2 {
+                    return Err(at(&option.name, "respond header expects <name> <value>"));
+                }
+                let name = option.args[0].text.clone();
+                let value = option.args[1].text.clone();
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                    at(
+                        &option.args[0],
+                        format!("invalid respond header name {name:?}"),
+                    )
+                })?;
+                headers.insert(name, value);
+            }
             other => {
                 return Err(at(
                     &option.name,
@@ -3629,6 +3928,7 @@ fn respond_body(
         implicit_status: matches!(args, [value] if !is_status_only(value)),
         body: body.unwrap_or_default(),
         close,
+        headers,
     };
     response
         .validate()
@@ -3781,6 +4081,63 @@ fn parse_max_streams_per_conn(directive: &Directive) -> Result<usize> {
     } else {
         Ok(parse_number::<u32>(&token.text, token)? as usize)
     }
+}
+
+fn parse_optional_bool_flag(directive: &Directive) -> Result<bool> {
+    match directive.args.as_slice() {
+        [] => Ok(true),
+        [arg] => match arg.text.as_str() {
+            "on" | "true" => Ok(true),
+            "off" | "false" => Ok(false),
+            other => Err(at(
+                arg,
+                format!(
+                    "unsupported {} value {other:?}; expected on, off, or no argument",
+                    directive.name.text
+                ),
+            )),
+        },
+        _ => Err(at(
+            &directive.name,
+            format!("{} expects at most one argument", directive.name.text),
+        )),
+    }
+}
+
+fn parse_duration_secs(value: &str, token: &Token) -> Result<u64> {
+    let duration = parse_duration(value)
+        .map_err(|message| anyhow!("{}:{}: {message}", token.line, token.column))?;
+    if duration.subsec_nanos() != 0 {
+        return Err(at(token, "this setting requires a whole number of seconds"));
+    }
+    Ok(duration.as_secs())
+}
+
+fn parse_size_bytes(raw: &str, token: &Token) -> Result<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(at(token, format!("invalid byte size {raw:?}")));
+    }
+    let split = trimmed
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (digits, unit) = trimmed.split_at(split);
+    if digits.is_empty() {
+        return Err(at(token, format!("invalid byte size {raw:?}")));
+    }
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| at(token, format!("invalid byte size {raw:?}")))?;
+    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => return Err(at(token, format!("unsupported byte size unit in {raw:?}"))),
+    };
+    count
+        .checked_mul(mult)
+        .ok_or_else(|| at(token, format!("byte size overflow in {raw:?}")))
 }
 
 fn parse_number<T: std::str::FromStr>(value: &str, token: &Token) -> Result<T> {

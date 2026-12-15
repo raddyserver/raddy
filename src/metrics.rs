@@ -54,6 +54,9 @@ pub struct Metrics {
     pub active_https_conns: AtomicI64,
     pub active_stream_conns: AtomicI64,
     pub active_ws_tunnels: AtomicI64,
+    pub pool_waiters: AtomicI64,
+    pub pool_active_conns: AtomicI64,
+    pub pool_active_streams: AtomicI64,
 
     pub total_http_requests_2xx: AtomicU64,
     pub total_http_requests_3xx: AtomicU64,
@@ -66,6 +69,8 @@ pub struct Metrics {
     pub total_upstream_errors: AtomicU64,
     pub total_pool_hits: AtomicU64,
     pub total_pool_dials: AtomicU64,
+    pub total_pool_acquire_errors: AtomicU64,
+    pub total_pool_acquire_timeouts: AtomicU64,
     pub total_static_hits: AtomicU64,
     pub total_static_misses: AtomicU64,
     pub total_stream_conns: AtomicU64,
@@ -91,6 +96,9 @@ impl Metrics {
             active_https_conns: AtomicI64::new(0),
             active_stream_conns: AtomicI64::new(0),
             active_ws_tunnels: AtomicI64::new(0),
+            pool_waiters: AtomicI64::new(0),
+            pool_active_conns: AtomicI64::new(0),
+            pool_active_streams: AtomicI64::new(0),
             total_http_requests_2xx: AtomicU64::new(0),
             total_http_requests_3xx: AtomicU64::new(0),
             total_http_requests_4xx: AtomicU64::new(0),
@@ -102,6 +110,8 @@ impl Metrics {
             total_upstream_errors: AtomicU64::new(0),
             total_pool_hits: AtomicU64::new(0),
             total_pool_dials: AtomicU64::new(0),
+            total_pool_acquire_errors: AtomicU64::new(0),
+            total_pool_acquire_timeouts: AtomicU64::new(0),
             total_static_hits: AtomicU64::new(0),
             total_static_misses: AtomicU64::new(0),
             total_stream_conns: AtomicU64::new(0),
@@ -132,6 +142,31 @@ impl Metrics {
     #[inline]
     pub fn track_ws_tunnel(&'static self) -> ActiveGaugeGuard {
         ActiveGaugeGuard::new(&self.active_ws_tunnels)
+    }
+
+    #[inline]
+    pub fn track_pool_waiter(&'static self) -> ActiveGaugeGuard {
+        ActiveGaugeGuard::new(&self.pool_waiters)
+    }
+
+    #[inline]
+    pub fn track_pool_conn(&'static self) -> ActiveGaugeGuard {
+        ActiveGaugeGuard::new(&self.pool_active_conns)
+    }
+
+    #[inline]
+    pub fn track_pool_stream(&'static self) -> ActiveGaugeGuard {
+        ActiveGaugeGuard::new(&self.pool_active_streams)
+    }
+
+    #[inline]
+    pub fn record_pool_acquire_error(&self, is_timeout: bool) {
+        self.total_pool_acquire_errors
+            .fetch_add(1, Ordering::Relaxed);
+        if is_timeout {
+            self.total_pool_acquire_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Increments the status-class HTTP request counter using `Ordering::Relaxed`.
@@ -186,6 +221,9 @@ impl Metrics {
         let active_https = self.active_https_conns.load(Ordering::Relaxed).max(0);
         let active_stream = self.active_stream_conns.load(Ordering::Relaxed).max(0);
         let active_ws = self.active_ws_tunnels.load(Ordering::Relaxed).max(0);
+        let pool_waiters = self.pool_waiters.load(Ordering::Relaxed).max(0);
+        let pool_active_conns = self.pool_active_conns.load(Ordering::Relaxed).max(0);
+        let pool_active_streams = self.pool_active_streams.load(Ordering::Relaxed).max(0);
 
         let r2xx = self.total_http_requests_2xx.load(Ordering::Relaxed);
         let r3xx = self.total_http_requests_3xx.load(Ordering::Relaxed);
@@ -198,6 +236,8 @@ impl Metrics {
         let upstream_errors = self.total_upstream_errors.load(Ordering::Relaxed);
         let pool_hits = self.total_pool_hits.load(Ordering::Relaxed);
         let pool_dials = self.total_pool_dials.load(Ordering::Relaxed);
+        let pool_acquire_errors = self.total_pool_acquire_errors.load(Ordering::Relaxed);
+        let pool_acquire_timeouts = self.total_pool_acquire_timeouts.load(Ordering::Relaxed);
         let static_hits = self.total_static_hits.load(Ordering::Relaxed);
         let static_misses = self.total_static_misses.load(Ordering::Relaxed);
         let stream_conns = self.total_stream_conns.load(Ordering::Relaxed);
@@ -309,6 +349,44 @@ impl Metrics {
 
         let _ = writeln!(
             out,
+            "# HELP raddy_pool_waiters Requests currently waiting for an upstream pool slot."
+        );
+        let _ = writeln!(out, "# TYPE raddy_pool_waiters gauge");
+        let _ = writeln!(out, "raddy_pool_waiters {pool_waiters}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_pool_active_conns Currently open upstream h2c pool connections."
+        );
+        let _ = writeln!(out, "# TYPE raddy_pool_active_conns gauge");
+        let _ = writeln!(out, "raddy_pool_active_conns {pool_active_conns}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_pool_active_streams Currently active upstream h2c streams across all connections."
+        );
+        let _ = writeln!(out, "# TYPE raddy_pool_active_streams gauge");
+        let _ = writeln!(out, "raddy_pool_active_streams {pool_active_streams}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_pool_acquire_errors_total Total upstream pool dial or acquire failures."
+        );
+        let _ = writeln!(out, "# TYPE raddy_pool_acquire_errors_total counter");
+        let _ = writeln!(out, "raddy_pool_acquire_errors_total {pool_acquire_errors}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_pool_acquire_timeouts_total Total upstream pool dial or acquire timeouts."
+        );
+        let _ = writeln!(out, "# TYPE raddy_pool_acquire_timeouts_total counter");
+        let _ = writeln!(
+            out,
+            "raddy_pool_acquire_timeouts_total {pool_acquire_timeouts}"
+        );
+
+        let _ = writeln!(
+            out,
             "# HELP raddy_static_cache_hits_total Total static file cache hits."
         );
         let _ = writeln!(out, "# TYPE raddy_static_cache_hits_total counter");
@@ -403,6 +481,11 @@ impl Metrics {
             "pool": {
                 "hits": self.total_pool_hits.load(Ordering::Relaxed),
                 "dials": self.total_pool_dials.load(Ordering::Relaxed),
+                "waiters": self.pool_waiters.load(Ordering::Relaxed).max(0),
+                "active_conns": self.pool_active_conns.load(Ordering::Relaxed).max(0),
+                "active_streams": self.pool_active_streams.load(Ordering::Relaxed).max(0),
+                "acquire_errors": self.total_pool_acquire_errors.load(Ordering::Relaxed),
+                "acquire_timeouts": self.total_pool_acquire_timeouts.load(Ordering::Relaxed),
             },
             "static_cache": {
                 "hits": self.total_static_hits.load(Ordering::Relaxed),

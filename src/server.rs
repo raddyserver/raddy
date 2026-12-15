@@ -37,6 +37,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use ring::digest::{Context as Digest, SHA1_FOR_LEGACY_USE_ONLY};
+use rustls::pki_types::pem::PemObject;
 use tokio::{
     net::{TcpListener, TcpStream},
     time::{Instant, timeout, timeout_at},
@@ -48,7 +49,10 @@ use tracing::{info, warn};
 
 use crate::{
     acme::CertificateStore,
-    config::{AccessLogMode, Config, ProxyHeader, ProxyPolicy, ProxySettings, SiteConfig},
+    config::{
+        AccessLogMode, Config, ProxyHeader, ProxyPolicy, ProxySettings, SiteConfig,
+        TcpKeepaliveConfig, TlsAlpnMode, TlsMinVersion,
+    },
     proxy_protocol::{self, Addresses, Version as ProxyVersion},
     routes::{HttpAction, HttpRoute, RequestMatcher, TryFilesPolicy},
     static_files::{FileLookup, StaticFiles},
@@ -115,6 +119,99 @@ impl hyper::body::Body for Body {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct HttpTlsAcceptor {
+    alpn: Arc<rustls::ServerConfig>,
+    no_alpn: Option<Arc<rustls::ServerConfig>>,
+}
+
+impl HttpTlsAcceptor {
+    pub(crate) fn new(alpn: Arc<rustls::ServerConfig>, alpn_mode: TlsAlpnMode) -> Self {
+        let no_alpn = match alpn_mode {
+            TlsAlpnMode::Nginx => {
+                let mut fallback = (*alpn).clone();
+                fallback.alpn_protocols.clear();
+                Some(Arc::new(fallback))
+            }
+            TlsAlpnMode::Strict => None,
+        };
+        Self { alpn, no_alpn }
+    }
+
+    pub(crate) async fn accept<I>(
+        &self,
+        stream: I,
+    ) -> std::io::Result<tokio_rustls::server::TlsStream<I>>
+    where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        if let Some(no_alpn) = &self.no_alpn {
+            let start =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+                    .await?;
+            let has_supported_alpn = start.client_hello().alpn().is_some_and(|mut protos| {
+                protos.any(|proto| proto == b"h2" || proto == b"http/1.1")
+            });
+            let config = if has_supported_alpn {
+                self.alpn.clone()
+            } else {
+                no_alpn.clone()
+            };
+            start.into_stream(config).await
+        } else {
+            TlsAcceptor::from(self.alpn.clone()).accept(stream).await
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DangerousSkipVerify(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for DangerousSkipVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
 fn shared_upstream_tls_config() -> &'static rustls::ClientConfig {
     use hyper_rustls::ConfigBuilderExt;
 
@@ -124,6 +221,56 @@ fn shared_upstream_tls_config() -> &'static rustls::ClientConfig {
             .with_webpki_roots()
             .with_no_client_auth()
     })
+}
+
+fn build_upstream_tls_config(settings: &ProxySettings) -> Result<rustls::ClientConfig> {
+    if !settings.tls_insecure_skip_verify && settings.tls_trusted_ca_certs.is_none() {
+        return Ok(shared_upstream_tls_config().clone());
+    }
+    if settings.tls_insecure_skip_verify {
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .context("TLS provider is not installed")?
+            .clone();
+        return Ok(
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(DangerousSkipVerify(provider)))
+                .with_no_client_auth(),
+        );
+    }
+    let ca_path = settings
+        .tls_trusted_ca_certs
+        .as_ref()
+        .expect("checked above");
+    let pem = std::fs::read(ca_path)
+        .with_context(|| format!("could not read tls_trusted_ca_certs {}", ca_path.display()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| {
+                format!(
+                    "could not parse PEM certificates from {}",
+                    ca_path.display()
+                )
+            })?;
+    if certs.is_empty() {
+        anyhow::bail!(
+            "tls_trusted_ca_certs {} contains no PEM certificates",
+            ca_path.display()
+        );
+    }
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        anyhow::bail!(
+            "tls_trusted_ca_certs {} contains no valid X.509 certificates",
+            ca_path.display()
+        );
+    }
+    Ok(rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 #[derive(Clone)]
@@ -165,6 +312,7 @@ pub struct Server {
     has_static_http: bool,
     has_fast_http_proxy: bool,
     has_fast_https_proxy: bool,
+    has_any_access_log_override: bool,
     trusted_proxies: Option<Arc<crate::ip_set::IpSet>>,
     client_ip_headers: Arc<[HeaderName]>,
     clients: Arc<ProxyClients>,
@@ -182,16 +330,25 @@ struct ProxyClients {
 }
 
 impl ProxyClients {
-    fn new(connect_timeout: Duration, h2_config: crate::h2c_pool::H2Config) -> Self {
-        let tls = shared_upstream_tls_config().clone();
+    fn new(
+        connect_timeout: Duration,
+        h2_config: crate::h2c_pool::H2Config,
+        tcp_keepalive: TcpKeepaliveConfig,
+        tls: rustls::ClientConfig,
+    ) -> Self {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(connect_timeout));
-        connector.set_keepalive(Some(Duration::from_secs(60)));
-        connector.set_keepalive_interval(Some(Duration::from_secs(15)));
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        connector.set_keepalive_retries(Some(4));
+        if tcp_keepalive.enabled {
+            connector.set_keepalive(Some(Duration::from_secs(tcp_keepalive.idle_secs)));
+            connector
+                .set_keepalive_interval(Some(Duration::from_secs(tcp_keepalive.interval_secs)));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            connector.set_keepalive_retries(Some(tcp_keepalive.retries));
+        } else {
+            connector.set_keepalive(None);
+        }
         let http1_connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls.clone())
             .https_or_http()
@@ -243,11 +400,111 @@ impl ProxyClients {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn request_upstream_https_with_sni(
+        &self,
+        upstream: &Upstream,
+        server_name: rustls::pki_types::ServerName<'static>,
+        websocket: bool,
+        force_http1_tls: bool,
+        proxy_protocol: Option<ProxyVersion>,
+        addresses: Option<Addresses>,
+        mut request: Request<Body>,
+        h2_config: crate::h2c_pool::H2Config,
+    ) -> Result<Response<Incoming>, BoxError> {
+        let tcp = if let Some(version) = proxy_protocol {
+            let mut connector = ProxyConnector {
+                inner: self.connector.clone(),
+                version,
+                addresses,
+            };
+            connector
+                .call(upstream.origin_uri.clone())
+                .await?
+                .into_inner()
+        } else {
+            self.connector
+                .clone()
+                .call(upstream.origin_uri.clone())
+                .await?
+                .into_inner()
+        };
+        let mut tls_cfg = self.tls.clone();
+        tls_cfg.alpn_protocols = if websocket || force_http1_tls {
+            vec![b"http/1.1".to_vec()]
+        } else {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        };
+        let tls_connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tls_stream = timeout(
+            self.connect_timeout,
+            tls_connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "upstream TLS handshake timed out",
+            )
+        })??;
+        let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+        if is_h2 && !websocket {
+            *request.version_mut() = http::Version::HTTP_2;
+            if let Some(host) = request.headers_mut().remove(HOST) {
+                let authority = http::uri::Authority::try_from(host.as_bytes())?;
+                if authority.as_str().contains('@') {
+                    return Err("invalid upstream Host".into());
+                }
+                let mut parts = std::mem::take(request.uri_mut()).into_parts();
+                parts.authority = Some(authority);
+                *request.uri_mut() = Uri::from_parts(parts)?;
+            }
+            return crate::h2c_pool::request_once(
+                TokioIo::new(tls_stream),
+                request,
+                h2_config,
+                false,
+            )
+            .await;
+        }
+        *request.version_mut() = http::Version::HTTP_11;
+        if request.uri().scheme().is_some()
+            || request.uri().authority().is_some()
+            || request.uri().path_and_query().is_none()
+        {
+            *request.uri_mut() = Uri::from(
+                request
+                    .uri()
+                    .path_and_query()
+                    .cloned()
+                    .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
+            );
+        }
+        let (mut tx, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await?;
+        if websocket {
+            tokio::spawn(async move {
+                if let Err(error) = conn.with_upgrades().await {
+                    tracing::debug!(%error, "HTTPS SNI WebSocket upstream connection closed");
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                if let Err(error) = conn.await {
+                    tracing::debug!(%error, "HTTPS SNI HTTP/1.1 upstream connection closed");
+                }
+            });
+        }
+        tx.ready().await?;
+        Ok(tx.send_request(request).await?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn request_upstream(
         &self,
         upstream: &Upstream,
         websocket: bool,
         force_http1_tls: bool,
+        tls_server_name: Option<rustls::pki_types::ServerName<'static>>,
         proxy_protocol: Option<ProxyVersion>,
         addresses: Option<Addresses>,
         mut request: Request<Body>,
@@ -373,6 +630,23 @@ impl ProxyClients {
             tx.ready().await?;
             return Ok((tx.send_request(request).await?, None));
         }
+        if upstream.scheme == http::uri::Scheme::HTTPS
+            && let Some(server_name) = tls_server_name
+        {
+            let response = self
+                .request_upstream_https_with_sni(
+                    upstream,
+                    server_name,
+                    websocket,
+                    force_http1_tls,
+                    proxy_protocol,
+                    addresses,
+                    request,
+                    h2_config,
+                )
+                .await?;
+            return Ok((response, None));
+        }
         if let Some(version) = proxy_protocol {
             let connector = ProxyConnector {
                 inner: self.connector.clone(),
@@ -496,6 +770,7 @@ impl ProxyHandler {
         upstreams: &[String],
         settings: &ProxySettings,
         h2_config: crate::h2c_pool::H2Config,
+        tcp_keepalive: TcpKeepaliveConfig,
     ) -> Result<Arc<Self>> {
         settings.validate()?;
         let compiled_upstreams: Vec<Upstream> = upstreams
@@ -526,11 +801,23 @@ impl ProxyHandler {
                 .iter()
                 .all(HeaderOperation::is_fast_proxy_up_compatible)
             && header_down.iter().all(HeaderOperation::is_static_or_delete);
+        let needs_custom_clients = settings.connect_timeout_secs.is_some_and(|s| s != 10)
+            || settings.tls_insecure_skip_verify
+            || settings.tls_trusted_ca_certs.is_some();
+        let clients = if needs_custom_clients {
+            let timeout_secs = settings.connect_timeout_secs.unwrap_or(10);
+            let tls = build_upstream_tls_config(settings)?;
+            Some(Box::new(ProxyClients::new(
+                Duration::from_secs(timeout_secs),
+                h2_config,
+                tcp_keepalive,
+                tls,
+            )))
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
-            clients: settings
-                .connect_timeout_secs
-                .filter(|&secs| secs != 10)
-                .map(|secs| Box::new(ProxyClients::new(Duration::from_secs(secs), h2_config))),
+            clients,
             settings: settings.clone(),
             upstreams: compiled_upstreams,
             header_up,
@@ -1280,6 +1567,7 @@ enum Action {
     Files(Arc<StaticFiles>),
     RateLimit(Arc<CompiledRateLimit>),
     Waf(Arc<crate::waf::WafEngine>),
+    AccessLog(bool),
 }
 
 impl Route {
@@ -1329,7 +1617,12 @@ impl Route {
                         Action::Respond(Respond::new(response, site)?)
                     }
                     HttpAction::ReverseProxy { upstreams, proxy } => {
-                        Action::Proxy(ProxyHandler::new(upstreams, proxy, h2_config_from(global))?)
+                        Action::Proxy(ProxyHandler::new(
+                            upstreams,
+                            proxy,
+                            h2_config_from(global),
+                            global.tcp_keepalive,
+                        )?)
                     }
                     HttpAction::FileServer { root, index } => Action::Files(
                         StaticFiles::with_root(root, index, &site.response_headers, global)
@@ -1368,6 +1661,7 @@ impl Route {
                     HttpAction::Waf(waf) => {
                         Action::Waf(Arc::new(crate::waf::WafEngine::compile(waf)?))
                     }
+                    HttpAction::AccessLog { enabled } => Action::AccessLog(*enabled),
                 };
                 Ok(Self { matcher, action })
             })
@@ -1417,6 +1711,7 @@ struct ClientIpInfo {
     direct_ip: IpAddr,
     client_ip: IpAddr,
     trusted: bool,
+    from_dedicated_header: bool,
 }
 
 fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
@@ -1506,18 +1801,28 @@ fn rewrite_proxy_addresses(
     }
 }
 
-fn resolve_client_ip(
+fn resolve_client_ip_info(
     direct_ip: IpAddr,
     trusted: Option<&crate::ip_set::IpSet>,
     headers: &HeaderMap,
     header_names: &[HeaderName],
-) -> (IpAddr, bool) {
+) -> ClientIpInfo {
     let direct = direct_ip.to_canonical();
     let Some(trusted_set) = trusted else {
-        return (direct, false);
+        return ClientIpInfo {
+            direct_ip: direct,
+            client_ip: direct,
+            trusted: false,
+            from_dedicated_header: false,
+        };
     };
     if !trusted_set.contains(direct) {
-        return (direct, false);
+        return ClientIpInfo {
+            direct_ip: direct,
+            client_ip: direct,
+            trusted: false,
+            from_dedicated_header: false,
+        };
     }
     for name in header_names {
         let values = headers.get_all(name);
@@ -1526,10 +1831,31 @@ fn resolve_client_ip(
         }
         let collected: Vec<&[u8]> = values.iter().map(HeaderValue::as_bytes).collect();
         if let Some(ip) = extract_client_ip_from_values(collected.into_iter(), trusted_set) {
-            return (ip, true);
+            return ClientIpInfo {
+                direct_ip: direct,
+                client_ip: ip,
+                trusted: true,
+                from_dedicated_header: *name != X_FORWARDED_FOR,
+            };
         }
     }
-    (direct, true)
+    ClientIpInfo {
+        direct_ip: direct,
+        client_ip: direct,
+        trusted: true,
+        from_dedicated_header: false,
+    }
+}
+
+#[cfg(test)]
+fn resolve_client_ip(
+    direct_ip: IpAddr,
+    trusted: Option<&crate::ip_set::IpSet>,
+    headers: &HeaderMap,
+    header_names: &[HeaderName],
+) -> (IpAddr, bool) {
+    let info = resolve_client_ip_info(direct_ip, trusted, headers, header_names);
+    (info.client_ip, info.trusted)
 }
 
 enum BufferedRequestBody {
@@ -1557,6 +1883,8 @@ struct RouteRequest<'a> {
     immediate_headers: HeaderMap,
     immediate_replacements: HashSet<HeaderName>,
     stripped_prefix: String,
+    request_id: Option<String>,
+    access_log: bool,
 }
 
 struct RouteError {
@@ -1722,11 +2050,27 @@ fn expression_value(
     }
 }
 
+fn generate_request_id() -> String {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seed = *SEED.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
+        u64::from_ne_bytes(bytes)
+    });
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z = seed.wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    format!("{z:016x}")
+}
+
 fn request_value<'a>(name: &str, uri: &'a Uri) -> Option<&'a str> {
     match name {
-        "path" => Some(uri.path()),
-        "query" => Some(uri.query().unwrap_or_default()),
-        "uri" => Some(uri.path_and_query().map_or("/", |path| path.as_str())),
+        "path" | "http.request.uri.path" => Some(uri.path()),
+        "query" | "http.request.uri.query" => Some(uri.query().unwrap_or_default()),
+        "uri" | "http.request.uri" => Some(uri.path_and_query().map_or("/", |path| path.as_str())),
         _ => None,
     }
 }
@@ -1742,15 +2086,30 @@ fn expand_values<'a>(
     captures: Option<&RouteCaptures>,
     ips: Option<ClientIpInfo>,
 ) -> Cow<'a, str> {
-    expand_values_with(template, uri, error, captures, ips, false)
+    let mut request_id = None;
+    expand_values_full(
+        template,
+        uri,
+        None,
+        None,
+        error,
+        captures,
+        ips,
+        &mut request_id,
+        false,
+    )
 }
 
-fn expand_values_with<'a>(
+#[allow(clippy::too_many_arguments)]
+fn expand_values_full<'a>(
     template: &'a str,
     uri: &Uri,
+    host: Option<&str>,
+    method: Option<&str>,
     error: Option<&RouteError>,
     captures: Option<&RouteCaptures>,
     ips: Option<ClientIpInfo>,
+    request_id: &mut Option<String>,
     file_pattern: bool,
 ) -> Cow<'a, str> {
     let Some((first, mut rest)) = template.split_once('{') else {
@@ -1772,12 +2131,26 @@ fn expand_values_with<'a>(
                 && matches!(name, "err.message" | "http.error.message")
             {
                 output.push_str(&error.message);
+            } else if matches!(name, "request_id" | "http.request.uuid") {
+                let id = request_id.get_or_insert_with(generate_request_id);
+                output.push_str(id);
+            } else if let Some(host) = host
+                && matches!(name, "host" | "http.request.host")
+            {
+                output.push_str(host);
+            } else if let Some(method) = method
+                && matches!(name, "method" | "http.request.method")
+            {
+                output.push_str(method);
             } else if let Some(info) = ips
                 && matches!(name, "client_ip" | "http.vars.client_ip")
             {
                 output.push_str(&info.client_ip.to_string());
             } else if let Some(info) = ips
-                && matches!(name, "remote_host" | "http.request.remote.host")
+                && matches!(
+                    name,
+                    "remote_host" | "http.request.remote.host" | "remote_ip"
+                )
             {
                 output.push_str(&info.direct_ip.to_string());
             } else if let Some(value) = request_value(name, uri)
@@ -1815,6 +2188,28 @@ fn expand_values_with<'a>(
         }
     }
     Cow::Owned(output)
+}
+
+fn expand_values_with<'a>(
+    template: &'a str,
+    uri: &Uri,
+    error: Option<&RouteError>,
+    captures: Option<&RouteCaptures>,
+    ips: Option<ClientIpInfo>,
+    file_pattern: bool,
+) -> Cow<'a, str> {
+    let mut request_id = None;
+    expand_values_full(
+        template,
+        uri,
+        None,
+        None,
+        error,
+        captures,
+        ips,
+        &mut request_id,
+        file_pattern,
+    )
 }
 
 fn select_try_file(
@@ -1961,6 +2356,11 @@ fn h2_config_from(config: &Config) -> crate::h2c_pool::H2Config {
         keepalive_interval: config.h2_keepalive_interval(),
         keepalive_timeout: Duration::from_secs(config.h2_keepalive_timeout_secs),
         max_frame_size: config.h2_max_frame_size,
+        max_concurrent_streams: config.effective_h2_max_concurrent_streams(),
+        initial_stream_window_size: config.effective_h2_initial_stream_window_size(),
+        initial_connection_window_size: config.effective_h2_initial_connection_window_size(),
+        h2c_initial_stream_window_size: config.h2c_initial_stream_window_size,
+        h2c_initial_connection_window_size: config.h2c_initial_connection_window_size,
     }
 }
 
@@ -2371,14 +2771,14 @@ impl HeaderTemplate {
         }
     }
 
-    fn resolve(&self, expand: &impl Fn(&str) -> String) -> Option<HeaderValue> {
+    fn resolve(&self, expand: &mut impl FnMut(&str) -> String) -> Option<HeaderValue> {
         match self {
             Self::Static(value) => Some(value.clone()),
             Self::Dynamic(template) => HeaderValue::from_bytes(expand(template).as_bytes()).ok(),
         }
     }
 
-    fn resolve_string<'a>(&'a self, expand: &impl Fn(&str) -> String) -> Cow<'a, str> {
+    fn resolve_string<'a>(&'a self, expand: &mut impl FnMut(&str) -> String) -> Cow<'a, str> {
         match self {
             Self::Static(value) => Cow::Borrowed(value.to_str().unwrap_or("")),
             Self::Dynamic(template) => Cow::Owned(expand(template)),
@@ -2496,7 +2896,7 @@ impl ResponseHeaders {
             })
     }
 
-    fn apply(&self, headers: &mut HeaderMap, expand: impl Fn(&str) -> String) {
+    fn apply(&self, headers: &mut HeaderMap, expand: impl FnMut(&str) -> String) {
         self.apply_with_replacements(headers, None, expand);
     }
 
@@ -2504,7 +2904,7 @@ impl ResponseHeaders {
         &self,
         headers: &mut HeaderMap,
         mut replacements: Option<&mut HashSet<HeaderName>>,
-        expand: impl Fn(&str) -> String,
+        mut expand: impl FnMut(&str) -> String,
     ) {
         if self.fast_static {
             for operation in &self.operations {
@@ -2534,14 +2934,14 @@ impl ResponseHeaders {
         for operation in &self.operations {
             match operation {
                 ResponseHeaderOp::Add(name, template) => {
-                    if let Some(value) = template.resolve(&expand) {
+                    if let Some(value) = template.resolve(&mut expand) {
                         headers.append(name, value);
                     }
                 }
                 ResponseHeaderOp::Set(name, template, false) => set
                     .entry(name)
                     .or_default()
-                    .push(template.resolve_string(&expand).into_owned()),
+                    .push(template.resolve_string(&mut expand).into_owned()),
                 _ => {}
             }
         }
@@ -2581,7 +2981,7 @@ impl ResponseHeaders {
         for operation in &self.operations {
             if let ResponseHeaderOp::Set(name, template, true) = operation
                 && !headers.contains_key(name)
-                && let Some(value) = template.resolve(&expand)
+                && let Some(value) = template.resolve(&mut expand)
             {
                 headers.insert(name, value);
             }
@@ -2625,6 +3025,7 @@ struct Respond {
     implicit_status: bool,
     template: Option<String>,
     headers: HeaderMap,
+    dynamic_headers: Vec<(HeaderName, String)>,
     body: Bytes,
     close: bool,
 }
@@ -2651,6 +3052,18 @@ impl Respond {
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
         }
         add_configured_headers(&mut headers, site);
+        let mut dynamic_headers = Vec::new();
+        for (raw_name, raw_value) in &rule.headers {
+            let name = HeaderName::from_bytes(raw_name.as_bytes())
+                .with_context(|| format!("invalid respond header name `{raw_name}`"))?;
+            if raw_value.contains('{') {
+                dynamic_headers.push((name, raw_value.clone()));
+            } else {
+                let value = HeaderValue::from_str(raw_value)
+                    .with_context(|| format!("invalid respond header value for `{raw_name}`"))?;
+                headers.insert(name, value);
+            }
+        }
         headers.remove(header::CONTENT_LENGTH);
         headers.remove(header::TRANSFER_ENCODING);
         headers.remove(header::TRAILER);
@@ -2661,6 +3074,7 @@ impl Respond {
             implicit_status: rule.implicit_status,
             template: rule.body.contains('{').then(|| rule.body.clone()),
             headers,
+            dynamic_headers,
             body,
             close: rule.close,
         })
@@ -2672,21 +3086,59 @@ impl Respond {
         error: Option<&RouteError>,
         captures: Option<&RouteCaptures>,
         ips: Option<ClientIpInfo>,
+        request_id: &mut Option<String>,
     ) -> Response<Body> {
         let status = if self.implicit_status {
             error.map_or(self.status, |error| error.status)
         } else {
             self.status
         };
+        let host = if self.template.is_some() || !self.dynamic_headers.is_empty() {
+            request_host(request)
+        } else {
+            None
+        };
+        let method = Some(request.method().as_str());
         let content = if matches!(status.as_u16(), 204 | 205 | 304) {
             Bytes::new()
         } else if let Some(template) = &self.template {
-            Bytes::from(expand_values(template, request.uri(), error, captures, ips).into_owned())
+            Bytes::from(
+                expand_values_full(
+                    template,
+                    request.uri(),
+                    host.as_deref(),
+                    method,
+                    error,
+                    captures,
+                    ips,
+                    request_id,
+                    false,
+                )
+                .into_owned(),
+            )
         } else {
             self.body.clone()
         };
         let head = request.method() == Method::HEAD;
         let mut headers = self.headers.clone();
+        for (name, template) in &self.dynamic_headers {
+            let expanded = expand_values_full(
+                template,
+                request.uri(),
+                host.as_deref(),
+                method,
+                error,
+                captures,
+                ips,
+                request_id,
+                false,
+            );
+            if !protected_response_header(name)
+                && let Ok(value) = HeaderValue::from_str(&expanded)
+            {
+                headers.insert(name.clone(), value);
+            }
+        }
         if head && !matches!(status.as_u16(), 204 | 304) {
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content.len()));
         }
@@ -2814,7 +3266,14 @@ impl Server {
                             })
                             .collect::<Result<_>>()?,
                         proxy: (!site.upstreams.is_empty())
-                            .then(|| ProxyHandler::new(&site.upstreams, &site.proxy, h2_config))
+                            .then(|| {
+                                ProxyHandler::new(
+                                    &site.upstreams,
+                                    &site.proxy,
+                                    h2_config,
+                                    config.tcp_keepalive,
+                                )
+                            })
                             .transpose()?,
                         static_files: StaticFiles::new(site, &config)?,
                         config: site.clone(),
@@ -2824,24 +3283,26 @@ impl Server {
                 .collect::<Result<Vec<_>>>()?;
         let mut http_routes = HostRoutes::default();
         let mut https_routes = HostRoutes::default();
-        let fast_paths_enabled = config.access_log == AccessLogMode::Off;
+        let global_access_log = config.access_log != AccessLogMode::Off;
+        let has_any_access_log_override = sites.iter().any(site_has_access_log_override);
         let mut has_static_http = false;
         let mut has_fast_http_proxy = false;
         let mut has_fast_https_proxy = false;
         for (index, site) in sites.iter().enumerate() {
+            let site_fast_paths = !site_effective_access_log(site, global_access_log);
             let routes = if site.config.tls {
                 if site.config.listen.unwrap_or(config.https_addr) != config.https_addr {
                     continue;
                 }
-                if fast_paths_enabled && site_has_fast_proxy(site) {
+                if site_fast_paths && site_has_fast_proxy(site) {
                     has_fast_https_proxy = true;
                 }
                 &mut https_routes
             } else {
-                if fast_paths_enabled && site.static_files.is_some() && site.routes.is_empty() {
+                if site_fast_paths && site.static_files.is_some() && site.routes.is_empty() {
                     has_static_http = true;
                 }
-                if fast_paths_enabled && site_has_fast_proxy(site) {
+                if site_fast_paths && site_has_fast_proxy(site) {
                     has_fast_http_proxy = true;
                 }
                 &mut http_routes
@@ -2850,6 +3311,7 @@ impl Server {
                 routes.insert(host, index);
             }
         }
+        let tcp_keepalive = config.tcp_keepalive;
         Ok(Self {
             config: Arc::new(config),
             sites: sites.into(),
@@ -2858,9 +3320,15 @@ impl Server {
             has_static_http,
             has_fast_http_proxy,
             has_fast_https_proxy,
+            has_any_access_log_override,
             trusted_proxies,
             client_ip_headers,
-            clients: Arc::new(ProxyClients::new(Duration::from_secs(10), h2_config)),
+            clients: Arc::new(ProxyClients::new(
+                Duration::from_secs(10),
+                h2_config,
+                tcp_keepalive,
+                shared_upstream_tls_config().clone(),
+            )),
             handshake_log: Arc::default(),
             http_challenges: Arc::default(),
         })
@@ -2868,6 +3336,10 @@ impl Server {
 
     fn h2_config(&self) -> crate::h2c_pool::H2Config {
         h2_config_from(&self.config)
+    }
+
+    pub(crate) fn tcp_keepalive(&self) -> TcpKeepaliveConfig {
+        self.config.tcp_keepalive
     }
 
     pub(crate) fn trusted_proxies(&self) -> Option<Arc<crate::ip_set::IpSet>> {
@@ -2887,13 +3359,13 @@ impl Server {
         direct_ip: IpAddr,
         buf: &[u8],
         header_spans: &[crate::http1_proxy_fast::HeaderSpan],
-    ) -> (IpAddr, bool) {
+    ) -> (IpAddr, bool, bool) {
         let direct = direct_ip.to_canonical();
         let Some(trusted_set) = self.trusted_proxies.as_deref() else {
-            return (direct, false);
+            return (direct, false, false);
         };
         if !trusted_set.contains(direct) {
-            return (direct, false);
+            return (direct, false, false);
         }
         for target_name in self.client_ip_headers.iter() {
             let target_bytes = target_name.as_str().as_bytes();
@@ -2909,10 +3381,10 @@ impl Server {
                 continue;
             }
             if let Some(ip) = extract_client_ip_from_values(values.into_iter(), trusted_set) {
-                return (ip, true);
+                return (ip, true, *target_name != X_FORWARDED_FOR);
             }
         }
-        (direct, true)
+        (direct, true, false)
     }
 
     pub(crate) fn spawn_health_checks(
@@ -2964,6 +3436,10 @@ impl Server {
                                     .header(HOST, upstream.authority.as_str())
                                     .version(if upstream.h2c { http::Version::HTTP_2 } else { http::Version::HTTP_11 })
                                     .body(empty_body())?;
+                                let health_sni = resolve_tls_server_name(
+                                    proxy.settings.tls_server_name.as_deref(),
+                                    None,
+                                );
                                 let (response, h2_permit) = proxy
                                     .clients
                                     .as_deref()
@@ -2972,6 +3448,7 @@ impl Server {
                                         upstream,
                                         false,
                                         false,
+                                        health_sni,
                                         proxy.settings.proxy_protocol,
                                         None,
                                         request,
@@ -3066,7 +3543,7 @@ impl Server {
         cloudflare: Option<Arc<crate::cloudflare::Cloudflare>>,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<(
-        Vec<(SocketAddr, Arc<Self>, TlsAcceptor)>,
+        Vec<(SocketAddr, Arc<Self>, HttpTlsAcceptor)>,
         Option<Arc<CertificateStore>>,
     )> {
         let addresses = self.config.https_listeners();
@@ -3080,18 +3557,20 @@ impl Server {
         );
         store.provision(Some(stop)).await?;
         let mut endpoints = Vec::with_capacity(addresses.len());
+        let global_access_log = self.config.access_log != AccessLogMode::Off;
         for address in addresses {
             let view = if address == self.config.https_addr {
                 self.clone()
             } else {
                 let mut routes = HostRoutes::default();
                 let mut view_fast_https = false;
-                let fast_paths_enabled = self.config.access_log == AccessLogMode::Off;
                 for (index, site) in self.sites.iter().enumerate().filter(|(_, site)| {
                     site.config.tls
                         && site.config.listen.unwrap_or(self.config.https_addr) == address
                 }) {
-                    if fast_paths_enabled && site_has_fast_proxy(site) {
+                    if !site_effective_access_log(site, global_access_log)
+                        && site_has_fast_proxy(site)
+                    {
                         view_fast_https = true;
                     }
                     for host in &site.config.hosts {
@@ -3106,6 +3585,7 @@ impl Server {
                     has_static_http: false,
                     has_fast_http_proxy: false,
                     has_fast_https_proxy: view_fast_https,
+                    has_any_access_log_override: self.has_any_access_log_override,
                     trusted_proxies: self.trusted_proxies.clone(),
                     client_ip_headers: self.client_ip_headers.clone(),
                     clients: self.clients.clone(),
@@ -3114,24 +3594,39 @@ impl Server {
                 })
             };
             let preferred_suite = self.config.tls_cipher_preference.suite();
-            let builder = if let Some(suite) = preferred_suite {
-                let mut provider = rustls::crypto::CryptoProvider::get_default()
-                    .context("TLS provider is not installed")?
-                    .as_ref()
-                    .clone();
+            let mut provider = rustls::crypto::CryptoProvider::get_default()
+                .context("TLS provider is not installed")?
+                .as_ref()
+                .clone();
+            if let Some(suite) = preferred_suite {
                 provider.cipher_suites.sort_by_key(|s| s.suite() != suite);
-                rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-                    .with_safe_default_protocol_versions()?
-            } else {
-                rustls::ServerConfig::builder()
+            }
+            let builder = match self.config.tls_min_version {
+                TlsMinVersion::Tls13 => {
+                    rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                        .with_protocol_versions(&[&rustls::version::TLS13])?
+                }
+                TlsMinVersion::Tls12 => {
+                    rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                        .with_safe_default_protocol_versions()?
+                }
             };
             let mut tls = builder
                 .with_no_client_auth()
                 .with_cert_resolver(store.resolver_for(address));
             tls.ignore_client_order = preferred_suite.is_some();
             tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
-            endpoints.push((address, view, TlsAcceptor::from(Arc::new(tls))));
+            if self.config.tls_session_tickets {
+                tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
+            } else {
+                tls.send_tls13_tickets = 0;
+                tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            }
+            endpoints.push((
+                address,
+                view,
+                HttpTlsAcceptor::new(Arc::new(tls), self.config.tls_alpn_mode),
+            ));
         }
         for (address, view, _) in &endpoints {
             view.handshake_log.start(*address, stop.clone());
@@ -3142,9 +3637,20 @@ impl Server {
     pub(crate) fn tls_sni_specificity(&self, sni: &str) -> Option<u8> {
         if self.https_routes.exact.contains_key(sni) {
             Some(2)
+        } else if self.https_routes.matched(sni).is_some() {
+            Some(1)
         } else {
-            self.https_routes.matched(sni).map(|_| 1)
+            self.https_routes.fallback.map(|_| 0)
         }
+    }
+
+    fn fallback_site(&self, secure: bool) -> Option<&Site> {
+        let index = if secure {
+            self.https_routes.fallback
+        } else {
+            self.http_routes.fallback
+        }?;
+        self.sites.get(index)
     }
 
     fn site(&self, host: &str, secure: bool) -> Option<&Site> {
@@ -3236,8 +3742,8 @@ impl Server {
         connections: &crate::runtime::Connections,
     ) -> Result<Response<Body>, Infallible> {
         let log_mode = self.config.access_log;
-        if log_mode == AccessLogMode::Off {
-            let response = self
+        if log_mode == AccessLogMode::Off && !self.has_any_access_log_override {
+            let (response, _) = self
                 .handle_inner(request, peer, secure, connections, None)
                 .await;
             crate::metrics::global().record_http_status(response.status().as_u16());
@@ -3256,56 +3762,86 @@ impl Server {
         };
         let ips = peer.map(|p| {
             let direct_ip = p.address.ip().to_canonical();
-            let (client_ip, trusted) = resolve_client_ip(
+            resolve_client_ip_info(
                 direct_ip,
                 self.trusted_proxies.as_deref(),
                 request.headers(),
                 &self.client_ip_headers,
-            );
-            ClientIpInfo {
-                direct_ip,
-                client_ip,
-                trusted,
-            }
+            )
         });
         let client_ip = ips
             .map(|info| info.client_ip.to_string())
             .unwrap_or_else(|| "-".to_owned());
-        let response = self
+        let (response, should_log) = self
             .handle_inner(request, peer, secure, connections, Some(ips))
             .await;
         let status = response.status().as_u16();
         crate::metrics::global().record_http_status(status);
-        let ts_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let line = format_access_log_line(
-            ts_secs,
-            &client_ip,
-            &method,
-            &host,
-            &path,
-            status,
-            duration_ms,
-            proto,
-        );
-        emit_access_log(log_mode, line);
+        if should_log {
+            let effective_mode = if log_mode == AccessLogMode::Off {
+                AccessLogMode::Stdout
+            } else {
+                log_mode
+            };
+            let ts_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let line = format_access_log_line(
+                ts_secs,
+                &client_ip,
+                &method,
+                &host,
+                &path,
+                status,
+                duration_ms,
+                proto,
+            );
+            emit_access_log(effective_mode, line);
+        }
         Ok(response)
     }
 
     async fn handle_inner(
         &self,
-        request: Request<Option<Incoming>>,
+        mut request: Request<Option<Incoming>>,
         peer: Option<&Peer>,
         secure: bool,
         connections: &crate::runtime::Connections,
         precomputed_ips: Option<Option<ClientIpInfo>>,
-    ) -> Response<Body> {
+    ) -> (Response<Body>, bool) {
+        let default_log = self.config.access_log != AccessLogMode::Off;
         let host = match validate_request_host(&request) {
             Ok(host) => host,
             Err(message) => {
-                return text_response(StatusCode::BAD_REQUEST, message);
+                if let Some(site) = self.fallback_site(secure)
+                    && !site.error_routes.is_empty()
+                {
+                    let ips = precomputed_ips.unwrap_or_else(|| {
+                        peer.map(|peer| {
+                            resolve_client_ip_info(
+                                peer.address.ip().to_canonical(),
+                                self.trusted_proxies.as_deref(),
+                                request.headers(),
+                                &self.client_ip_headers,
+                            )
+                        })
+                    });
+                    let error = RouteError::new(StatusCode::BAD_REQUEST, message);
+                    return self
+                        .dispatch_error_routes(
+                            &mut request,
+                            site,
+                            peer,
+                            ips,
+                            secure,
+                            connections,
+                            error,
+                            site.config.access_log.unwrap_or(default_log),
+                        )
+                        .await;
+                }
+                return (text_response(StatusCode::BAD_REQUEST, message), default_log);
             }
         };
         if !secure
@@ -3316,17 +3852,24 @@ impl Server {
                 .strip_prefix(crate::acme::HTTP01_PREFIX)
             && let Some(value) = self.http_challenges.get(&host, token)
         {
-            return text_response(StatusCode::OK, &value);
+            return (text_response(StatusCode::OK, &value), default_log);
         }
         let Some(site) = self.site(&host, secure) else {
-            return text_response(
-                StatusCode::NOT_FOUND,
-                "no site is configured for this host\n",
+            return (
+                text_response(
+                    StatusCode::NOT_FOUND,
+                    "no site is configured for this host\n",
+                ),
+                default_log,
             );
         };
+        let site_log = site.config.access_log.unwrap_or(default_log);
         if !secure && site.config.tls && self.config.redirect_http {
             if host.is_empty() {
-                return text_response(StatusCode::BAD_REQUEST, "missing Host\n");
+                return (
+                    text_response(StatusCode::BAD_REQUEST, "missing Host\n"),
+                    site_log,
+                );
             }
             let mut target = if self.config.https_addr.port() == 443 {
                 format!("https://{host}")
@@ -3345,43 +3888,88 @@ impl Server {
             if let Ok(location) = HeaderValue::from_str(&target) {
                 response.headers_mut().insert(LOCATION, location);
             }
-            return response;
+            return (response, site_log);
         }
         drop(host);
         let ips = precomputed_ips.unwrap_or_else(|| {
             peer.map(|peer| {
-                let direct_ip = peer.address.ip().to_canonical();
-                let (client_ip, trusted) = resolve_client_ip(
-                    direct_ip,
+                resolve_client_ip_info(
+                    peer.address.ip().to_canonical(),
                     self.trusted_proxies.as_deref(),
                     request.headers(),
                     &self.client_ip_headers,
-                );
-                ClientIpInfo {
-                    direct_ip,
-                    client_ip,
-                    trusted,
-                }
+                )
             })
         });
         if !site.routes.is_empty() || !site.error_routes.is_empty() {
             return self
-                .route_request(request, site, peer, ips, secure, connections)
+                .route_request(request, site, peer, ips, secure, connections, site_log)
                 .await;
         }
         if let Some(rule) = site.respond(request.uri().path()) {
-            return rule.response(&request, None, None, ips);
+            let mut request_id = None;
+            return (
+                rule.response(&request, None, None, ips, &mut request_id),
+                site_log,
+            );
         }
-        if let Some(proxy) = &site.proxy {
+        let response = if let Some(proxy) = &site.proxy {
             self.proxy_response(request, site, proxy, peer, ips, secure, connections)
                 .await
         } else if let Some(files) = &site.static_files {
             Self::static_response(request, files).await
         } else {
             route_empty_response()
-        }
+        };
+        (response, site_log)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_error_routes(
+        &self,
+        request: &mut Request<Option<Incoming>>,
+        site: &Site,
+        peer: Option<&Peer>,
+        ips: Option<ClientIpInfo>,
+        secure: bool,
+        connections: &crate::runtime::Connections,
+        error: RouteError,
+        access_log: bool,
+    ) -> (Response<Body>, bool) {
+        let mut context = RouteRequest {
+            request,
+            buffered_body: None,
+            site,
+            peer,
+            ips,
+            secure,
+            connections,
+            captures: RouteCaptures::default(),
+            immediate_headers: HeaderMap::new(),
+            immediate_replacements: HashSet::new(),
+            stripped_prefix: String::new(),
+            request_id: None,
+            access_log,
+        };
+        for (condition, routes) in &site.error_routes {
+            if condition.matches(error.status.as_u16()) {
+                let mut response = self
+                    .run_routes(routes, &mut context, Some(&error))
+                    .await
+                    .unwrap_or_else(|_| error.response());
+                for (name, value) in &error.headers {
+                    response
+                        .headers_mut()
+                        .entry(name.clone())
+                        .or_insert_with(|| value.clone());
+                }
+                return (response, context.access_log);
+            }
+        }
+        (error.response(), context.access_log)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn route_request(
         &self,
         mut request: Request<Option<Incoming>>,
@@ -3390,7 +3978,8 @@ impl Server {
         ips: Option<ClientIpInfo>,
         secure: bool,
         connections: &crate::runtime::Connections,
-    ) -> Response<Body> {
+        access_log: bool,
+    ) -> (Response<Body>, bool) {
         let mut context = RouteRequest {
             request: &mut request,
             buffered_body: None,
@@ -3403,11 +3992,13 @@ impl Server {
             immediate_headers: HeaderMap::new(),
             immediate_replacements: HashSet::new(),
             stripped_prefix: String::new(),
+            request_id: None,
+            access_log,
         };
         let original_uri = (!site.error_routes.is_empty()).then(|| context.request.uri().clone());
         let result = self.run_routes(&site.routes, &mut context, None).await;
         match result {
-            Ok(response) => response,
+            Ok(response) => (response, context.access_log),
             Err(error) => {
                 if let Some(uri) = original_uri {
                     *context.request.uri_mut() = uri;
@@ -3442,10 +4033,10 @@ impl Server {
                                 .entry(name.clone())
                                 .or_insert_with(|| value.clone());
                         }
-                        return response;
+                        return (response, context.access_log);
                     }
                 }
-                error.response()
+                (error.response(), context.access_log)
             }
         }
     }
@@ -3563,16 +4154,22 @@ impl Server {
                     if headers.defer {
                         response_headers.push(headers);
                     } else {
+                        let host = request_host(request);
+                        let method = Some(request.method().as_str());
                         headers.apply_with_replacements(
                             &mut context.immediate_headers,
                             Some(&mut context.immediate_replacements),
                             |template| {
-                                expand_values(
+                                expand_values_full(
                                     template,
                                     request.uri(),
+                                    host.as_deref(),
+                                    method,
                                     error,
                                     Some(&context.captures),
                                     context.ips,
+                                    &mut context.request_id,
+                                    false,
                                 )
                                 .into_owned()
                             },
@@ -3674,7 +4271,13 @@ impl Server {
                     }
                 }
                 Action::Respond(rule) => {
-                    break rule.response(request, error, Some(&context.captures), context.ips);
+                    break rule.response(
+                        request,
+                        error,
+                        Some(&context.captures),
+                        context.ips,
+                        &mut context.request_id,
+                    );
                 }
                 Action::Proxy(proxy) => {
                     break self
@@ -3983,6 +4586,9 @@ impl Server {
                         );
                     }
                 }
+                Action::AccessLog(enabled) => {
+                    context.access_log = *enabled;
+                }
             }
         };
         for name in context.immediate_headers.keys() {
@@ -3993,15 +4599,23 @@ impl Server {
                 response.headers_mut().append(name, value.clone());
             }
         }
+        let deferred_host = (!response_headers.is_empty())
+            .then(|| request_host(request))
+            .flatten();
+        let deferred_method = Some(request.method().as_str());
         for headers in response_headers.into_iter().rev() {
             if headers.applies(&response) {
                 headers.apply(response.headers_mut(), |template| {
-                    expand_values(
+                    expand_values_full(
                         template,
                         request.uri(),
+                        deferred_host.as_deref(),
+                        deferred_method,
                         error,
                         Some(&context.captures),
                         context.ips,
+                        &mut context.request_id,
+                        false,
                     )
                     .into_owned()
                 });
@@ -4127,6 +4741,10 @@ impl Server {
                 .body()
                 .as_ref()
                 .is_none_or(hyper::body::Body::is_end_stream);
+        let tls_server_name = resolve_tls_server_name(
+            proxy.settings.tls_server_name.as_deref(),
+            request_host(request).as_deref(),
+        );
         let mut parts = Request::new(()).into_parts().0;
         parts.method = request.method().clone();
         parts.uri = request.uri().clone();
@@ -4322,6 +4940,7 @@ impl Server {
                 let force_http1_tls = upstream.scheme == http::uri::Scheme::HTTPS
                     && !upstream.h2c
                     && websocket.is_none()
+                    && tls_server_name.is_none()
                     && attempt
                         .headers
                         .get(HOST)
@@ -4365,6 +4984,7 @@ impl Server {
                                 upstream,
                                 websocket.is_some(),
                                 force_http1_tls,
+                                tls_server_name.clone(),
                                 proxy.settings.proxy_protocol,
                                 proxy_addresses,
                                 request,
@@ -4580,18 +5200,10 @@ impl Server {
         self: Arc<Self>,
         stream: TcpStream,
         peer: SocketAddr,
-        tls: Option<TlsAcceptor>,
+        tls: Option<HttpTlsAcceptor>,
         connections: crate::runtime::Connections,
     ) {
-        if let Err(error) = stream.set_nodelay(true) {
-            warn!(%peer, %error, "failed to set TCP_NODELAY");
-        }
-        let keepalive = socket2::TcpKeepalive::new()
-            .with_time(Duration::from_secs(60))
-            .with_interval(Duration::from_secs(15));
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let keepalive = keepalive.with_retries(4);
-        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+        crate::stream::configure_tcp_socket_with(&stream, self.config.tcp_keepalive);
         let result = match tls {
             Some(acceptor) => {
                 self.serve_tls(stream, peer, acceptor, connections).await;
@@ -4646,7 +5258,7 @@ impl Server {
         self: Arc<Self>,
         stream: I,
         peer: SocketAddr,
-        acceptor: TlsAcceptor,
+        acceptor: HttpTlsAcceptor,
         connections: crate::runtime::Connections,
     ) where
         I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -4796,7 +5408,7 @@ fn emit_access_log(mode: AccessLogMode, line: String) {
 async fn accept_loop(
     listener: TcpListener,
     server: Arc<Server>,
-    tls: Option<TlsAcceptor>,
+    tls: Option<HttpTlsAcceptor>,
 ) -> Result<()> {
     let connections = crate::runtime::Connections::default();
     loop {
@@ -5077,9 +5689,9 @@ where
     builder
         .timer(TokioTimer::new())
         .adaptive_window(true)
-        .initial_stream_window_size(1024 * 1024)
-        .initial_connection_window_size(16 * 1024 * 1024)
-        .max_concurrent_streams(512)
+        .initial_stream_window_size(h2_config.initial_stream_window_size)
+        .initial_connection_window_size(h2_config.initial_connection_window_size)
+        .max_concurrent_streams(h2_config.max_concurrent_streams)
         .max_frame_size(Some(h2_config.max_frame_size))
         .max_header_list_size(max_header_size);
     if let Some(interval) = h2_config.keepalive_interval {
@@ -5983,6 +6595,46 @@ fn parse_authority_host(authority: &str) -> Option<Cow<'_, str>> {
     }
 }
 
+fn resolve_tls_server_name(
+    configured: Option<&str>,
+    client_host: Option<&str>,
+) -> Option<rustls::pki_types::ServerName<'static>> {
+    let raw = configured?;
+    let host = if raw == "{http.request.host}" || raw == "{host}" {
+        client_host?
+    } else {
+        raw
+    };
+    let normalized = parse_authority_host(host)?;
+    rustls::pki_types::ServerName::try_from(normalized.into_owned()).ok()
+}
+
+fn routes_have_access_log_override(routes: &[Route]) -> bool {
+    routes.iter().any(|route| match &route.action {
+        Action::AccessLog(_) => true,
+        Action::Handle { routes, .. } | Action::Route(routes) => {
+            routes_have_access_log_override(routes)
+        }
+        _ => false,
+    })
+}
+
+fn site_has_access_log_override(site: &Site) -> bool {
+    site.config.access_log.is_some()
+        || routes_have_access_log_override(&site.routes)
+        || site
+            .error_routes
+            .iter()
+            .any(|(_, routes)| routes_have_access_log_override(routes))
+}
+
+fn site_effective_access_log(site: &Site, global_access_log: bool) -> bool {
+    if routes_have_access_log_override(&site.routes) {
+        return true;
+    }
+    site.config.access_log.unwrap_or(global_access_log)
+}
+
 fn site_has_fast_proxy(site: &Site) -> bool {
     if !site.error_routes.is_empty() {
         return false;
@@ -6222,24 +6874,57 @@ fn prepare_proxy_headers(
     }
     if let Some(peer) = peer {
         if peer_was_trusted {
-            let mut combined = Vec::new();
-            let mut saw_non_ascii = false;
-            for value in headers.get_all(X_FORWARDED_FOR) {
-                let bytes = value.as_bytes();
-                if !bytes.is_ascii() {
-                    saw_non_ascii = true;
-                    break;
+            if let Some(info) = ips
+                && info.from_dedicated_header
+            {
+                // When a dedicated authoritative header (e.g. CF-Connecting-IP) provided
+                // client_ip from a trusted proxy, rebuild X-Forwarded-For from the verified
+                // client_ip instead of prepending potentially client-spoofed XFF entries.
+                if info.client_ip != info.direct_ip {
+                    let value = format!(
+                        "{}, {}",
+                        info.client_ip,
+                        peer.forwarded_for.to_str().unwrap_or_default()
+                    );
+                    headers.insert(X_FORWARDED_FOR, HeaderValue::try_from(value)?);
+                } else {
+                    headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
                 }
-                let trimmed = trim_ascii_ows(bytes);
-                if !trimmed.is_empty() {
-                    if !combined.is_empty() {
-                        combined.extend_from_slice(b", ");
+            } else {
+                let mut combined = Vec::new();
+                let mut saw_non_ascii = false;
+                for value in headers.get_all(X_FORWARDED_FOR) {
+                    let bytes = value.as_bytes();
+                    if !bytes.is_ascii() {
+                        saw_non_ascii = true;
+                        break;
                     }
-                    combined.extend_from_slice(trimmed);
+                    let trimmed = trim_ascii_ows(bytes);
+                    if !trimmed.is_empty() {
+                        if !combined.is_empty() {
+                            combined.extend_from_slice(b", ");
+                        }
+                        combined.extend_from_slice(trimmed);
+                    }
                 }
-            }
-            if saw_non_ascii {
-                if let Some(info) = ips
+                if saw_non_ascii {
+                    if let Some(info) = ips
+                        && info.client_ip != info.direct_ip
+                    {
+                        let value = format!(
+                            "{}, {}",
+                            info.client_ip,
+                            peer.forwarded_for.to_str().unwrap_or_default()
+                        );
+                        headers.insert(X_FORWARDED_FOR, HeaderValue::try_from(value)?);
+                    } else {
+                        headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
+                    }
+                } else if !combined.is_empty() {
+                    combined.extend_from_slice(b", ");
+                    combined.extend_from_slice(peer.forwarded_for.as_bytes());
+                    headers.insert(X_FORWARDED_FOR, HeaderValue::from_bytes(&combined)?);
+                } else if let Some(info) = ips
                     && info.client_ip != info.direct_ip
                 {
                     let value = format!(
@@ -6251,21 +6936,6 @@ fn prepare_proxy_headers(
                 } else {
                     headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
                 }
-            } else if !combined.is_empty() {
-                combined.extend_from_slice(b", ");
-                combined.extend_from_slice(peer.forwarded_for.as_bytes());
-                headers.insert(X_FORWARDED_FOR, HeaderValue::from_bytes(&combined)?);
-            } else if let Some(info) = ips
-                && info.client_ip != info.direct_ip
-            {
-                let value = format!(
-                    "{}, {}",
-                    info.client_ip,
-                    peer.forwarded_for.to_str().unwrap_or_default()
-                );
-                headers.insert(X_FORWARDED_FOR, HeaderValue::try_from(value)?);
-            } else {
-                headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
             }
         } else {
             headers.insert(X_FORWARDED_FOR, peer.forwarded_for.clone());
@@ -7796,6 +8466,7 @@ mod tests {
                             status: 200,
                             implicit_status: false,
                             body: "mobile:{client_ip}|direct:{remote_host}".to_owned(),
+                            headers: Default::default(),
                             close: false,
                         },
                     },
@@ -7809,6 +8480,7 @@ mod tests {
                             implicit_status: false,
                             body: "default:{http.vars.client_ip}|direct:{http.request.remote.host}"
                                 .to_owned(),
+                            headers: Default::default(),
                             close: false,
                         },
                     },
@@ -8055,6 +8727,7 @@ mod tests {
             direct_ip: cf_v4,
             client_ip: client_v6,
             trusted: true,
+            from_dedicated_header: false,
         });
 
         // 1) IPv6 client behind IPv4 listener (e.g. 0.0.0.0:443)
@@ -8101,6 +8774,7 @@ mod tests {
             direct_ip: cf_v6,
             client_ip: client_v4,
             trusted: true,
+            from_dedicated_header: false,
         });
         let rewritten_v6_dst = rewrite_proxy_addresses(
             ips_v4,
@@ -8210,6 +8884,7 @@ mod tests {
                             status: 200,
                             implicit_status: false,
                             body: "allowed".to_owned(),
+                            headers: Default::default(),
                             close: false,
                         },
                     },
@@ -10268,6 +10943,7 @@ mod tests {
                 direct_ip: direct,
                 client_ip,
                 trusted: was_trusted,
+                from_dedicated_header: false,
             });
             prepare_proxy_headers(
                 &mut headers,
@@ -10515,5 +11191,700 @@ mod tests {
             assert_eq!(accepts.load(Ordering::Relaxed), 2);
             up_task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn upload_progress_tracks_activity_and_stops_cleanly_with_and_without_stream_idle_timeout()
+     {
+        // 1. With tracking enabled: record_activity extends deadline; stop_tracking freezes updates.
+        let t0 = monotonic_ms();
+        let progress = Arc::new(UploadProgress::new(t0, true));
+        assert!(progress.tracking.load(Ordering::Relaxed));
+        assert_eq!(progress.last_activity_ms(), t0);
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        progress.note_progress();
+        let t1 = progress.last_activity_ms();
+        assert!(
+            t1 >= t0 + 10,
+            "expected activity timestamp advance: {t0} -> {t1}"
+        );
+
+        progress.stop_tracking();
+        assert!(!progress.tracking.load(Ordering::Relaxed));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        progress.note_progress();
+        assert_eq!(
+            progress.last_activity_ms(),
+            t1,
+            "stopped tracker must ignore subsequent note_progress calls"
+        );
+
+        // 2. With tracking disabled (no header timeout & no stream_idle_timeout): note_progress is a no-op.
+        let untracked = UploadProgress::new(0, false);
+        assert_eq!(untracked.last_activity_ms(), 0);
+        untracked.note_progress();
+        assert_eq!(untracked.last_activity_ms(), 0);
+
+        // 3. response_deadline extends while UploadProgress records activity, then expires when idle.
+        let p = Arc::new(UploadProgress::new(monotonic_ms(), true));
+        let p_bg = p.clone();
+        let ticker = tokio::spawn(async move {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                p_bg.note_progress();
+            }
+        });
+        let ok = response_deadline(
+            async {
+                tokio::time::sleep(Duration::from_millis(110)).await;
+                Ok::<_, BoxError>("done")
+            },
+            Some(Duration::from_millis(70)),
+            p.last_activity_ms(),
+            Some(p.as_ref()),
+        )
+        .await;
+        assert_eq!(ok.unwrap(), "done");
+        ticker.await.unwrap();
+
+        let idle_p = Arc::new(UploadProgress::new(monotonic_ms(), true));
+        let timed_out = response_deadline(
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok::<_, BoxError>("too-late")
+            },
+            Some(Duration::from_millis(50)),
+            idle_p.last_activity_ms(),
+            Some(idle_p.as_ref()),
+        )
+        .await;
+        assert!(timed_out.unwrap_err().is::<UpstreamTimeout>());
+    }
+
+    #[tokio::test]
+    async fn header_up_ip_only_fast_path_snapshot_path_and_safe_cf_xff() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let service = service_fn(|req: Request<Incoming>| async move {
+                let hdr = |name: &str| {
+                    req.headers()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                let body = format!(
+                    "real={}|remote={}|xff={}|custom={}|uri={}",
+                    hdr("x-real-ip"),
+                    hdr("x-remote"),
+                    hdr("x-forwarded-for"),
+                    hdr("x-copied"),
+                    hdr("x-orig-uri"),
+                );
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+            });
+            for _ in 0..2 {
+                let (sock, _) = upstream.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(sock), service)
+                        .await;
+                });
+            }
+        });
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    trusted_proxies 173.245.48.0/20
+    client_ip_headers CF-Connecting-IP X-Forwarded-For
+}}
+http://ip-only.test {{
+    reverse_proxy http://{up_addr} {{
+        header_up X-Real-IP {{client_ip}}
+        header_up X-Remote {{remote_host}}
+    }}
+}}
+http://snapshot.test {{
+    reverse_proxy http://{up_addr} {{
+        header_up X-Real-IP {{client_ip}}
+        header_up X-Copied {{http.request.header.X-Custom}}
+        header_up X-Orig-Uri {{http.request.uri}}
+    }}
+}}
+"#
+        ))
+        .unwrap();
+        let server = Server::new(config).unwrap();
+        let conns = crate::runtime::Connections::default();
+        let cf_peer = Peer::new("173.245.48.10:55100".parse().unwrap()).unwrap();
+
+        // 1. IP-only fast path + spoofed XFF behind CF-Connecting-IP must NOT leak spoofed XFF
+        let r1 = server
+            .handle(
+                Request::builder()
+                    .uri("/a?k=1")
+                    .header(HOST, "ip-only.test")
+                    .header("CF-Connecting-IP", "198.51.100.22")
+                    .header("X-Forwarded-For", "6.6.6.6")
+                    .body(None)
+                    .unwrap(),
+                Some(&cf_peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 =
+            String::from_utf8(r1.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(
+            b1,
+            "real=198.51.100.22|remote=173.245.48.10|xff=198.51.100.22, 173.245.48.10|custom=|uri="
+        );
+
+        // 2. Full header/URI snapshot path
+        let r2 = server
+            .handle(
+                Request::builder()
+                    .uri("/snap?x=2")
+                    .header(HOST, "snapshot.test")
+                    .header("CF-Connecting-IP", "198.51.100.33")
+                    .header("X-Custom", "hello-snap")
+                    .body(None)
+                    .unwrap(),
+                Some(&cf_peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 =
+            String::from_utf8(r2.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(
+            b2,
+            "real=198.51.100.33|remote=|xff=198.51.100.33, 173.245.48.10|custom=hello-snap|uri=/snap?x=2"
+        );
+        up_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catchall_tls_serves_unknown_empty_sni_and_custom_400_error() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-catchall-test-{}",
+            std::process::id() ^ (monotonic_ms() as u32)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let known_gen =
+            rcgen::generate_simple_self_signed(vec!["known.example.test".to_owned()]).unwrap();
+        let catchall_gen =
+            rcgen::generate_simple_self_signed(vec!["default.example.test".to_owned()]).unwrap();
+        let known_cert = dir.join("known.crt");
+        let known_key = dir.join("known.key");
+        let catchall_cert = dir.join("catchall.crt");
+        let catchall_key = dir.join("catchall.key");
+        std::fs::write(&known_cert, known_gen.cert.pem()).unwrap();
+        std::fs::write(&known_key, known_gen.signing_key.serialize_pem()).unwrap();
+        std::fs::write(&catchall_cert, catchall_gen.cert.pem()).unwrap();
+        std::fs::write(&catchall_key, catchall_gen.signing_key.serialize_pem()).unwrap();
+
+        let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_port = https_listener.local_addr().unwrap().port();
+        drop(https_listener);
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    https_port {https_port}
+    tls_alpn_mode nginx
+}}
+https://known.example.test:{https_port} {{
+    tls {} {}
+    respond "known-ok" 200
+}}
+https://*:{https_port} {{
+    tls {} {}
+    handle_errors 400 {{
+        respond "custom-400" 400
+    }}
+    respond "catchall-ok" 403
+}}
+"#,
+            known_cert.display(),
+            known_key.display(),
+            catchall_cert.display(),
+            catchall_key.display(),
+        ))
+        .unwrap();
+
+        let server = Arc::new(Server::new(config).unwrap());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (endpoints, _) = server.prepare_tls_endpoints(None, &stop).await.unwrap();
+        let (_, view, acceptor) = endpoints.into_iter().next().unwrap();
+
+        // Check catchall TLS handshake with unknown SNI
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn({
+            let view = view.clone();
+            let acceptor = acceptor.clone();
+            async move {
+                for _ in 0..3 {
+                    let (sock, peer) = listener.accept().await.unwrap();
+                    let view = view.clone();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        view.serve_socket(
+                            sock,
+                            peer,
+                            Some(acceptor),
+                            crate::runtime::Connections::default(),
+                        )
+                        .await;
+                    });
+                }
+            }
+        });
+
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone();
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(DangerousSkipVerify(provider)))
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg.clone()));
+
+        // 1) Unknown SNI succeeds with catchall cert and returns catchall 403
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("unknown-probe.test").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            let peer_cert = tls.get_ref().1.peer_certificates().unwrap()[0].as_ref();
+            assert_eq!(peer_cert, catchall_gen.cert.der().as_ref());
+            tokio::io::AsyncWriteExt::write_all(
+                &mut tls,
+                b"GET / HTTP/1.1\r\nHost: unknown-probe.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut resp).await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.contains("403") && text.ends_with("catchall-ok"),
+                "{text:?}"
+            );
+        }
+
+        // 2) Empty SNI (IP literal disables SNI in rustls client) succeeds with catchall cert!
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let ip_sni = rustls::pki_types::ServerName::IpAddress(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
+            );
+            let mut tls = connector.connect(ip_sni, tcp).await.unwrap();
+            let peer_cert = tls.get_ref().1.peer_certificates().unwrap()[0].as_ref();
+            assert_eq!(peer_cert, catchall_gen.cert.der().as_ref());
+            tokio::io::AsyncWriteExt::write_all(
+                &mut tls,
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut resp).await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.contains("403") && text.ends_with("catchall-ok"),
+                "{text:?}"
+            );
+        }
+
+        // 3) Known SNI gets known cert and 200 known-ok
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("known.example.test").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            let peer_cert = tls.get_ref().1.peer_certificates().unwrap()[0].as_ref();
+            assert_eq!(peer_cert, known_gen.cert.der().as_ref());
+            tokio::io::AsyncWriteExt::write_all(
+                &mut tls,
+                b"GET / HTTP/1.1\r\nHost: known.example.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut resp).await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.contains("200") && text.ends_with("known-ok"),
+                "{text:?}"
+            );
+        }
+
+        // 4) Missing Host (400) dispatches through catchall site's handle_errors 400
+        let r400 = view
+            .handle(
+                Request::builder().uri("/").body(None).unwrap(),
+                None,
+                true,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r400.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            r400.into_body().collect().await.unwrap().to_bytes(),
+            "custom-400"
+        );
+
+        stop.cancel();
+        srv_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upstream_https_skip_verify_custom_ca_and_dynamic_sni() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-up-ssl-test-{}",
+            std::process::id() ^ (monotonic_ms() as u32)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["backend.internal".to_owned()]).unwrap();
+        let ca_path = dir.join("backend-ca.pem");
+        std::fs::write(&ca_path, generated.cert.pem()).unwrap();
+
+        let certs = vec![generated.cert.der().clone()];
+        let key = rustls::pki_types::PrivateKeyDer::try_from(generated.signing_key.serialize_der())
+            .unwrap();
+        let mut up_tls_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        up_tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let up_acceptor = TlsAcceptor::from(Arc::new(up_tls_cfg));
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (sock, _) = upstream.accept().await.unwrap();
+                let acceptor = up_acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(sock).await {
+                        let sni = tls.get_ref().1.server_name().unwrap_or("<none>").to_owned();
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let sni = sni.clone();
+                            async move {
+                                let host = req
+                                    .headers()
+                                    .get(HOST)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                                    "sni={sni}|host={host}"
+                                )))))
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let config = crate::caddyfile::parse(&format!(
+            r#"
+http://strict.test {{
+    reverse_proxy https://{up_addr}
+}}
+http://skip-dyn.test {{
+    reverse_proxy https://{up_addr} {{
+        transport http {{
+            tls_insecure_skip_verify
+            tls_server_name {{http.request.host}}
+        }}
+        header_up Host {{http.request.host}}
+    }}
+}}
+http://custom-ca.test {{
+    reverse_proxy https://{up_addr} {{
+        tls_trusted_ca_certs {}
+        tls_server_name backend.internal
+    }}
+}}
+"#,
+            ca_path.display()
+        ))
+        .unwrap();
+        let server = Server::new(config).unwrap();
+        let conns = crate::runtime::Connections::default();
+        let peer = Peer::new("127.0.0.1:55200".parse().unwrap()).unwrap();
+
+        // 1) Default strict verification rejects self-signed upstream with 502
+        let r_strict = server
+            .handle(
+                Request::builder()
+                    .uri("/")
+                    .header(HOST, "strict.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_strict.status(), StatusCode::BAD_GATEWAY);
+
+        // 2) tls_insecure_skip_verify + dynamic tls_server_name {http.request.host}
+        let r_skip = server
+            .handle(
+                Request::builder()
+                    .uri("/")
+                    .header(HOST, "skip-dyn.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_skip.status(), StatusCode::OK);
+        assert_eq!(
+            r_skip.into_body().collect().await.unwrap().to_bytes(),
+            "sni=skip-dyn.test|host=skip-dyn.test"
+        );
+
+        // 3) tls_trusted_ca_certs + static tls_server_name backend.internal
+        let r_ca = server
+            .handle(
+                Request::builder()
+                    .uri("/")
+                    .header(HOST, "custom-ca.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ca.status(), StatusCode::OK);
+        assert_eq!(
+            r_ca.into_body().collect().await.unwrap().to_bytes(),
+            format!("sni=backend.internal|host={up_addr}")
+        );
+
+        up_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tls_probe_parity_min_version_tickets_off_and_nginx_alpn() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-probe-parity-test-{}",
+            std::process::id() ^ (monotonic_ms() as u32)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["probe.example.test".to_owned()]).unwrap();
+        let cert = dir.join("probe.crt");
+        let key = dir.join("probe.key");
+        std::fs::write(&cert, generated.cert.pem()).unwrap();
+        std::fs::write(&key, generated.signing_key.serialize_pem()).unwrap();
+
+        let build_acceptor = |extra_global: &str| {
+            let extra_global = extra_global.to_owned();
+            let cert = cert.clone();
+            let key = key.clone();
+            async move {
+                let cfg = crate::caddyfile::parse(&format!(
+                    "{{ {extra_global} }}\nhttps://probe.example.test:8443 {{ tls {} {}\n respond \"ok\" 200 }}",
+                    cert.display(),
+                    key.display()
+                ))
+                .unwrap();
+                let server = Arc::new(Server::new(cfg).unwrap());
+                let stop = tokio_util::sync::CancellationToken::new();
+                let (mut eps, _) = server.prepare_tls_endpoints(None, &stop).await.unwrap();
+                stop.cancel();
+                eps.pop().unwrap().2
+            }
+        };
+
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone();
+
+        // 1) tls_alpn_mode nginx (default): unknown ALPN succeeds without alert & yields no ALPN
+        let nginx_acceptor =
+            build_acceptor("tls_alpn_mode nginx\n tls_min_version 1.3\n tls_session_tickets off")
+                .await;
+        {
+            let (client_io, server_io) = tokio::io::duplex(16384);
+            let srv = tokio::spawn(async move { nginx_acceptor.accept(server_io).await });
+            let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(DangerousSkipVerify(provider.clone())))
+                .with_no_client_auth();
+            client_cfg.alpn_protocols = vec![b"unknown-probe-alpn".to_vec()];
+            let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let sni = rustls::pki_types::ServerName::try_from("probe.example.test").unwrap();
+            let tls = conn
+                .connect(sni, client_io)
+                .await
+                .expect("nginx ALPN mode must not abort on unknown ALPN");
+            assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+            assert_eq!(
+                tls.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert!(srv.await.unwrap().is_ok());
+        }
+
+        // 2) tls_min_version 1.3 rejects TLS 1.2-only client
+        let tls13_acceptor = build_acceptor("tls_min_version 1.3").await;
+        {
+            let (client_io, server_io) = tokio::io::duplex(16384);
+            let srv = tokio::spawn(async move { tls13_acceptor.accept(server_io).await });
+            let client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(DangerousSkipVerify(provider.clone())))
+                .with_no_client_auth();
+            let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let sni = rustls::pki_types::ServerName::try_from("probe.example.test").unwrap();
+            assert!(
+                conn.connect(sni, client_io).await.is_err(),
+                "TLS 1.2 client must be rejected when tls_min_version is 1.3"
+            );
+            let _ = srv.await;
+        }
+
+        // 3) tls_alpn_mode strict rejects unknown ALPN
+        let strict_acceptor = build_acceptor("tls_alpn_mode strict").await;
+        {
+            let (client_io, server_io) = tokio::io::duplex(16384);
+            let srv = tokio::spawn(async move { strict_acceptor.accept(server_io).await });
+            let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(DangerousSkipVerify(provider)))
+                .with_no_client_auth();
+            client_cfg.alpn_protocols = vec![b"unknown-probe-alpn".to_vec()];
+            let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let sni = rustls::pki_types::ServerName::try_from("probe.example.test").unwrap();
+            assert!(
+                conn.connect(sni, client_io).await.is_err(),
+                "strict ALPN mode must reject unknown ALPN"
+            );
+            let _ = srv.await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn respond_headers_request_id_and_per_route_access_log() {
+        let config = crate::caddyfile::parse(
+            r#"
+{
+    access_log stdout
+}
+http://s3.test {
+    @secret path /secret/*
+    handle @secret {
+        access_log off
+        respond "quiet" 200
+    }
+    respond 403 {
+        header Content-Type application/xml
+        header x-amz-request-id {request_id}
+        body "<Error><Code>AccessDenied</Code><RequestId>{request_id}</RequestId><Host>{host}</Host></Error>"
+    }
+}
+"#,
+        )
+        .unwrap();
+        let server = Server::new(config).unwrap();
+        let conns = crate::runtime::Connections::default();
+
+        // 1) S3-style 403 with matching 16-hex request_id in header and XML body
+        let (resp, should_log) = server
+            .handle_inner(
+                Request::builder()
+                    .uri("/denied")
+                    .header(HOST, "s3.test")
+                    .body(None)
+                    .unwrap(),
+                None,
+                false,
+                &conns,
+                None,
+            )
+            .await;
+        assert!(should_log, "default route must keep access_log enabled");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers()["content-type"], "application/xml");
+        let req_id = resp.headers()["x-amz-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(req_id.len(), 16);
+        assert!(req_id.chars().all(|c| c.is_ascii_hexdigit()));
+        let body = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            format!(
+                "<Error><Code>AccessDenied</Code><RequestId>{req_id}</RequestId><Host>s3.test</Host></Error>"
+            )
+        );
+
+        // 2) Secret route suppresses access_log
+        let (secret_resp, secret_log) = server
+            .handle_inner(
+                Request::builder()
+                    .uri("/secret/tunnel")
+                    .header(HOST, "s3.test")
+                    .body(None)
+                    .unwrap(),
+                None,
+                false,
+                &conns,
+                None,
+            )
+            .await;
+        assert_eq!(secret_resp.status(), StatusCode::OK);
+        assert!(
+            !secret_log,
+            "access_log off on secret route must disable logging"
+        );
     }
 }

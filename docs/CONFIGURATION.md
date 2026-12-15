@@ -63,15 +63,18 @@ With host networking, omit `ports:`. Raddy binds directly on the host: make sure
 
 A named HTTPS site without PEM files or a Cloudflare token uses **ACME HTTP-01** automatically—no Cloudflare token or extra directives are required. Point its `A`/`AAAA` records at the server, make TCP port `80` reachable from the Internet, and persist `data_dir`. On first start, HTTPS for a new name becomes available after the CA validates the challenge. Subsequent restarts load valid cached certificates immediately before serving HTTPS. Wildcard certificates require DNS-01 or existing PEM files.
 
-### Inbound HTTPS cipher preference
+### Inbound HTTPS TLS, catchall SNI, and probe parity
 
-The global `tls_cipher_preference` setting defaults to `auto`:
-
-- On **x86-64**, `auto` prefers ChaCha20-Poly1305 when AES-NI and PCLMULQDQ are not both available; otherwise it honors the client's cipher order.
-- On **aarch64**, `auto` prefers ChaCha20-Poly1305 when AES and PMULL are not both available; otherwise it honors the client's cipher order.
-- On other architectures, `auto` honors the client's cipher order.
-
-Set `client`, `chacha20`, or `aes128` to override the automatic selection. An explicit server preference puts that TLS 1.3 suite first while retaining other supported suites as fallback. The setting applies to new HTTPS connections after reload.
+- **`tls_cipher_preference` (default `auto`):**
+  - On **x86-64**, `auto` prefers ChaCha20-Poly1305 when AES-NI and PCLMULQDQ are not both available; otherwise it honors the client's cipher order.
+  - On **aarch64**, `auto` prefers ChaCha20-Poly1305 when AES and PMULL are not both available; otherwise it honors the client's cipher order.
+  - On other architectures, `auto` honors the client's cipher order.
+  - Set `client`, `chacha20`, or `aes128` to override the automatic selection. An explicit server preference puts that TLS 1.3 suite first while retaining other supported suites as fallback.
+- **`tls_min_version 1.2 | 1.3` (default `1.2`):** Set `tls_min_version 1.3` to disable TLS 1.2 completely.
+- **`tls_session_tickets on | off` (default `on`):** Set `off` to disable TLS 1.3 `NewSessionTicket` messages and TLS 1.2 session resumption (matching `nginx` `ssl_session_tickets off`).
+- **`tls_alpn_mode nginx | strict` (default `nginx`):** In `nginx` mode, clients presenting an unknown ALPN list complete the TLS handshake without a fatal `no_application_protocol` alert and fall back to HTTP/1.1; set `strict` for RFC 7301 ALPN rejection.
+- **Catchall TLS fallback (`https://*` / `https://*:443`):** Adding a `*` HTTPS site with a PEM certificate (`tls cert.pem key.pem`) serves that certificate and response (including `handle_errors 400` for missing/malformed `Host`) for any unknown SNI or SNI-less connection on the listener—matching `nginx` `default_server`—while still letting exact/wildcard Layer 4 TLS passthrough routes on the same port take precedence.
+- **Global `tcp_keepalive` & `log_level`:** Configure `tcp_keepalive off | <idle> [<interval> [<retries>]]` (default `60s 15s 4`, e.g., `tcp_keepalive 300s 30s 4`) across client and upstream TCP sockets, and `log_level trace | debug | info | warn | error` (applied when `RUST_LOG` is unset, reloadable on `SIGUSR1`).
 
 ### Cloudflare DNS-01
 
@@ -297,25 +300,35 @@ app.example.com {
 - **Untrusted header stripping, `X-Forwarded-For` synthesis, and `X-Forwarded-Proto`:**
   - When `trusted_proxies` is configured and a request arrives from an **untrusted** direct peer, Raddy **strips** all configured `client_ip_headers` (such as `CF-Connecting-IP`) before forwarding upstream and overwrites `X-Forwarded-For` with the direct peer IP.
   - When a **trusted** proxy sends an existing `X-Forwarded-For`, Raddy appends the direct peer IP; when it sends a configured `client_ip_headers` value (e.g., `CF-Connecting-IP`) **without** `X-Forwarded-For`, Raddy synthesizes `X-Forwarded-For: <client_ip>, <peer_ip>`.
+  - For a **trusted** proxy: when an authoritative non-XFF `client_ip_header` (such as `CF-Connecting-IP`) resolves `client_ip`, Raddy rebuilds `X-Forwarded-For` cleanly as `<client_ip>, <peer_ip>` so client-spoofed `X-Forwarded-For` prefixes never leak to the upstream. When only `X-Forwarded-For` is present, Raddy appends `<peer_ip>` to the trusted chain (rebuilding cleanly if any incoming entry contains non-ASCII `obs-text`).
   - A valid single incoming `X-Forwarded-Proto` (`http` or `https`) from a trusted proxy is preserved; requests from untrusted peers or with invalid/absent values have `X-Forwarded-Proto` set to the listener scheme.
+- **Upstream HTTPS TLS options (`reverse_proxy` / `transport http`):** `tls_insecure_skip_verify` disables certificate verification for self-signed local backends (`https://127.0.0.1:8443`), `tls_trusted_ca_certs <path>` trusts a custom PEM CA bundle (reloaded on `SIGUSR1`), and `tls_server_name <name|{http.request.host}|{host}>` overrides outbound TLS SNI (matching `nginx` `proxy_ssl_verify off; proxy_ssl_name $host`).
+- **`respond` headers & `{request_id}`:** `respond` blocks support `header <Name> <Value>` and expand `{request_id}` / `{http.request.uuid}` (a unique 16-hex request ID shared across headers and body), `{host}`, `{method}`, `{client_ip}`, `{remote_ip}`, `{uri}`, `{path}`, and `{query}`—useful for S3-style `403` XML `AccessDenied` responses with `x-amz-request-id`.
 - **Dynamic `header_up` / `header_down` placeholders, CEL, and outgoing `proxy_protocol`:** `header_up` and `header_down` expand dynamic placeholders across HTTP/1.1, `h2c`, and WebSocket upgrades (unknown or unterminated `{...}` tokens are rejected at config load): `{client_ip}`, `{http.vars.client_ip}`, `{remote_host}`, `{http.request.remote.host}`, `{host}`, `{http.request.host}`, `{scheme}`, `{http.request.scheme}`, `{method}`, `{http.request.method}`, `{path}`, `{http.request.uri.path}`, `{query}`, `{http.request.uri.query}`, `{uri}`, `{http.request.uri}`, `{upstream_hostport}`, `{http.reverse_proxy.upstream.hostport}`, and `{http.request.header.<Name>}`. `{client_ip}` and `{remote_host}` in `header_up` stay on the `http1_proxy_fast` path. When `reverse_proxy` emits `proxy_protocol v1|v2` for a trusted-proxy request, the outgoing PROXY header carries the resolved `client_ip` (preserving IPv6 clients behind IPv4 or dual-stack listeners). Default `client_ip_headers` is `X-Forwarded-For`.
 
 ### HTTP/2 tuning
 
-Configure HTTP/2 keepalive and frame size in the global options block (JSON: `h2_keepalive_interval_secs`, `h2_keepalive_timeout_secs`, `h2_max_frame_size`):
+Configure HTTP/2 keepalive, frame size, profile, and flow-control windows in the global options block:
 
 ```caddyfile
 {
     h2_keepalive_interval off
     h2_keepalive_timeout 10s
     h2_max_frame_size 16384
+    # Optional nginx SETTINGS profile or explicit overrides:
+    # h2_profile nginx
+    # h2_max_concurrent_streams 512
+    # h2_initial_stream_window_size 1MiB
+    # h2_initial_connection_window_size 16MiB
+    # h2c_initial_stream_window_size 1MiB
+    # h2c_initial_connection_window_size 512MiB
 }
 ```
 
 - `h2_keepalive_interval`: `off` / `0` / `0s` (default `off`; JSON `null` or `0`) or a positive whole-second duration (e.g., `30s`). Leaving it disabled sends **zero unsolicited HTTP/2 `PING` frames**, which is mobile-friendly (avoids waking mobile radios and avoids unnecessary traffic on idle XHTTP/gRPC tunnels). When enabled, periodic PINGs apply to TCP HTTP/2 connections (skipped on local Unix socket `h2c` pools).
 - `h2_keepalive_timeout`: Positive whole-second timeout waiting for a `PING ACK` when `h2_keepalive_interval` is enabled (default `10s`).
-- `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` in bytes (`16384..=16777215`, default `16384`), applied to both inbound HTTP/2 servers and outbound HTTP/2 / `h2c` clients. Inbound HTTP/2 connections also advertise `max_concurrent_streams` of `512` to bound per-connection stream fan-out.
-- **Connection flow-control receive windows:** Raddy advertises a `512 MiB` initial connection window on outbound `h2c` connections (`1 MiB` per stream), `64 MiB` on outbound `https://` HTTP/2 connections, and `16 MiB` on inbound client HTTP/2 connections (with zero upfront memory allocation). Combined with the default `max_streams_per_conn 1` on `h2c`, stalled streams cannot freeze sibling tunnels in either direction.
+- `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` in bytes (`16384..=16777215`, default `16384`), applied to both inbound HTTP/2 servers and outbound HTTP/2 / `h2c` clients.
+- `h2_profile default | nginx` & window/stream overrides: `default` advertises `max_concurrent_streams = 512`, `1 MiB` inbound stream window, and `16 MiB` inbound connection window; `nginx` advertises `max_concurrent_streams = 128`, `64 KiB` stream window, and `1 MiB` connection window. Explicit `h2_max_concurrent_streams`, `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2c_initial_stream_window_size` (default `1 MiB`), and `h2c_initial_connection_window_size` (default `512 MiB`) override the profile defaults. Combined with the default `max_streams_per_conn 1` on `h2c`, stalled streams cannot freeze sibling tunnels in either direction.
 
 ### Observability, rate limiting, and per-IP protection
 
@@ -341,7 +354,7 @@ app.example.com {
 ```
 
 - **Prometheus + JSON metrics and `/healthz` (`metrics_addr`):** Set global `metrics_addr <ip:port>` (JSON: `"metrics_addr"`, default disabled) to serve a dedicated lightweight HTTP/1.1 endpoint (bind to `127.0.0.1` unless protected by a firewall):
-  - `GET /metrics` — Prometheus text exposition (`version=0.0.4`), exporting `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_waf_blocked_total`, `raddy_waf_detected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}`, and `raddy_cert_expiry_seconds{host="..."}` (updated on startup, renewal, and `SIGUSR1` reload commit; cleared when HTTPS sites are removed).
+  - `GET /metrics` — Prometheus text exposition (`version=0.0.4`), exporting `raddy_uptime_seconds`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_waf_blocked_total`, `raddy_waf_detected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_pool_waiters`, `raddy_pool_active_conns`, `raddy_pool_active_streams`, `raddy_pool_acquire_errors_total`, `raddy_pool_acquire_timeouts_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}`, and `raddy_cert_expiry_seconds{host="..."}` (updated on startup, renewal, and `SIGUSR1` reload commit; cleared when HTTPS sites are removed).
   - `GET /metrics?format=json` — structured JSON snapshot of the same metrics.
   - `GET /healthz` — returns `200 OK` (`ok\n`) for load-balancer / container liveness probes.
 - **Per-IP connection cap (`max_connections_per_ip`):** Global `max_connections_per_ip <N>` (JSON: `"max_connections_per_ip"`, default `0` = disabled with zero hot-path overhead) limits concurrent open connections per canonical client IP across HTTP, HTTPS, live upgraded WebSocket tunnels, and Layer 4 TCP/TLS streams. On `proxy_protocol_accept` listeners, enforcement runs against the decoded PROXY source IP so trusted load balancers are never capped as a single IP; on HTTP/HTTPS listeners, peer IPs matching `trusted_proxies` (such as Cloudflare edges) are automatically exempt from `max_connections_per_ip` while end-users remain capped individually via HTTP `rate_limit`. Rejected connections increment `raddy_per_ip_rejected_total`.
@@ -368,7 +381,7 @@ app.example.com {
   }
   ```
   Each zone runs an `O(1)` two-bucket sliding-window counter across 64 shards capped at 1,024 entries/shard (`65,536` keys/zone max), with zero heap allocations for IP (`{client_ip}`, `{remote_host}`, `{http.request.remote.ip}`) and `static` keys and fixed 16-byte SHA-256 digests for arbitrary text/template keys (immune to header RAM amplification). Exceeded limits return `429 Too Many Requests` with `Retry-After` (with optional `jitter` in `0..=1`, preserved across `handle_errors 429`) and increment `raddy_rate_limited_total`. JSON accepts both legacy `{"type": "rate_limit", "requests": 100, "window_secs": 60}` and multi-zone `{"type": "rate_limit", "zones": [...], "jitter": 0.1, "log_key": false}`.
-- **Opt-in structured JSON access log (`access_log`):** Global `access_log off | stdout | stderr` (JSON: `"access_log": "off"|"stdout"|"stderr"`, default `off`). When `off`, Raddy skips timestamps and log formatting completely (zero hot-path overhead). When enabled, completed HTTP/HTTPS requests emit compact escaped JSON lines (`ts`, `client_ip`, `method`, `host`, `path`, `status`, `duration_ms`, `proto`) via a bounded non-blocking background writer so a slow log pipe never stalls request handling.
+- **Opt-in structured JSON access log (`access_log`):** Global `access_log off | stdout | stderr` (JSON: `"access_log": "off"|"stdout"|"stderr"`, default `off`), plus per-site and per-route `access_log on | off` overrides (e.g., disable logging on a secret path inside `handle /secret/* { access_log off; ... }`). When `off`, Raddy skips timestamps and log formatting completely (zero hot-path overhead). When enabled, completed HTTP/HTTPS requests emit compact escaped JSON lines (`ts`, `client_ip`, `method`, `host`, `path`, `status`, `duration_ms`, `proto`) via a bounded non-blocking background writer so a slow log pipe never stalls request handling.
 
 ### Native WAF (`waf` and `coraza_waf`)
 

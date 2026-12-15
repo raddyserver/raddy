@@ -603,6 +603,9 @@ pub enum HttpAction {
         #[serde(default)]
         index: Vec<String>,
     },
+    AccessLog {
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -799,6 +802,7 @@ pub(crate) fn validate_routes(routes: &[HttpRoute], depth: usize) -> Result<()> 
                 }
                 validate_index_files(index)?;
             }
+            HttpAction::AccessLog { .. } => {}
         }
     }
     Ok(())

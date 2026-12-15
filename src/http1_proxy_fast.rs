@@ -245,7 +245,11 @@ impl UpstreamTarget {
         Self::Unix(path)
     }
 
-    async fn connect(&self, connect_timeout: Duration) -> io::Result<UpstreamStream> {
+    async fn connect(
+        &self,
+        connect_timeout: Duration,
+        tcp_keepalive: crate::config::TcpKeepaliveConfig,
+    ) -> io::Result<UpstreamStream> {
         match self {
             Self::Addr(addr) => {
                 let stream = timeout(connect_timeout, TcpStream::connect(*addr))
@@ -253,7 +257,7 @@ impl UpstreamTarget {
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
                     })??;
-                configure_upstream_tcp(&stream);
+                crate::stream::configure_tcp_socket_with(&stream, tcp_keepalive);
                 Ok(UpstreamStream::Tcp(stream))
             }
             Self::Host(host, port) => {
@@ -262,7 +266,7 @@ impl UpstreamTarget {
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
                     })??;
-                configure_upstream_tcp(&stream);
+                crate::stream::configure_tcp_socket_with(&stream, tcp_keepalive);
                 Ok(UpstreamStream::Tcp(stream))
             }
             #[cfg(unix)]
@@ -276,16 +280,6 @@ impl UpstreamTarget {
             }
         }
     }
-}
-
-fn configure_upstream_tcp(stream: &TcpStream) {
-    let _ = stream.set_nodelay(true);
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(60))
-        .with_interval(Duration::from_secs(15));
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let keepalive = keepalive.with_retries(4);
-    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
 /// Lightweight raw TCP/Unix keep-alive pool for the single-task HTTP/1.1 fast path.
@@ -589,7 +583,7 @@ where
         };
 
         // Resolve client IP (when trusted_proxies is configured) and target route/proxy.
-        let (client_ip, peer_was_trusted) =
+        let (client_ip, peer_was_trusted, from_dedicated_header) =
             server.resolve_client_ip_from_spans(direct_ip, &down_read, &header_spans);
         let target = {
             let host = match parsed.host_normalized(&down_read) {
@@ -673,6 +667,7 @@ where
             peer_ip_str,
             client_ip_str,
             peer_was_trusted,
+            from_dedicated_header,
             strip_headers,
             secure,
             proxy.header_up(),
@@ -1192,6 +1187,7 @@ fn format_upstream_request(
     peer_ip: &str,
     client_ip: &str,
     peer_was_trusted: bool,
+    from_dedicated_header: bool,
     strip_headers: &[http::HeaderName],
     secure: bool,
     header_up: &[HeaderOperation],
@@ -1289,31 +1285,38 @@ fn format_upstream_request(
     if !has_ops || !header_op_suppresses(header_up, b"x-forwarded-for") {
         out.extend_from_slice(b"x-forwarded-for: ");
         if peer_was_trusted {
-            let xff_custom_hop = parsed.custom_hop_len > 0
-                && parsed.custom_hop[..parsed.custom_hop_len]
-                    .iter()
-                    .any(|&span| slice(buf, span).eq_ignore_ascii_case(b"x-forwarded-for"));
-            let has_non_ascii_xff = !xff_custom_hop
-                && header_spans.iter().any(|&(name_span, val_span)| {
-                    slice(buf, name_span).eq_ignore_ascii_case(b"x-forwarded-for")
-                        && !slice(buf, val_span).is_ascii()
-                });
-            let mut wrote_existing = false;
-            if !xff_custom_hop && !has_non_ascii_xff {
-                for &(name_span, val_span) in header_spans {
-                    if slice(buf, name_span).eq_ignore_ascii_case(b"x-forwarded-for") {
-                        let existing = trim_ows(slice(buf, val_span));
-                        if !existing.is_empty() {
-                            out.extend_from_slice(existing);
-                            out.extend_from_slice(b", ");
-                            wrote_existing = true;
+            if from_dedicated_header {
+                if client_ip != peer_ip {
+                    out.extend_from_slice(client_ip.as_bytes());
+                    out.extend_from_slice(b", ");
+                }
+            } else {
+                let xff_custom_hop = parsed.custom_hop_len > 0
+                    && parsed.custom_hop[..parsed.custom_hop_len]
+                        .iter()
+                        .any(|&span| slice(buf, span).eq_ignore_ascii_case(b"x-forwarded-for"));
+                let has_non_ascii_xff = !xff_custom_hop
+                    && header_spans.iter().any(|&(name_span, val_span)| {
+                        slice(buf, name_span).eq_ignore_ascii_case(b"x-forwarded-for")
+                            && !slice(buf, val_span).is_ascii()
+                    });
+                let mut wrote_existing = false;
+                if !xff_custom_hop && !has_non_ascii_xff {
+                    for &(name_span, val_span) in header_spans {
+                        if slice(buf, name_span).eq_ignore_ascii_case(b"x-forwarded-for") {
+                            let existing = trim_ows(slice(buf, val_span));
+                            if !existing.is_empty() {
+                                out.extend_from_slice(existing);
+                                out.extend_from_slice(b", ");
+                                wrote_existing = true;
+                            }
                         }
                     }
                 }
-            }
-            if !wrote_existing && client_ip != peer_ip {
-                out.extend_from_slice(client_ip.as_bytes());
-                out.extend_from_slice(b", ");
+                if !wrote_existing && client_ip != peer_ip {
+                    out.extend_from_slice(client_ip.as_bytes());
+                    out.extend_from_slice(b", ");
+                }
             }
         }
         out.extend_from_slice(peer_ip.as_bytes());
@@ -1405,6 +1408,7 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 header_spans,
                 connect_timeout,
                 header_timeout,
+                server.tcp_keepalive(),
                 replayable,
                 is_head,
             )
@@ -1539,6 +1543,7 @@ async fn send_and_read_headers(
     header_spans: &mut Vec<HeaderSpan>,
     connect_timeout: Duration,
     header_timeout: Option<Duration>,
+    tcp_keepalive: crate::config::TcpKeepaliveConfig,
     replayable: bool,
     is_head: bool,
 ) -> Result<(UpstreamStream, ParsedResponse), SendError> {
@@ -1591,7 +1596,7 @@ async fn send_and_read_headers(
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 upstream
                     .fast_target()
-                    .connect(dial_timeout)
+                    .connect(dial_timeout, tcp_keepalive)
                     .await
                     .map_err(|err| {
                         if err.kind() == io::ErrorKind::TimedOut && header_limited {
@@ -4055,6 +4060,7 @@ mod tests {
                 "10.0.0.1",
                 "198.51.100.7",
                 true,
+                false,
                 &[],
                 false,
                 &header_up,
@@ -4225,5 +4231,38 @@ mod tests {
         drop(client);
         srv_task.await.unwrap().unwrap();
         up_task.await.unwrap();
+    }
+
+    #[test]
+    fn dedicated_client_ip_header_rebuilds_xff_without_spoofed_prefix() {
+        let raw = b"GET /test HTTP/1.1\r\nHost: cf.test\r\nCF-Connecting-IP: 198.51.100.42\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n";
+        let mut req_spans = Vec::new();
+        let parsed = match try_parse_request(raw, &mut req_spans) {
+            ParseAttempt::Complete(p) => p,
+            _ => panic!("expected Complete request"),
+        };
+        let mut out = BytesMut::new();
+        format_upstream_request(
+            &mut out,
+            raw,
+            &parsed,
+            &req_spans,
+            "173.245.48.1",
+            "198.51.100.42",
+            true,
+            true,
+            &[],
+            true,
+            &[],
+        );
+        let text = String::from_utf8(out.to_vec()).unwrap();
+        assert!(
+            text.contains("x-forwarded-for: 198.51.100.42, 173.245.48.1\r\n"),
+            "dedicated client_ip_header must rebuild XFF without spoofed 6.6.6.6: {text:?}"
+        );
+        assert!(
+            !text.contains("6.6.6.6"),
+            "spoofed XFF prefix must not leak: {text:?}"
+        );
     }
 }

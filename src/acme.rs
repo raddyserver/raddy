@@ -385,6 +385,7 @@ impl CertificateStore {
     ) -> ListenerCertificates {
         let mut exact = HashMap::new();
         let mut wildcard = HashMap::new();
+        let mut catchall = None;
         let mut ip_fallback = None;
         let mut site_count = 0usize;
         let mut sole_site = None;
@@ -395,7 +396,9 @@ impl CertificateStore {
             sole_site = Some(index);
             for host in &site.hosts {
                 let normalized = normalize_host(host);
-                if let Some(suffix) = normalized.strip_prefix("*.") {
+                if normalized == "*" {
+                    catchall.get_or_insert(index);
+                } else if let Some(suffix) = normalized.strip_prefix("*.") {
                     wildcard.entry(suffix.to_owned()).or_insert(index);
                 } else {
                     if ip_fallback.is_none()
@@ -410,11 +413,14 @@ impl CertificateStore {
                 }
             }
         }
-        let fallback = ip_fallback.or_else(|| (site_count == 1).then_some(sole_site).flatten());
+        let fallback = catchall
+            .or(ip_fallback)
+            .or_else(|| (site_count == 1).then_some(sole_site).flatten());
         ListenerCertificates {
             store: self.clone(),
             exact,
             wildcard,
+            catchall,
             fallback,
         }
     }
@@ -1608,6 +1614,7 @@ struct ListenerCertificates {
     store: Arc<CertificateStore>,
     exact: HashMap<String, usize>,
     wildcard: HashMap<String, usize>,
+    catchall: Option<usize>,
     fallback: Option<usize>,
 }
 
@@ -1616,13 +1623,17 @@ impl ListenerCertificates {
         match server_name {
             Some(server_name) => {
                 let host = normalize_host_cow(server_name);
-                self.exact.get(host.as_ref()).copied().or_else(|| {
-                    let (label, suffix) = host.split_once('.')?;
-                    if label.is_empty() {
-                        return None;
-                    }
-                    self.wildcard.get(suffix).copied()
-                })
+                self.exact
+                    .get(host.as_ref())
+                    .copied()
+                    .or_else(|| {
+                        let (label, suffix) = host.split_once('.')?;
+                        if label.is_empty() {
+                            return None;
+                        }
+                        self.wildcard.get(suffix).copied()
+                    })
+                    .or(self.catchall)
             }
             None => self.fallback,
         }
@@ -1750,6 +1761,9 @@ fn parsed_certificate_covers_hosts(
 
     for host in hosts {
         let host = normalize_host(host);
+        if host == "*" {
+            continue;
+        }
         let ip_candidate = host
             .trim_matches(['[', ']'])
             .parse::<std::net::IpAddr>()

@@ -17,7 +17,6 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-use tokio_rustls::TlsAcceptor;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
@@ -27,9 +26,9 @@ use crate::{
     metrics,
     proxy_protocol::{self, Addresses},
     rate_limit::{PerIpGuard, PerIpLimit},
-    server::Server,
+    server::{HttpTlsAcceptor, Server},
     stream::{
-        BufferedStream, StreamProxy, configure_tcp_socket, is_resource_accept_error,
+        BufferedStream, StreamProxy, configure_tcp_socket_with, is_resource_accept_error,
         is_transient_accept_error, read_sni,
     },
 };
@@ -98,7 +97,7 @@ struct TlsEndpoint {
 
 struct HttpsEndpoint {
     server: Arc<Server>,
-    acceptor: TlsAcceptor,
+    acceptor: HttpTlsAcceptor,
 }
 
 enum Inspection {
@@ -111,11 +110,11 @@ enum TlsDispatch {
     Closed,
     HttpsDirect {
         server: Arc<Server>,
-        acceptor: TlsAcceptor,
+        acceptor: HttpTlsAcceptor,
     },
     HttpsBuffered {
         server: Arc<Server>,
-        acceptor: TlsAcceptor,
+        acceptor: HttpTlsAcceptor,
         prefix: Bytes,
     },
     Stream {
@@ -344,7 +343,10 @@ impl Runtime {
             let mut stream_ports: HashMap<SocketAddr, TlsEndpoint> = HashMap::new();
             for stream in &config.streams {
                 let endpoint = stream_ports.entry(stream.listen).or_default();
-                let proxy = Arc::new(StreamProxy::try_new(stream.clone())?);
+                let proxy = Arc::new(StreamProxy::try_new_with_keepalive(
+                    stream.clone(),
+                    config.tcp_keepalive,
+                )?);
                 match stream.mode {
                     StreamMode::Tcp => endpoint.tcp = Some(proxy),
                     StreamMode::TlsPassthrough => endpoint.passthrough = Some(proxy),
@@ -1166,7 +1168,7 @@ async fn serve(
                     acceptor,
                     prefix,
                 } => {
-                    configure_tcp_socket(&socket);
+                    configure_tcp_socket_with(&socket, server.tcp_keepalive());
                     Box::pin(server.serve_tls(
                         BufferedStream::new(prefix, socket),
                         peer,
@@ -2302,6 +2304,7 @@ mod tests {
                 status: 200,
                 implicit_status: false,
                 body: "ok".to_owned(),
+                headers: Default::default(),
                 close: false,
             }],
             ..Default::default()

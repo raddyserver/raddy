@@ -35,12 +35,16 @@ use crate::{
 
 const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
 const INITIAL_CONN_WINDOW: u32 = 512 * 1024 * 1024;
+const DEFAULT_INBOUND_STREAM_WINDOW: u32 = 1024 * 1024;
+const DEFAULT_INBOUND_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+const DEFAULT_INBOUND_MAX_STREAMS: u32 = 512;
 const MAX_H2C_CONNS: usize = 1024;
 const MAX_IDLE_H2C_CONNS: usize = 256;
 pub(crate) const DEFAULT_MAX_STREAMS_PER_CONN: usize = 1;
 const INITIAL_MAX_STREAMS: usize = 100;
 const DEFAULT_UNBOUNDED_MAX_STREAMS: usize = 256;
 const FIRST_SETTINGS_WAIT: Duration = Duration::from_millis(10);
+const POOL_WAIT_WARN_THRESHOLD: Duration = Duration::from_secs(5);
 const IDLE_EVICT_MS: u64 = 90_000;
 
 fn monotonic_ms() -> u64 {
@@ -61,6 +65,11 @@ pub(crate) struct H2Config {
     pub(crate) keepalive_interval: Option<Duration>,
     pub(crate) keepalive_timeout: Duration,
     pub(crate) max_frame_size: u32,
+    pub(crate) max_concurrent_streams: u32,
+    pub(crate) initial_stream_window_size: u32,
+    pub(crate) initial_connection_window_size: u32,
+    pub(crate) h2c_initial_stream_window_size: u32,
+    pub(crate) h2c_initial_connection_window_size: u32,
 }
 
 impl Default for H2Config {
@@ -69,6 +78,11 @@ impl Default for H2Config {
             keepalive_interval: None,
             keepalive_timeout: Duration::from_secs(10),
             max_frame_size: 16_384,
+            max_concurrent_streams: DEFAULT_INBOUND_MAX_STREAMS,
+            initial_stream_window_size: DEFAULT_INBOUND_STREAM_WINDOW,
+            initial_connection_window_size: DEFAULT_INBOUND_CONN_WINDOW,
+            h2c_initial_stream_window_size: INITIAL_STREAM_WINDOW,
+            h2c_initial_connection_window_size: INITIAL_CONN_WINDOW,
         }
     }
 }
@@ -121,8 +135,8 @@ fn h2_builder(
     builder
         .timer(TokioTimer::new())
         .adaptive_window(true)
-        .initial_stream_window_size(INITIAL_STREAM_WINDOW)
-        .initial_connection_window_size(INITIAL_CONN_WINDOW)
+        .initial_stream_window_size(config.h2c_initial_stream_window_size)
+        .initial_connection_window_size(config.h2c_initial_connection_window_size)
         .max_frame_size(Some(config.max_frame_size));
     if is_exclusive {
         // Dedicated 1-stream-per-connection mode does not benefit from a 4 KiB per-connection
@@ -161,19 +175,38 @@ impl ConnState {
     }
 }
 
-struct WaiterGuard<'a>(&'a AtomicUsize);
+struct WaiterGuard<'a> {
+    local: &'a AtomicUsize,
+    _global: crate::metrics::ActiveGaugeGuard,
+}
 
 impl<'a> WaiterGuard<'a> {
     fn new(counter: &'a AtomicUsize) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
-        Self(counter)
+        Self {
+            local: counter,
+            _global: crate::metrics::global().track_pool_waiter(),
+        }
     }
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.local.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+fn is_timeout_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::TimedOut
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    err.to_string().to_ascii_lowercase().contains("timed out")
 }
 
 struct ExclusiveConn {
@@ -332,6 +365,7 @@ enum PermitInner {
 /// decrements `in_flight` and wakes parked waiters.
 pub(crate) struct H2StreamPermit {
     inner: PermitInner,
+    _active_stream: crate::metrics::ActiveGaugeGuard,
 }
 
 impl H2StreamPermit {
@@ -712,6 +746,7 @@ fn try_acquire_slot(state: &Arc<ConnState>) -> Option<Arc<H2StreamPermit>> {
                     inner: PermitInner::Multiplexed {
                         state: state.clone(),
                     },
+                    _active_stream: crate::metrics::global().track_pool_stream(),
                 }));
             }
             Err(actual) => cur = actual,
@@ -834,19 +869,38 @@ impl Pool {
         crate::metrics::global()
             .total_pool_dials
             .fetch_add(1, Ordering::Relaxed);
-        let stream = target.dial().await?;
-        let (mut tx, conn) = h2_builder(h2_config, is_unix, true)
+        let stream = match target.dial().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                crate::metrics::global()
+                    .record_pool_acquire_error(is_timeout_error(error.as_ref()));
+                return Err(error);
+            }
+        };
+        let (mut tx, conn) = match h2_builder(h2_config, is_unix, true)
             .handshake(TokioIo::new(stream))
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                crate::metrics::global().record_pool_acquire_error(is_timeout_error(&error));
+                return Err(error.into());
+            }
+        };
         let closed = Arc::new(AtomicBool::new(false));
         let conn_closed = closed.clone();
+        let conn_gauge = crate::metrics::global().track_pool_conn();
         tokio::spawn(async move {
+            let _conn_gauge = conn_gauge;
             if let Err(error) = conn.await {
                 tracing::debug!(%error, "h2c exclusive upstream connection closed");
             }
             conn_closed.store(true, Ordering::Release);
         });
-        tx.ready().await?;
+        if let Err(error) = tx.ready().await {
+            crate::metrics::global().record_pool_acquire_error(is_timeout_error(&error));
+            return Err(error.into());
+        }
         Ok(ExclusiveConn { tx, closed })
     }
 
@@ -859,7 +913,7 @@ impl Pool {
         match &self.inner {
             PoolInner::Multiplexed(pool) => pool.request(target, request, h2_config).await,
             PoolInner::Exclusive { idle } => {
-                let mut replay_parts: Option<http::request::Parts> = None;
+                let replay_parts = clone_empty_request_parts(&request);
                 for attempt in 0..4 {
                     let (conn, reused) = if attempt == 0 {
                         match idle.take_ready() {
@@ -869,9 +923,6 @@ impl Pool {
                     } else {
                         (Self::dial_exclusive(target, h2_config).await?, false)
                     };
-                    if reused && replay_parts.is_none() {
-                        replay_parts = clone_empty_request_parts(&request);
-                    }
                     struct DiscardOnDrop<'a> {
                         permit: &'a H2StreamPermit,
                         armed: bool,
@@ -891,6 +942,7 @@ impl Pool {
                             conn: Some(conn),
                             discard: AtomicBool::new(false),
                         },
+                        _active_stream: crate::metrics::global().track_pool_stream(),
                     });
                     let mut discard_guard = DiscardOnDrop {
                         permit: &permit,
@@ -924,8 +976,11 @@ impl Pool {
                                     drop(permit);
                                     let err = error.into_error();
                                     if attempt < 3
-                                        && is_refused_stream(&err)
                                         && let Some(parts) = replay_parts.clone()
+                                        && (is_refused_stream(&err)
+                                            || (reused
+                                                && is_idempotent_method(&parts.method)
+                                                && is_stale_reuse_error(&err)))
                                     {
                                         request = Request::from_parts(parts, empty_body());
                                         continue;
@@ -944,6 +999,39 @@ impl Pool {
 
 fn is_refused_stream(err: &hyper::Error) -> bool {
     format!("{err:?}").contains("REFUSED_STREAM")
+}
+
+fn is_idempotent_method(method: &http::Method) -> bool {
+    matches!(
+        *method,
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+    )
+}
+
+fn is_stale_reuse_error(err: &hyper::Error) -> bool {
+    if err.is_closed() || err.is_incomplete_message() {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    let debug = format!("{err:?}");
+    debug.contains("BrokenPipe")
+        || debug.contains("broken pipe")
+        || debug.contains("ConnectionReset")
+        || debug.contains("connection reset")
 }
 
 fn clone_empty_request_parts(request: &Request<Body>) -> Option<http::request::Parts> {
@@ -1182,14 +1270,30 @@ impl MultiplexedPool {
             first_settings_seen: AtomicBool::new(false),
             first_settings_notify: Arc::new(Notify::new()),
         });
-        let stream = target.dial().await?;
+        let stream = match target.dial().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                crate::metrics::global()
+                    .record_pool_acquire_error(is_timeout_error(error.as_ref()));
+                return Err(error);
+            }
+        };
         let snooped =
             H2FrameSnooper::new(stream, state.clone(), self.last_peer_max_streams.clone());
-        let (mut tx, conn) = h2_builder(h2_config, is_unix, false)
+        let (mut tx, conn) = match h2_builder(h2_config, is_unix, false)
             .handshake(TokioIo::new(snooped))
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                crate::metrics::global().record_pool_acquire_error(is_timeout_error(&error));
+                return Err(error.into());
+            }
+        };
         let conn_state = state.clone();
+        let conn_gauge = crate::metrics::global().track_pool_conn();
         tokio::spawn(async move {
+            let _conn_gauge = conn_gauge;
             if let Err(error) = conn.await {
                 tracing::debug!(%error, "h2c upstream connection closed");
             }
@@ -1197,7 +1301,10 @@ impl MultiplexedPool {
             conn_state.first_settings_notify.notify_waiters();
             conn_state.slot_freed.notify_waiters();
         });
-        tx.ready().await?;
+        if let Err(error) = tx.ready().await {
+            crate::metrics::global().record_pool_acquire_error(is_timeout_error(&error));
+            return Err(error.into());
+        }
         if wait_first_settings {
             let notified = state.first_settings_notify.notified();
             tokio::pin!(notified);
@@ -1240,6 +1347,8 @@ impl MultiplexedPool {
         h2_config: H2Config,
         skip_generations: &[u64],
     ) -> Result<(AcquiredConn, bool), BoxError> {
+        let wait_started = tokio::time::Instant::now();
+        let mut warned_slow_wait = false;
         loop {
             let _waiter = WaiterGuard::new(&self.waiters);
             let slot_notified = self.slot_freed.notified();
@@ -1261,10 +1370,29 @@ impl MultiplexedPool {
 
             // Race `dial.lock()` against `slot_freed` so callers waiting behind a slow
             // upstream dial wake immediately when an existing connection frees a slot.
-            let dial_guard = tokio::select! {
-                biased;
-                guard = self.dial.lock() => Some(guard),
-                _ = &mut slot_notified => None,
+            let dial_guard = if warned_slow_wait {
+                tokio::select! {
+                    biased;
+                    guard = self.dial.lock() => Some(guard),
+                    _ = &mut slot_notified => None,
+                }
+            } else {
+                let remaining = POOL_WAIT_WARN_THRESHOLD.saturating_sub(wait_started.elapsed());
+                tokio::select! {
+                    biased;
+                    guard = self.dial.lock() => Some(guard),
+                    _ = &mut slot_notified => None,
+                    _ = tokio::time::sleep(remaining) => {
+                        warned_slow_wait = true;
+                        tracing::warn!(
+                            wait_secs = wait_started.elapsed().as_secs(),
+                            waiters = self.waiters.load(Ordering::Relaxed),
+                            live_conns = self.live_count(),
+                            "h2c upstream pool request waiting for a connection slot"
+                        );
+                        None
+                    }
+                }
             };
             let Some(_dial) = dial_guard else {
                 continue;
@@ -1322,7 +1450,24 @@ impl MultiplexedPool {
             {
                 continue;
             }
-            notified.await;
+            if warned_slow_wait {
+                notified.await;
+            } else {
+                let remaining = POOL_WAIT_WARN_THRESHOLD.saturating_sub(wait_started.elapsed());
+                tokio::select! {
+                    biased;
+                    _ = notified => {}
+                    _ = tokio::time::sleep(remaining) => {
+                        warned_slow_wait = true;
+                        tracing::warn!(
+                            wait_secs = wait_started.elapsed().as_secs(),
+                            waiters = self.waiters.load(Ordering::Relaxed),
+                            live_conns = self.live_count(),
+                            "h2c upstream pool request waiting for a connection slot"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1381,11 +1526,15 @@ impl MultiplexedPool {
                             self.evict(generation);
                         }
                         if attempt < 3
-                            && is_refused_stream(&err)
                             && let Some(parts) = replay_parts.clone()
+                            && (is_refused_stream(&err)
+                                || (reused
+                                    && is_idempotent_method(&parts.method)
+                                    && is_stale_reuse_error(&err)))
                         {
                             // RFC 9113 §8.1.4: REFUSED_STREAM guarantees zero server processing;
-                            // retry on another or newly dialed connection.
+                            // idempotent empty-body requests on a stale reused keepalive socket
+                            // are also safe to retry on another or newly dialed connection.
                             skip_generations.push(generation);
                             request = Request::from_parts(parts, empty_body());
                             continue;
@@ -1412,13 +1561,24 @@ where
     crate::metrics::global()
         .total_pool_dials
         .fetch_add(1, Ordering::Relaxed);
-    let (mut tx, conn) = h2_builder(h2_config, is_unix, true).handshake(io).await?;
+    let (mut tx, conn) = match h2_builder(h2_config, is_unix, true).handshake(io).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            crate::metrics::global().record_pool_acquire_error(is_timeout_error(&error));
+            return Err(error.into());
+        }
+    };
+    let conn_gauge = crate::metrics::global().track_pool_conn();
     tokio::spawn(async move {
+        let _conn_gauge = conn_gauge;
         if let Err(error) = conn.await {
             tracing::debug!(%error, "h2c proxy-protocol upstream connection closed");
         }
     });
-    tx.ready().await?;
+    if let Err(error) = tx.ready().await {
+        crate::metrics::global().record_pool_acquire_error(is_timeout_error(&error));
+        return Err(error.into());
+    }
     Ok(tx.send_request(request).await?)
 }
 
@@ -1827,6 +1987,7 @@ mod tests {
             keepalive_interval: Some(Duration::from_secs(1)),
             keepalive_timeout: Duration::from_secs(5),
             max_frame_size: 32_768,
+            ..H2Config::default()
         };
         let mut tasks = tokio::task::JoinSet::new();
         for i in 0..10 {
@@ -3307,5 +3468,206 @@ mod tests {
         w.write_all(&s50).await.unwrap();
         snooper.read_exact(&mut buf).await.unwrap();
         assert_eq!(state.max_streams.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn exclusive_retries_refused_stream_on_fresh_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Raw h2c server: first connection completes SETTINGS handshake and replies with
+        // RST_STREAM(REFUSED_STREAM, code 0x07) to stream 1; second connection responds 200 OK.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            // Conn 1: read client preface + SETTINGS + HEADERS, send empty SETTINGS + RST_STREAM(REFUSED_STREAM)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepts_bg.fetch_add(1, Ordering::Relaxed);
+            // Send server SETTINGS (empty)
+            s1.write_all(&make_h2_frame(H2_FRAME_SETTINGS, 0x00, 0, &[]))
+                .await
+                .unwrap();
+            let mut preface = [0u8; 24];
+            s1.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            // Read frames until we see a HEADERS frame on stream 1 (type 0x01)
+            loop {
+                let mut hdr = [0u8; 9];
+                s1.read_exact(&mut hdr).await.unwrap();
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let ftype = hdr[3];
+                let flags = hdr[4];
+                let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+                let mut payload = vec![0u8; len];
+                if len > 0 {
+                    s1.read_exact(&mut payload).await.unwrap();
+                }
+                if ftype == H2_FRAME_SETTINGS && (flags & H2_SETTINGS_ACK) == 0 {
+                    s1.write_all(&make_h2_frame(H2_FRAME_SETTINGS, H2_SETTINGS_ACK, 0, &[]))
+                        .await
+                        .unwrap();
+                }
+                if ftype == 0x01 && sid == 1 {
+                    // Send RST_STREAM (0x03) with error code REFUSED_STREAM (0x07)
+                    s1.write_all(&make_h2_frame(0x03, 0x00, 1, &7u32.to_be_bytes()))
+                        .await
+                        .unwrap();
+                    let _ = s1.flush().await;
+                    break;
+                }
+            }
+            // Keep s1 alive briefly while client retries on conn 2
+            let (s2, _) = listener.accept().await.unwrap();
+            accepts_bg.fetch_add(1, Ordering::Relaxed);
+            let _ = h2_server::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(s2),
+                    service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_owned();
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                            "retried:{path}"
+                        )))))
+                    }),
+                )
+                .await;
+            drop(s1);
+        });
+
+        let pool = Pool::default(); // Exclusive mode (max_streams_per_conn = 1)
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let origin: Uri = format!("http://{addr}/").parse().unwrap();
+        let req = Request::get(format!("http://{addr}/fresh-refused"))
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let (resp, permit) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &origin),
+                req,
+                H2Config::default(),
+            )
+            .await
+            .expect("exclusive pool must retry REFUSED_STREAM even on freshly dialed conn");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"retried:/fresh-refused");
+        drop(permit);
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pool_metrics_track_active_conns_streams_and_acquire_errors() {
+        let metrics = crate::metrics::global();
+        let errs_before = metrics.total_pool_acquire_errors.load(Ordering::Relaxed);
+
+        // 1. Acquire error on closed port increments raddy_pool_acquire_errors_total
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let pool = Pool::default();
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        connector.set_connect_timeout(Some(Duration::from_millis(200)));
+        let dead_origin: Uri = format!("http://{dead_addr}/").parse().unwrap();
+        let req = Request::get(format!("http://{dead_addr}/fail"))
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        assert!(
+            pool.request(
+                H2cTarget::Tcp(&connector, &dead_origin),
+                req,
+                H2Config::default()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            metrics.total_pool_acquire_errors.load(Ordering::Relaxed) > errs_before,
+            "failed dial must increment total_pool_acquire_errors"
+        );
+
+        // 2. Active stream and active connection gauges rise while a stream is held
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_hold, rx_hold) = tokio::sync::oneshot::channel::<()>();
+        let rx_hold = Arc::new(tokio::sync::Mutex::new(Some(rx_hold)));
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ = h2_server::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(sock),
+                    service_fn(move |_req: Request<Incoming>| {
+                        let rx_hold = rx_hold.clone();
+                        async move {
+                            let (tx_chunk, rx_chunk) =
+                                tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
+                            let _ = tx_chunk
+                                .send(Ok(Frame::data(Bytes::from_static(b"hi"))))
+                                .await;
+                            let rx_hold = rx_hold.lock().await.take();
+                            tokio::spawn(async move {
+                                if let Some(rx) = rx_hold {
+                                    let _ = rx.await;
+                                }
+                                drop(tx_chunk);
+                            });
+                            Ok::<_, Infallible>(Response::new(http_body_util::StreamBody::new(
+                                tokio_stream_from_mpsc(rx_chunk),
+                            )))
+                        }
+                    }),
+                )
+                .await;
+        });
+
+        let origin: Uri = format!("http://{addr}/").parse().unwrap();
+        let req = Request::get(format!("http://{addr}/hold"))
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let (resp, permit) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &origin),
+                req,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            metrics.pool_active_conns.load(Ordering::Relaxed) >= 1,
+            "expected at least 1 active pool conn"
+        );
+        assert!(
+            metrics.pool_active_streams.load(Ordering::Relaxed) >= 1,
+            "expected at least 1 active pool stream"
+        );
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("raddy_pool_waiters "));
+        assert!(prom.contains("raddy_pool_active_conns "));
+        assert!(prom.contains("raddy_pool_active_streams "));
+        assert!(prom.contains("raddy_pool_acquire_errors_total "));
+        assert!(prom.contains("raddy_pool_acquire_timeouts_total "));
+        let json: serde_json::Value = serde_json::from_str(&metrics.render_json()).unwrap();
+        assert!(json["pool"]["active_conns"].as_i64().unwrap() >= 1);
+        assert!(json["pool"]["active_streams"].as_i64().unwrap() >= 1);
+        assert!(json["pool"]["acquire_errors"].as_u64().unwrap() >= 1);
+
+        let _ = tx_hold.send(());
+        let _ = resp.into_body().collect().await.unwrap();
+        drop(permit);
+        server.abort();
+    }
+
+    fn tokio_stream_from_mpsc<T: Send + 'static>(
+        rx: tokio::sync::mpsc::Receiver<T>,
+    ) -> impl futures_util::Stream<Item = T> {
+        futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
     }
 }

@@ -48,6 +48,77 @@ impl TlsCipherPreference {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum TlsMinVersion {
+    #[default]
+    #[serde(alias = "1.2", alias = "tls1.2")]
+    Tls12,
+    #[serde(alias = "1.3", alias = "tls1.3")]
+    Tls13,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsAlpnMode {
+    /// Ignore unknown client ALPN values and fall back to HTTP/1.1 without sending a fatal
+    /// `no_application_protocol` alert (matches nginx).
+    #[default]
+    Nginx,
+    /// Strictly enforce RFC 7301 ALPN matching (send `no_application_protocol` on mismatch).
+    Strict,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum H2Profile {
+    #[default]
+    Default,
+    /// Match nginx HTTP/2 SETTINGS defaults (`max_concurrent_streams = 128`,
+    /// `initial_stream_window_size = 64 KiB`, `initial_connection_window_size = 1 MiB`).
+    Nginx,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TcpKeepaliveConfig {
+    pub enabled: bool,
+    pub idle_secs: u64,
+    pub interval_secs: u64,
+    pub retries: u32,
+}
+
+impl Default for TcpKeepaliveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_secs: 60,
+            interval_secs: 15,
+            retries: 4,
+        }
+    }
+}
+
+impl TcpKeepaliveConfig {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.enabled && (self.idle_secs == 0 || self.interval_secs == 0 || self.retries == 0) {
+            bail!("tcp_keepalive idle_secs, interval_secs, and retries must be greater than zero");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum AccessLogMode {
     #[default]
     Off,
@@ -78,6 +149,12 @@ pub struct Config {
     pub default_dns_provider: Option<DnsChallengeProvider>,
     #[serde(default)]
     pub tls_cipher_preference: TlsCipherPreference,
+    #[serde(default)]
+    pub tls_min_version: TlsMinVersion,
+    #[serde(default = "default_true")]
+    pub tls_session_tickets: bool,
+    #[serde(default)]
+    pub tls_alpn_mode: TlsAlpnMode,
     #[serde(default = "default_true")]
     pub redirect_http: bool,
     #[serde(default = "default_request_timeout")]
@@ -92,6 +169,10 @@ pub struct Config {
     pub metrics_addr: Option<SocketAddr>,
     #[serde(default)]
     pub access_log: AccessLogMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
+    #[serde(default, skip_serializing_if = "TcpKeepaliveConfig::is_default")]
+    pub tcp_keepalive: TcpKeepaliveConfig,
     #[serde(default = "default_static_cache_entries")]
     pub static_cache_entries: usize,
     #[serde(default = "default_static_cache_ttl")]
@@ -102,6 +183,18 @@ pub struct Config {
     pub h2_keepalive_timeout_secs: u64,
     #[serde(default = "default_h2_max_frame_size")]
     pub h2_max_frame_size: u32,
+    #[serde(default)]
+    pub h2_profile: H2Profile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_max_concurrent_streams: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_initial_stream_window_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_initial_connection_window_size: Option<u32>,
+    #[serde(default = "default_h2c_initial_stream_window_size")]
+    pub h2c_initial_stream_window_size: u32,
+    #[serde(default = "default_h2c_initial_connection_window_size")]
+    pub h2c_initial_connection_window_size: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_proxies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -359,6 +452,8 @@ pub struct SiteConfig {
     pub responses: Vec<RespondConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<crate::routes::HttpRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_log: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_routes: Vec<crate::routes::ErrorRoute>,
 }
@@ -384,6 +479,9 @@ impl Default for ProxySettings {
             header_up: Vec::new(),
             header_down: Vec::new(),
             proxy_protocol: None,
+            tls_insecure_skip_verify: false,
+            tls_trusted_ca_certs: None,
+            tls_server_name: None,
         }
     }
 }
@@ -413,6 +511,12 @@ pub struct ProxySettings {
     pub header_up: Vec<ProxyHeader>,
     pub header_down: Vec<ProxyHeader>,
     pub proxy_protocol: Option<crate::proxy_protocol::Version>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls_insecure_skip_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_trusted_ca_certs: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -476,6 +580,24 @@ impl ProxySettings {
         }
         if self.health_interval_secs == Some(0) || self.health_timeout_secs == Some(0) {
             bail!("health_interval and health_timeout must be positive");
+        }
+        if self.tls_insecure_skip_verify && self.tls_trusted_ca_certs.is_some() {
+            bail!("tls_insecure_skip_verify and tls_trusted_ca_certs cannot both be set");
+        }
+        if let Some(ca_path) = &self.tls_trusted_ca_certs
+            && ca_path.as_os_str().is_empty()
+        {
+            bail!("tls_trusted_ca_certs path must not be empty");
+        }
+        if let Some(sni) = &self.tls_server_name {
+            let trimmed = sni.trim();
+            if trimmed.is_empty() {
+                bail!("tls_server_name must not be empty");
+            }
+            if !matches!(trimmed, "{http.request.host}" | "{host}") {
+                rustls::pki_types::ServerName::try_from(trimmed.to_owned())
+                    .map_err(|_| anyhow!("invalid tls_server_name {sni:?}"))?;
+            }
         }
         for (headers, upstream) in [(&self.header_up, true), (&self.header_down, false)] {
             for header in headers {
@@ -588,6 +710,8 @@ pub struct RespondConfig {
     pub body: String,
     #[serde(default)]
     pub close: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
 
 fn default_response_status() -> u16 {
@@ -601,6 +725,13 @@ impl RespondConfig {
         }
         if let Some(path) = &self.path {
             crate::routes::validate_match_path(path)?;
+        }
+        for (name, value) in &self.headers {
+            http::HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid respond header name {name:?}"))?;
+            if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                bail!("invalid respond header value for {name:?}");
+            }
         }
         Ok(())
     }
@@ -618,6 +749,9 @@ impl Default for Config {
             hostup: HostupSettings::default(),
             default_dns_provider: None,
             tls_cipher_preference: TlsCipherPreference::default(),
+            tls_min_version: TlsMinVersion::default(),
+            tls_session_tickets: true,
+            tls_alpn_mode: TlsAlpnMode::default(),
             redirect_http: true,
             request_timeout_secs: default_request_timeout(),
             max_header_size: default_max_header_size(),
@@ -625,11 +759,19 @@ impl Default for Config {
             max_connections_per_ip: 0,
             metrics_addr: None,
             access_log: AccessLogMode::Off,
+            log_level: None,
+            tcp_keepalive: TcpKeepaliveConfig::default(),
             static_cache_entries: default_static_cache_entries(),
             static_cache_ttl_secs: default_static_cache_ttl(),
             h2_keepalive_interval_secs: None,
             h2_keepalive_timeout_secs: default_h2_keepalive_timeout(),
             h2_max_frame_size: default_h2_max_frame_size(),
+            h2_profile: H2Profile::default(),
+            h2_max_concurrent_streams: None,
+            h2_initial_stream_window_size: None,
+            h2_initial_connection_window_size: None,
+            h2c_initial_stream_window_size: default_h2c_initial_stream_window_size(),
+            h2c_initial_connection_window_size: default_h2c_initial_connection_window_size(),
             trusted_proxies: Vec::new(),
             trusted_proxies_file: Vec::new(),
             client_ip_headers: Vec::new(),
@@ -707,6 +849,13 @@ impl Config {
                     crate::routes::HttpAction::Waf(cfg) => {
                         cfg.resolve_relative_paths(base_dir);
                     }
+                    crate::routes::HttpAction::ReverseProxy { proxy, .. } => {
+                        if let Some(ca) = &mut proxy.tls_trusted_ca_certs
+                            && !ca.is_absolute()
+                        {
+                            *ca = base_dir.join(&*ca);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -723,6 +872,11 @@ impl Config {
             {
                 *key = base_dir.join(&*key);
             }
+            if let Some(ca) = &mut site.proxy.tls_trusted_ca_certs
+                && !ca.is_absolute()
+            {
+                *ca = base_dir.join(&*ca);
+            }
             resolve_http_routes(&mut site.routes, base_dir);
             for err_route in &mut site.error_routes {
                 resolve_http_routes(&mut err_route.routes, base_dir);
@@ -733,6 +887,30 @@ impl Config {
                 resolve_list(&mut route.remote_ip_file, base_dir);
             }
         }
+    }
+
+    pub fn effective_h2_max_concurrent_streams(&self) -> u32 {
+        self.h2_max_concurrent_streams
+            .unwrap_or(match self.h2_profile {
+                H2Profile::Default => 512,
+                H2Profile::Nginx => 128,
+            })
+    }
+
+    pub fn effective_h2_initial_stream_window_size(&self) -> u32 {
+        self.h2_initial_stream_window_size
+            .unwrap_or(match self.h2_profile {
+                H2Profile::Default => 1024 * 1024,
+                H2Profile::Nginx => 64 * 1024,
+            })
+    }
+
+    pub fn effective_h2_initial_connection_window_size(&self) -> u32 {
+        self.h2_initial_connection_window_size
+            .unwrap_or(match self.h2_profile {
+                H2Profile::Default => 16 * 1024 * 1024,
+                H2Profile::Nginx => 1024 * 1024,
+            })
     }
 
     pub fn h2_keepalive_interval(&self) -> Option<Duration> {
@@ -809,6 +987,11 @@ impl Config {
                             push_unique(files, &path);
                         }
                     }
+                    crate::routes::HttpAction::ReverseProxy { proxy, .. } => {
+                        if let Some(ca) = &proxy.tls_trusted_ca_certs {
+                            push_unique(files, ca);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -818,6 +1001,9 @@ impl Config {
             push_unique(&mut extra, path);
         }
         for site in &self.sites {
+            if let Some(ca) = &site.proxy.tls_trusted_ca_certs {
+                push_unique(&mut extra, ca);
+            }
             collect_http_routes(&mut extra, &site.routes);
             for err_route in &site.error_routes {
                 collect_http_routes(&mut extra, &err_route.routes);
@@ -854,6 +1040,44 @@ impl Config {
         }
         if !(16_384..=16_777_215).contains(&self.h2_max_frame_size) {
             bail!("h2_max_frame_size must be between 16384 and 16777215 bytes");
+        }
+        self.tcp_keepalive.validate()?;
+        if let Some(level) = &self.log_level
+            && !matches!(
+                level.to_ascii_lowercase().as_str(),
+                "error" | "warn" | "info" | "debug" | "trace"
+            )
+        {
+            bail!("log_level must be one of error, warn, info, debug, or trace");
+        }
+        if let Some(max) = self.h2_max_concurrent_streams
+            && !(1..=65_535).contains(&max)
+        {
+            bail!("h2_max_concurrent_streams must be between 1 and 65535");
+        }
+        for (name, val) in [
+            (
+                "h2_initial_stream_window_size",
+                self.h2_initial_stream_window_size,
+            ),
+            (
+                "h2_initial_connection_window_size",
+                self.h2_initial_connection_window_size,
+            ),
+            (
+                "h2c_initial_stream_window_size",
+                Some(self.h2c_initial_stream_window_size),
+            ),
+            (
+                "h2c_initial_connection_window_size",
+                Some(self.h2c_initial_connection_window_size),
+            ),
+        ] {
+            if let Some(v) = val
+                && !(65_535..=2_147_483_647).contains(&v)
+            {
+                bail!("{name} must be between 65535 and 2147483647 bytes");
+            }
         }
         if !self.client_ip_headers.is_empty()
             && self.trusted_proxies.is_empty()
@@ -1556,6 +1780,12 @@ fn default_h2_keepalive_timeout() -> u64 {
 }
 fn default_h2_max_frame_size() -> u32 {
     16384
+}
+fn default_h2c_initial_stream_window_size() -> u32 {
+    1024 * 1024
+}
+fn default_h2c_initial_connection_window_size() -> u32 {
+    512 * 1024 * 1024
 }
 fn default_stream_connect_timeout() -> u64 {
     10

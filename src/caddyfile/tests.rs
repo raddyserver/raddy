@@ -2664,3 +2664,129 @@ http://direct-one.example.test:8080 {
         assert!(parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn parses_rc8_tls_h2_keepalive_upstream_ssl_respond_headers_and_access_log() {
+    let cfg = parse(
+        r#"
+{
+    log_level warn
+    tls_min_version 1.3
+    tls_session_tickets off
+    tls_alpn_mode nginx
+    tcp_keepalive 300s 30s 4
+    h2_profile nginx
+    h2_max_concurrent_streams 256
+    h2_initial_stream_window_size 256KiB
+    h2_initial_connection_window_size 4MiB
+    h2c_initial_stream_window_size 512KiB
+    h2c_initial_connection_window_size 64MiB
+    access_log stdout
+}
+
+https://*:8443 {
+    tls /tmp/catchall.crt /tmp/catchall.key
+    access_log off
+    respond 403 {
+        header Content-Type application/xml
+        header x-amz-request-id {request_id}
+        body "<Error><Code>AccessDenied</Code><RequestId>{request_id}</RequestId></Error>"
+    }
+}
+
+https://decoy.example.test:8443 {
+    tls /tmp/decoy.crt /tmp/decoy.key
+    @secret path /secret/*
+    handle @secret {
+        access_log off
+        reverse_proxy h2c://127.0.0.1:9000
+    }
+    reverse_proxy https://127.0.0.1:9443 {
+        transport http {
+            tls_insecure_skip_verify
+            tls_server_name {http.request.host}
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(cfg.log_level.as_deref(), Some("warn"));
+    assert_eq!(cfg.tls_min_version, crate::config::TlsMinVersion::Tls13);
+    assert!(!cfg.tls_session_tickets);
+    assert_eq!(cfg.tls_alpn_mode, crate::config::TlsAlpnMode::Nginx);
+    assert!(cfg.tcp_keepalive.enabled);
+    assert_eq!(cfg.tcp_keepalive.idle_secs, 300);
+    assert_eq!(cfg.tcp_keepalive.interval_secs, 30);
+    assert_eq!(cfg.tcp_keepalive.retries, 4);
+    assert_eq!(cfg.h2_profile, crate::config::H2Profile::Nginx);
+    assert_eq!(cfg.effective_h2_max_concurrent_streams(), 256);
+    assert_eq!(cfg.effective_h2_initial_stream_window_size(), 256 * 1024);
+    assert_eq!(
+        cfg.effective_h2_initial_connection_window_size(),
+        4 * 1024 * 1024
+    );
+    assert_eq!(cfg.h2c_initial_stream_window_size, 512 * 1024);
+    assert_eq!(cfg.h2c_initial_connection_window_size, 64 * 1024 * 1024);
+
+    // Catchall site
+    assert_eq!(cfg.sites[0].hosts, ["*"]);
+    assert!(cfg.sites[0].tls);
+    assert_eq!(cfg.sites[0].access_log, Some(false));
+    assert_eq!(cfg.sites[0].responses[0].status, 403);
+    assert_eq!(
+        cfg.sites[0].responses[0]
+            .headers
+            .get("Content-Type")
+            .map(String::as_str),
+        Some("application/xml")
+    );
+    assert_eq!(
+        cfg.sites[0].responses[0]
+            .headers
+            .get("x-amz-request-id")
+            .map(String::as_str),
+        Some("{request_id}")
+    );
+
+    // Upstream SSL + secret route access_log off
+    assert!(cfg.sites[1].routes.iter().any(|r| {
+        matches!(
+            &r.action,
+            crate::routes::HttpAction::ReverseProxy { proxy, .. }
+                if proxy.tls_insecure_skip_verify
+                    && proxy.tls_server_name.as_deref() == Some("{http.request.host}")
+        )
+    }));
+
+    // Verify nginx profile defaults when explicit window/stream overrides are omitted
+    let nginx_profile =
+        parse("{ h2_profile nginx\n tcp_keepalive off }\nhttp://a:8080 { respond ok 200 }")
+            .unwrap();
+    assert!(!nginx_profile.tcp_keepalive.enabled);
+    assert_eq!(nginx_profile.effective_h2_max_concurrent_streams(), 128);
+    assert_eq!(
+        nginx_profile.effective_h2_initial_stream_window_size(),
+        64 * 1024
+    );
+    assert_eq!(
+        nginx_profile.effective_h2_initial_connection_window_size(),
+        1024 * 1024
+    );
+
+    // Reject conflicting tls_insecure_skip_verify + tls_trusted_ca_certs
+    assert!(
+        parse(
+            r#"
+http://bad.test:8080 {
+    reverse_proxy https://127.0.0.1:8443 {
+        tls_insecure_skip_verify
+        tls_trusted_ca_certs /tmp/ca.pem
+    }
+}
+"#
+        )
+        .is_err()
+    );
+}

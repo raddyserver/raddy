@@ -11,7 +11,34 @@ use raddy::{
     config::Config,
     runtime::Runtime,
 };
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, reload};
+
+type LogFilterHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
+
+fn build_log_filter(config_level: Option<&str>) -> EnvFilter {
+    if let Ok(env) = EnvFilter::try_from_default_env() {
+        return env;
+    }
+    if let Some(level) = config_level {
+        let directive = if level.contains('=') {
+            level.to_owned()
+        } else {
+            format!("raddy={level}")
+        };
+        if let Ok(filter) = EnvFilter::try_new(&directive) {
+            return filter;
+        }
+    }
+    EnvFilter::new("raddy=info")
+}
+
+fn apply_config_log_level(handle: &LogFilterHandle, config_level: Option<&str>) {
+    if std::env::var_os("RUST_LOG").is_some() {
+        return;
+    }
+    let filter = build_log_filter(config_level);
+    let _ = handle.reload(filter);
+}
 
 #[derive(Parser)]
 #[command(
@@ -94,19 +121,23 @@ pub static JEMALLOC_CONF: Option<&'static u8> =
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("raddy=info")),
+    use tracing_subscriber::prelude::*;
+
+    let (filter_layer, filter_handle) = reload::Layer::new(build_log_filter(None));
+    tracing_subscriber::registry()
+        .with(filter_layer)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .compact(),
         )
-        .with_target(false)
-        .compact()
         .init();
     if let Err(error) = rustls::crypto::ring::default_provider().install_default() {
         eprintln!("failed to initialize TLS cryptography: {error:?}");
         return ExitCode::FAILURE;
     }
     let cli = Cli::parse();
-    match run(cli).await {
+    match run(cli, filter_handle).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error:#}");
@@ -115,7 +146,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli, log_filter: LogFilterHandle) -> Result<()> {
     let config_path = cli.config.clone().unwrap_or_else(default_config);
     if let Command::Dns { api_base, command } = &cli.command {
         let mut settings = match Config::load(&config_path).await {
@@ -142,6 +173,7 @@ async fn run(cli: Cli) -> Result<()> {
         return dns_command(Cloudflare::new(settings)?, command.clone()).await;
     }
     let config = Config::load(&config_path).await?;
+    apply_config_log_level(&log_filter, config.log_level.as_deref());
     match cli.command {
         Command::Validate => {
             raddy::acme::validate_configured_certificates(&config).await?;
@@ -159,7 +191,13 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Run { grace_period_secs } => {
-            run_server(&config_path, config, Duration::from_secs(grace_period_secs)).await
+            run_server(
+                &config_path,
+                config,
+                Duration::from_secs(grace_period_secs),
+                log_filter,
+            )
+            .await
         }
         Command::Dns { .. } => {
             unreachable!("DNS commands are handled before loading the server configuration")
@@ -245,7 +283,12 @@ fn default_config() -> PathBuf {
     PathBuf::from("raddy.json")
 }
 
-async fn run_server(path: &Path, config: Config, grace: Duration) -> Result<()> {
+async fn run_server(
+    path: &Path,
+    config: Config,
+    grace: Duration,
+    log_filter: LogFilterHandle,
+) -> Result<()> {
     let mut runtime = Runtime::new();
     #[cfg(unix)]
     let (mut interrupt, mut terminate, mut reload) = {
@@ -277,7 +320,14 @@ async fn run_server(path: &Path, config: Config, grace: Duration) -> Result<()> 
                 tokio::select! {
                     result = runtime.wait() => break result,
                     _ = reload.recv() => {
-                        let result = async { runtime.apply(Config::load(path).await?).await }.await;
+                        let result = async {
+                            let new_config = Config::load(path).await?;
+                            let new_log_level = new_config.log_level.clone();
+                            runtime.apply(new_config).await?;
+                            apply_config_log_level(&log_filter, new_log_level.as_deref());
+                            Ok::<_, anyhow::Error>(())
+                        }
+                        .await;
                         match result {
                             Ok(()) => {
                                 raddy::metrics::global()

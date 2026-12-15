@@ -4,6 +4,28 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.8] - 2026-12-15
+
+### Added
+
+- **Catchall TLS fallback (`https://*` / `https://*:PORT`, `src/acme.rs`, `src/server.rs`, `src/caddyfile/builder.rs`)**: Unknown SNI and SNI-less TLS connections on a listener with a `*` HTTPS catchall site now complete the TLS handshake using the catchall site's PEM certificate and serve its configured HTTP response (and `handle_errors 400` for missing/malformed `Host`), matching `nginx`'s `default_server` behavior instead of aborting the handshake. Coexists cleanly with exact/wildcard Layer 4 TLS passthrough routes on the same `:443` listener.
+- **Upstream HTTPS TLS verification & SNI override (`src/config.rs`, `src/caddyfile/builder.rs`, `src/server.rs`)**: Added `tls_insecure_skip_verify`, `tls_trusted_ca_certs <path>` (resolved relative to config dir and tracked in `source_files` for `SIGUSR1` reload), and `tls_server_name <name|{http.request.host}|{host}>` inside both `reverse_proxy { ... }` and `reverse_proxy { transport http { ... } }`, enabling self-signed local HTTPS decoy backends (`https://127.0.0.1:8443`) with dynamic client-`Host` SNI matching `nginx` `proxy_ssl_verify off; proxy_ssl_name $host`.
+- **TLS & HTTP/2 probe-parity controls (`src/config.rs`, `src/caddyfile/builder.rs`, `src/server.rs`, `src/h2c_pool.rs`)**:
+  - Added global `tls_min_version 1.2 | 1.3`, `tls_session_tickets on | off` (disabling both TLS 1.3 `NewSessionTicket` and TLS 1.2 session resumption when `off`), and `tls_alpn_mode nginx | strict` (default **`nginx`**: unknown/unsupported client ALPN lists succeed without a fatal `no_application_protocol` alert and fall back to HTTP/1.1, matching `nginx`).
+  - Added global `h2_profile default | nginx` (`nginx` preset: `max_concurrent_streams 128`, `64 KiB` stream window, `1 MiB` connection window), plus explicit `h2_max_concurrent_streams`, `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2c_initial_stream_window_size`, and `h2c_initial_connection_window_size`.
+- **Upstream pool queue metrics & slow-wait warnings (`src/metrics.rs`, `src/h2c_pool.rs`)**: Exported `raddy_pool_waiters`, `raddy_pool_active_conns`, `raddy_pool_active_streams`, `raddy_pool_acquire_errors_total`, and `raddy_pool_acquire_timeouts_total` in both Prometheus (`0.0.4`) and JSON `/metrics`, plus a `warn!` log when a multiplexed pool caller waits longer than 5 seconds for a slot.
+- **Custom `respond` headers, `{request_id}`, configurable `tcp_keepalive`, `log_level`, and per-route `access_log` (`src/config.rs`, `src/routes.rs`, `src/caddyfile/builder.rs`, `src/server.rs`, `src/stream.rs`, `src/http1_proxy_fast.rs`, `src/main.rs`)**:
+  - Added `header <Name> <Value>` inside `respond ... { ... }` and lock-free 16-hex `{request_id}` / `{http.request.uuid}` (plus `{host}`, `{method}`, `{remote_ip}`) expansion shared across response headers and body (enabling S3-style `403` XML `AccessDenied` with matching `x-amz-request-id` and `<RequestId>`).
+  - Added global `tcp_keepalive off | <idle> [<interval> [<retries>]]` applied across client HTTP/HTTPS/stream sockets and outbound HTTP/1, HTTP/2, `h2c`, and L4 TCP sockets.
+  - Added global `log_level <trace|debug|info|warn|error|filter>` (applied at startup and on `SIGUSR1` when `RUST_LOG` is unset) and site-/route-level `access_log on | off` (allowing silent secret routes while logging normal traffic).
+- **Hardened systemd unit (`deploy/raddy.service`) & updated `SECURITY.md`**: Added a production systemd service file with `LimitNOFILE=65535`, `CAP_NET_BIND_SERVICE`, `ExecReload=/bin/kill -USR1 $MAINPID`, and full systemd sandboxing.
+
+### Fixed
+
+- **Restored `REFUSED_STREAM` retry on freshly dialed `Exclusive` `h2c` connections & stale keepalive retry after upstream restart (`src/h2c_pool.rs`)**: Fixed the `rc.7` regression where `clone_empty_request_parts` was skipped on freshly dialed `Exclusive` connections; empty-body requests receiving `RST_STREAM(REFUSED_STREAM)` now transparently retry on all attempts, and idempotent empty-body requests (`GET`/`HEAD`/`OPTIONS`) encountering a broken pipe / reset on a stale reused keepalive `h2c` socket automatically retry on a fresh dial (100/100 recovery after upstream restart).
+- **Prevented client-spoofed `X-Forwarded-For` leakage behind dedicated trusted proxy headers (`src/server.rs`, `src/http1_proxy_fast.rs`)**: When a trusted proxy provides an authoritative non-XFF `client_ip_header` (such as `CF-Connecting-IP`), Raddy now rebuilds `X-Forwarded-For` cleanly as `<client_ip>, <peer_ip>` instead of prepending any untrusted client-supplied `X-Forwarded-For` entries (preserving trusted multi-hop chains when only `X-Forwarded-For` is configured).
+- **Expanded unit & integration test coverage (`src/h2c_pool.rs`, `src/server.rs`, `src/http1_proxy_fast.rs`, `src/caddyfile/tests.rs`)**: Added unit tests for `REFUSED_STREAM` on fresh exclusive connections, pool queue/active/error metrics, `UploadProgress` + `stop_tracking`, IP-only vs snapshot `header_up`, catchall unknown/empty SNI + custom 400 error handling, upstream HTTPS skip-verify/custom-CA/dynamic-SNI, TLS 1.3-only / session-tickets-off / nginx ALPN mode, `respond` headers + `{request_id}`, and per-route `access_log off`.
+
 ## [0.6.0-rc.7] - 2026-12-15
 
 ### Changed

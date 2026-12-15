@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{StreamConfig, StreamMode},
+    config::{StreamConfig, StreamMode, TcpKeepaliveConfig},
     ip_set::IpSet,
     proxy_protocol::{self, Addresses, Version},
 };
@@ -286,6 +286,7 @@ pub struct StreamProxy {
     routes: Arc<[StreamRoute]>,
     needs_addresses: bool,
     dns_cache: DnsCache,
+    tcp_keepalive: TcpKeepaliveConfig,
     created_at: std::time::Instant,
 }
 
@@ -296,9 +297,9 @@ enum RelayStream {
 }
 
 impl RelayStream {
-    fn configure_socket(&self) {
+    fn configure_socket(&self, keepalive: TcpKeepaliveConfig) {
         if let Self::Tcp(stream) = self {
-            configure_tcp_socket(stream);
+            configure_tcp_socket_with(stream, keepalive);
         }
     }
 }
@@ -486,6 +487,13 @@ pub(crate) struct StreamRoute {
 
 impl StreamProxy {
     pub fn try_new(config: StreamConfig) -> Result<Self> {
+        Self::try_new_with_keepalive(config, TcpKeepaliveConfig::default())
+    }
+
+    pub(crate) fn try_new_with_keepalive(
+        config: StreamConfig,
+        tcp_keepalive: TcpKeepaliveConfig,
+    ) -> Result<Self> {
         let mut routes = Vec::with_capacity(config.routes.len());
         for route in &config.routes {
             let remote_ip = route.compile_remote_ip()?;
@@ -517,6 +525,7 @@ impl StreamProxy {
             routes: routes.into(),
             needs_addresses,
             dns_cache: DnsCache::default(),
+            tcp_keepalive,
             created_at: std::time::Instant::now(),
         })
     }
@@ -693,14 +702,19 @@ pub(crate) async fn bind_listener(address: SocketAddr, _reuse_port: bool) -> Res
     Ok(TcpListener::bind(address).await?)
 }
 
-pub(crate) fn configure_tcp_socket(stream: &TcpStream) {
+pub(crate) fn configure_tcp_socket_with(stream: &TcpStream, config: TcpKeepaliveConfig) {
     let _ = stream.set_nodelay(true);
+    let sock = socket2::SockRef::from(stream);
+    if !config.enabled {
+        let _ = sock.set_keepalive(false);
+        return;
+    }
     let keepalive = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(60))
-        .with_interval(Duration::from_secs(15));
+        .with_time(Duration::from_secs(config.idle_secs))
+        .with_interval(Duration::from_secs(config.interval_secs));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let keepalive = keepalive.with_retries(4);
-    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    let keepalive = keepalive.with_retries(config.retries);
+    let _ = sock.set_tcp_keepalive(&keepalive);
 }
 
 impl StreamProxy {
@@ -831,9 +845,9 @@ impl StreamProxy {
         metrics.total_stream_conns.fetch_add(1, Ordering::Relaxed);
         let _active_stream = metrics.track_stream_conn();
 
-        configure_tcp_socket(&client);
+        configure_tcp_socket_with(&client, self.tcp_keepalive);
         let (mut upstream, upstream_address) = self.connect_upstream(route).await?;
-        upstream.configure_socket();
+        upstream.configure_socket(self.tcp_keepalive);
         let idle = self.listener.effective_idle_timeout();
         let preface_timeout =
             idle.unwrap_or_else(|| Duration::from_secs(self.listener.connect_timeout_secs.max(10)));

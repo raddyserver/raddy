@@ -1141,7 +1141,8 @@ tcp://127.0.0.1:{tcp_l4_port} {{
         assert got_tcp == "ppv2-tcp:127.0.0.1:hello-l4-tcp", f"bad L4 TCP PPv2: {got_tcp!r}"
 
         # 4. trusted_proxies + client_ip_headers:
-        #    (a) trusted peer with CF-Connecting-IP + XFF appends peer IP
+        #    (a) trusted peer with authoritative CF-Connecting-IP + spoofed XFF must rebuild
+        #        XFF from the verified CF-Connecting-IP instead of leaking spoofed XFF entries
         status, hdrs, body = http_request(
             http_port,
             "/check",
@@ -1154,7 +1155,21 @@ tcp://127.0.0.1:{tcp_l4_port} {{
         )
         assert status == 200 and hdrs.get("x-matched") == "cf-mobile", (status, hdrs, body)
         up = json.loads(body)
-        assert up["xff"] == "203.0.113.9, 127.0.0.1", f"expected XFF append: {up}"
+        assert up["xff"] == "198.51.100.42, 127.0.0.1", f"expected safe rebuilt XFF without spoofed prefix: {up}"
+
+        #    (a2) trusted peer sending only X-Forwarded-For (no CF-Connecting-IP) preserves XFF chain
+        status, hdrs, body = http_request(
+            http_port,
+            "/check",
+            host="trust.test",
+            extra_headers={
+                "X-Forwarded-For": "198.51.100.55",
+            },
+            source_ip="127.0.0.1",
+        )
+        assert status == 200 and hdrs.get("x-matched") == "cf-mobile", (status, hdrs, body)
+        up = json.loads(body)
+        assert up["xff"] == "198.51.100.55, 127.0.0.1", f"expected XFF append when XFF-only: {up}"
 
         #    (b) trusted peer with CF-Connecting-IP WITHOUT XFF synthesizes "client, peer"
         #        and preserves incoming X-Forwarded-Proto: https
