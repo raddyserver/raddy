@@ -2,7 +2,7 @@
 
 Raddy — высокопроизводительный обратный прокси, файловый сервер и Layer 4 TCP/TLS-маршрутизатор на Rust. Он обслуживает сайты с автоматическим HTTPS, проксирует HTTP/1.1, WebSocket и `h2c` (gRPC/XHTTP), а также умеет делить порт `443` между завершением HTTPS, SNI TLS passthrough и обычным TCP.
 
-[English](README.md) · [Настройка](docs/CONFIGURATION.ru.md) · [Замеры](docs/BENCHMARKS.md) · [История изменений](CHANGELOG.md) · [Релизы](https://github.com/rawtls/raddy/releases)
+[English](README.md) · [Настройка](docs/CONFIGURATION.ru.md) · [Замеры](docs/BENCHMARKS.md) · [История изменений](CHANGELOG.md) · [Релизы](https://github.com/raddyserver/raddy/releases)
 
 ## Почему Raddy
 
@@ -28,12 +28,12 @@ Raddy — высокопроизводительный обратный прок
 }
 ```
 
-Запустите контейнер (`ghcr.io/rawtls/raddy:v0.5.3` или `:latest` для последнего стабильного релиза):
+Запустите контейнер (`ghcr.io/raddyserver/raddy:v0.5.3` или `:latest` для последнего стабильного релиза):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
-  ghcr.io/rawtls/raddy:v0.5.3
+  ghcr.io/raddyserver/raddy:v0.5.3
 ```
 
 Откройте `http://127.0.0.1:8080/`. Для этого примера не нужны домен или токен Cloudflare. Для развёртывания на Linux с отдельным томом для сертификатов и ротацией логов смотрите [пример Docker Compose (Linux, сеть хоста)](docs/CONFIGURATION.ru.md#docker-compose-linux-сеть-хоста).

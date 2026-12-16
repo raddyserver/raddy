@@ -1,6 +1,6 @@
 [Unit]
 Description=Raddy High-Performance HTTPS Reverse Proxy and Layer 4 Proxy
-Documentation=https://github.com/rawtls/raddy
+Documentation=https://github.com/raddyserver/raddy
 After=network.target network-online.target
 Requires=network-online.target
 

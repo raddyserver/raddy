@@ -252,17 +252,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
-[0.6.0-rc.7]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.6...v0.6.0-rc.7
-[0.6.0-rc.6]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.5...v0.6.0-rc.6
-[0.6.0-rc.5]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.4...v0.6.0-rc.5
-[0.6.0-rc.4]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.3...v0.6.0-rc.4
-[0.6.0-rc.3]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.2...v0.6.0-rc.3
-[0.6.0-rc.2]: https://github.com/rawtls/raddy/compare/v0.6.0-rc.1...v0.6.0-rc.2
-[0.6.0-rc.1]: https://github.com/rawtls/raddy/compare/v0.5.3...v0.6.0-rc.1
-[0.5.3]: https://github.com/rawtls/raddy/compare/v0.5.2...v0.5.3
-[0.5.2]: https://github.com/rawtls/raddy/compare/v0.5.1...v0.5.2
-[0.5.1]: https://github.com/rawtls/raddy/compare/v0.5.0...v0.5.1
-[0.5.0]: https://github.com/rawtls/raddy/compare/v0.4.1...v0.5.0
-[0.4.1]: https://github.com/rawtls/raddy/compare/v0.4.0...v0.4.1
-[0.4.0]: https://github.com/rawtls/raddy/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/rawtls/raddy/releases/tag/v0.3.0
+[0.6.0-rc.8]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.7...v0.6.0-rc.8
+[0.6.0-rc.7]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.6...v0.6.0-rc.7
+[0.6.0-rc.6]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.5...v0.6.0-rc.6
+[0.6.0-rc.5]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.4...v0.6.0-rc.5
+[0.6.0-rc.4]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.3...v0.6.0-rc.4
+[0.6.0-rc.3]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.2...v0.6.0-rc.3
+[0.6.0-rc.2]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.1...v0.6.0-rc.2
+[0.6.0-rc.1]: https://github.com/raddyserver/raddy/compare/v0.5.3...v0.6.0-rc.1
+[0.5.3]: https://github.com/raddyserver/raddy/compare/v0.5.2...v0.5.3
+[0.5.2]: https://github.com/raddyserver/raddy/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/raddyserver/raddy/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/raddyserver/raddy/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/raddyserver/raddy/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/raddyserver/raddy/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/raddyserver/raddy/releases/tag/v0.3.0

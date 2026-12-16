@@ -2,7 +2,7 @@
 
 Raddy is a high-performance Rust reverse proxy, static file server, and Layer 4 TCP/TLS router. Use it to serve sites over automatic HTTPS, proxy HTTP/1.1, WebSocket, and `h2c` (gRPC/XHTTP) backends, or share port `443` between HTTPS termination, SNI TLS passthrough, and raw TCP.
 
-[Русский](README.ru.md) · [Configuration](docs/CONFIGURATION.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/rawtls/raddy/releases)
+[Русский](README.ru.md) · [Configuration](docs/CONFIGURATION.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/raddyserver/raddy/releases)
 
 ## Highlights
 
@@ -28,12 +28,12 @@ Create a `Raddyfile` in an empty directory:
 }
 ```
 
-Run it with Docker (`ghcr.io/rawtls/raddy:v0.5.3`, or `:latest` for the newest stable release):
+Run it with Docker (`ghcr.io/raddyserver/raddy:v0.5.3`, or `:latest` for the newest stable release):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
-  ghcr.io/rawtls/raddy:v0.5.3
+  ghcr.io/raddyserver/raddy:v0.5.3
 ```
 
 Open `http://127.0.0.1:8080/`. No domain or Cloudflare token is needed for this example. For production Linux deployments with persistent certificates and log rotation, see [Docker Compose (Linux host networking)](docs/CONFIGURATION.md#docker-compose-linux-host-networking).
