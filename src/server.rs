@@ -128,12 +128,16 @@ pub(crate) struct HttpTlsAcceptor {
 impl HttpTlsAcceptor {
     pub(crate) fn new(alpn: Arc<rustls::ServerConfig>, alpn_mode: TlsAlpnMode) -> Self {
         let no_alpn = match alpn_mode {
-            TlsAlpnMode::Nginx => {
+            // Strict and Nginx both use TlsAcceptor directly without LazyConfigAcceptor:
+            // rustls sends fatal no_application_protocol (120) when the client offers only
+            // unknown ALPNs, and succeeds with alpn=None when the client sends no ALPN —
+            // matching nginx 1.21.4+ while keeping the handshake future zero-overhead.
+            TlsAlpnMode::Strict | TlsAlpnMode::Nginx => None,
+            TlsAlpnMode::Permissive => {
                 let mut fallback = (*alpn).clone();
                 fallback.alpn_protocols.clear();
                 Some(Arc::new(fallback))
             }
-            TlsAlpnMode::Strict => None,
         };
         Self { alpn, no_alpn }
     }
@@ -143,21 +147,28 @@ impl HttpTlsAcceptor {
         stream: I,
     ) -> std::io::Result<tokio_rustls::server::TlsStream<I>>
     where
-        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         if let Some(no_alpn) = &self.no_alpn {
-            let start =
-                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
-                    .await?;
-            let has_supported_alpn = start.client_hello().alpn().is_some_and(|mut protos| {
-                protos.any(|proto| proto == b"h2" || proto == b"http/1.1")
-            });
-            let config = if has_supported_alpn {
-                self.alpn.clone()
-            } else {
-                no_alpn.clone()
-            };
-            start.into_stream(config).await
+            let alpn = self.alpn.clone();
+            let no_alpn = no_alpn.clone();
+            Box::pin(async move {
+                let start = tokio_rustls::LazyConfigAcceptor::new(
+                    rustls::server::Acceptor::default(),
+                    stream,
+                )
+                .await?;
+                let has_supported_alpn = start.client_hello().alpn().is_some_and(|mut protos| {
+                    protos.any(|proto| {
+                        alpn.alpn_protocols
+                            .iter()
+                            .any(|allowed| allowed.as_slice() == proto)
+                    })
+                });
+                let config = if has_supported_alpn { alpn } else { no_alpn };
+                start.into_stream(config).await
+            })
+            .await
         } else {
             TlsAcceptor::from(self.alpn.clone()).accept(stream).await
         }
@@ -320,6 +331,8 @@ pub struct Server {
     http_challenges: Arc<crate::acme::HttpChallenges>,
 }
 
+const MAX_SNI_CLIENTS_CACHE: usize = 128;
+
 struct ProxyClients {
     client: ProxyClient,
     http1_client: ProxyClient,
@@ -327,6 +340,10 @@ struct ProxyClients {
     connector: HttpConnector,
     tls: rustls::ClientConfig,
     connect_timeout: Duration,
+    h2_config: crate::h2c_pool::H2Config,
+    sni_clients: std::sync::Mutex<
+        std::collections::HashMap<(rustls::pki_types::ServerName<'static>, bool), ProxyClient>,
+    >,
 }
 
 impl ProxyClients {
@@ -396,7 +413,75 @@ impl ProxyClients {
             connector: proxy_connector,
             tls,
             connect_timeout,
+            h2_config,
+            sni_clients: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    fn pooled_sni_client(
+        &self,
+        server_name: rustls::pki_types::ServerName<'static>,
+        force_http1_tls: bool,
+    ) -> ProxyClient {
+        let key = (server_name.clone(), force_http1_tls);
+        {
+            let guard = self
+                .sni_clients
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(client) = guard.get(&key) {
+                return client.clone();
+            }
+        }
+        let resolver = hyper_rustls::FixedServerNameResolver::new(server_name);
+        let built = if force_http1_tls {
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(self.tls.clone())
+                .https_or_http()
+                .with_server_name_resolver(resolver)
+                .enable_http1()
+                .wrap_connector(self.connector.clone());
+            Client::builder(TokioExecutor::new())
+                .pool_timer(TokioTimer::new())
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(128)
+                .build(connector)
+        } else {
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(self.tls.clone())
+                .https_or_http()
+                .with_server_name_resolver(resolver)
+                .enable_http1()
+                .enable_http2()
+                .wrap_connector(self.connector.clone());
+            let mut client_builder = Client::builder(TokioExecutor::new());
+            client_builder
+                .pool_timer(TokioTimer::new())
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(128)
+                .http2_adaptive_window(true)
+                .http2_initial_stream_window_size(1024 * 1024)
+                .http2_initial_connection_window_size(64 * 1024 * 1024)
+                .http2_max_frame_size(Some(self.h2_config.max_frame_size));
+            if let Some(interval) = self.h2_config.keepalive_interval {
+                client_builder
+                    .http2_keep_alive_interval(interval)
+                    .http2_keep_alive_timeout(self.h2_config.keepalive_timeout);
+            }
+            client_builder.build(connector)
+        };
+        let mut guard = self
+            .sni_clients
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            return existing.clone();
+        }
+        if guard.len() >= MAX_SNI_CLIENTS_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, built.clone());
+        built
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -529,24 +614,31 @@ impl ProxyClients {
             #[cfg(unix)]
             if let Some(path) = &upstream.unix_path {
                 if let Some(version) = proxy_protocol {
-                    let mut sock =
-                        timeout(self.connect_timeout, tokio::net::UnixStream::connect(path))
-                            .await
-                            .map_err(|_| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "upstream Unix socket connect timed out",
-                                )
-                            })??;
-                    timeout(
-                        proxy_protocol::HEADER_TIMEOUT,
-                        proxy_protocol::write(&mut sock, version, addresses),
-                    )
-                    .await??;
-                    let response =
-                        crate::h2c_pool::request_once(TokioIo::new(sock), request, h2_config, true)
-                            .await?;
-                    return Ok((response, None));
+                    return Box::pin(async move {
+                        let mut sock =
+                            timeout(self.connect_timeout, tokio::net::UnixStream::connect(path))
+                                .await
+                                .map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "upstream Unix socket connect timed out",
+                                    )
+                                })??;
+                        timeout(
+                            proxy_protocol::HEADER_TIMEOUT,
+                            proxy_protocol::write(&mut sock, version, addresses),
+                        )
+                        .await??;
+                        let response = crate::h2c_pool::request_once(
+                            TokioIo::new(sock),
+                            request,
+                            h2_config,
+                            true,
+                        )
+                        .await?;
+                        Ok((response, None))
+                    })
+                    .await;
                 }
                 let pool = upstream.h2c_pool();
                 let (response, permit) = pool
@@ -559,15 +651,18 @@ impl ProxyClients {
                 return Ok((response, Some(permit)));
             }
             if let Some(version) = proxy_protocol {
-                let mut connector = ProxyConnector {
-                    inner: self.connector.clone(),
-                    version,
-                    addresses,
-                };
-                let socket = connector.call(upstream.origin_uri.clone()).await?;
-                let response =
-                    crate::h2c_pool::request_once(socket, request, h2_config, false).await?;
-                return Ok((response, None));
+                return Box::pin(async move {
+                    let mut connector = ProxyConnector {
+                        inner: self.connector.clone(),
+                        version,
+                        addresses,
+                    };
+                    let socket = connector.call(upstream.origin_uri.clone()).await?;
+                    let response =
+                        crate::h2c_pool::request_once(socket, request, h2_config, false).await?;
+                    Ok((response, None))
+                })
+                .await;
             }
             let pool = upstream.h2c_pool();
             let (response, permit) = pool
@@ -581,70 +676,77 @@ impl ProxyClients {
         }
         #[cfg(unix)]
         if let Some(path) = &upstream.unix_path {
-            let mut sock = timeout(self.connect_timeout, tokio::net::UnixStream::connect(path))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "upstream Unix socket connect timed out",
+            return Box::pin(async move {
+                let mut sock = timeout(self.connect_timeout, tokio::net::UnixStream::connect(path))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream Unix socket connect timed out",
+                        )
+                    })??;
+                if let Some(version) = proxy_protocol {
+                    timeout(
+                        proxy_protocol::HEADER_TIMEOUT,
+                        proxy_protocol::write(&mut sock, version, addresses),
                     )
-                })??;
-            if let Some(version) = proxy_protocol {
-                timeout(
-                    proxy_protocol::HEADER_TIMEOUT,
-                    proxy_protocol::write(&mut sock, version, addresses),
-                )
-                .await??;
-            }
-            if !request.headers().contains_key(HOST) {
-                request
-                    .headers_mut()
-                    .insert(HOST, HeaderValue::from_static("localhost"));
-            }
-            if request.uri().scheme().is_some()
-                || request.uri().authority().is_some()
-                || request.uri().path_and_query().is_none()
-            {
-                *request.uri_mut() = Uri::from(
+                    .await??;
+                }
+                if !request.headers().contains_key(HOST) {
                     request
-                        .uri()
-                        .path_and_query()
-                        .cloned()
-                        .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
-                );
-            }
-            let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(sock)).await?;
-            if websocket {
-                tokio::spawn(async move {
-                    if let Err(error) = conn.with_upgrades().await {
-                        tracing::debug!(%error, "Unix WebSocket upstream connection closed");
-                    }
-                });
-            } else {
-                tokio::spawn(async move {
-                    if let Err(error) = conn.await {
-                        tracing::debug!(%error, "Unix HTTP/1.1 upstream connection closed");
-                    }
-                });
-            }
-            tx.ready().await?;
-            return Ok((tx.send_request(request).await?, None));
+                        .headers_mut()
+                        .insert(HOST, HeaderValue::from_static("localhost"));
+                }
+                if request.uri().scheme().is_some()
+                    || request.uri().authority().is_some()
+                    || request.uri().path_and_query().is_none()
+                {
+                    *request.uri_mut() = Uri::from(
+                        request
+                            .uri()
+                            .path_and_query()
+                            .cloned()
+                            .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
+                    );
+                }
+                let (mut tx, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(sock)).await?;
+                if websocket {
+                    tokio::spawn(async move {
+                        if let Err(error) = conn.with_upgrades().await {
+                            tracing::debug!(%error, "Unix WebSocket upstream connection closed");
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        if let Err(error) = conn.await {
+                            tracing::debug!(%error, "Unix HTTP/1.1 upstream connection closed");
+                        }
+                    });
+                }
+                tx.ready().await?;
+                Ok((tx.send_request(request).await?, None))
+            })
+            .await;
         }
         if upstream.scheme == http::uri::Scheme::HTTPS
             && let Some(server_name) = tls_server_name
         {
-            let response = self
-                .request_upstream_https_with_sni(
-                    upstream,
-                    server_name,
-                    websocket,
-                    force_http1_tls,
-                    proxy_protocol,
-                    addresses,
-                    request,
-                    h2_config,
-                )
-                .await?;
+            if proxy_protocol.is_none() && !websocket {
+                let sni_client = self.pooled_sni_client(server_name, force_http1_tls);
+                return Ok((sni_client.request(request).await?, None));
+            }
+            let response = Box::pin(self.request_upstream_https_with_sni(
+                upstream,
+                server_name,
+                websocket,
+                force_http1_tls,
+                proxy_protocol,
+                addresses,
+                request,
+                h2_config,
+            ))
+            .await?;
             return Ok((response, None));
         }
         if let Some(version) = proxy_protocol {
@@ -2355,12 +2457,14 @@ fn h2_config_from(config: &Config) -> crate::h2c_pool::H2Config {
     crate::h2c_pool::H2Config {
         keepalive_interval: config.h2_keepalive_interval(),
         keepalive_timeout: Duration::from_secs(config.h2_keepalive_timeout_secs),
-        max_frame_size: config.h2_max_frame_size,
+        max_frame_size: config.effective_h2_max_frame_size(),
         max_concurrent_streams: config.effective_h2_max_concurrent_streams(),
         initial_stream_window_size: config.effective_h2_initial_stream_window_size(),
         initial_connection_window_size: config.effective_h2_initial_connection_window_size(),
         h2c_initial_stream_window_size: config.h2c_initial_stream_window_size,
         h2c_initial_connection_window_size: config.h2c_initial_connection_window_size,
+        profile: config.effective_h2_profile(),
+        retry_stale_get: config.h2c_retry_stale_get,
     }
 }
 
@@ -3289,20 +3393,21 @@ impl Server {
         let mut has_fast_http_proxy = false;
         let mut has_fast_https_proxy = false;
         for (index, site) in sites.iter().enumerate() {
-            let site_fast_paths = !site_effective_access_log(site, global_access_log);
+            let site_static_fast = !site.config.access_log.unwrap_or(global_access_log);
+            let site_proxy_fast = site_can_fast_proxy(site, global_access_log);
             let routes = if site.config.tls {
                 if site.config.listen.unwrap_or(config.https_addr) != config.https_addr {
                     continue;
                 }
-                if site_fast_paths && site_has_fast_proxy(site) {
+                if site_proxy_fast && site_has_fast_proxy(site) {
                     has_fast_https_proxy = true;
                 }
                 &mut https_routes
             } else {
-                if site_fast_paths && site.static_files.is_some() && site.routes.is_empty() {
+                if site_static_fast && site.static_files.is_some() && site.routes.is_empty() {
                     has_static_http = true;
                 }
-                if site_fast_paths && site_has_fast_proxy(site) {
+                if site_proxy_fast && site_has_fast_proxy(site) {
                     has_fast_http_proxy = true;
                 }
                 &mut http_routes
@@ -3568,9 +3673,7 @@ impl Server {
                     site.config.tls
                         && site.config.listen.unwrap_or(self.config.https_addr) == address
                 }) {
-                    if !site_effective_access_log(site, global_access_log)
-                        && site_has_fast_proxy(site)
-                    {
+                    if site_can_fast_proxy(site, global_access_log) && site_has_fast_proxy(site) {
                         view_fast_https = true;
                     }
                     for host in &site.config.hosts {
@@ -3593,14 +3696,11 @@ impl Server {
                     http_challenges: self.http_challenges.clone(),
                 })
             };
-            let preferred_suite = self.config.tls_cipher_preference.suite();
             let mut provider = rustls::crypto::CryptoProvider::get_default()
                 .context("TLS provider is not installed")?
                 .as_ref()
                 .clone();
-            if let Some(suite) = preferred_suite {
-                provider.cipher_suites.sort_by_key(|s| s.suite() != suite);
-            }
+            configure_tls_cipher_suites(&mut provider, &self.config);
             let builder = match self.config.tls_min_version {
                 TlsMinVersion::Tls13 => {
                     rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -3614,8 +3714,19 @@ impl Server {
             let mut tls = builder
                 .with_no_client_auth()
                 .with_cert_resolver(store.resolver_for(address));
-            tls.ignore_client_order = preferred_suite.is_some();
-            tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            tls.ignore_client_order = self.config.effective_tls_prefer_server_ciphers();
+            let alpn_mode = self.config.effective_tls_alpn_mode();
+            tls.alpn_protocols = match alpn_mode {
+                TlsAlpnMode::Nginx => vec![
+                    b"h2".to_vec(),
+                    b"http/1.1".to_vec(),
+                    b"http/1.0".to_vec(),
+                    b"http/0.9".to_vec(),
+                ],
+                TlsAlpnMode::Strict | TlsAlpnMode::Permissive => {
+                    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+                }
+            };
             if self.config.tls_session_tickets {
                 tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
             } else {
@@ -3625,7 +3736,7 @@ impl Server {
             endpoints.push((
                 address,
                 view,
-                HttpTlsAcceptor::new(Arc::new(tls), self.config.tls_alpn_mode),
+                HttpTlsAcceptor::new(Arc::new(tls), alpn_mode),
             ));
         }
         for (address, view, _) in &endpoints {
@@ -3678,12 +3789,14 @@ impl Server {
         host: &str,
         path: &str,
     ) -> Option<&Arc<crate::static_files::StaticFiles>> {
-        if self.config.access_log != AccessLogMode::Off
-            || path.starts_with(crate::acme::HTTP01_PREFIX)
-        {
+        if path.starts_with(crate::acme::HTTP01_PREFIX) {
             return None;
         }
         let site = self.site(host, false)?;
+        let global_access_log = self.config.access_log != AccessLogMode::Off;
+        if site.config.access_log.unwrap_or(global_access_log) {
+            return None;
+        }
         if site.config.tls && self.config.redirect_http
             || !site.error_routes.is_empty()
             || !site.routes.is_empty()
@@ -3702,6 +3815,24 @@ impl Server {
         self.config.request_timeout()
     }
 
+    pub(crate) fn http1_profile(&self) -> crate::config::Http1Profile {
+        self.config.effective_http1_profile()
+    }
+
+    pub(crate) fn server_header(&self) -> Option<&str> {
+        self.config.effective_server_header()
+    }
+
+    pub(crate) fn client_header_timeout(&self) -> Option<Duration> {
+        let d = self.config.effective_client_header_timeout();
+        (!d.is_zero()).then_some(d)
+    }
+
+    pub(crate) fn keepalive_timeout(&self) -> Option<Duration> {
+        let d = self.config.effective_keepalive_timeout();
+        (!d.is_zero()).then_some(d)
+    }
+
     pub(crate) fn resolve_fast_proxy(
         &self,
         host: &str,
@@ -3711,9 +3842,7 @@ impl Server {
         direct_ip: IpAddr,
         client_ip: IpAddr,
     ) -> Option<(&Site, &Arc<ProxyHandler>)> {
-        if self.config.access_log != AccessLogMode::Off
-            || (!secure && raw_path.starts_with(crate::acme::HTTP01_PREFIX))
-        {
+        if !secure && raw_path.starts_with(crate::acme::HTTP01_PREFIX) {
             return None;
         }
         let site = self.site(host, secure)?;
@@ -3723,15 +3852,26 @@ impl Server {
         if !site.error_routes.is_empty() {
             return None;
         }
+        let site_log = site
+            .config
+            .access_log
+            .unwrap_or(self.config.access_log != AccessLogMode::Off);
         if site.routes.is_empty() {
-            if site.respond(raw_path).is_some() {
+            if site_log || site.respond(raw_path).is_some() {
                 return None;
             }
             let proxy = site.proxy.as_ref()?;
             return proxy.fast_http1_eligible.then_some((site, proxy));
         }
-        resolve_fast_proxy_routes(&site.routes, method, raw_path, direct_ip, client_ip)
-            .map(|proxy| (site, proxy))
+        resolve_fast_proxy_routes(
+            &site.routes,
+            method,
+            raw_path,
+            direct_ip,
+            client_ip,
+            site_log,
+        )
+        .map(|proxy| (site, proxy))
     }
 
     async fn handle(
@@ -3742,42 +3882,63 @@ impl Server {
         connections: &crate::runtime::Connections,
     ) -> Result<Response<Body>, Infallible> {
         let log_mode = self.config.access_log;
-        if log_mode == AccessLogMode::Off && !self.has_any_access_log_override {
-            let (response, _) = self
-                .handle_inner(request, peer, secure, connections, None)
-                .await;
-            crate::metrics::global().record_http_status(response.status().as_u16());
-            return Ok(response);
-        }
-        let start = Instant::now();
-        let method = request.method().as_str().to_owned();
-        let host = request_host_parts(&request)
-            .map(Cow::into_owned)
-            .unwrap_or_default();
-        let path = request.uri().path().to_owned();
-        let proto = match request.version() {
-            http::Version::HTTP_2 => "HTTP/2.0",
-            http::Version::HTTP_10 => "HTTP/1.0",
-            _ => "HTTP/1.1",
+        let skip_log_meta = if log_mode == AccessLogMode::Off && !self.has_any_access_log_override {
+            true
+        } else if let Some(host) = request_host(&request)
+            && let Some(site) = self.site(&host, secure)
+        {
+            !site
+                .config
+                .access_log
+                .unwrap_or(log_mode != AccessLogMode::Off)
+                && !routes_have_access_log_override(&site.routes)
+                && !site
+                    .error_routes
+                    .iter()
+                    .any(|(_, routes)| routes_have_access_log_override(routes))
+        } else {
+            false
         };
-        let ips = peer.map(|p| {
-            let direct_ip = p.address.ip().to_canonical();
-            resolve_client_ip_info(
-                direct_ip,
-                self.trusted_proxies.as_deref(),
-                request.headers(),
-                &self.client_ip_headers,
-            )
-        });
-        let client_ip = ips
-            .map(|info| info.client_ip.to_string())
-            .unwrap_or_else(|| "-".to_owned());
-        let (response, should_log) = self
-            .handle_inner(request, peer, secure, connections, Some(ips))
+        let log_meta = if skip_log_meta {
+            None
+        } else {
+            let start = Instant::now();
+            let method = request.method().as_str().to_owned();
+            let host = request_host_parts(&request)
+                .map(Cow::into_owned)
+                .unwrap_or_default();
+            let path = request.uri().path().to_owned();
+            let proto = match request.version() {
+                http::Version::HTTP_2 => "HTTP/2.0",
+                http::Version::HTTP_10 => "HTTP/1.0",
+                _ => "HTTP/1.1",
+            };
+            let ips = peer.map(|p| {
+                let direct_ip = p.address.ip().to_canonical();
+                resolve_client_ip_info(
+                    direct_ip,
+                    self.trusted_proxies.as_deref(),
+                    request.headers(),
+                    &self.client_ip_headers,
+                )
+            });
+            let client_ip = ips
+                .map(|info| info.client_ip.to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            Some(Box::new((start, method, host, path, proto, client_ip, ips)))
+        };
+        let precomputed_ips = log_meta.as_ref().map(|meta| meta.6);
+        let (mut response, should_log) = self
+            .handle_inner(request, peer, secure, connections, precomputed_ips)
             .await;
+        crate::nginx_parity::apply_server_header(
+            response.headers_mut(),
+            self.config.effective_server_header(),
+        );
         let status = response.status().as_u16();
         crate::metrics::global().record_http_status(status);
-        if should_log {
+        if should_log && let Some(meta) = log_meta {
+            let (start, method, host, path, proto, client_ip, _) = *meta;
             let effective_mode = if log_mode == AccessLogMode::Off {
                 AccessLogMode::Stdout
             } else {
@@ -3828,18 +3989,24 @@ impl Server {
                         })
                     });
                     let error = RouteError::new(StatusCode::BAD_REQUEST, message);
-                    return self
-                        .dispatch_error_routes(
-                            &mut request,
-                            site,
-                            peer,
-                            ips,
-                            secure,
-                            connections,
-                            error,
-                            site.config.access_log.unwrap_or(default_log),
-                        )
-                        .await;
+                    return Box::pin(self.dispatch_error_routes(
+                        &mut request,
+                        site,
+                        peer,
+                        ips,
+                        secure,
+                        connections,
+                        error,
+                        site.config.access_log.unwrap_or(default_log),
+                    ))
+                    .await;
+                }
+                if self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx {
+                    let label = self.config.effective_server_header().unwrap_or("nginx");
+                    return (
+                        crate::nginx_parity::nginx_error_http_response(400, label, true),
+                        default_log,
+                    );
                 }
                 return (text_response(StatusCode::BAD_REQUEST, message), default_log);
             }
@@ -3855,6 +4022,13 @@ impl Server {
             return (text_response(StatusCode::OK, &value), default_log);
         }
         let Some(site) = self.site(&host, secure) else {
+            if self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx {
+                let label = self.config.effective_server_header().unwrap_or("nginx");
+                return (
+                    crate::nginx_parity::nginx_error_http_response(404, label, false),
+                    default_log,
+                );
+            }
             return (
                 text_response(
                     StatusCode::NOT_FOUND,
@@ -3866,6 +4040,13 @@ impl Server {
         let site_log = site.config.access_log.unwrap_or(default_log);
         if !secure && site.config.tls && self.config.redirect_http {
             if host.is_empty() {
+                if self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx {
+                    let label = self.config.effective_server_header().unwrap_or("nginx");
+                    return (
+                        crate::nginx_parity::nginx_error_http_response(400, label, true),
+                        site_log,
+                    );
+                }
                 return (
                     text_response(StatusCode::BAD_REQUEST, "missing Host\n"),
                     site_log,
@@ -3902,9 +4083,16 @@ impl Server {
             })
         });
         if !site.routes.is_empty() || !site.error_routes.is_empty() {
-            return self
-                .route_request(request, site, peer, ips, secure, connections, site_log)
-                .await;
+            return Box::pin(self.route_request(
+                request,
+                site,
+                peer,
+                ips,
+                secure,
+                connections,
+                site_log,
+            ))
+            .await;
         }
         if let Some(rule) = site.respond(request.uri().path()) {
             let mut request_id = None;
@@ -3914,10 +4102,10 @@ impl Server {
             );
         }
         let response = if let Some(proxy) = &site.proxy {
-            self.proxy_response(request, site, proxy, peer, ips, secure, connections)
+            Box::pin(self.proxy_response(request, site, proxy, peer, ips, secure, connections))
                 .await
         } else if let Some(files) = &site.static_files {
-            Self::static_response(request, files).await
+            Box::pin(Self::static_response(request, files)).await
         } else {
             route_empty_response()
         };
@@ -4826,7 +5014,10 @@ impl Server {
             )
         });
         let proxy_addresses = rewrite_proxy_addresses(ips, connections.addresses);
-        let h2_config = self.h2_config();
+        let mut h2_config = self.h2_config();
+        if let Some(retry_stale) = proxy.settings.h2c_retry_stale_get {
+            h2_config.retry_stale_get = retry_stale;
+        }
         let mut parts = Some(parts);
         let mut retries = if replayable {
             proxy.settings.lb_retries
@@ -4847,6 +5038,7 @@ impl Server {
         } else {
             (0, false)
         };
+        let ttfb_start = crate::blocking_telemetry::is_enabled().then(Instant::now);
         let mut last_error = None;
         let mut response = None;
         let mut attempted = false;
@@ -5150,11 +5342,20 @@ impl Server {
         {
             p.stop_tracking();
         }
+        if let Some(started) = ttfb_start {
+            crate::blocking_telemetry::global().record_ttfb(started.elapsed());
+        }
         let body_progress = if stream_idle_timeout.is_some() || lease.is_some() {
             progress
         } else {
             None
         };
+        let telemetry_ip = crate::blocking_telemetry::is_enabled()
+            .then(|| {
+                ips.map(|i| i.client_ip)
+                    .or_else(|| peer.map(|p| p.address.ip().to_canonical()))
+            })
+            .flatten();
         Ok(Response::from_parts(
             parts,
             upstream_body(
@@ -5163,6 +5364,7 @@ impl Server {
                 body_progress,
                 lease.map(Box::new),
                 h2_permit,
+                telemetry_ip,
             ),
         ))
     }
@@ -5206,7 +5408,7 @@ impl Server {
         crate::stream::configure_tcp_socket_with(&stream, self.config.tcp_keepalive);
         let result = match tls {
             Some(acceptor) => {
-                self.serve_tls(stream, peer, acceptor, connections).await;
+                Box::pin(self.serve_tls(stream, peer, acceptor, connections)).await;
                 return;
             }
             None => {
@@ -5214,39 +5416,53 @@ impl Server {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     if !self.has_static_http && self.has_fast_http_proxy {
-                        crate::http1_proxy_fast::serve_connection_with_drain(
+                        Box::pin(crate::http1_proxy_fast::serve_connection_with_drain(
                             stream,
                             self,
                             peer,
                             false,
                             connections,
-                        )
+                        ))
                         .await
                     } else if self.has_static_http {
-                        crate::static_server::serve_connection_with_drain(
+                        Box::pin(crate::static_server::serve_connection_with_drain(
                             stream,
                             self,
                             peer,
                             connections,
-                        )
+                        ))
                         .await
                     } else {
-                        serve_connection_with_drain(stream, self, peer, false, connections).await
+                        Box::pin(serve_connection_with_drain(
+                            stream,
+                            self,
+                            peer,
+                            false,
+                            connections,
+                        ))
+                        .await
                     }
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     if self.has_fast_http_proxy {
-                        crate::http1_proxy_fast::serve_connection_with_drain(
+                        Box::pin(crate::http1_proxy_fast::serve_connection_with_drain(
                             stream,
                             self,
                             peer,
                             false,
                             connections,
-                        )
+                        ))
                         .await
                     } else {
-                        serve_connection_with_drain(stream, self, peer, false, connections).await
+                        Box::pin(serve_connection_with_drain(
+                            stream,
+                            self,
+                            peer,
+                            false,
+                            connections,
+                        ))
+                        .await
                     }
                 }
             }
@@ -5264,32 +5480,199 @@ impl Server {
         I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let _conn_guard = crate::metrics::global().track_https_conn();
+        let tel_enabled = crate::blocking_telemetry::is_enabled();
+        let peer_ip = peer.ip().to_canonical();
+        if tel_enabled {
+            crate::blocking_telemetry::global().record_handshake_start(peer_ip);
+        }
+        if self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx
+            || (tel_enabled && crate::blocking_telemetry::global().should_capture_hellos())
+        {
+            Box::pin(self.serve_tls_prefixed(stream, peer, acceptor, connections)).await;
+            return;
+        }
         let handshake = tokio::select! {
             biased;
             _ = connections.drain.cancelled() => return,
-            result = timeout(Duration::from_secs(10), acceptor.accept(stream)) => result,
+            result = timeout(Duration::from_secs(10), Box::pin(acceptor.accept(stream))) => result,
         };
         match handshake {
             Ok(Ok(stream)) => {
+                if tel_enabled {
+                    crate::blocking_telemetry::global().record_handshake_complete(peer_ip);
+                }
                 let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                 let result = if is_h2 {
-                    serve_http2_with_drain(stream, self, peer, true, connections).await
-                } else if self.has_fast_https_proxy {
-                    crate::http1_proxy_fast::serve_connection_with_drain(
+                    Box::pin(serve_http2_with_drain(
                         stream,
                         self,
                         peer,
                         true,
                         connections,
-                    )
+                    ))
+                    .await
+                } else if self.has_fast_https_proxy {
+                    Box::pin(crate::http1_proxy_fast::serve_connection_with_drain(
+                        stream,
+                        self,
+                        peer,
+                        true,
+                        connections,
+                    ))
                     .await
                 } else {
-                    serve_http1_with_drain(stream, self, peer, true, connections).await
+                    Box::pin(serve_http1_with_drain(
+                        stream,
+                        self,
+                        peer,
+                        true,
+                        connections,
+                    ))
+                    .await
                 };
                 log_connection_result(peer, result);
             }
-            Ok(Err(error)) => self.handshake_log.failed(peer, error),
-            Err(_) => self.handshake_log.timeout(peer),
+            Ok(Err(error)) => {
+                if tel_enabled {
+                    crate::blocking_telemetry::global().record_handshake_failed(
+                        peer_ip,
+                        crate::blocking_telemetry::HandshakeFailReason::from_io_error(&error),
+                        None,
+                    );
+                }
+                self.handshake_log.failed(peer, error);
+            }
+            Err(_) => {
+                if tel_enabled {
+                    crate::blocking_telemetry::global().record_handshake_failed(
+                        peer_ip,
+                        crate::blocking_telemetry::HandshakeFailReason::Timeout,
+                        None,
+                    );
+                }
+                self.handshake_log.timeout(peer);
+            }
+        }
+    }
+
+    async fn serve_tls_prefixed<I>(
+        self: Arc<Self>,
+        mut stream: I,
+        peer: SocketAddr,
+        acceptor: HttpTlsAcceptor,
+        connections: crate::runtime::Connections,
+    ) where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let tel_enabled = crate::blocking_telemetry::is_enabled();
+        let capture_hello =
+            tel_enabled && crate::blocking_telemetry::global().should_capture_hellos();
+        let nginx_http1 =
+            self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx;
+        let peer_ip = peer.ip().to_canonical();
+        let server_label = self
+            .config
+            .effective_server_header()
+            .unwrap_or("nginx")
+            .to_owned();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let captured_for_hs = captured.clone();
+        let handshake = tokio::select! {
+            biased;
+            _ = connections.drain.cancelled() => return,
+            result = timeout(Duration::from_secs(10), Box::pin(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut probe = vec![0u8; 512];
+                let n = stream.read(&mut probe).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "EOF before TLS ClientHello",
+                    ));
+                }
+                probe.truncate(n);
+                if capture_hello && let Ok(mut guard) = captured_for_hs.lock() {
+                    *guard = probe.clone();
+                }
+                if nginx_http1 && crate::nginx_parity::looks_like_plain_http(&probe) {
+                    let resp = crate::nginx_parity::format_nginx_error_http1(
+                        497,
+                        &server_label,
+                        false,
+                        true,
+                    );
+                    let _ = stream.write_all(&resp).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    return Ok(None);
+                }
+                let prefixed = PrefixStream {
+                    prefix: Bytes::from(probe),
+                    inner: stream,
+                };
+                let tls = acceptor.accept(prefixed).await?;
+                Ok(Some(tls))
+            })) => result,
+        };
+        match handshake {
+            Ok(Ok(Some(stream))) => {
+                if tel_enabled {
+                    crate::blocking_telemetry::global().record_handshake_complete(peer_ip);
+                }
+                let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                let result = if is_h2 {
+                    Box::pin(serve_http2_with_drain(
+                        stream,
+                        self,
+                        peer,
+                        true,
+                        connections,
+                    ))
+                    .await
+                } else if self.has_fast_https_proxy {
+                    Box::pin(crate::http1_proxy_fast::serve_connection_with_drain(
+                        stream,
+                        self,
+                        peer,
+                        true,
+                        connections,
+                    ))
+                    .await
+                } else {
+                    Box::pin(serve_http1_with_drain(
+                        stream,
+                        self,
+                        peer,
+                        true,
+                        connections,
+                    ))
+                    .await
+                };
+                log_connection_result(peer, result);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                if tel_enabled {
+                    let hello = captured.lock().ok().map(|g| g.clone());
+                    crate::blocking_telemetry::global().record_handshake_failed(
+                        peer_ip,
+                        crate::blocking_telemetry::HandshakeFailReason::from_io_error(&error),
+                        hello.as_deref(),
+                    );
+                }
+                self.handshake_log.failed(peer, error);
+            }
+            Err(_) => {
+                if tel_enabled {
+                    let hello = captured.lock().ok().map(|g| g.clone());
+                    crate::blocking_telemetry::global().record_handshake_failed(
+                        peer_ip,
+                        crate::blocking_telemetry::HandshakeFailReason::Timeout,
+                        hello.as_deref(),
+                    );
+                }
+                self.handshake_log.timeout(peer);
+            }
         }
     }
 }
@@ -5469,9 +5852,25 @@ pub(crate) async fn serve_http1_with_drain<I>(
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let io = TokioIo::new(io);
     let max_header_size = server.config.max_header_size;
+    let header_read_timeout = server.client_header_timeout();
+    let nginx_http1 = server.config.effective_http1_profile() == crate::config::Http1Profile::Nginx;
     let drain = connections.drain.clone();
+
+    if nginx_http1 {
+        return Box::pin(serve_http1_nginx_with_drain(
+            io,
+            server,
+            peer,
+            secure,
+            connections,
+            max_header_size,
+            header_read_timeout,
+        ))
+        .await;
+    }
+
+    let io = TokioIo::new(io);
     let session = Arc::new((server, connections, Peer::new(peer)?));
     let service = service_fn(move |request: Request<Incoming>| {
         let session = session.clone();
@@ -5487,8 +5886,10 @@ where
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(15))
         .max_buf_size(max_header_size);
+    if let Some(dur) = header_read_timeout {
+        builder.header_read_timeout(dur);
+    }
     let connection = builder.serve_connection(io, service).with_upgrades();
     tokio::pin!(connection);
     tokio::select! {
@@ -5497,6 +5898,93 @@ where
             connection.as_mut().graceful_shutdown();
             connection.await?;
         }
+    }
+    Ok(())
+}
+
+async fn serve_http1_nginx_with_drain<I>(
+    io: I,
+    server: Arc<Server>,
+    peer: SocketAddr,
+    secure: bool,
+    connections: crate::runtime::Connections,
+    max_header_size: usize,
+    header_read_timeout: Option<Duration>,
+) -> std::result::Result<(), BoxError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let drain = connections.drain.clone();
+    let server_label = server
+        .config
+        .effective_server_header()
+        .unwrap_or("nginx")
+        .to_owned();
+    let pending_heads: crate::nginx_parity::PendingHeadQueue = Default::default();
+    let heads_for_service = pending_heads.clone();
+    let wrapped =
+        crate::nginx_parity::NginxHttp1Stream::new(io, server_label.clone(), pending_heads);
+    let io = TokioIo::new(wrapped);
+    let session = Arc::new((server, connections, Peer::new(peer)?));
+    let service = service_fn(move |request: Request<Incoming>| {
+        let session = session.clone();
+        let heads = heads_for_service.clone();
+        Box::pin(async move {
+            let is_head = request.method() == Method::HEAD;
+            if let Ok(mut q) = heads.lock() {
+                q.push_back(is_head);
+            }
+            session
+                .0
+                .handle(request.map(Some), Some(&session.2), secure, &session.1)
+                .await
+        })
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .title_case_headers(true)
+        .auto_date_header(false)
+        .max_buf_size(max_header_size);
+    if let Some(dur) = header_read_timeout {
+        builder.header_read_timeout(dur);
+    }
+    let mut connection = builder.serve_connection(io, service).with_upgrades();
+    let res = tokio::select! {
+        result = &mut connection => result,
+        _ = drain.cancelled() => {
+            Pin::new(&mut connection).graceful_shutdown();
+            (&mut connection).await
+        }
+    };
+    if let Err(err) = res {
+        if err.is_timeout() || err.is_parse() || err.is_parse_too_large() {
+            use tokio::io::AsyncWriteExt;
+            if let Some(parts) = connection.into_parts() {
+                let wrapper = parts.io.into_inner();
+                if !wrapper.saw_response() {
+                    let code = if err.is_timeout() {
+                        408
+                    } else if err.is_parse_too_large() {
+                        494
+                    } else {
+                        400
+                    };
+                    let page = crate::nginx_parity::format_nginx_error_http1(
+                        code,
+                        &server_label,
+                        false,
+                        true,
+                    );
+                    let mut raw = wrapper.into_inner();
+                    let _ = raw.write_all(&page).await;
+                    let _ = raw.flush().await;
+                    let _ = raw.shutdown().await;
+                    return Ok(());
+                }
+            }
+        }
+        return Err(err.into());
     }
     Ok(())
 }
@@ -5669,7 +6157,6 @@ async fn serve_http2_ready<I>(
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let io = TokioIo::new(io);
     let max_header_size = server.config.max_header_size.min(u32::MAX as usize) as u32;
     let drain = connections.drain.clone();
     let h2_config = server.h2_config();
@@ -5688,7 +6175,7 @@ where
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
-        .adaptive_window(true)
+        .adaptive_window(h2_config.profile != crate::config::H2Profile::Nginx)
         .initial_stream_window_size(h2_config.initial_stream_window_size)
         .initial_connection_window_size(h2_config.initial_connection_window_size)
         .max_concurrent_streams(h2_config.max_concurrent_streams)
@@ -5699,6 +6186,26 @@ where
             .keep_alive_interval(interval)
             .keep_alive_timeout(h2_config.keepalive_timeout);
     }
+    if h2_config.profile == crate::config::H2Profile::Nginx {
+        let io = TokioIo::new(crate::nginx_parity::NginxH2PrefaceStream::new(
+            io,
+            h2_config.initial_connection_window_size,
+        ));
+        return Box::pin(async move {
+            let connection = builder.serve_connection(io, service);
+            tokio::pin!(connection);
+            tokio::select! {
+                result = &mut connection => result?,
+                _ = drain.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await?;
+                }
+            }
+            Ok(())
+        })
+        .await;
+    }
+    let io = TokioIo::new(io);
     let connection = builder.serve_connection(io, service);
     tokio::pin!(connection);
     tokio::select! {
@@ -6332,6 +6839,7 @@ pub struct UpstreamBody {
     progress: Option<Arc<UploadProgress>>,
     lease: Option<Box<crate::http1_pool::Lease>>,
     h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
+    telemetry: Option<Box<(IpAddr, u64)>>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     last_activity_ms: u64,
     done: bool,
@@ -6344,10 +6852,15 @@ fn upload_finished(progress: Option<&Arc<UploadProgress>>) -> bool {
 
 impl Drop for UpstreamBody {
     fn drop(&mut self) {
-        if !self.done
-            && let Some(p) = self.h2_permit.take()
-        {
-            p.mark_discard();
+        if !self.done {
+            if let Some(p) = self.h2_permit.take() {
+                p.mark_discard();
+            }
+            if let Some(t) = self.telemetry.take()
+                && t.1 > 0
+            {
+                crate::blocking_telemetry::global().record_tunnel_drop(t.0, t.1);
+            }
         }
     }
 }
@@ -6367,8 +6880,14 @@ impl hyper::body::Body for UpstreamBody {
         match Pin::new(&mut this.body).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 this.last_activity_ms = 0;
+                if let Some(t) = &mut this.telemetry
+                    && let Some(data) = frame.data_ref()
+                {
+                    t.1 = t.1.saturating_add(data.len() as u64);
+                }
                 if this.body.is_end_stream() {
                     this.done = true;
+                    this.telemetry = None;
                     this.sleep = None;
                     this.h2_permit = None;
                     if let Some(lease) = this.lease.take()
@@ -6479,6 +6998,7 @@ fn upstream_body(
     progress: Option<Arc<UploadProgress>>,
     mut lease: Option<Box<crate::http1_pool::Lease>>,
     h2_permit: Option<Arc<crate::h2c_pool::H2StreamPermit>>,
+    telemetry_ip: Option<IpAddr>,
 ) -> Body {
     if body.is_end_stream() {
         drop(body);
@@ -6496,6 +7016,7 @@ fn upstream_body(
         progress,
         lease,
         h2_permit,
+        telemetry: telemetry_ip.map(|ip| Box::new((ip, 0))),
         sleep: None,
         last_activity_ms: 0,
         done: false,
@@ -6628,11 +7149,104 @@ fn site_has_access_log_override(site: &Site) -> bool {
             .any(|(_, routes)| routes_have_access_log_override(routes))
 }
 
-fn site_effective_access_log(site: &Site, global_access_log: bool) -> bool {
-    if routes_have_access_log_override(&site.routes) {
+fn configure_tls_cipher_suites(provider: &mut rustls::crypto::CryptoProvider, config: &Config) {
+    let all_suites = std::mem::take(&mut provider.cipher_suites);
+    let find_suite =
+        |target: rustls::CipherSuite| all_suites.iter().find(|s| s.suite() == target).copied();
+
+    let pref = config.effective_tls_cipher_preference();
+    let default_tls13: Vec<rustls::SupportedCipherSuite> = match pref {
+        crate::config::TlsCipherPreference::Nginx => [
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+        ]
+        .into_iter()
+        .filter_map(find_suite)
+        .collect(),
+        _ => {
+            let mut suites: Vec<_> = all_suites
+                .iter()
+                .copied()
+                .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_)))
+                .collect();
+            if let Some(preferred) = pref.suite() {
+                suites.sort_by_key(|s| s.suite() != preferred);
+            }
+            suites
+        }
+    };
+
+    let default_tls12: Vec<rustls::SupportedCipherSuite> = match pref {
+        crate::config::TlsCipherPreference::Nginx => [
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ]
+        .into_iter()
+        .filter_map(find_suite)
+        .collect(),
+        _ => all_suites
+            .iter()
+            .copied()
+            .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(_)))
+            .collect(),
+    };
+
+    if config.tls_ciphers.is_empty() {
+        provider.cipher_suites.extend(default_tls13);
+        provider.cipher_suites.extend(default_tls12);
+        return;
+    }
+
+    let mut custom_tls13 = Vec::new();
+    let mut custom_tls12 = Vec::new();
+    for name in &config.tls_ciphers {
+        if let Some(suite_id) = crate::config::parse_tls_cipher_suite_name(name)
+            && let Some(supported) = find_suite(suite_id)
+        {
+            match supported {
+                rustls::SupportedCipherSuite::Tls13(_) => {
+                    if !custom_tls13
+                        .iter()
+                        .any(|s: &rustls::SupportedCipherSuite| s.suite() == suite_id)
+                    {
+                        custom_tls13.push(supported);
+                    }
+                }
+                rustls::SupportedCipherSuite::Tls12(_) => {
+                    if !custom_tls12
+                        .iter()
+                        .any(|s: &rustls::SupportedCipherSuite| s.suite() == suite_id)
+                    {
+                        custom_tls12.push(supported);
+                    }
+                }
+            }
+        }
+    }
+    provider.cipher_suites.extend(if custom_tls13.is_empty() {
+        default_tls13
+    } else {
+        custom_tls13
+    });
+    provider.cipher_suites.extend(if custom_tls12.is_empty() {
+        default_tls12
+    } else {
+        custom_tls12
+    });
+}
+
+fn site_can_fast_proxy(site: &Site, global_access_log: bool) -> bool {
+    if !site.routes.is_empty() {
+        // Route-level `access_log off` / `on` is checked per-request in resolve_fast_proxy_routes,
+        // so a single logged or unlogged route never disables the HTTP/1 fast path for the whole site.
         return true;
     }
-    site.config.access_log.unwrap_or(global_access_log)
+    !site.config.access_log.unwrap_or(global_access_log)
 }
 
 fn site_has_fast_proxy(site: &Site) -> bool {
@@ -6694,10 +7308,12 @@ fn resolve_fast_proxy_routes<'a>(
     raw_path: &str,
     direct_ip: IpAddr,
     client_ip: IpAddr,
+    initial_access_log: bool,
 ) -> Option<&'a Arc<ProxyHandler>> {
     let mut stack: Vec<(&'a [Route], bool)> = Vec::with_capacity(4);
     stack.push((routes, false));
     let mut cached_path: Option<Cow<'_, str>> = None;
+    let mut access_log = initial_access_log;
     while let Some((remaining, handled)) = stack.last_mut() {
         let Some((route, tail)) = remaining.split_first() else {
             stack.pop();
@@ -6740,6 +7356,9 @@ fn resolve_fast_proxy_routes<'a>(
             }
         }
         match &route.action {
+            Action::AccessLog(enabled) => {
+                access_log = *enabled;
+            }
             Action::Handle {
                 routes,
                 strip_prefix: None,
@@ -6751,7 +7370,7 @@ fn resolve_fast_proxy_routes<'a>(
                 stack.push((routes, false));
             }
             Action::Proxy(proxy) => {
-                return proxy.fast_http1_eligible.then_some(proxy);
+                return (!access_log && proxy.fast_http1_eligible).then_some(proxy);
             }
             _ => return None,
         }
@@ -8309,7 +8928,7 @@ mod tests {
             let config = Config {
                 h2_keepalive_interval_secs: interval,
                 h2_keepalive_timeout_secs: 2,
-                h2_max_frame_size: 32_768,
+                h2_max_frame_size: Some(32_768),
                 ..Config::default()
             };
             let server = Arc::new(Server::new(config).unwrap());
@@ -11731,7 +12350,8 @@ http://custom-ca.test {{
             .unwrap()
             .clone();
 
-        // 1) tls_alpn_mode nginx (default): unknown ALPN succeeds without alert & yields no ALPN
+        // 1) tls_alpn_mode nginx: rejects unknown ALPN with no_application_protocol alert
+        //    (matching nginx 1.21.4+), succeeds without ALPN, and negotiates http/1.0 & http/0.9.
         let nginx_acceptor =
             build_acceptor("tls_alpn_mode nginx\n tls_min_version 1.3\n tls_session_tickets off")
                 .await;
@@ -11747,15 +12367,53 @@ http://custom-ca.test {{
             client_cfg.alpn_protocols = vec![b"unknown-probe-alpn".to_vec()];
             let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
             let sni = rustls::pki_types::ServerName::try_from("probe.example.test").unwrap();
+            assert!(
+                conn.connect(sni, client_io).await.is_err(),
+                "nginx ALPN mode must send no_application_protocol on unknown ALPN"
+            );
+            let _ = srv.await;
+        }
+        {
+            let nginx_acceptor = build_acceptor("tls_alpn_mode nginx").await;
+            for proto in [b"http/1.0".as_slice(), b"http/0.9".as_slice()] {
+                let (client_io, server_io) = tokio::io::duplex(16384);
+                let acc = nginx_acceptor.clone();
+                let srv = tokio::spawn(async move { acc.accept(server_io).await });
+                let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(DangerousSkipVerify(
+                        provider.clone(),
+                    )))
+                    .with_no_client_auth();
+                client_cfg.alpn_protocols = vec![proto.to_vec()];
+                let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+                let sni = rustls::pki_types::ServerName::try_from("probe.example.test").unwrap();
+                let tls = conn.connect(sni, client_io).await.unwrap();
+                assert_eq!(tls.get_ref().1.alpn_protocol(), Some(proto));
+                assert!(srv.await.unwrap().is_ok());
+            }
+        }
+        // 1b) tls_alpn_mode permissive: unknown ALPN succeeds without alert & yields no ALPN
+        let permissive_acceptor = build_acceptor("tls_alpn_mode permissive").await;
+        {
+            let (client_io, server_io) = tokio::io::duplex(16384);
+            let srv = tokio::spawn(async move { permissive_acceptor.accept(server_io).await });
+            let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(DangerousSkipVerify(provider.clone())))
+                .with_no_client_auth();
+            client_cfg.alpn_protocols = vec![b"unknown-probe-alpn".to_vec()];
+            let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let sni = rustls::pki_types::ServerName::try_from("probe.example.test").unwrap();
             let tls = conn
                 .connect(sni, client_io)
                 .await
-                .expect("nginx ALPN mode must not abort on unknown ALPN");
+                .expect("permissive ALPN mode must not abort on unknown ALPN");
             assert_eq!(tls.get_ref().1.alpn_protocol(), None);
-            assert_eq!(
-                tls.get_ref().1.protocol_version(),
-                Some(rustls::ProtocolVersion::TLSv1_3)
-            );
             assert!(srv.await.unwrap().is_ok());
         }
 
@@ -11885,6 +12543,87 @@ http://s3.test {
         assert!(
             !secret_log,
             "access_log off on secret route must disable logging"
+        );
+    }
+
+    #[test]
+    fn route_access_log_override_preserves_http1_fast_path_for_unlogged_routes() {
+        let config = crate::caddyfile::parse(
+            r#"
+{
+    access_log off
+}
+http://fast.test:8080 {
+    @logged path /audit/*
+    handle @logged {
+        access_log on
+        reverse_proxy http://127.0.0.1:9001
+    }
+    reverse_proxy http://127.0.0.1:9002
+}
+"#,
+        )
+        .unwrap();
+        let server = Server::new(config).unwrap();
+        assert!(
+            server.has_fast_http_proxy,
+            "site with a single access_log-on route must keep fast HTTP/1 proxy enabled"
+        );
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(
+            server
+                .resolve_fast_proxy("fast.test", "GET", "/normal", false, ip, ip)
+                .is_some(),
+            "unlogged route must use fast HTTP/1 proxy"
+        );
+        assert!(
+            server
+                .resolve_fast_proxy("fast.test", "GET", "/audit/hit", false, ip, ip)
+                .is_none(),
+            "logged route must fall back to hyper so access_log is emitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_and_request_future_sizes_stay_bounded() {
+        let config = crate::caddyfile::parse("http://size.test:8080 { respond ok }").unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let conns = crate::runtime::Connections::default();
+        let (io, _other) = tokio::io::duplex(64);
+        let req = Request::builder()
+            .uri("/")
+            .header(HOST, "size.test")
+            .body(None)
+            .unwrap();
+        let handle_fut = server.handle(req, None, false, &conns);
+        let handle_size = std::mem::size_of_val(&handle_fut);
+        drop(handle_fut);
+
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone();
+        let rc = rcgen::generate_simple_self_signed(vec!["size.test".to_owned()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rc.signing_key.serialize_der().into());
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![rc.cert.der().clone()], key)
+            .unwrap();
+        let acceptor = HttpTlsAcceptor::new(Arc::new(tls_cfg), TlsAlpnMode::Strict);
+        let tls_fut = server.clone().serve_tls(io, peer, acceptor, conns);
+        let tls_size = std::mem::size_of_val(&tls_fut);
+        drop(tls_fut);
+
+        eprintln!("future sizes: handle={handle_size}B serve_tls={tls_size}B");
+        assert!(
+            tls_size <= 3584,
+            "serve_tls future regressed to {tls_size} bytes (limit 3584)"
+        );
+        assert!(
+            handle_size <= 2048,
+            "Server::handle future regressed to {handle_size} bytes (limit 2048)"
         );
     }
 }

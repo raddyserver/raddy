@@ -4,6 +4,38 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.9] - 2026-12-17
+
+### Added
+
+- **Full nginx wire-parity profile (`profile nginx-1.28-openssl-3`, `src/nginx_parity.rs`, `src/config.rs`, `src/server.rs`, `src/http1_proxy_fast.rs`)**:
+  - Added composite global `profile nginx-1.28-openssl-3` (plus individual knobs `http1_profile nginx`, `server_header <value|off>`, `client_header_timeout <dur|off>`, `keepalive_timeout <dur|off>`, `tls_ciphers <suites...>`, and `tls_prefer_server_ciphers on|off`).
+  - **HTTP/1.1 nginx parity (A3)**: Canonical Title-Case header names, exact nginx header order (`Server`, `Date`, `Content-Type`, `Content-Length`, `Last-Modified`, `Connection`, `ETag`, `Transfer-Encoding`, then custom/`add_header` headers), `Server: nginx` on `respond`, catchall, and proxied responses, byte-identical nginx HTML error pages (`400`, `404`, `408`, `413`, `414`, `494`, and `497` for plain HTTP on an HTTPS port), and immediate TCP close after `400` (including missing-`Host` `400` and malformed requests).
+  - **HTTP/2 nginx wire preface parity (A4)**: `NginxH2PrefaceStream` strips hyper's extra `SETTINGS_MAX_HEADER_LIST_SIZE` (ID 6), defaults `h2_profile nginx` to `3=128, 4=65536, 5=16777215` with `WINDOW_UPDATE 2147418112` (`initial_connection_window_size = 2147483647`), and emits frames in exact nginx order `SETTINGS → WINDOW_UPDATE → SETTINGS ACK` before switching to zero-copy passthrough.
+  - **TLS 1.2 & TLS 1.3 server cipher preference ordering (A5)**: Added `tls_cipher_preference nginx` (OpenSSL 3 / nginx ordering: TLS 1.3 `AES_256_GCM → CHACHA20 → AES_128_GCM`; TLS 1.2 `ECDHE-ECDSA-AES128-GCM → ECDHE-RSA-AES128-GCM → AES256 → CHACHA20`), explicit `tls_ciphers` (OpenSSL colon-separated or space-separated list), and `tls_prefer_server_ciphers on|off`.
+  - **Automated nginx-vs-Raddy side-by-side wire diff harness (`tests/nginx_parity.py`, `.github/workflows/ci.yml`)**: Runs real `nginx` alongside `raddy` in CI and compares HTTP/1.1 responses, error pages, ALPN behavior, catchall/SNI handling, and HTTP/2 preface frames byte-for-byte.
+- **Server-side blocking & censorship telemetry (`blocking_telemetry`, `src/blocking_telemetry.rs`, `deploy/prometheus-blocking-alerts.yml`)**:
+  - Added privacy-preserving `/24` (IPv4) / `/48` (IPv6) and local MaxMind DB v2 ASN lookup (`asn_db <path.mmdb>`, pure-Rust zero-network reader) with bounded-cardinality top-N ASN + `other` Prometheus metrics: `raddy_tls_handshakes_started_total`, `raddy_tls_handshakes_completed_total`, `raddy_tls_handshakes_failed_total{reason=rst|eof|timeout|alert|other}`, `raddy_tunnel_drops_small_total{bucket=under_14k|14k_64k|over_64k}`, and `raddy_tunnel_ttfb_seconds` histogram.
+  - Added optional failed-`ClientHello` ring buffer (`failed_hello_ring <N>`) exposed at `/debug/failed-hellos` and subnet summary at `/debug/blocking` (never storing full client IPs), plus ready-to-use Prometheus alert rules in `deploy/prometheus-blocking-alerts.yml`.
+- **Zero-downtime binary upgrade via `SIGUSR2` (`src/runtime.rs`, `src/main.rs`, `src/metrics.rs`)**:
+  - Retains active listener and metrics sockets so `SIGUSR2` duplicates FDs (clearing `FD_CLOEXEC`), passes `RADDY_INHERITED_FDS` + readiness pipe `RADDY_UPGRADE_READY_FD` to the replacement binary, automatically rolls back if the child fails within `upgrade_timeout` (default `30s`), and drains existing long-lived tunnels in the old process up to `upgrade_drain_timeout` (default `3600s`) without breaking active connections, exporting `raddy_draining_connections`.
+- **Layer 4 HAProxy bridge replacement (`src/stream.rs`, `src/metrics.rs`, `src/caddyfile/builder.rs`)**:
+  - Added Layer 4 `lb_policy round_robin | least_conn | lowest_latency | ip_hash`, EWMA connect/probe latency tracking, active `tcp | tls | xhttp` health probes (`health_check_type`, `health_tls_sni`, `health_http_path`, `health_rise`, `health_fall`, enabled even for single-upstream routes), and per-backend Prometheus metrics (`raddy_l4_backend_healthy`, `raddy_l4_backend_active_connections`, `raddy_l4_backend_connections_total`, `raddy_l4_backend_dial_errors_total`, `raddy_l4_backend_latency_ms`).
+- **Automated CHANGELOG extraction in GitHub Releases (`.github/workflows/release.yml`, A7)**: Release descriptions are now populated directly from the matching `CHANGELOG.md` section.
+
+### Fixed
+
+- **Fixed inverted `tls_alpn_mode nginx` behavior & restored `strict` default (A1, `src/server.rs`, `src/config.rs`)**: `tls_alpn_mode nginx` now sends fatal `no_application_protocol` on unknown ALPN (matching nginx 1.21.4+), accepts `http/1.0` and `http/0.9`, and uses `TlsAcceptor` directly without `LazyConfigAcceptor`. The previous unknown-ALPN fallback is preserved as `tls_alpn_mode permissive`, and default returns to `strict` (rc.7 behavior).
+- **Fixed `rc.8` 1,500-tunnel memory regression and tightened per-tunnel future sizes (A2/B5, `src/server.rs`, `src/h2c_pool.rs`, `src/stream.rs`)**:
+  - Removed `LazyConfigAcceptor` from the default TLS accept path, boxed the TLS handshake and cold HTTP/HTTPS/stream branches, unified `Server::handle`'s dual `handle_inner` await points (shrinking `Server::handle` from 18.6 KiB to 1.2 KiB in debug builds), and tightened `Exclusive` `h2c` client defaults (`max_concurrent_reset_streams(1)`, `max_pending_accept_reset_streams(1)`, `max_send_buf_size(256 KiB)`).
+  - Added future-size regression guard tests in `src/server.rs` and `src/runtime.rs`.
+- **Fixed A6 code-review items (`src/server.rs`, `src/h2c_pool.rs`, `src/caddyfile/builder.rs`, `src/config.rs`)**:
+  - **Pooled TLS connections to HTTPS upstreams with `tls_server_name` (A6.1)**: Replaced per-request TCP+TLS dialing with a bounded per-SNI `hyper_rustls::FixedServerNameResolver` client pool (128 entries).
+  - **Configurable stale-keepalive `h2c` GET retry (A6.2)**: Added `h2c_retry_stale_get on|off` globally and per `reverse_proxy` / `transport http` (keeping RFC 9113 `REFUSED_STREAM` retries active).
+  - **Fixed `log_level <filter>` parsing (A6.3)**: `log_level` now validates full `tracing_subscriber::EnvFilter` expressions (e.g., `raddy=debug,hyper=warn`) in both Caddyfile and JSON config validation.
+  - **Preserved HTTP/1 fast path when a route sets `access_log` (A6.4)**: `resolve_fast_proxy_routes` tracks per-route `access_log` state instead of disabling the HTTP/1 fast path site-wide; `static_site` and `resolve_fast_proxy` now also honor site-level `access_log` overrides accurately.
+  - **Expanded wire-level integration tests (`tests/v06_rc9_parity.py`)**: Covers ALPN modes, HTTP/1.1 nginx headers/errors, HTTP/2 SETTINGS & frame order, TLS 1.2/1.3 cipher selection, `tls_session_tickets off` on the wire, catchall + L4 passthrough on the same port, per-SNI TLS pooling, `h2c_retry_stale_get` on/off, `blocking_telemetry`, `SIGUSR2` upgrade, and L4 active-probe failover.
+
 ## [0.6.0-rc.8] - 2026-12-15
 
 ### Added

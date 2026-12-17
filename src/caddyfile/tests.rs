@@ -478,23 +478,23 @@ fn rejects_unsupported_or_ambiguous_http_routes() {
 fn parses_global_tls_cipher_preference_and_defaults_to_auto() {
     let default = parse(":8080 { reverse_proxy localhost:9000 }").unwrap();
     assert_eq!(
-        default.tls_cipher_preference,
+        default.effective_tls_cipher_preference(),
         crate::config::TlsCipherPreference::Auto
     );
     let client = parse("{ tls_cipher_preference client }\n:8080 { respond ok }").unwrap();
     assert_eq!(
-        client.tls_cipher_preference,
+        client.effective_tls_cipher_preference(),
         crate::config::TlsCipherPreference::Client
     );
     let chacha = parse("{ tls_cipher_preference chacha20 }\n:8080 { respond ok }").unwrap();
     assert_eq!(
-        chacha.tls_cipher_preference,
+        chacha.effective_tls_cipher_preference(),
         crate::config::TlsCipherPreference::Chacha20
     );
     let config =
         parse("{ tls_cipher_preference aes128 }\n:8080 { reverse_proxy localhost:9000 }").unwrap();
     assert_eq!(
-        config.tls_cipher_preference,
+        config.effective_tls_cipher_preference(),
         crate::config::TlsCipherPreference::Aes128
     );
     let round_trip: crate::config::Config =
@@ -1376,7 +1376,7 @@ http://example.test:8080 {
     .unwrap();
     assert_eq!(config.h2_keepalive_interval_secs, Some(30));
     assert_eq!(config.h2_keepalive_timeout_secs, 15);
-    assert_eq!(config.h2_max_frame_size, 32768);
+    assert_eq!(config.effective_h2_max_frame_size(), 32768);
     assert_eq!(
         config.trusted_proxies,
         ["cloudflare", "10.0.0.0/8", "private_ranges"]
@@ -2715,12 +2715,15 @@ https://decoy.example.test:8443 {
     assert_eq!(cfg.log_level.as_deref(), Some("warn"));
     assert_eq!(cfg.tls_min_version, crate::config::TlsMinVersion::Tls13);
     assert!(!cfg.tls_session_tickets);
-    assert_eq!(cfg.tls_alpn_mode, crate::config::TlsAlpnMode::Nginx);
+    assert_eq!(
+        cfg.effective_tls_alpn_mode(),
+        crate::config::TlsAlpnMode::Nginx
+    );
     assert!(cfg.tcp_keepalive.enabled);
     assert_eq!(cfg.tcp_keepalive.idle_secs, 300);
     assert_eq!(cfg.tcp_keepalive.interval_secs, 30);
     assert_eq!(cfg.tcp_keepalive.retries, 4);
-    assert_eq!(cfg.h2_profile, crate::config::H2Profile::Nginx);
+    assert_eq!(cfg.effective_h2_profile(), crate::config::H2Profile::Nginx);
     assert_eq!(cfg.effective_h2_max_concurrent_streams(), 256);
     assert_eq!(cfg.effective_h2_initial_stream_window_size(), 256 * 1024);
     assert_eq!(
@@ -2766,13 +2769,14 @@ https://decoy.example.test:8443 {
             .unwrap();
     assert!(!nginx_profile.tcp_keepalive.enabled);
     assert_eq!(nginx_profile.effective_h2_max_concurrent_streams(), 128);
+    assert_eq!(nginx_profile.effective_h2_max_frame_size(), 16_777_215);
     assert_eq!(
         nginx_profile.effective_h2_initial_stream_window_size(),
         64 * 1024
     );
     assert_eq!(
         nginx_profile.effective_h2_initial_connection_window_size(),
-        1024 * 1024
+        2_147_483_647
     );
 
     // Reject conflicting tls_insecure_skip_verify + tls_trusted_ca_certs

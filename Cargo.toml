@@ -1,6 +1,6 @@
 [package]
 name = "raddy"
-version = "0.6.0-rc.8"
+version = "0.6.0-rc.9"
 edition = "2024"
 rust-version = "1.94"
 description = "High-performance HTTPS reverse proxy, static file server, Layer 4 TLS/TCP proxy, native WAF, and rate limiter with automatic ACME HTTP-01, Cloudflare, and HostUp DNS-01"

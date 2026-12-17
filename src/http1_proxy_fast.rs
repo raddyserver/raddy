@@ -529,6 +529,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let max_header_size = server.max_header_size();
+    let nginx_http1 = server.http1_profile() == crate::config::Http1Profile::Nginx;
+    let server_header = server.server_header();
+    let client_header_timeout = server
+        .client_header_timeout()
+        .unwrap_or(CLIENT_HEADER_TIMEOUT);
+    let client_idle_timeout = server.keepalive_timeout().unwrap_or(CLIENT_IDLE_TIMEOUT);
     let direct_ip = peer.ip().to_canonical();
     let mut down_read = BytesMut::with_capacity(2048);
     let mut up_write = BytesMut::new();
@@ -557,29 +563,49 @@ where
         }
 
         // Read until complete HTTP/1.1 request headers are buffered.
-        let parsed = match read_request_headers(
+        let read_result = read_request_headers(
             &mut stream,
             &mut down_read,
             &mut header_spans,
             &mut held,
             max_header_size,
+            client_header_timeout,
+            client_idle_timeout,
             drain,
         )
-        .await?
-        {
-            ReadHead::Closed => {
+        .await;
+        let parsed = match read_result {
+            Ok(ReadHead::Closed) => {
                 if let Some(h) = held.take() {
                     h.release();
                 }
                 return Ok(FastExit::Done);
             }
-            ReadHead::Delegate => {
+            Ok(ReadHead::Delegate) => {
                 if let Some(h) = held.take() {
                     h.release();
                 }
                 return Ok(FastExit::Delegate(stream, down_read.freeze()));
             }
-            ReadHead::Ready(meta) => meta,
+            Ok(ReadHead::Ready(meta)) => meta,
+            Err(err) if nginx_http1 && err.kind() == io::ErrorKind::TimedOut => {
+                if let Some(h) = held.take() {
+                    h.release();
+                }
+                let _ = write_error_response(
+                    &mut stream,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request timed out\n",
+                    false,
+                    true,
+                    true,
+                    server_header,
+                )
+                .await;
+                let _ = timeout(WRITE_TIMEOUT, stream.shutdown()).await;
+                return Ok(FastExit::Done);
+            }
+            Err(err) => return Err(err.into()),
         };
 
         // Resolve client IP (when trusted_proxies is configured) and target route/proxy.
@@ -763,12 +789,15 @@ enum ReadHead {
     Ready(ParsedRequest),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_request_headers<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
     header_spans: &mut Vec<HeaderSpan>,
     held: &mut Option<HeldUpstream>,
     max_header_size: usize,
+    client_header_timeout: Duration,
+    client_idle_timeout: Duration,
     drain: &CancellationToken,
 ) -> io::Result<ReadHead> {
     let mut header_deadline: Option<Instant> = None;
@@ -790,7 +819,7 @@ async fn read_request_headers<S: AsyncRead + Unpin>(
                         return Ok(ReadHead::Delegate);
                     }
                     if header_deadline.is_none() {
-                        header_deadline = Some(Instant::now() + CLIENT_HEADER_TIMEOUT);
+                        header_deadline = Some(Instant::now() + client_header_timeout);
                     }
                 }
             }
@@ -800,7 +829,15 @@ async fn read_request_headers<S: AsyncRead + Unpin>(
             buf.reserve(4096);
         }
 
-        let n = read_downstream_next(stream, buf, held, header_deadline, drain).await?;
+        let n = read_downstream_next(
+            stream,
+            buf,
+            held,
+            header_deadline,
+            client_idle_timeout,
+            drain,
+        )
+        .await?;
         if n == 0 {
             if buf.is_empty() {
                 return Ok(ReadHead::Closed);
@@ -815,6 +852,7 @@ async fn read_downstream_next<S: AsyncRead + Unpin>(
     buf: &mut BytesMut,
     held: &mut Option<HeldUpstream>,
     header_deadline: Option<Instant>,
+    client_idle_timeout: Duration,
     drain: &CancellationToken,
 ) -> io::Result<usize> {
     // Fast path: try one non-blocking read before arming any idle/header timer.
@@ -832,7 +870,7 @@ async fn read_downstream_next<S: AsyncRead + Unpin>(
 
     let wait_dur = match header_deadline {
         Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-        None => CLIENT_IDLE_TIMEOUT,
+        None => client_idle_timeout,
     };
     if wait_dur.is_zero() {
         if header_deadline.is_some() {
@@ -1433,6 +1471,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         resp,
                         stream_idle_timeout,
                         close_downstream,
+                        server.http1_profile() == crate::config::Http1Profile::Nginx,
+                        server.server_header(),
                     )
                     .await;
                 }
@@ -1449,6 +1489,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         "upstream request timed out\n",
                         is_head,
                         close_downstream,
+                        server.http1_profile() == crate::config::Http1Profile::Nginx,
+                        server.server_header(),
                     )
                     .await?;
                     return Ok(if close_downstream {
@@ -1477,6 +1519,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    let nginx_http1 = server.http1_profile() == crate::config::Http1Profile::Nginx;
+    let server_header = server.server_header();
     if let Some((upstream, err)) = last_error {
         warn!(upstream = %upstream.authority_str(), error = %err, "upstream request failed");
         write_error_response(
@@ -1485,6 +1529,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             "upstream request failed\n",
             is_head,
             close_downstream,
+            nginx_http1,
+            server_header,
         )
         .await?;
     } else if !any_healthy {
@@ -1497,6 +1543,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             "no healthy upstream available\n",
             is_head,
             close_downstream,
+            nginx_http1,
+            server_header,
         )
         .await?;
     }
@@ -1972,6 +2020,7 @@ fn parse_upstream_response(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_downstream_response_headers(
     out: &mut BytesMut,
     buf: &[u8],
@@ -1980,6 +2029,8 @@ fn format_downstream_response_headers(
     site_headers: &HeaderMap,
     header_down: &[HeaderOperation],
     close_downstream: bool,
+    nginx_http1: bool,
+    server_header: Option<&str>,
 ) {
     out.clear();
     out.extend_from_slice(b"HTTP/1.1 ");
@@ -2002,6 +2053,128 @@ fn format_downstream_response_headers(
     let has_down = !header_down.is_empty();
     let check_cl = resp.status == 204 || resp.duplicate_content_length;
     let mut emitted_cl = false;
+
+    if nginx_http1 {
+        type HeaderEntry<'a> = (std::borrow::Cow<'a, [u8]>, std::borrow::Cow<'a, [u8]>);
+        let mut collected: Vec<HeaderEntry<'_>> = Vec::with_capacity(header_spans.len() + 4);
+        let mut has_server = false;
+        let mut has_date = false;
+        for &(name_span, val_span) in header_spans {
+            let name = slice(buf, name_span);
+            if is_standard_hop_by_hop(name) {
+                continue;
+            }
+            if check_cl && name.eq_ignore_ascii_case(b"content-length") {
+                if resp.status == 204 || emitted_cl {
+                    continue;
+                }
+                emitted_cl = true;
+            }
+            if resp.custom_hop_len > 0
+                && (resp.custom_hop[..resp.custom_hop_len]
+                    .iter()
+                    .any(|&span| slice(buf, span).eq_ignore_ascii_case(name))
+                    || resp
+                        .extra_custom_hop
+                        .iter()
+                        .any(|&span| slice(buf, span).eq_ignore_ascii_case(name)))
+            {
+                continue;
+            }
+            if has_site
+                && let Ok(hdr_name) = http::HeaderName::from_bytes(name)
+                && site_headers.contains_key(&hdr_name)
+            {
+                continue;
+            }
+            if has_down && header_op_suppresses(header_down, name) {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(b"server") {
+                has_server = true;
+            } else if name.eq_ignore_ascii_case(b"date") {
+                has_date = true;
+            }
+            collected.push((
+                crate::nginx_parity::canonical_http1_header_name(name),
+                std::borrow::Cow::Borrowed(slice(buf, val_span)),
+            ));
+        }
+        if has_site {
+            for (name, value) in site_headers {
+                let raw = name.as_str().as_bytes();
+                if has_down && header_op_suppresses(header_down, raw) {
+                    continue;
+                }
+                if raw.eq_ignore_ascii_case(b"server") {
+                    has_server = true;
+                } else if raw.eq_ignore_ascii_case(b"date") {
+                    has_date = true;
+                }
+                collected.push((
+                    crate::nginx_parity::canonical_http1_header_name(raw),
+                    std::borrow::Cow::Borrowed(value.as_bytes()),
+                ));
+            }
+        }
+        if has_down {
+            for op in header_down {
+                if let Some(HeaderOpValue::Static(value)) = op.value() {
+                    let raw = op.name().as_str().as_bytes();
+                    if raw.eq_ignore_ascii_case(b"server") {
+                        has_server = true;
+                    } else if raw.eq_ignore_ascii_case(b"date") {
+                        has_date = true;
+                    }
+                    collected.push((
+                        crate::nginx_parity::canonical_http1_header_name(raw),
+                        std::borrow::Cow::Borrowed(value.as_bytes()),
+                    ));
+                }
+            }
+        }
+        if !has_server
+            && let Some(srv) = server_header
+            && !srv.is_empty()
+        {
+            collected.push((
+                std::borrow::Cow::Borrowed(b"Server"),
+                std::borrow::Cow::Borrowed(srv.as_bytes()),
+            ));
+        }
+        if !has_date {
+            let date = httpdate::fmt_http_date(std::time::SystemTime::now());
+            collected.push((
+                std::borrow::Cow::Borrowed(b"Date"),
+                std::borrow::Cow::Owned(date.into_bytes()),
+            ));
+        }
+        if matches!(resp.body_mode, RespBodyMode::Chunked) {
+            collected.push((
+                std::borrow::Cow::Borrowed(b"Transfer-Encoding"),
+                std::borrow::Cow::Borrowed(b"chunked"),
+            ));
+        }
+        collected.push((
+            std::borrow::Cow::Borrowed(b"Connection"),
+            std::borrow::Cow::Borrowed(if close_downstream {
+                b"close".as_slice()
+            } else {
+                b"keep-alive".as_slice()
+            }),
+        ));
+        collected.sort_by_key(|(name, _)| crate::nginx_parity::nginx_header_rank(name));
+        for (name, val) in &collected {
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(val);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        return;
+    }
+
+    let mut has_server = false;
     for &(name_span, val_span) in header_spans {
         let name = slice(buf, name_span);
         if is_standard_hop_by_hop(name) {
@@ -2033,6 +2206,9 @@ fn format_downstream_response_headers(
         if has_down && header_op_suppresses(header_down, name) {
             continue;
         }
+        if name.eq_ignore_ascii_case(b"server") {
+            has_server = true;
+        }
         out.extend_from_slice(name);
         out.extend_from_slice(b": ");
         out.extend_from_slice(slice(buf, val_span));
@@ -2044,6 +2220,9 @@ fn format_downstream_response_headers(
             if has_down && header_op_suppresses(header_down, name.as_str().as_bytes()) {
                 continue;
             }
+            if name.as_str().eq_ignore_ascii_case("server") {
+                has_server = true;
+            }
             out.extend_from_slice(name.as_str().as_bytes());
             out.extend_from_slice(b": ");
             out.extend_from_slice(value.as_bytes());
@@ -2053,12 +2232,23 @@ fn format_downstream_response_headers(
     if has_down {
         for op in header_down {
             if let Some(HeaderOpValue::Static(value)) = op.value() {
+                if op.name().as_str().eq_ignore_ascii_case("server") {
+                    has_server = true;
+                }
                 out.extend_from_slice(op.name().as_str().as_bytes());
                 out.extend_from_slice(b": ");
                 out.extend_from_slice(value.as_bytes());
                 out.extend_from_slice(b"\r\n");
             }
         }
+    }
+    if !has_server
+        && let Some(srv) = server_header
+        && !srv.is_empty()
+    {
+        out.extend_from_slice(b"server: ");
+        out.extend_from_slice(srv.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
     if matches!(resp.body_mode, RespBodyMode::Chunked) {
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
@@ -2084,6 +2274,8 @@ async fn relay_response<S: AsyncWrite + Unpin>(
     resp: ParsedResponse,
     stream_idle_timeout: Option<Duration>,
     mut close_downstream: bool,
+    nginx_http1: bool,
+    server_header: Option<&str>,
 ) -> Result<ExchangeOutcome, BoxError> {
     if matches!(resp.body_mode, RespBodyMode::CloseDelimited) {
         close_downstream = true;
@@ -2107,6 +2299,8 @@ async fn relay_response<S: AsyncWrite + Unpin>(
         site_headers,
         header_down,
         close_downstream,
+        nginx_http1,
+        server_header,
     );
     up_read.advance(resp.header_len);
 
@@ -2517,8 +2711,16 @@ async fn write_error_response<S: AsyncWrite + Unpin>(
     body: &str,
     is_head: bool,
     close: bool,
+    nginx_http1: bool,
+    server_header: Option<&str>,
 ) -> io::Result<()> {
     crate::metrics::global().record_http_status(status.as_u16());
+    if nginx_http1 {
+        let label = server_header.unwrap_or("nginx");
+        let msg =
+            crate::nginx_parity::format_nginx_error_http1(status.as_u16(), label, is_head, close);
+        return write_all_flush(downstream, &msg).await;
+    }
     let reason = status.canonical_reason().unwrap_or("");
     let conn = if close { "connection: close\r\n" } else { "" };
     let payload = if is_head { "" } else { body };
@@ -2708,6 +2910,8 @@ mod tests {
             &HeaderMap::new(),
             &[],
             false,
+            false,
+            None,
         );
         let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
         assert_eq!(text.matches("content-length:").count(), 1, "{text}");
@@ -2726,6 +2930,8 @@ mod tests {
             &HeaderMap::new(),
             &[],
             false,
+            false,
+            None,
         );
         let text_204 = String::from_utf8_lossy(&out).to_ascii_lowercase();
         assert!(!text_204.contains("content-length:"), "{text_204}");
@@ -2754,6 +2960,8 @@ mod tests {
             &HeaderMap::new(),
             &[],
             false,
+            false,
+            None,
         );
         let big_out = String::from_utf8_lossy(&out).to_ascii_lowercase();
         for name in &hop_names {

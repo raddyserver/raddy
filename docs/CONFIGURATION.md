@@ -65,16 +65,22 @@ A named HTTPS site without PEM files or a Cloudflare token uses **ACME HTTP-01**
 
 ### Inbound HTTPS TLS, catchall SNI, and probe parity
 
+- **`profile default | nginx-1.28-openssl-3` (default `default`):** Composite wire-parity preset. `nginx-1.28-openssl-3` configures `tls_alpn_mode nginx`, `tls_cipher_preference nginx` (`tls_prefer_server_ciphers on`), `http1_profile nginx` (`Server: nginx`, Title-Case headers in nginx order, byte-identical nginx HTML `400`/`404`/`408`/`413`/`414`/`494`/`497` error pages, TCP close after `400`), `h2_profile nginx` (`SETTINGS 3=128, 4=65536, 5=16777215` without ID 6 and `SETTINGS → WINDOW_UPDATE(2147418112) → SETTINGS ACK` frame order), `client_header_timeout 60s`, and `keepalive_timeout 75s`. Any individual knob can still be overridden explicitly.
 - **`tls_cipher_preference` (default `auto`):**
-  - On **x86-64**, `auto` prefers ChaCha20-Poly1305 when AES-NI and PCLMULQDQ are not both available; otherwise it honors the client's cipher order.
-  - On **aarch64**, `auto` prefers ChaCha20-Poly1305 when AES and PMULL are not both available; otherwise it honors the client's cipher order.
-  - On other architectures, `auto` honors the client's cipher order.
-  - Set `client`, `chacha20`, or `aes128` to override the automatic selection. An explicit server preference puts that TLS 1.3 suite first while retaining other supported suites as fallback.
+  - On **x86-64** and **aarch64**, `auto` prefers ChaCha20-Poly1305 when hardware AES+PMULL/PCLMULQDQ is absent; otherwise honors client order.
+  - Set `client`, `chacha20`, `aes128`, or `nginx` (OpenSSL 3 / nginx ordering for both TLS 1.3 and TLS 1.2).
+  - Use **`tls_ciphers <suite1:suite2...>`** and **`tls_prefer_server_ciphers on | off`** to define an explicit server-preferred TLS 1.2 / TLS 1.3 cipher suite order.
 - **`tls_min_version 1.2 | 1.3` (default `1.2`):** Set `tls_min_version 1.3` to disable TLS 1.2 completely.
 - **`tls_session_tickets on | off` (default `on`):** Set `off` to disable TLS 1.3 `NewSessionTicket` messages and TLS 1.2 session resumption (matching `nginx` `ssl_session_tickets off`).
-- **`tls_alpn_mode nginx | strict` (default `nginx`):** In `nginx` mode, clients presenting an unknown ALPN list complete the TLS handshake without a fatal `no_application_protocol` alert and fall back to HTTP/1.1; set `strict` for RFC 7301 ALPN rejection.
+- **`tls_alpn_mode strict | nginx | permissive` (default `strict`):** Both `strict` and `nginx` send a fatal `no_application_protocol` alert on unknown ALPN lists and succeed when the client sends no ALPN (matching nginx 1.21.4+); `nginx` additionally accepts `http/1.0` and `http/0.9`. Set `permissive` to accept unknown ALPN lists without an alert and fall back to HTTP/1.1.
+- **HTTP/1 parity & timeouts:** `http1_profile default | nginx`, `server_header <value|off>`, `client_header_timeout <dur|off>`, `keepalive_timeout <dur|off>`, and `h2c_retry_stale_get on | off` (global and per-`reverse_proxy`).
 - **Catchall TLS fallback (`https://*` / `https://*:443`):** Adding a `*` HTTPS site with a PEM certificate (`tls cert.pem key.pem`) serves that certificate and response (including `handle_errors 400` for missing/malformed `Host`) for any unknown SNI or SNI-less connection on the listener—matching `nginx` `default_server`—while still letting exact/wildcard Layer 4 TLS passthrough routes on the same port take precedence.
-- **Global `tcp_keepalive` & `log_level`:** Configure `tcp_keepalive off | <idle> [<interval> [<retries>]]` (default `60s 15s 4`, e.g., `tcp_keepalive 300s 30s 4`) across client and upstream TCP sockets, and `log_level trace | debug | info | warn | error` (applied when `RUST_LOG` is unset, reloadable on `SIGUSR1`).
+- **Global `tcp_keepalive`, `log_level`, `blocking_telemetry`, and `SIGUSR2` upgrades:**
+  - `tcp_keepalive off | <idle> [<interval> [<retries>]]` (default `60s 15s 4`, e.g., `tcp_keepalive 300s 30s 4`) across client and upstream TCP sockets.
+  - `log_level <trace|debug|info|warn|error|filter>` accepts full `EnvFilter` expressions (e.g., `raddy=debug,hyper=warn`), applied when `RUST_LOG` is unset and reloadable on `SIGUSR1`.
+  - `blocking_telemetry { asn_db <GeoLite2-ASN.mmdb>; top_asns 50; small_drop_min_bytes 14KiB; small_drop_max_bytes 64KiB; failed_hello_ring 256 }` exports bounded-cardinality `/24`/`/48` + ASN censorship/blocking metrics to `/metrics` and anonymized diagnostics to `/debug/failed-hellos` and `/debug/blocking` (see `deploy/prometheus-blocking-alerts.yml`).
+  - `upgrade_timeout 30s` & `upgrade_drain_timeout 3600s` control zero-downtime `SIGUSR2` binary upgrades via listening socket FD handoff (with automatic rollback on child failure and `raddy_draining_connections` gauge).
+  - Layer 4 `proxy { ... }` supports `lb_policy round_robin | least_conn | lowest_latency | ip_hash`, active `health_check_type tcp | tls | xhttp`, `health_tls_sni`, `health_http_path`, `health_rise`, `health_fall`, and exports per-backend `raddy_l4_backend_*` Prometheus metrics.
 
 ### Cloudflare DNS-01
 
@@ -328,7 +334,7 @@ Configure HTTP/2 keepalive, frame size, profile, and flow-control windows in the
 - `h2_keepalive_interval`: `off` / `0` / `0s` (default `off`; JSON `null` or `0`) or a positive whole-second duration (e.g., `30s`). Leaving it disabled sends **zero unsolicited HTTP/2 `PING` frames**, which is mobile-friendly (avoids waking mobile radios and avoids unnecessary traffic on idle XHTTP/gRPC tunnels). When enabled, periodic PINGs apply to TCP HTTP/2 connections (skipped on local Unix socket `h2c` pools).
 - `h2_keepalive_timeout`: Positive whole-second timeout waiting for a `PING ACK` when `h2_keepalive_interval` is enabled (default `10s`).
 - `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` in bytes (`16384..=16777215`, default `16384`), applied to both inbound HTTP/2 servers and outbound HTTP/2 / `h2c` clients.
-- `h2_profile default | nginx` & window/stream overrides: `default` advertises `max_concurrent_streams = 512`, `1 MiB` inbound stream window, and `16 MiB` inbound connection window; `nginx` advertises `max_concurrent_streams = 128`, `64 KiB` stream window, and `1 MiB` connection window. Explicit `h2_max_concurrent_streams`, `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2c_initial_stream_window_size` (default `1 MiB`), and `h2c_initial_connection_window_size` (default `512 MiB`) override the profile defaults. Combined with the default `max_streams_per_conn 1` on `h2c`, stalled streams cannot freeze sibling tunnels in either direction.
+- `h2_profile default | nginx` & window/stream overrides: `default` advertises `max_concurrent_streams = 512`, `1 MiB` inbound stream window, and `16 MiB` inbound connection window; `nginx` advertises exact nginx 1.28 SETTINGS (`3=128`, `4=65536`, `5=16777215`, omitting ID 6) and emits `SETTINGS → WINDOW_UPDATE(2147418112) → SETTINGS ACK` in nginx order. Explicit `h2_max_concurrent_streams`, `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2c_initial_stream_window_size` (default `1 MiB`), and `h2c_initial_connection_window_size` (default `512 MiB`) override the profile defaults. Combined with the default `max_streams_per_conn 1` on `h2c`, stalled streams cannot freeze sibling tunnels in either direction.
 
 ### Observability, rate limiting, and per-IP protection
 

@@ -188,7 +188,17 @@ impl TlsEndpoint {
         } {
             Ok(Ok(Inspection::Closed)) => return Ok(TlsDispatch::Closed),
             Ok(Ok(Inspection::Tcp)) => {
-                return Ok(Self::tcp_fallback_dispatch(tcp, prefix, client_ip));
+                let fallback = Self::tcp_fallback_dispatch(tcp, prefix, client_ip);
+                if matches!(fallback, TlsDispatch::Closed)
+                    && let Some(https) = &self.https
+                    && https.server.http1_profile() == crate::config::Http1Profile::Nginx
+                {
+                    return Ok(TlsDispatch::HttpsDirect {
+                        server: https.server.clone(),
+                        acceptor: https.acceptor.clone(),
+                    });
+                }
+                return Ok(fallback);
             }
             Ok(Ok(Inspection::Tls(sni))) => sni,
             Err(_) if !started_tls => {
@@ -271,18 +281,22 @@ struct ListenerGroup {
     stop: CancellationToken,
     tracker: TaskTracker,
     stream: bool,
+    listeners: Vec<Arc<TcpListener>>,
 }
 
 struct MetricsListenerGroup {
     address: SocketAddr,
     stop: CancellationToken,
     tracker: TaskTracker,
+    listener: Arc<TcpListener>,
 }
 
 pub struct Runtime {
     endpoints: watch::Sender<Endpoints>,
     listeners: HashMap<SocketAddr, ListenerGroup>,
     metrics_listener: Option<MetricsListenerGroup>,
+    inherited_listeners: HashMap<SocketAddr, Vec<TcpListener>>,
+    inherited_metrics: Option<(SocketAddr, TcpListener)>,
     workers: JoinSet<Result<()>>,
     generation: CancellationToken,
     renewals: CancellationToken,
@@ -294,10 +308,13 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new() -> Self {
+        let (inherited_listeners, inherited_metrics) = adopt_inherited_fds_from_env();
         Self {
             endpoints: watch::channel(HashMap::new()).0,
             listeners: HashMap::new(),
             metrics_listener: None,
+            inherited_listeners,
+            inherited_metrics,
             workers: JoinSet::new(),
             generation: CancellationToken::new(),
             renewals: CancellationToken::new(),
@@ -308,7 +325,260 @@ impl Runtime {
         }
     }
 
+    /// Signals a parent Raddy process during a `SIGUSR2` binary upgrade that the new
+    /// process has adopted listeners and is ready to accept traffic.
+    pub fn signal_upgrade_ready() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+            let Ok(raw) = std::env::var("RADDY_UPGRADE_READY_FD") else {
+                return;
+            };
+            // SAFETY: single-threaded or startup-only env cleanup before spawn_upgrade.
+            unsafe {
+                std::env::remove_var("RADDY_UPGRADE_READY_FD");
+                std::env::remove_var("RADDY_INHERITED_FDS");
+            }
+            let Ok(fd) = raw.trim().parse::<libc::c_int>() else {
+                return;
+            };
+            if fd <= 2 {
+                return;
+            }
+            // SAFETY: parent passed this freshly created pipe write FD specifically for us.
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            use std::io::Write as _;
+            let _ = file.write_all(b"OK\n");
+            let _ = file.flush();
+            drop(file);
+            tracing::info!("signaled SIGUSR2 upgrade readiness to parent process");
+        }
+    }
+
+    /// Spawns a replacement Raddy binary inheriting all active listening sockets and waits
+    /// up to `ready_timeout` for it to signal readiness. If the child fails or times out,
+    /// kills the child and returns an error while keeping this process serving uninterrupted.
+    #[cfg(unix)]
+    pub async fn spawn_upgrade(&self, ready_timeout: Duration) -> Result<()> {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let exe = std::env::current_exe().context("could not resolve current executable path")?;
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
+        // Duplicate all active listener FDs with FD_CLOEXEC cleared so the child inherits them.
+        let mut dup_fds: Vec<libc::c_int> = Vec::new();
+        let mut fd_specs: Vec<String> = Vec::new();
+        for (&addr, group) in &self.listeners {
+            for listener in &group.listeners {
+                let dup_fd = unsafe { libc::dup(listener.as_raw_fd()) };
+                if dup_fd < 0 {
+                    close_raw_fds(&dup_fds);
+                    anyhow::bail!(
+                        "dup failed for listener {addr}: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                if unsafe { libc::fcntl(dup_fd, libc::F_SETFD, 0) } < 0 {
+                    unsafe { libc::close(dup_fd) };
+                    close_raw_fds(&dup_fds);
+                    anyhow::bail!(
+                        "failed to clear FD_CLOEXEC for listener {addr}: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                dup_fds.push(dup_fd);
+                fd_specs.push(format!("{addr}={dup_fd}"));
+            }
+        }
+        if let Some(metrics_group) = &self.metrics_listener {
+            let dup_fd = unsafe { libc::dup(metrics_group.listener.as_raw_fd()) };
+            if dup_fd < 0 {
+                close_raw_fds(&dup_fds);
+                anyhow::bail!(
+                    "dup failed for metrics listener {}: {}",
+                    metrics_group.address,
+                    std::io::Error::last_os_error()
+                );
+            }
+            if unsafe { libc::fcntl(dup_fd, libc::F_SETFD, 0) } < 0 {
+                unsafe { libc::close(dup_fd) };
+                close_raw_fds(&dup_fds);
+                anyhow::bail!(
+                    "failed to clear FD_CLOEXEC for metrics listener: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            dup_fds.push(dup_fd);
+            fd_specs.push(format!("metrics:{}={dup_fd}", metrics_group.address));
+        }
+
+        // Create readiness pipe: parent reads (CLOEXEC), child writes (no CLOEXEC).
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            close_raw_fds(&dup_fds);
+            anyhow::bail!(
+                "failed to create upgrade readiness pipe: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let read_fd = pipe_fds[0];
+        let write_fd = pipe_fds[1];
+        unsafe {
+            let _ = libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let _ = libc::fcntl(write_fd, libc::F_SETFD, 0);
+        }
+
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args)
+            .env("RADDY_INHERITED_FDS", fd_specs.join(","))
+            .env("RADDY_UPGRADE_READY_FD", write_fd.to_string());
+
+        let child_res = cmd.spawn();
+        // Parent must close its copies of inherited FDs and pipe write end immediately
+        // so EOF on read_fd is observed if the child crashes before signaling ready.
+        close_raw_fds(&dup_fds);
+        unsafe {
+            libc::close(write_fd);
+        }
+
+        let mut child = match child_res {
+            Ok(c) => c,
+            Err(error) => {
+                unsafe { libc::close(read_fd) };
+                return Err(error).with_context(|| {
+                    format!("failed to spawn replacement binary {}", exe.display())
+                });
+            }
+        };
+        let child_pid = child.id();
+        tracing::info!(pid = child_pid, exe = %exe.display(), "spawned replacement process for SIGUSR2 upgrade");
+
+        let read_task = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            use std::io::Read as _;
+            let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
+            let mut buf = Vec::with_capacity(16);
+            let _ = file.read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+
+        match timeout(ready_timeout, read_task).await {
+            Ok(Ok(Ok(bytes))) if bytes.starts_with(b"OK") => {
+                tracing::info!(pid = child_pid, "replacement process signaled readiness");
+                Ok(())
+            }
+            Ok(Ok(Ok(_))) => {
+                let status = child.try_wait().ok().flatten();
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!(
+                    "replacement process (pid {child_pid}) exited without readiness signal (status={status:?}); keeping current process active"
+                );
+            }
+            Ok(Ok(Err(error))) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error).context("error reading upgrade readiness pipe; rolled back")
+            }
+            Ok(Err(join_err)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(join_err).context("upgrade readiness reader panicked; rolled back")
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!(
+                    "replacement process (pid {child_pid}) did not become ready within {}s; killed and rolled back",
+                    ready_timeout.as_secs()
+                );
+            }
+        }
+    }
+
+    /// Stops accepting new connections (transferring traffic cleanly to the upgraded process)
+    /// while allowing existing tunnels to live up to `max_drain` without sending GOAWAY until
+    /// `max_drain` expires or `force_signal` arrives.
+    pub async fn drain_for_upgrade(
+        mut self,
+        max_drain: Duration,
+        force_signal: impl std::future::Future<Output = ()>,
+    ) {
+        for group in self.listeners.values() {
+            group.stop.cancel();
+        }
+        if let Some(metrics_group) = self.metrics_listener.take() {
+            metrics_group.stop.cancel();
+            metrics_group.tracker.wait().await;
+        }
+        self.renewals.cancel();
+        self.generation.cancel();
+        while let Some(result) = self.workers.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "listener failed during upgrade drain"),
+                Err(error) => tracing::warn!(%error, "listener task failed during upgrade drain"),
+            }
+        }
+        // Release all listening socket FDs held in this process so only the child holds them.
+        self.listeners.clear();
+        self.connections.tasks.close();
+
+        let remaining = self.connections.tasks.len();
+        metrics::global()
+            .draining_connections
+            .store(remaining as i64, Ordering::Relaxed);
+        tracing::info!(
+            remaining,
+            max_drain_secs = max_drain.as_secs(),
+            "old process stopped accepting; draining existing tunnels"
+        );
+
+        let drain_tasks = self.connections.tasks.clone();
+        let monitor = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let left = drain_tasks.len();
+                metrics::global()
+                    .draining_connections
+                    .store(left as i64, Ordering::Relaxed);
+                if left == 0 {
+                    break;
+                }
+            }
+        });
+
+        let forced = tokio::select! {
+            biased;
+            _ = self.connections.tasks.wait() => false,
+            _ = force_signal => {
+                tracing::warn!(
+                    remaining = self.connections.tasks.len(),
+                    "termination signal received during upgrade drain; forcing close"
+                );
+                true
+            }
+            _ = sleep(max_drain) => {
+                tracing::warn!(
+                    remaining = self.connections.tasks.len(),
+                    "upgrade drain timeout elapsed; closing remaining tunnels"
+                );
+                true
+            }
+        };
+        monitor.abort();
+        if forced {
+            self.connections.drain.cancel();
+            self.connections.force.cancel();
+            let _ = timeout(Duration::from_secs(5), self.connections.tasks.wait()).await;
+        }
+        metrics::global()
+            .draining_connections
+            .store(0, Ordering::Relaxed);
+    }
+
     pub async fn apply(&mut self, config: Config) -> Result<()> {
+        let blocking_telemetry_cfg = config.blocking_telemetry.clone();
         let (
             max_connections,
             max_connections_per_ip,
@@ -493,6 +763,9 @@ impl Runtime {
                     || removed_metrics_port == Some(address.port()))
             {
                 conflicting_to_bind.push((address, stream));
+            } else if let Some(inherited) = self.inherited_listeners.remove(&address) {
+                tracing::info!(%address, sockets = inherited.len(), "adopted inherited listener socket(s) from parent process");
+                bound_non_conflicting.push((address, stream, inherited));
             } else {
                 match bind_sockets(address, stream).await {
                     Ok(sockets) => bound_non_conflicting.push((address, stream, sockets)),
@@ -516,14 +789,23 @@ impl Runtime {
             && !metrics_is_conflicting
             && let Some(new_metrics_addr) = metrics_addr
         {
-            match crate::stream::bind_listener(new_metrics_addr, false)
-                .await
-                .with_context(|| format!("could not bind metrics listener on {new_metrics_addr}"))
+            if let Some((_, inherited)) = self
+                .inherited_metrics
+                .take_if(|(addr, _)| *addr == new_metrics_addr)
             {
-                Ok(listener) => Some((new_metrics_addr, listener)),
-                Err(error) => {
-                    self.restart_renewals_if_needed(renewals_paused);
-                    return Err(error);
+                tracing::info!(address = %new_metrics_addr, "adopted inherited metrics listener from parent process");
+                Some((new_metrics_addr, inherited))
+            } else {
+                match crate::stream::bind_listener(new_metrics_addr, false)
+                    .await
+                    .with_context(|| {
+                        format!("could not bind metrics listener on {new_metrics_addr}")
+                    }) {
+                    Ok(listener) => Some((new_metrics_addr, listener)),
+                    Err(error) => {
+                        self.restart_renewals_if_needed(renewals_paused);
+                        return Err(error);
+                    }
                 }
             }
         } else {
@@ -688,9 +970,20 @@ impl Runtime {
         if let Some(server) = health {
             server.spawn_health_checks(&generation);
         }
+        let mut l4_collectors: Vec<
+            Arc<dyn Fn() -> Vec<crate::metrics::L4BackendMetricsSnapshot> + Send + Sync>,
+        > = Vec::with_capacity(stream_health.len());
         for proxy in stream_health {
             proxy.spawn_health_checks(&generation);
+            l4_collectors.push(Arc::new(move || proxy.metrics_snapshots()));
         }
+        metrics::global().set_l4_backend_collectors(l4_collectors);
+
+        // Drop any unused inherited FDs (e.g. listeners removed from the new config).
+        self.inherited_listeners.clear();
+        self.inherited_metrics = None;
+
+        crate::blocking_telemetry::global().configure(&blocking_telemetry_cfg);
 
         // Cancel old generation background tasks only (NOT active client connections).
         generation_guard.disarm();
@@ -715,24 +1008,30 @@ impl Runtime {
         let stop = CancellationToken::new();
         let tracker = TaskTracker::new();
         let bound_addr = listener.local_addr().unwrap_or(address);
+        let listener = Arc::new(listener);
         tracing::info!(address = %bound_addr, "metrics listener ready");
         let task_stop = stop.clone();
+        let task_listener = listener.clone();
         tracker.spawn(async move {
-            metrics::serve_metrics_listener(listener, task_stop).await;
+            metrics::serve_metrics_listener_arc(task_listener, task_stop).await;
         });
         tracker.close();
         self.metrics_listener = Some(MetricsListenerGroup {
             address,
             stop,
             tracker,
+            listener,
         });
     }
 
     fn spawn_listener(&mut self, address: SocketAddr, stream: bool, sockets: Vec<TcpListener>) {
         let stop = CancellationToken::new();
         let tracker = TaskTracker::new();
+        let mut retained = Vec::with_capacity(sockets.len());
         tracing::info!(%address, workers = sockets.len(), "listener ready");
         for socket in sockets {
+            let socket = Arc::new(socket);
+            retained.push(socket.clone());
             let token = tracker.token();
             let endpoints = self.endpoints.subscribe();
             let stop = stop.clone();
@@ -760,6 +1059,7 @@ impl Runtime {
                 stop,
                 tracker,
                 stream,
+                listeners: retained,
             },
         );
     }
@@ -848,6 +1148,76 @@ impl Default for Runtime {
     }
 }
 
+#[cfg(unix)]
+fn close_raw_fds(fds: &[libc::c_int]) {
+    for &fd in fds {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+type InheritedFds = (
+    HashMap<SocketAddr, Vec<TcpListener>>,
+    Option<(SocketAddr, TcpListener)>,
+);
+
+fn adopt_inherited_fds_from_env() -> InheritedFds {
+    #[cfg(not(unix))]
+    {
+        (HashMap::new(), None)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        let mut listeners: HashMap<SocketAddr, Vec<TcpListener>> = HashMap::new();
+        let mut metrics_listener: Option<(SocketAddr, TcpListener)> = None;
+        let Ok(raw) = std::env::var("RADDY_INHERITED_FDS") else {
+            return (listeners, metrics_listener);
+        };
+        for item in raw.split(',').filter(|s| !s.trim().is_empty()) {
+            let Some((key, fd_str)) = item.trim().rsplit_once('=') else {
+                continue;
+            };
+            let Ok(fd) = fd_str.parse::<libc::c_int>() else {
+                continue;
+            };
+            if fd <= 2 {
+                continue;
+            }
+            let (is_metrics, addr_str) = match key.strip_prefix("metrics:") {
+                Some(rest) => (true, rest),
+                None => (false, key),
+            };
+            let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+                continue;
+            };
+            // Restore FD_CLOEXEC immediately so adopted sockets are never accidentally leaked.
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+            if let Err(error) = std_listener.set_nonblocking(true) {
+                tracing::warn!(%addr, fd, %error, "failed to set nonblocking on inherited listener");
+                continue;
+            }
+            match TcpListener::from_std(std_listener) {
+                Ok(listener) => {
+                    if is_metrics {
+                        metrics_listener = Some((addr, listener));
+                    } else {
+                        listeners.entry(addr).or_default().push(listener);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%addr, fd, %error, "failed to adopt inherited listener into tokio");
+                }
+            }
+        }
+        (listeners, metrics_listener)
+    }
+}
+
 async fn bind_sockets(address: SocketAddr, stream: bool) -> Result<Vec<TcpListener>> {
     let workers = if stream {
         crate::stream::listener_workers_for(address)
@@ -868,7 +1238,7 @@ async fn bind_sockets(address: SocketAddr, stream: bool) -> Result<Vec<TcpListen
 
 async fn accept(
     address: SocketAddr,
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     mut endpoints: watch::Receiver<Endpoints>,
     stop: CancellationToken,
     connections: Connections,

@@ -19,6 +19,11 @@ pub enum TlsCipherPreference {
     Client,
     Aes128,
     Chacha20,
+    /// Match nginx + OpenSSL 3 cipher preference:
+    /// TLS 1.3: AES_256_GCM -> CHACHA20 -> AES_128_GCM;
+    /// TLS 1.2: ECDHE-ECDSA-AES128-GCM -> ECDHE-RSA-AES128-GCM -> AES256 -> CHACHA20,
+    /// enforcing server order (`ignore_client_order = true`).
+    Nginx,
 }
 
 fn automatic_tls_cipher_suite() -> Option<rustls::CipherSuite> {
@@ -39,10 +44,48 @@ impl TlsCipherPreference {
     pub(crate) fn suite(self) -> Option<rustls::CipherSuite> {
         match self {
             Self::Auto => automatic_tls_cipher_suite(),
-            Self::Client => None,
+            Self::Client | Self::Nginx => None,
             Self::Aes128 => Some(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256),
             Self::Chacha20 => Some(rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256),
         }
+    }
+}
+
+pub fn parse_tls_cipher_suite_name(raw: &str) -> Option<rustls::CipherSuite> {
+    let norm = raw.trim().to_ascii_uppercase().replace('-', "_");
+    match norm.as_str() {
+        "TLS_AES_256_GCM_SHA384" | "TLS13_AES_256_GCM_SHA384" | "AES_256_GCM_SHA384" => {
+            Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+        }
+        "TLS_AES_128_GCM_SHA256" | "TLS13_AES_128_GCM_SHA256" | "AES_128_GCM_SHA256" => {
+            Some(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+        }
+        "TLS_CHACHA20_POLY1305_SHA256"
+        | "TLS13_CHACHA20_POLY1305_SHA256"
+        | "CHACHA20_POLY1305_SHA256" => Some(rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256),
+        "ECDHE_ECDSA_AES128_GCM_SHA256" | "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
+            Some(rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+        }
+        "ECDHE_ECDSA_AES256_GCM_SHA384" | "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
+            Some(rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)
+        }
+        "ECDHE_ECDSA_CHACHA20_POLY1305"
+        | "ECDHE_ECDSA_CHACHA20_POLY1305_SHA256"
+        | "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
+            Some(rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+        }
+        "ECDHE_RSA_AES128_GCM_SHA256" | "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => {
+            Some(rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+        }
+        "ECDHE_RSA_AES256_GCM_SHA384" | "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => {
+            Some(rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384)
+        }
+        "ECDHE_RSA_CHACHA20_POLY1305"
+        | "ECDHE_RSA_CHACHA20_POLY1305_SHA256"
+        | "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
+            Some(rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+        }
+        _ => None,
     }
 }
 
@@ -59,12 +102,25 @@ pub enum TlsMinVersion {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsAlpnMode {
-    /// Ignore unknown client ALPN values and fall back to HTTP/1.1 without sending a fatal
-    /// `no_application_protocol` alert (matches nginx).
+    /// Strictly enforce RFC 7301 ALPN matching (`h2`, `http/1.1`; send `no_application_protocol` on mismatch).
     #[default]
-    Nginx,
-    /// Strictly enforce RFC 7301 ALPN matching (send `no_application_protocol` on mismatch).
     Strict,
+    /// Match nginx 1.21.4+: accept `h2`, `http/1.1`, `http/1.0`, `http/0.9` and send fatal
+    /// `no_application_protocol` alert on unknown ALPN. Handshakes without ALPN proceed as HTTP/1.1.
+    Nginx,
+    /// Ignore unknown client ALPN values and fall back to HTTP/1.1 without sending a fatal alert.
+    Permissive,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Http1Profile {
+    #[default]
+    Default,
+    /// Match nginx HTTP/1.1 wire behavior: Title-Case headers, nginx header order
+    /// (`Server`, `Date`, `Content-Type`, `Content-Length`, `Connection`), `Server: nginx`,
+    /// byte-identical nginx HTML error pages (400/404/408/413/414/494/497), and close after 400.
+    Nginx,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -72,9 +128,68 @@ pub enum TlsAlpnMode {
 pub enum H2Profile {
     #[default]
     Default,
-    /// Match nginx HTTP/2 SETTINGS defaults (`max_concurrent_streams = 128`,
-    /// `initial_stream_window_size = 64 KiB`, `initial_connection_window_size = 1 MiB`).
+    /// Match nginx HTTP/2 SETTINGS wire format (`3=128, 4=65536, 5=16777215`,
+    /// `WINDOW_UPDATE 2147418112`, no `SETTINGS_MAX_HEADER_LIST_SIZE`, frame order
+    /// `SETTINGS -> WINDOW_UPDATE -> SETTINGS ACK`).
     Nginx,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerProfile {
+    #[default]
+    Default,
+    /// Composite profile matching nginx 1.28 + OpenSSL 3 across TLS, HTTP/1.1, HTTP/2, and timeouts.
+    #[serde(alias = "nginx-1.28-openssl-3", alias = "nginx")]
+    Nginx128Openssl3,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BlockingTelemetryConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn_db: Option<PathBuf>,
+    pub top_asns: usize,
+    pub failed_hello_ring: usize,
+    pub small_drop_min_bytes: u64,
+    pub small_drop_max_bytes: u64,
+}
+
+impl Default for BlockingTelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            asn_db: None,
+            top_asns: 32,
+            failed_hello_ring: 0,
+            small_drop_min_bytes: 14 * 1024,
+            small_drop_max_bytes: 64 * 1024,
+        }
+    }
+}
+
+impl BlockingTelemetryConfig {
+    pub(crate) fn is_disabled(&self) -> bool {
+        !self.enabled
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.top_asns == 0 || self.top_asns > 1024 {
+            bail!("blocking_telemetry.top_asns must be between 1 and 1024");
+        }
+        if self.failed_hello_ring > 4096 {
+            bail!("blocking_telemetry.failed_hello_ring must be <= 4096");
+        }
+        if self.small_drop_min_bytes == 0 || self.small_drop_min_bytes >= self.small_drop_max_bytes
+        {
+            bail!("blocking_telemetry small_drop_min_bytes must be > 0 and < small_drop_max_bytes");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -148,13 +263,27 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_dns_provider: Option<DnsChallengeProvider>,
     #[serde(default)]
-    pub tls_cipher_preference: TlsCipherPreference,
+    pub profile: ServerProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cipher_preference: Option<TlsCipherPreference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls_ciphers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_prefer_server_ciphers: Option<bool>,
     #[serde(default)]
     pub tls_min_version: TlsMinVersion,
     #[serde(default = "default_true")]
     pub tls_session_tickets: bool,
-    #[serde(default)]
-    pub tls_alpn_mode: TlsAlpnMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_alpn_mode: Option<TlsAlpnMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http1_profile: Option<Http1Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_header_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_timeout_secs: Option<u64>,
     #[serde(default = "default_true")]
     pub redirect_http: bool,
     #[serde(default = "default_request_timeout")]
@@ -181,10 +310,10 @@ pub struct Config {
     pub h2_keepalive_interval_secs: Option<u64>,
     #[serde(default = "default_h2_keepalive_timeout")]
     pub h2_keepalive_timeout_secs: u64,
-    #[serde(default = "default_h2_max_frame_size")]
-    pub h2_max_frame_size: u32,
-    #[serde(default)]
-    pub h2_profile: H2Profile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_max_frame_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_profile: Option<H2Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub h2_max_concurrent_streams: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +324,14 @@ pub struct Config {
     pub h2c_initial_stream_window_size: u32,
     #[serde(default = "default_h2c_initial_connection_window_size")]
     pub h2c_initial_connection_window_size: u32,
+    #[serde(default = "default_true")]
+    pub h2c_retry_stale_get: bool,
+    #[serde(default, skip_serializing_if = "BlockingTelemetryConfig::is_disabled")]
+    pub blocking_telemetry: BlockingTelemetryConfig,
+    #[serde(default = "default_upgrade_timeout_secs")]
+    pub upgrade_timeout_secs: u64,
+    #[serde(default = "default_upgrade_drain_timeout_secs")]
+    pub upgrade_drain_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_proxies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -252,6 +389,25 @@ impl StreamConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamLbPolicy {
+    #[default]
+    RoundRobin,
+    LeastConn,
+    LowestLatency,
+    IpHash,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamHealthCheckType {
+    #[default]
+    Tcp,
+    Tls,
+    Xhttp,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamRouteConfig {
@@ -264,6 +420,8 @@ pub struct StreamRouteConfig {
     pub remote_ip: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_ip_file: Vec<PathBuf>,
+    #[serde(default)]
+    pub lb_policy: StreamLbPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail_duration_secs: Option<u64>,
     #[serde(
@@ -275,6 +433,16 @@ pub struct StreamRouteConfig {
     pub health_interval_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub health_check_type: StreamHealthCheckType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_tls_sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_http_path: Option<String>,
+    #[serde(default = "default_stream_health_threshold")]
+    pub health_rise: u32,
+    #[serde(default = "default_stream_health_threshold")]
+    pub health_fall: u32,
 }
 
 impl Default for StreamRouteConfig {
@@ -285,10 +453,16 @@ impl Default for StreamRouteConfig {
             proxy_protocol: None,
             remote_ip: Vec::new(),
             remote_ip_file: Vec::new(),
+            lb_policy: StreamLbPolicy::default(),
             fail_duration_secs: None,
             max_fails: default_stream_max_fails(),
             health_interval_secs: None,
             health_timeout_secs: None,
+            health_check_type: StreamHealthCheckType::default(),
+            health_tls_sni: None,
+            health_http_path: None,
+            health_rise: default_stream_health_threshold(),
+            health_fall: default_stream_health_threshold(),
         }
     }
 }
@@ -482,6 +656,7 @@ impl Default for ProxySettings {
             tls_insecure_skip_verify: false,
             tls_trusted_ca_certs: None,
             tls_server_name: None,
+            h2c_retry_stale_get: None,
         }
     }
 }
@@ -517,6 +692,8 @@ pub struct ProxySettings {
     pub tls_trusted_ca_certs: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2c_retry_stale_get: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -748,10 +925,17 @@ impl Default for Config {
             cloudflare: CloudflareSettings::default(),
             hostup: HostupSettings::default(),
             default_dns_provider: None,
-            tls_cipher_preference: TlsCipherPreference::default(),
+            profile: ServerProfile::default(),
+            tls_cipher_preference: None,
+            tls_ciphers: Vec::new(),
+            tls_prefer_server_ciphers: None,
             tls_min_version: TlsMinVersion::default(),
             tls_session_tickets: true,
-            tls_alpn_mode: TlsAlpnMode::default(),
+            tls_alpn_mode: None,
+            http1_profile: None,
+            server_header: None,
+            client_header_timeout_secs: None,
+            keepalive_timeout_secs: None,
             redirect_http: true,
             request_timeout_secs: default_request_timeout(),
             max_header_size: default_max_header_size(),
@@ -765,13 +949,17 @@ impl Default for Config {
             static_cache_ttl_secs: default_static_cache_ttl(),
             h2_keepalive_interval_secs: None,
             h2_keepalive_timeout_secs: default_h2_keepalive_timeout(),
-            h2_max_frame_size: default_h2_max_frame_size(),
-            h2_profile: H2Profile::default(),
+            h2_max_frame_size: None,
+            h2_profile: None,
             h2_max_concurrent_streams: None,
             h2_initial_stream_window_size: None,
             h2_initial_connection_window_size: None,
             h2c_initial_stream_window_size: default_h2c_initial_stream_window_size(),
             h2c_initial_connection_window_size: default_h2c_initial_connection_window_size(),
+            h2c_retry_stale_get: true,
+            blocking_telemetry: BlockingTelemetryConfig::default(),
+            upgrade_timeout_secs: default_upgrade_timeout_secs(),
+            upgrade_drain_timeout_secs: default_upgrade_drain_timeout_secs(),
             trusted_proxies: Vec::new(),
             trusted_proxies_file: Vec::new(),
             client_ip_headers: Vec::new(),
@@ -882,6 +1070,11 @@ impl Config {
                 resolve_http_routes(&mut err_route.routes, base_dir);
             }
         }
+        if let Some(asn_db) = &mut self.blocking_telemetry.asn_db
+            && asn_db.is_relative()
+        {
+            *asn_db = base_dir.join(&*asn_db);
+        }
         for stream in &mut self.streams {
             for route in &mut stream.routes {
                 resolve_list(&mut route.remote_ip_file, base_dir);
@@ -889,9 +1082,89 @@ impl Config {
         }
     }
 
+    pub fn effective_tls_alpn_mode(&self) -> TlsAlpnMode {
+        self.tls_alpn_mode.unwrap_or(match self.profile {
+            ServerProfile::Default => TlsAlpnMode::Strict,
+            ServerProfile::Nginx128Openssl3 => TlsAlpnMode::Nginx,
+        })
+    }
+
+    pub fn effective_tls_cipher_preference(&self) -> TlsCipherPreference {
+        self.tls_cipher_preference.unwrap_or(match self.profile {
+            ServerProfile::Default => TlsCipherPreference::Auto,
+            ServerProfile::Nginx128Openssl3 => TlsCipherPreference::Nginx,
+        })
+    }
+
+    pub fn effective_tls_prefer_server_ciphers(&self) -> bool {
+        self.tls_prefer_server_ciphers.unwrap_or_else(|| {
+            !self.tls_ciphers.is_empty()
+                || matches!(
+                    self.effective_tls_cipher_preference(),
+                    TlsCipherPreference::Auto
+                        | TlsCipherPreference::Aes128
+                        | TlsCipherPreference::Chacha20
+                        | TlsCipherPreference::Nginx
+                )
+        })
+    }
+
+    pub fn effective_http1_profile(&self) -> Http1Profile {
+        self.http1_profile.unwrap_or(match self.profile {
+            ServerProfile::Default => Http1Profile::Default,
+            ServerProfile::Nginx128Openssl3 => Http1Profile::Nginx,
+        })
+    }
+
+    pub fn effective_h2_profile(&self) -> H2Profile {
+        self.h2_profile.unwrap_or(match self.profile {
+            ServerProfile::Default => H2Profile::Default,
+            ServerProfile::Nginx128Openssl3 => H2Profile::Nginx,
+        })
+    }
+
+    pub fn effective_server_header(&self) -> Option<&str> {
+        match self.server_header.as_deref() {
+            Some("") | Some("off") => None,
+            Some(value) => Some(value),
+            None => match self.effective_http1_profile() {
+                Http1Profile::Default => None,
+                Http1Profile::Nginx => Some("nginx"),
+            },
+        }
+    }
+
+    pub fn effective_client_header_timeout(&self) -> Duration {
+        let secs =
+            self.client_header_timeout_secs
+                .unwrap_or(match self.effective_http1_profile() {
+                    Http1Profile::Default => 15,
+                    Http1Profile::Nginx => 60,
+                });
+        Duration::from_secs(secs)
+    }
+
+    pub fn effective_keepalive_timeout(&self) -> Duration {
+        let secs = self
+            .keepalive_timeout_secs
+            .unwrap_or(match self.effective_http1_profile() {
+                Http1Profile::Default => 60,
+                Http1Profile::Nginx => 75,
+            });
+        Duration::from_secs(secs)
+    }
+
+    pub fn effective_h2_max_frame_size(&self) -> u32 {
+        self.h2_max_frame_size
+            .unwrap_or(match self.effective_h2_profile() {
+                H2Profile::Default => 16_384,
+                H2Profile::Nginx => 16_777_215,
+            })
+    }
+
     pub fn effective_h2_max_concurrent_streams(&self) -> u32 {
         self.h2_max_concurrent_streams
-            .unwrap_or(match self.h2_profile {
+            .unwrap_or(match self.effective_h2_profile() {
                 H2Profile::Default => 512,
                 H2Profile::Nginx => 128,
             })
@@ -899,7 +1172,7 @@ impl Config {
 
     pub fn effective_h2_initial_stream_window_size(&self) -> u32 {
         self.h2_initial_stream_window_size
-            .unwrap_or(match self.h2_profile {
+            .unwrap_or(match self.effective_h2_profile() {
                 H2Profile::Default => 1024 * 1024,
                 H2Profile::Nginx => 64 * 1024,
             })
@@ -907,9 +1180,9 @@ impl Config {
 
     pub fn effective_h2_initial_connection_window_size(&self) -> u32 {
         self.h2_initial_connection_window_size
-            .unwrap_or(match self.h2_profile {
+            .unwrap_or(match self.effective_h2_profile() {
                 H2Profile::Default => 16 * 1024 * 1024,
-                H2Profile::Nginx => 1024 * 1024,
+                H2Profile::Nginx => 2_147_483_647,
             })
     }
 
@@ -1038,17 +1311,49 @@ impl Config {
         if self.h2_keepalive_timeout_secs == 0 {
             bail!("h2_keepalive_timeout_secs must be greater than zero");
         }
-        if !(16_384..=16_777_215).contains(&self.h2_max_frame_size) {
+        if let Some(frame_size) = self.h2_max_frame_size
+            && !(16_384..=16_777_215).contains(&frame_size)
+        {
             bail!("h2_max_frame_size must be between 16384 and 16777215 bytes");
         }
+        if self.client_header_timeout_secs == Some(0) {
+            bail!("client_header_timeout_secs must be greater than zero");
+        }
+        if self.keepalive_timeout_secs == Some(0) {
+            bail!("keepalive_timeout_secs must be greater than zero");
+        }
+        if self.upgrade_timeout_secs == 0 {
+            bail!("upgrade_timeout_secs must be greater than zero");
+        }
+        for cipher in &self.tls_ciphers {
+            if parse_tls_cipher_suite_name(cipher).is_none() {
+                bail!("unsupported TLS cipher suite {cipher:?}");
+            }
+        }
+        self.blocking_telemetry.validate()?;
         self.tcp_keepalive.validate()?;
-        if let Some(level) = &self.log_level
-            && !matches!(
-                level.to_ascii_lowercase().as_str(),
-                "error" | "warn" | "info" | "debug" | "trace"
-            )
-        {
-            bail!("log_level must be one of error, warn, info, debug, or trace");
+        if let Some(level) = &self.log_level {
+            let trimmed = level.trim();
+            if trimmed.is_empty() {
+                bail!("log_level must not be empty");
+            }
+            let directive = if trimmed.contains('=') {
+                trimmed.to_owned()
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "error" | "warn" | "info" | "debug" | "trace"
+                ) {
+                    bail!(
+                        "log_level must be error, warn, info, debug, trace, or a valid filter directive"
+                    );
+                }
+                format!("raddy={lower}")
+            };
+            if tracing_subscriber::EnvFilter::try_new(&directive).is_err() {
+                bail!("invalid log_level filter {level:?}");
+            }
         }
         if let Some(max) = self.h2_max_concurrent_streams
             && !(1..=65_535).contains(&max)
@@ -1236,6 +1541,14 @@ impl Config {
                     bail!(
                         "streams[{index}] route health_interval and health_timeout must be positive"
                     );
+                }
+                if route.health_rise == 0 || route.health_fall == 0 {
+                    bail!("streams[{index}] route health_rise and health_fall must be at least 1");
+                }
+                if let Some(path) = &route.health_http_path
+                    && (!path.starts_with('/') || path.contains(['\r', '\n', ' ']))
+                {
+                    bail!("streams[{index}] route health_http_path must start with '/'");
                 }
                 if route.health_timeout_secs.is_some() && route.health_interval_secs.is_none() {
                     bail!("streams[{index}] route health_timeout requires health_interval");
@@ -1778,9 +2091,6 @@ fn default_static_cache_ttl() -> u64 {
 fn default_h2_keepalive_timeout() -> u64 {
     10
 }
-fn default_h2_max_frame_size() -> u32 {
-    16384
-}
 fn default_h2c_initial_stream_window_size() -> u32 {
     1024 * 1024
 }
@@ -1801,6 +2111,15 @@ fn default_stream_handshake_limit() -> usize {
 }
 fn default_stream_max_fails() -> u32 {
     1
+}
+fn default_stream_health_threshold() -> u32 {
+    1
+}
+fn default_upgrade_timeout_secs() -> u64 {
+    15
+}
+fn default_upgrade_drain_timeout_secs() -> u64 {
+    3600
 }
 fn is_default_stream_max_fails(value: &u32) -> bool {
     *value == default_stream_max_fails()
@@ -2146,7 +2465,7 @@ mod tests {
         };
         assert_eq!(config.h2_keepalive_interval_secs, None);
         assert_eq!(config.h2_keepalive_timeout_secs, 10);
-        assert_eq!(config.h2_max_frame_size, 16384);
+        assert_eq!(config.effective_h2_max_frame_size(), 16384);
         assert!(config.compile_trusted_proxies().unwrap().is_none());
         assert_eq!(
             config.resolved_client_ip_headers().unwrap(),
@@ -2167,11 +2486,11 @@ mod tests {
         assert!(config.validate().is_err());
         config.h2_keepalive_timeout_secs = 15;
 
-        config.h2_max_frame_size = 16383;
+        config.h2_max_frame_size = Some(16383);
         assert!(config.validate().is_err());
-        config.h2_max_frame_size = 16_777_216;
+        config.h2_max_frame_size = Some(16_777_216);
         assert!(config.validate().is_err());
-        config.h2_max_frame_size = 32768;
+        config.h2_max_frame_size = Some(32768);
 
         config.trusted_proxies = vec!["cloudflare".to_owned(), "private_ranges".to_owned()];
         config.client_ip_headers =

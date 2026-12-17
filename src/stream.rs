@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{StreamConfig, StreamMode, TcpKeepaliveConfig},
+    config::{StreamConfig, StreamHealthCheckType, StreamLbPolicy, StreamMode, TcpKeepaliveConfig},
     ip_set::IpSet,
     proxy_protocol::{self, Addresses, Version},
 };
@@ -429,11 +429,192 @@ impl fmt::Display for UpstreamTarget {
     }
 }
 
+fn hash_ip(ip: IpAddr) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            for &b in &v4.octets() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        IpAddr::V6(v6) => {
+            for &b in &v6.octets() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    h
+}
+
+#[derive(Debug)]
+struct ProbeSkipVerify(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for ProbeSkipVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn probe_tls_connector() -> Option<tokio_rustls::TlsConnector> {
+    static CONN: OnceLock<Option<tokio_rustls::TlsConnector>> = OnceLock::new();
+    CONN.get_or_init(|| {
+        let provider = rustls::crypto::CryptoProvider::get_default()?.clone();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ProbeSkipVerify(provider)))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Some(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+    })
+    .clone()
+}
+
+async fn probe_stream_upstream(
+    target: &UpstreamTarget,
+    dns_cache: &DnsCache,
+    budget: Duration,
+    check_type: StreamHealthCheckType,
+    sni_hint: Option<&str>,
+    http_path: &str,
+) -> bool {
+    let deadline = Instant::now() + budget;
+    let Ok(mut stream) = target.connect(dns_cache, budget).await else {
+        return false;
+    };
+    match check_type {
+        StreamHealthCheckType::Tcp => true,
+        StreamHealthCheckType::Tls => {
+            let Some(connector) = probe_tls_connector() else {
+                return false;
+            };
+            let sni_str = sni_hint.unwrap_or(match target {
+                UpstreamTarget::Host(h, _) => h.as_str(),
+                _ => "localhost",
+            });
+            let Ok(server_name) = rustls::pki_types::ServerName::try_from(sni_str.to_owned())
+            else {
+                return false;
+            };
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            timeout(rem, connector.connect(server_name, stream))
+                .await
+                .is_ok_and(|r| r.is_ok())
+        }
+        StreamHealthCheckType::Xhttp => {
+            let use_tls = sni_hint.is_some()
+                || matches!(
+                    target,
+                    UpstreamTarget::Addr(a) if a.port() == 443
+                )
+                || matches!(target, UpstreamTarget::Host(_, 443));
+            let host_hdr = sni_hint.unwrap_or(match target {
+                UpstreamTarget::Host(h, _) => h.as_str(),
+                _ => "localhost",
+            });
+            let req = format!(
+                "GET {http_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: raddy-healthcheck\r\nConnection: close\r\n\r\n"
+            );
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            if use_tls {
+                let Some(connector) = probe_tls_connector() else {
+                    return false;
+                };
+                let Ok(server_name) = rustls::pki_types::ServerName::try_from(host_hdr.to_owned())
+                else {
+                    return false;
+                };
+                let Ok(Ok(mut tls)) = timeout(rem, connector.connect(server_name, stream)).await
+                else {
+                    return false;
+                };
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return false;
+                }
+                timeout(rem, async {
+                    tls.write_all(req.as_bytes()).await?;
+                    tls.flush().await?;
+                    let mut buf = [0u8; 32];
+                    let n = tls.read(&mut buf).await?;
+                    Ok::<bool, io::Error>(n >= 12 && buf[..n].starts_with(b"HTTP/1."))
+                })
+                .await
+                .is_ok_and(|r| r.unwrap_or(false))
+            } else {
+                timeout(rem, async {
+                    stream.write_all(req.as_bytes()).await?;
+                    stream.flush().await?;
+                    let mut buf = [0u8; 32];
+                    let n = stream.read(&mut buf).await?;
+                    Ok::<bool, io::Error>(n >= 12 && buf[..n].starts_with(b"HTTP/1."))
+                })
+                .await
+                .is_ok_and(|r| r.unwrap_or(false))
+            }
+        }
+    }
+}
+
 struct UpstreamState {
     target: UpstreamTarget,
     consecutive_fails: AtomicU32,
     unhealthy_until_ms: AtomicU64,
     active_healthy: AtomicBool,
+    consecutive_health_passes: AtomicU32,
+    consecutive_health_fails: AtomicU32,
+    active_conns: AtomicU64,
+    total_conns: AtomicU64,
+    dial_errors: AtomicU64,
+    ewma_latency_us: AtomicU64,
 }
 
 impl UpstreamState {
@@ -443,6 +624,12 @@ impl UpstreamState {
             consecutive_fails: AtomicU32::new(0),
             unhealthy_until_ms: AtomicU64::new(0),
             active_healthy: AtomicBool::new(true),
+            consecutive_health_passes: AtomicU32::new(0),
+            consecutive_health_fails: AtomicU32::new(0),
+            active_conns: AtomicU64::new(0),
+            total_conns: AtomicU64::new(0),
+            dial_errors: AtomicU64::new(0),
+            ewma_latency_us: AtomicU64::new(0),
         }
     }
 
@@ -450,6 +637,20 @@ impl UpstreamState {
     fn is_healthy(&self, now_ms: u64) -> bool {
         self.active_healthy.load(Ordering::Relaxed)
             && self.unhealthy_until_ms.load(Ordering::Relaxed) <= now_ms
+    }
+
+    #[inline]
+    fn record_latency(&self, elapsed: Duration) {
+        let sample = elapsed.as_micros().clamp(1, u64::MAX as u128) as u64;
+        let _ = self
+            .ewma_latency_us
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                if prev == 0 {
+                    Some(sample)
+                } else {
+                    Some((prev.saturating_mul(3).saturating_add(sample)) / 4)
+                }
+            });
     }
 
     #[inline]
@@ -461,6 +662,7 @@ impl UpstreamState {
 
     #[inline]
     fn record_failure(&self, max_fails: u32, fail_duration: Option<Duration>, now_ms: u64) {
+        self.dial_errors.fetch_add(1, Ordering::Relaxed);
         if let Some(fail_dur) = fail_duration {
             let fails = self.consecutive_fails.fetch_add(1, Ordering::Relaxed) + 1;
             if fails >= max_fails {
@@ -471,6 +673,65 @@ impl UpstreamState {
             }
         }
     }
+
+    fn record_probe_result(
+        &self,
+        ok: bool,
+        latency: Option<Duration>,
+        rise: u32,
+        fall: u32,
+    ) -> bool {
+        if let Some(lat) = latency {
+            self.record_latency(lat);
+        }
+        if ok {
+            self.consecutive_health_fails.store(0, Ordering::Relaxed);
+            let passes = self
+                .consecutive_health_passes
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if passes >= rise.max(1) {
+                let prev = self.active_healthy.swap(true, Ordering::Relaxed);
+                self.consecutive_fails.store(0, Ordering::Relaxed);
+                self.unhealthy_until_ms.store(0, Ordering::Relaxed);
+                return !prev;
+            }
+        } else {
+            self.dial_errors.fetch_add(1, Ordering::Relaxed);
+            self.consecutive_health_passes.store(0, Ordering::Relaxed);
+            let fails = self
+                .consecutive_health_fails
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if fails >= fall.max(1) {
+                let prev = self.active_healthy.swap(false, Ordering::Relaxed);
+                return prev;
+            }
+        }
+        false
+    }
+}
+
+impl fmt::Display for UpstreamState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.target.fmt(f)
+    }
+}
+
+struct UpstreamConnGuard<'a>(&'a UpstreamState);
+
+impl<'a> UpstreamConnGuard<'a> {
+    fn acquire(state: &'a UpstreamState) -> Self {
+        state.active_conns.fetch_add(1, Ordering::Relaxed);
+        state.total_conns.fetch_add(1, Ordering::Relaxed);
+        Self(state)
+    }
+}
+
+impl Drop for UpstreamConnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct StreamRoute {
@@ -479,10 +740,16 @@ pub(crate) struct StreamRoute {
     upstreams: Vec<UpstreamState>,
     next_upstream: AtomicUsize,
     proxy_protocol: Option<Version>,
+    lb_policy: StreamLbPolicy,
     fail_duration: Option<Duration>,
     max_fails: u32,
     health_interval: Option<Duration>,
     health_timeout: Duration,
+    health_check_type: StreamHealthCheckType,
+    health_tls_sni: Option<String>,
+    health_http_path: Option<String>,
+    health_rise: u32,
+    health_fall: u32,
 }
 
 impl StreamProxy {
@@ -510,6 +777,7 @@ impl StreamProxy {
                     .collect(),
                 next_upstream: AtomicUsize::new(0),
                 proxy_protocol: route.proxy_protocol,
+                lb_policy: route.lb_policy,
                 fail_duration: route.effective_fail_duration(),
                 max_fails: route.max_fails.max(1),
                 health_interval: route
@@ -517,6 +785,11 @@ impl StreamProxy {
                     .filter(|&secs| secs > 0)
                     .map(Duration::from_secs),
                 health_timeout: Duration::from_secs(route.health_timeout_secs.unwrap_or(3).max(1)),
+                health_check_type: route.health_check_type,
+                health_tls_sni: route.health_tls_sni.clone(),
+                health_http_path: route.health_http_path.clone(),
+                health_rise: route.health_rise.max(1),
+                health_fall: route.health_fall.max(1),
             });
         }
         let needs_addresses = routes.iter().any(|route| route.proxy_protocol.is_some());
@@ -535,17 +808,52 @@ impl StreamProxy {
         self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
 
+    /// Exports per-backend health, active connections, totals, errors, and EWMA latency
+    /// for Prometheus (`raddy_l4_backend_*`).
+    pub(crate) fn metrics_snapshots(&self) -> Vec<crate::metrics::L4BackendMetricsSnapshot> {
+        let now_ms = self.elapsed_ms();
+        let listener = self.listener.listen.to_string();
+        let mut out = Vec::new();
+        for route in self.routes.iter() {
+            for u in &route.upstreams {
+                out.push(crate::metrics::L4BackendMetricsSnapshot {
+                    listener: listener.clone(),
+                    upstream: u.target.to_string(),
+                    healthy: u.is_healthy(now_ms),
+                    active_conns: u.active_conns.load(Ordering::Relaxed),
+                    total_conns: u.total_conns.load(Ordering::Relaxed),
+                    dial_errors: u.dial_errors.load(Ordering::Relaxed),
+                    latency_ms: u.ewma_latency_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                });
+            }
+        }
+        out
+    }
+
     pub(crate) fn spawn_health_checks(self: &Arc<Self>, cancel: &CancellationToken) {
         for (route_idx, route) in self.routes.iter().enumerate() {
-            if route.upstreams.len() <= 1 {
-                continue;
-            }
             let Some(interval) = route.health_interval else {
                 continue;
             };
+            if route.upstreams.is_empty() {
+                continue;
+            }
             let proxy = self.clone();
             let cancel = cancel.clone();
             let probe_timeout = route.health_timeout;
+            let check_type = route.health_check_type;
+            let rise = route.health_rise;
+            let fall = route.health_fall;
+            let sni_hint = route.health_tls_sni.clone().or_else(|| {
+                route
+                    .sni
+                    .clone()
+                    .filter(|s| !s.is_empty() && !s.contains('*'))
+            });
+            let http_path = route
+                .health_http_path
+                .clone()
+                .unwrap_or_else(|| "/".to_owned());
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -560,24 +868,30 @@ impl StreamProxy {
                     for upstream_idx in 0..count {
                         let proxy = proxy.clone();
                         let cancel = cancel.clone();
+                        let sni_hint = sni_hint.clone();
+                        let http_path = http_path.clone();
                         probes.spawn(async move {
                             let upstream = &proxy.routes[route_idx].upstreams[upstream_idx];
+                            let started = Instant::now();
                             let ok = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => return,
-                                result = upstream.target.connect(&proxy.dns_cache, probe_timeout) => {
-                                    result.is_ok()
-                                }
+                                result = probe_stream_upstream(
+                                    &upstream.target,
+                                    &proxy.dns_cache,
+                                    probe_timeout,
+                                    check_type,
+                                    sni_hint.as_deref(),
+                                    &http_path,
+                                ) => result,
                             };
-                            let prev = upstream.active_healthy.swap(ok, Ordering::Relaxed);
-                            if ok {
-                                upstream.consecutive_fails.store(0, Ordering::Relaxed);
-                                upstream.unhealthy_until_ms.store(0, Ordering::Relaxed);
-                            }
-                            if prev != ok {
+                            let lat = ok.then(|| started.elapsed());
+                            let changed = upstream.record_probe_result(ok, lat, rise, fall);
+                            if changed {
                                 debug!(
                                     upstream = %upstream.target,
-                                    healthy = ok,
+                                    healthy = upstream.active_healthy.load(Ordering::Relaxed),
+                                    probe = ?check_type,
                                     "stream upstream active health state changed"
                                 );
                             }
@@ -846,7 +1160,13 @@ impl StreamProxy {
         let _active_stream = metrics.track_stream_conn();
 
         configure_tcp_socket_with(&client, self.tcp_keepalive);
-        let (mut upstream, upstream_address) = self.connect_upstream(route).await?;
+        let client_ip = addresses
+            .map(|a| a.source.ip().to_canonical())
+            .or_else(|| client.peer_addr().ok().map(|a| a.ip().to_canonical()));
+        let (mut upstream, upstream_state) =
+            Box::pin(self.connect_upstream(route, client_ip)).await?;
+        let _backend_guard = UpstreamConnGuard::acquire(upstream_state);
+        let upstream_address = &upstream_state.target;
         upstream.configure_socket(self.tcp_keepalive);
         let idle = self.listener.effective_idle_timeout();
         let preface_timeout =
@@ -884,14 +1204,15 @@ impl StreamProxy {
     async fn connect_upstream<'a>(
         &self,
         route: &'a StreamRoute,
-    ) -> Result<(RelayStream, &'a UpstreamTarget)> {
+        client_ip: Option<IpAddr>,
+    ) -> Result<(RelayStream, &'a UpstreamState)> {
         let count = route.upstreams.len();
         if count == 0 {
             bail!("stream route has no upstreams");
         }
         let total_budget = Duration::from_secs(self.listener.connect_timeout_secs);
-        let (now_ms, healthy_count, start) = if count == 1 {
-            (0, 0, 0)
+        let (now_ms, healthy_count, order) = if count == 1 {
+            (0, 0, vec![0usize])
         } else {
             let now_ms = self.elapsed_ms();
             let healthy_count = route
@@ -899,8 +1220,36 @@ impl StreamProxy {
                 .iter()
                 .filter(|upstream| upstream.is_healthy(now_ms))
                 .count();
-            let start = route.next_upstream.fetch_add(1, Ordering::Relaxed) % count;
-            (now_ms, healthy_count, start)
+            let rr = route.next_upstream.fetch_add(1, Ordering::Relaxed) % count;
+            let mut order: Vec<usize> = (0..count).map(|off| (rr + off) % count).collect();
+            match route.lb_policy {
+                StreamLbPolicy::RoundRobin => {}
+                StreamLbPolicy::IpHash => {
+                    if let Some(ip) = client_ip {
+                        let start = hash_ip(ip) as usize % count;
+                        order = (0..count).map(|off| (start + off) % count).collect();
+                    }
+                }
+                StreamLbPolicy::LeastConn => {
+                    order.sort_by_key(|&idx| {
+                        let u = &route.upstreams[idx];
+                        (
+                            u.active_conns.load(Ordering::Relaxed),
+                            u.ewma_latency_us.load(Ordering::Relaxed),
+                        )
+                    });
+                }
+                StreamLbPolicy::LowestLatency => {
+                    order.sort_by_key(|&idx| {
+                        let u = &route.upstreams[idx];
+                        let lat = u.ewma_latency_us.load(Ordering::Relaxed);
+                        // Unmeasured upstreams get a neutral 50ms score so probes/initial traffic sample them
+                        let score = if lat == 0 { 50_000 } else { lat };
+                        (score, u.active_conns.load(Ordering::Relaxed))
+                    });
+                }
+            }
+            (now_ms, healthy_count, order)
         };
         let deadline = Instant::now() + total_budget;
         let mut last_error: Option<anyhow::Error> = None;
@@ -909,8 +1258,8 @@ impl StreamProxy {
         loop {
             let total_attempts = if only_healthy { healthy_count } else { count };
             let mut attempt = 0usize;
-            for offset in 0..count {
-                let upstream = &route.upstreams[(start + offset) % count];
+            for &idx in &order {
+                let upstream = &route.upstreams[idx];
                 if only_healthy && !upstream.is_healthy(now_ms) {
                     continue;
                 }
@@ -927,12 +1276,14 @@ impl StreamProxy {
                 let left = total_attempts.saturating_sub(attempt).max(1) as u32;
                 let per_attempt = remaining / left;
                 attempt += 1;
+                let started = Instant::now();
                 match upstream.target.connect(&self.dns_cache, per_attempt).await {
                     Ok(stream) => {
+                        upstream.record_latency(started.elapsed());
                         if count > 1 {
                             upstream.record_success();
                         }
-                        return Ok((stream, &upstream.target));
+                        return Ok((stream, upstream));
                     }
                     Err(error) => {
                         if count > 1 {
@@ -941,6 +1292,8 @@ impl StreamProxy {
                                 route.fail_duration,
                                 self.elapsed_ms(),
                             );
+                        } else {
+                            upstream.dial_errors.fetch_add(1, Ordering::Relaxed);
                         }
                         if error.kind() == io::ErrorKind::TimedOut {
                             debug!(
@@ -3133,7 +3486,7 @@ mod tests {
         .unwrap();
 
         let route = &proxy.routes[0];
-        let (mut s1, target1) = proxy.connect_upstream(route).await.unwrap();
+        let (mut s1, target1) = proxy.connect_upstream(route, None).await.unwrap();
         assert_eq!(target1.to_string(), live_addr.to_string());
         assert!(
             !route.upstreams[0].is_healthy(proxy.elapsed_ms()),
@@ -3146,7 +3499,7 @@ mod tests {
         drop(s1);
 
         for _ in 0..2 {
-            let (mut s, target) = proxy.connect_upstream(route).await.unwrap();
+            let (mut s, target) = proxy.connect_upstream(route, None).await.unwrap();
             assert_eq!(target.to_string(), live_addr.to_string());
             s.write_all(b"ping").await.unwrap();
             s.read_exact(&mut out).await.unwrap();
@@ -3160,7 +3513,7 @@ mod tests {
         for u in &route.upstreams {
             u.unhealthy_until_ms.store(future_until, Ordering::Relaxed);
         }
-        let (mut s_recover, target_recover) = proxy.connect_upstream(route).await.unwrap();
+        let (mut s_recover, target_recover) = proxy.connect_upstream(route, None).await.unwrap();
         assert_eq!(target_recover.to_string(), live_addr.to_string());
         assert!(
             route.upstreams[1].is_healthy(proxy.elapsed_ms()),
@@ -3962,7 +4315,7 @@ mod tests {
                 upstream.record_failure(1, Some(Duration::from_secs(60)), now_ms);
             }
             let route = &proxy.routes[0];
-            let (_stream, target) = proxy.connect_upstream(route).await.unwrap();
+            let (_stream, target) = proxy.connect_upstream(route, None).await.unwrap();
             assert_eq!(target.to_string(), live_addr.to_string());
         }
 

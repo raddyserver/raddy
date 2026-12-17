@@ -100,6 +100,7 @@ jobs:
           python3 -B tests/v06_features.py "$tmp/raddy"
           python3 -B tests/v06_observability.py "$tmp/raddy"
           python3 -B tests/v06_security_dns.py "$tmp/raddy"
+          python3 -B tests/v06_rc9_parity.py "$tmp/raddy"
           mkdir dist
           cp tests/xray_soak.py LICENSE NOTICE "$tmp/"
           tar -C "$tmp" -czf "dist/raddy-linux-$ARCH.tar.gz" raddy xray_soak.py LICENSE NOTICE
@@ -120,6 +121,10 @@ jobs:
       contents: write
       packages: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: linux-*
@@ -132,9 +137,10 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           version="$RELEASE_TAG"
+          bare_version="${version#v}"
           [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
           flags=()
-          image_tags=(--tag "$image:$version" --tag "$image:${version#v}")
+          image_tags=(--tag "$image:$version" --tag "$image:$bare_version")
           if [[ "$version" == *-rc.* ]]; then
             flags=(--prerelease --latest=false)
           else
@@ -152,7 +158,19 @@ jobs:
             "$image:$version-amd64" "$image:$version-arm64"
           docker buildx imagetools inspect "$image:$version"
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          python3 - "$bare_version" "$image:$version" > release-notes.md <<'PY'
+          import re, sys
+          ver, img = sys.argv[1], sys.argv[2]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+          section = m.group(1).strip() if m else ""
+          if section:
+              print(section)
+              print()
+          print("---")
+          print(f"**Artifacts:** Linux `amd64` and `arm64` binaries (`SHA256SUMS` included) and Docker images (`{img}`).")
+          PY
           gh release create "$version" --repo "$GITHUB_REPOSITORY" --verify-tag \
             "${flags[@]}" --title "Raddy $version" \
-            --notes "Linux amd64 and arm64 binaries and Docker archives. Container: \`$image:$version\`. Both architectures passed Rust tests, an HTTP container smoke test, and network integration tests on the packaged binary." \
+            --notes-file release-notes.md \
             dist/*.tar.gz dist/SHA256SUMS

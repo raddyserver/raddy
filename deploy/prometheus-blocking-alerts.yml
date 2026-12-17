@@ -1,0 +1,47 @@
+# Ready-to-use Prometheus alerting rules for Raddy blocking/censorship telemetry (B2).
+# Enable `blocking_telemetry` in your Caddyfile and scrape `metrics_addr /metrics`.
+groups:
+  - name: raddy_blocking_detection
+    interval: 30s
+    rules:
+      - alert: RaddyTlsHandshakeSuccessDrop
+        expr: |
+          (
+            sum by (asn) (rate(raddy_tls_handshakes_completed_total[15m]))
+            /
+            clamp_min(sum by (asn) (rate(raddy_tls_handshakes_started_total[15m])), 0.001)
+          ) < 0.5
+          and
+          sum by (asn) (increase(raddy_tls_handshakes_started_total[15m])) >= 20
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TLS handshake success ratio dropped for {{ $labels.asn }}"
+          description: "Completed/started TLS handshake ratio for {{ $labels.asn }} fell below 50% over the last 15m (possible SNI/IP blocking or DPI interference)."
+
+      - alert: RaddyTspuSmallVolumeTunnelDrops
+        expr: |
+          sum by (asn) (increase(raddy_tunnel_drops_small_total{bucket="14k_64k"}[5m])) >= 10
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Spike in 14-64 KiB tunnel drops for {{ $labels.asn }}"
+          description: "{{ $value }} tunnels from {{ $labels.asn }} died abnormally after 14-64 KiB in the last 5 minutes (typical TSPU reverse-stream throttle/reset signature)."
+
+      - alert: RaddyClientHelloRstOrSilenceSpike
+        expr: |
+          sum by (asn) (increase(raddy_tls_handshakes_failed_total{reason=~"rst|timeout|eof"}[5m])) >= 15
+          and
+          (
+            sum by (asn) (increase(raddy_tls_handshakes_failed_total{reason=~"rst|timeout|eof"}[5m]))
+            /
+            clamp_min(sum by (asn) (increase(raddy_tls_handshakes_started_total[5m])), 1)
+          ) > 0.3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High post-ClientHello RST/timeout rate for {{ $labels.asn }}"
+          description: "Over 30% of handshakes from {{ $labels.asn }} failed with RST/EOF/timeout in the last 5 minutes."

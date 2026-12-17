@@ -70,6 +70,8 @@ pub(crate) struct H2Config {
     pub(crate) initial_connection_window_size: u32,
     pub(crate) h2c_initial_stream_window_size: u32,
     pub(crate) h2c_initial_connection_window_size: u32,
+    pub(crate) profile: crate::config::H2Profile,
+    pub(crate) retry_stale_get: bool,
 }
 
 impl Default for H2Config {
@@ -83,6 +85,8 @@ impl Default for H2Config {
             initial_connection_window_size: DEFAULT_INBOUND_CONN_WINDOW,
             h2c_initial_stream_window_size: INITIAL_STREAM_WINDOW,
             h2c_initial_connection_window_size: INITIAL_CONN_WINDOW,
+            profile: crate::config::H2Profile::Default,
+            retry_stale_get: true,
         }
     }
 }
@@ -140,9 +144,14 @@ fn h2_builder(
         .max_frame_size(Some(config.max_frame_size));
     if is_exclusive {
         // Dedicated 1-stream-per-connection mode does not benefit from a 4 KiB per-connection
-        // HPACK dynamic decoder table (status/standard headers use the static table); disabling
-        // it saves ~4-8 KiB per concurrent tunnel.
-        builder.header_table_size(0);
+        // HPACK dynamic decoder table, large reset-stream maps, or a 1 MiB write buffer ceiling;
+        // tightening these saves substantial RSS at 1,500+ concurrent tunnels while preserving
+        // full multi-GB/s throughput (256 KiB = 16x default 16 KiB frame size).
+        builder
+            .header_table_size(0)
+            .max_concurrent_reset_streams(1)
+            .max_pending_accept_reset_streams(Some(1))
+            .max_send_buf_size(256 * 1024);
     }
     if !is_unix && let Some(interval) = config.keepalive_interval {
         builder
@@ -911,9 +920,11 @@ impl Pool {
         h2_config: H2Config,
     ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), BoxError> {
         match &self.inner {
-            PoolInner::Multiplexed(pool) => pool.request(target, request, h2_config).await,
+            PoolInner::Multiplexed(pool) => {
+                Box::pin(pool.request(target, request, h2_config)).await
+            }
             PoolInner::Exclusive { idle } => {
-                let replay_parts = clone_empty_request_parts(&request);
+                let mut replay_parts = clone_empty_request_parts(&request);
                 for attempt in 0..4 {
                     let (conn, reused) = if attempt == 0 {
                         match idle.take_ready() {
@@ -976,9 +987,14 @@ impl Pool {
                                     drop(permit);
                                     let err = error.into_error();
                                     if attempt < 3
-                                        && let Some(parts) = replay_parts.clone()
+                                        && let Some(parts) = if attempt == 2 {
+                                            replay_parts.take()
+                                        } else {
+                                            replay_parts.clone()
+                                        }
                                         && (is_refused_stream(&err)
                                             || (reused
+                                                && h2_config.retry_stale_get
                                                 && is_idempotent_method(&parts.method)
                                                 && is_stale_reuse_error(&err)))
                                     {
@@ -1478,7 +1494,7 @@ impl MultiplexedPool {
         h2_config: H2Config,
     ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), BoxError> {
         let mut skip_generations: Vec<u64> = Vec::new();
-        let replay_parts = clone_empty_request_parts(&request);
+        let mut replay_parts = clone_empty_request_parts(&request);
 
         for attempt in 0..4 {
             let ((generation, mut tx, state, permit), reused) = if attempt == 0 {
@@ -1526,9 +1542,14 @@ impl MultiplexedPool {
                             self.evict(generation);
                         }
                         if attempt < 3
-                            && let Some(parts) = replay_parts.clone()
+                            && let Some(parts) = if attempt == 2 {
+                                replay_parts.take()
+                            } else {
+                                replay_parts.clone()
+                            }
                             && (is_refused_stream(&err)
                                 || (reused
+                                    && h2_config.retry_stale_get
                                     && is_idempotent_method(&parts.method)
                                     && is_stale_reuse_error(&err)))
                         {

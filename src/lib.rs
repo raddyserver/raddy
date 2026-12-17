@@ -1,4 +1,5 @@
 pub mod acme;
+pub mod blocking_telemetry;
 pub mod caddyfile;
 pub mod cloudflare;
 pub mod config;
@@ -9,6 +10,7 @@ mod http1_pool;
 mod http1_proxy_fast;
 pub mod ip_set;
 pub mod metrics;
+pub mod nginx_parity;
 pub mod proxy_protocol;
 pub mod rate_limit;
 pub mod routes;

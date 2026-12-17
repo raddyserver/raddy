@@ -47,13 +47,27 @@ impl Drop for ActiveGaugeGuard {
     }
 }
 
+/// Snapshot of a single Layer 4 upstream backend exported in Prometheus metrics (B4).
+#[derive(Clone, Debug)]
+pub struct L4BackendMetricsSnapshot {
+    pub listener: String,
+    pub upstream: String,
+    pub healthy: bool,
+    pub active_conns: u64,
+    pub total_conns: u64,
+    pub dial_errors: u64,
+    pub latency_ms: f64,
+}
+
+pub type L4BackendCollector = Arc<dyn Fn() -> Vec<L4BackendMetricsSnapshot> + Send + Sync>;
+
 /// Lock-free runtime metrics exported in Prometheus `0.0.4` text and JSON formats.
-#[derive(Debug)]
 pub struct Metrics {
     pub active_http_conns: AtomicI64,
     pub active_https_conns: AtomicI64,
     pub active_stream_conns: AtomicI64,
     pub active_ws_tunnels: AtomicI64,
+    pub draining_connections: AtomicI64,
     pub pool_waiters: AtomicI64,
     pub pool_active_conns: AtomicI64,
     pub pool_active_streams: AtomicI64,
@@ -80,6 +94,7 @@ pub struct Metrics {
     pub total_reloads_err: AtomicU64,
 
     cert_expiries: RwLock<Vec<(String, i64)>>,
+    l4_backend_collectors: RwLock<Vec<L4BackendCollector>>,
     started_at: Instant,
 }
 
@@ -96,6 +111,7 @@ impl Metrics {
             active_https_conns: AtomicI64::new(0),
             active_stream_conns: AtomicI64::new(0),
             active_ws_tunnels: AtomicI64::new(0),
+            draining_connections: AtomicI64::new(0),
             pool_waiters: AtomicI64::new(0),
             pool_active_conns: AtomicI64::new(0),
             pool_active_streams: AtomicI64::new(0),
@@ -120,6 +136,7 @@ impl Metrics {
             total_reloads_ok: AtomicU64::new(0),
             total_reloads_err: AtomicU64::new(0),
             cert_expiries: RwLock::new(Vec::new()),
+            l4_backend_collectors: RwLock::new(Vec::new()),
             started_at: Instant::now(),
         }
     }
@@ -207,6 +224,28 @@ impl Metrics {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Replaces registered Layer 4 backend metric collectors (called on startup/reload).
+    pub fn set_l4_backend_collectors(&self, collectors: Vec<L4BackendCollector>) {
+        let mut guard = self
+            .l4_backend_collectors
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = collectors;
+    }
+
+    pub fn l4_backend_snapshots(&self) -> Vec<L4BackendMetricsSnapshot> {
+        let collectors = self
+            .l4_backend_collectors
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut out = Vec::new();
+        for c in collectors {
+            out.extend(c());
+        }
+        out
     }
 
     /// Seconds elapsed since this metrics instance was created.
@@ -430,6 +469,14 @@ impl Metrics {
 
         let _ = writeln!(
             out,
+            "# HELP raddy_draining_connections Active connections/tunnels currently draining during a graceful reload or SIGUSR2 binary upgrade."
+        );
+        let _ = writeln!(out, "# TYPE raddy_draining_connections gauge");
+        let draining = self.draining_connections.load(Ordering::Relaxed).max(0);
+        let _ = writeln!(out, "raddy_draining_connections {draining}");
+
+        let _ = writeln!(
+            out,
             "# HELP raddy_cert_expiry_seconds Remaining lifetime in seconds until TLS certificate expiration."
         );
         let _ = writeln!(out, "# TYPE raddy_cert_expiry_seconds gauge");
@@ -441,6 +488,82 @@ impl Metrics {
                 "raddy_cert_expiry_seconds{{host=\"{escaped}\"}} {remaining}"
             );
         }
+
+        let l4_backends = self.l4_backend_snapshots();
+        if !l4_backends.is_empty() {
+            let _ = writeln!(
+                out,
+                "# HELP raddy_l4_backend_healthy Layer 4 backend health state (1=healthy, 0=unhealthy)."
+            );
+            let _ = writeln!(out, "# TYPE raddy_l4_backend_healthy gauge");
+            for b in &l4_backends {
+                let _ = writeln!(
+                    out,
+                    "raddy_l4_backend_healthy{{listener=\"{}\",upstream=\"{}\"}} {}",
+                    escape_prom_label(&b.listener),
+                    escape_prom_label(&b.upstream),
+                    u8::from(b.healthy)
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP raddy_l4_backend_active_connections Currently active Layer 4 connections per backend."
+            );
+            let _ = writeln!(out, "# TYPE raddy_l4_backend_active_connections gauge");
+            for b in &l4_backends {
+                let _ = writeln!(
+                    out,
+                    "raddy_l4_backend_active_connections{{listener=\"{}\",upstream=\"{}\"}} {}",
+                    escape_prom_label(&b.listener),
+                    escape_prom_label(&b.upstream),
+                    b.active_conns
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP raddy_l4_backend_connections_total Total Layer 4 connections routed to each backend."
+            );
+            let _ = writeln!(out, "# TYPE raddy_l4_backend_connections_total counter");
+            for b in &l4_backends {
+                let _ = writeln!(
+                    out,
+                    "raddy_l4_backend_connections_total{{listener=\"{}\",upstream=\"{}\"}} {}",
+                    escape_prom_label(&b.listener),
+                    escape_prom_label(&b.upstream),
+                    b.total_conns
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP raddy_l4_backend_dial_errors_total Total Layer 4 backend dial/probe failures."
+            );
+            let _ = writeln!(out, "# TYPE raddy_l4_backend_dial_errors_total counter");
+            for b in &l4_backends {
+                let _ = writeln!(
+                    out,
+                    "raddy_l4_backend_dial_errors_total{{listener=\"{}\",upstream=\"{}\"}} {}",
+                    escape_prom_label(&b.listener),
+                    escape_prom_label(&b.upstream),
+                    b.dial_errors
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP raddy_l4_backend_latency_ms Smoothed EWMA connect/probe latency in milliseconds per Layer 4 backend."
+            );
+            let _ = writeln!(out, "# TYPE raddy_l4_backend_latency_ms gauge");
+            for b in &l4_backends {
+                let _ = writeln!(
+                    out,
+                    "raddy_l4_backend_latency_ms{{listener=\"{}\",upstream=\"{}\"}} {:.3}",
+                    escape_prom_label(&b.listener),
+                    escape_prom_label(&b.upstream),
+                    b.latency_ms
+                );
+            }
+        }
+
+        crate::blocking_telemetry::global().render_prometheus(&mut out);
 
         out
     }
@@ -509,11 +632,15 @@ impl Metrics {
 /// Serves minimal HTTP/1.1 `/metrics`, `/metrics?format=json`, and `/healthz` endpoints
 /// from [`global()`] until `stop` is cancelled.
 pub async fn serve_metrics_listener(listener: TcpListener, stop: CancellationToken) {
+    serve_metrics_listener_with(Arc::new(listener), stop, global()).await;
+}
+
+pub async fn serve_metrics_listener_arc(listener: Arc<TcpListener>, stop: CancellationToken) {
     serve_metrics_listener_with(listener, stop, global()).await;
 }
 
 async fn serve_metrics_listener_with(
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     stop: CancellationToken,
     metrics: &'static Metrics,
 ) {
@@ -686,6 +813,30 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
                 "text/plain; charset=utf-8",
                 "",
                 b"ok\n",
+                head_only,
+            )
+            .await;
+        }
+        "/debug/failed-hellos" => {
+            let body = crate::blocking_telemetry::global().failed_hellos_json();
+            let _ = write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "",
+                body.as_bytes(),
+                head_only,
+            )
+            .await;
+        }
+        "/debug/blocking" => {
+            let body = crate::blocking_telemetry::global().subnet_summary_json();
+            let _ = write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "",
+                body.as_bytes(),
                 head_only,
             )
             .await;

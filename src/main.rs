@@ -290,15 +290,19 @@ async fn run_server(
     log_filter: LogFilterHandle,
 ) -> Result<()> {
     let mut runtime = Runtime::new();
+    let mut upgrade_timeout = Duration::from_secs(config.upgrade_timeout_secs);
+    let mut upgrade_drain_timeout = Duration::from_secs(config.upgrade_drain_timeout_secs);
     #[cfg(unix)]
-    let (mut interrupt, mut terminate, mut reload) = {
+    let (mut interrupt, mut terminate, mut reload, mut upgrade) = {
         use tokio::signal::unix::{SignalKind, signal};
         (
             signal(SignalKind::interrupt())?,
             signal(SignalKind::terminate())?,
             signal(SignalKind::user_defined1())?,
+            signal(SignalKind::user_defined2())?,
         )
     };
+    let mut upgraded_drain: Option<Duration> = None;
     let result = tokio::select! {
         result = async {
             #[cfg(unix)]
@@ -315,6 +319,7 @@ async fn run_server(
         } => result,
         result = async {
             runtime.apply(config).await?;
+            Runtime::signal_upgrade_ready();
             #[cfg(unix)]
             loop {
                 tokio::select! {
@@ -323,13 +328,17 @@ async fn run_server(
                         let result = async {
                             let new_config = Config::load(path).await?;
                             let new_log_level = new_config.log_level.clone();
+                            let new_upgrade_timeout = Duration::from_secs(new_config.upgrade_timeout_secs);
+                            let new_upgrade_drain = Duration::from_secs(new_config.upgrade_drain_timeout_secs);
                             runtime.apply(new_config).await?;
                             apply_config_log_level(&log_filter, new_log_level.as_deref());
-                            Ok::<_, anyhow::Error>(())
+                            Ok::<_, anyhow::Error>((new_upgrade_timeout, new_upgrade_drain))
                         }
                         .await;
                         match result {
-                            Ok(()) => {
+                            Ok((new_ut, new_ud)) => {
+                                upgrade_timeout = new_ut;
+                                upgrade_drain_timeout = new_ud;
                                 raddy::metrics::global()
                                     .total_reloads_ok
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -343,13 +352,24 @@ async fn run_server(
                             }
                         }
                     }
+                    _ = upgrade.recv() => {
+                        tracing::info!(timeout_secs = upgrade_timeout.as_secs(), "SIGUSR2 received; starting zero-downtime binary upgrade");
+                        match runtime.spawn_upgrade(upgrade_timeout).await {
+                            Ok(()) => {
+                                upgraded_drain = Some(upgrade_drain_timeout);
+                                break Ok(());
+                            }
+                            Err(error) => {
+                                tracing::error!(error = %format_args!("{error:#}"), "SIGUSR2 upgrade failed; continuing in current process");
+                            }
+                        }
+                    }
                 }
             }
             #[cfg(not(unix))]
             runtime.wait().await
         } => result,
     };
-    tracing::info!(grace_secs = grace.as_secs(), "shutting down listeners");
     let force_signal = async {
         #[cfg(unix)]
         tokio::select! {
@@ -359,6 +379,11 @@ async fn run_server(
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
     };
-    runtime.shutdown_with_force(grace, force_signal).await;
+    if let Some(drain_max) = upgraded_drain {
+        runtime.drain_for_upgrade(drain_max, force_signal).await;
+    } else {
+        tracing::info!(grace_secs = grace.as_secs(), "shutting down listeners");
+        runtime.shutdown_with_force(grace, force_signal).await;
+    }
     result
 }

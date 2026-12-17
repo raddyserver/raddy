@@ -9,9 +9,10 @@ use anyhow::{Result, anyhow};
 use http::{HeaderName, HeaderValue};
 
 use crate::config::{
-    CloudflareSettings, Config, DnsChallengeProvider, H2Profile, HostupSettings, ProxyHeader,
-    ProxyPolicy, RespondConfig, SiteConfig, StreamConfig, StreamMode, StreamRouteConfig,
-    TcpKeepaliveConfig, TlsAlpnMode, TlsMinVersion,
+    BlockingTelemetryConfig, CloudflareSettings, Config, DnsChallengeProvider, H2Profile,
+    HostupSettings, Http1Profile, ProxyHeader, ProxyPolicy, RespondConfig, ServerProfile,
+    SiteConfig, StreamConfig, StreamHealthCheckType, StreamLbPolicy, StreamMode, StreamRouteConfig,
+    TcpKeepaliveConfig, TlsAlpnMode, TlsCipherPreference, TlsMinVersion,
 };
 
 use crate::routes::{
@@ -176,20 +177,157 @@ impl Builder {
             "tls_cipher_preference" => {
                 no_children(directive)?;
                 one_arg(directive)?;
-                self.config.tls_cipher_preference = match args[0] {
-                    "auto" => crate::config::TlsCipherPreference::Auto,
-                    "client" => crate::config::TlsCipherPreference::Client,
-                    "aes128" => crate::config::TlsCipherPreference::Aes128,
-                    "chacha20" => crate::config::TlsCipherPreference::Chacha20,
+                self.config.tls_cipher_preference = Some(match args[0] {
+                    "auto" => TlsCipherPreference::Auto,
+                    "client" => TlsCipherPreference::Client,
+                    "aes128" => TlsCipherPreference::Aes128,
+                    "chacha20" => TlsCipherPreference::Chacha20,
+                    "nginx" => TlsCipherPreference::Nginx,
                     value => {
                         return Err(at(
                             &directive.args[0],
                             format!(
-                                "unsupported TLS cipher preference {value:?}; expected auto, client, aes128 or chacha20"
+                                "unsupported TLS cipher preference {value:?}; expected auto, client, aes128, chacha20, or nginx"
+                            ),
+                        ));
+                    }
+                });
+            }
+            "profile" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.profile = match args[0].to_ascii_lowercase().as_str() {
+                    "default" => ServerProfile::Default,
+                    "nginx-1.28-openssl-3" | "nginx" => ServerProfile::Nginx128Openssl3,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported profile {other:?}; expected default or nginx-1.28-openssl-3"
                             ),
                         ));
                     }
                 };
+            }
+            "tls_ciphers" => {
+                no_children(directive)?;
+                if args.is_empty() {
+                    return Err(at(
+                        &directive.name,
+                        "tls_ciphers expects at least one cipher suite name or colon-separated OpenSSL list",
+                    ));
+                }
+                for token in &directive.args {
+                    for part in token.text.split(':') {
+                        let part = part.trim();
+                        if part.is_empty() {
+                            continue;
+                        }
+                        if crate::config::parse_tls_cipher_suite_name(part).is_none() {
+                            return Err(at(
+                                token,
+                                format!("unsupported TLS cipher suite {part:?}"),
+                            ));
+                        }
+                        self.config.tls_ciphers.push(part.to_owned());
+                    }
+                }
+            }
+            "tls_prefer_server_ciphers" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.tls_prefer_server_ciphers = Some(match args[0] {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported tls_prefer_server_ciphers {other:?}; expected on or off"
+                            ),
+                        ));
+                    }
+                });
+            }
+            "http1_profile" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.http1_profile = Some(match args[0] {
+                    "default" => Http1Profile::Default,
+                    "nginx" => Http1Profile::Nginx,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported http1_profile {other:?}; expected default or nginx"
+                            ),
+                        ));
+                    }
+                });
+            }
+            "server_header" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                let value = args[0];
+                if value.eq_ignore_ascii_case("off") || value.is_empty() {
+                    self.config.server_header = Some(String::new());
+                } else {
+                    HeaderValue::from_str(value).map_err(|_| {
+                        at(
+                            &directive.args[0],
+                            format!("invalid server_header value {value:?}"),
+                        )
+                    })?;
+                    self.config.server_header = Some(value.to_owned());
+                }
+            }
+            "client_header_timeout" => {
+                no_children(directive)?;
+                let secs = duration_or_off_arg(directive)?;
+                self.config.client_header_timeout_secs = Some(secs);
+            }
+            "keepalive_timeout" => {
+                no_children(directive)?;
+                let secs = duration_or_off_arg(directive)?;
+                self.config.keepalive_timeout_secs = Some(secs);
+            }
+            "h2c_retry_stale_get" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.h2c_retry_stale_get = match args[0] {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    other => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported h2c_retry_stale_get {other:?}; expected on or off"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "upgrade_timeout" => {
+                no_children(directive)?;
+                let secs = duration_arg(directive)?;
+                if secs == 0 {
+                    return Err(at(&directive.args[0], "upgrade_timeout must be positive"));
+                }
+                self.config.upgrade_timeout_secs = secs;
+            }
+            "upgrade_drain_timeout" => {
+                no_children(directive)?;
+                let secs = duration_arg(directive)?;
+                if secs == 0 {
+                    return Err(at(
+                        &directive.args[0],
+                        "upgrade_drain_timeout must be positive",
+                    ));
+                }
+                self.config.upgrade_drain_timeout_secs = secs;
+            }
+            "blocking_telemetry" => {
+                self.config.blocking_telemetry = parse_blocking_telemetry(directive)?;
             }
             "auto_https" => {
                 no_children(directive)?;
@@ -324,20 +462,17 @@ impl Builder {
             "log_level" => {
                 no_children(directive)?;
                 one_arg(directive)?;
-                let level = args[0].to_ascii_lowercase();
-                if !matches!(
-                    level.as_str(),
-                    "error" | "warn" | "info" | "debug" | "trace"
-                ) {
+                let filter = args[0].trim();
+                if filter.is_empty() || tracing_subscriber::EnvFilter::try_new(filter).is_err() {
                     return Err(at(
                         &directive.args[0],
                         format!(
-                            "unsupported log_level {:?}; expected error, warn, info, debug, or trace",
+                            "unsupported log_level {:?}; expected error, warn, info, debug, trace, or a tracing EnvFilter expression (e.g. raddy=debug,hyper=warn)",
                             args[0]
                         ),
                     ));
                 }
-                self.config.log_level = Some(level);
+                self.config.log_level = Some(filter.to_owned());
             }
             "tls_min_version" => {
                 no_children(directive)?;
@@ -372,18 +507,19 @@ impl Builder {
             "tls_alpn_mode" => {
                 no_children(directive)?;
                 one_arg(directive)?;
-                self.config.tls_alpn_mode = match args[0] {
+                self.config.tls_alpn_mode = Some(match args[0] {
                     "nginx" => TlsAlpnMode::Nginx,
                     "strict" => TlsAlpnMode::Strict,
+                    "permissive" => TlsAlpnMode::Permissive,
                     other => {
                         return Err(at(
                             &directive.args[0],
                             format!(
-                                "unsupported tls_alpn_mode {other:?}; expected nginx or strict"
+                                "unsupported tls_alpn_mode {other:?}; expected strict, nginx, or permissive"
                             ),
                         ));
                     }
-                };
+                });
             }
             "tcp_keepalive" => {
                 no_children(directive)?;
@@ -447,7 +583,7 @@ impl Builder {
             "h2_profile" => {
                 no_children(directive)?;
                 one_arg(directive)?;
-                self.config.h2_profile = match args[0] {
+                self.config.h2_profile = Some(match args[0] {
                     "default" => H2Profile::Default,
                     "nginx" => H2Profile::Nginx,
                     other => {
@@ -456,7 +592,7 @@ impl Builder {
                             format!("unsupported h2_profile {other:?}; expected default or nginx"),
                         ));
                     }
-                };
+                });
             }
             "h2_max_concurrent_streams" => {
                 no_children(directive)?;
@@ -514,7 +650,7 @@ impl Builder {
                         "h2_max_frame_size must be between 16384 and 16777215 bytes",
                     ));
                 }
-                self.config.h2_max_frame_size = size;
+                self.config.h2_max_frame_size = Some(size);
             }
             "trusted_proxies" => {
                 no_children(directive)?;
@@ -894,10 +1030,16 @@ impl Builder {
                         sni: address.sni.clone(),
                         upstreams: parsed.upstreams,
                         proxy_protocol: parsed.proxy_protocol,
+                        lb_policy: parsed.lb_policy,
                         fail_duration_secs: parsed.fail_duration_secs,
                         max_fails: parsed.max_fails,
                         health_interval_secs: parsed.health_interval_secs,
                         health_timeout_secs: parsed.health_timeout_secs,
+                        health_check_type: parsed.health_check_type,
+                        health_tls_sni: parsed.health_tls_sni,
+                        health_http_path: parsed.health_http_path,
+                        health_rise: parsed.health_rise,
+                        health_fall: parsed.health_fall,
                         ..StreamRouteConfig::default()
                     });
                 }
@@ -1480,6 +1622,12 @@ impl Builder {
                                         one_arg(opt)?;
                                         site.proxy.tls_server_name = Some(opt_args[0].to_owned());
                                     }
+                                    "h2c_retry_stale_get" => {
+                                        no_children(opt)?;
+                                        one_arg(opt)?;
+                                        site.proxy.h2c_retry_stale_get =
+                                            Some(parse_on_off(opt_args[0], &opt.args[0])?);
+                                    }
                                     other => {
                                         return Err(at(
                                             &opt.name,
@@ -1525,6 +1673,12 @@ impl Builder {
                             no_children(child)?;
                             one_arg(child)?;
                             site.proxy.tls_server_name = Some(child_args[0].to_owned());
+                        }
+                        "h2c_retry_stale_get" => {
+                            no_children(child)?;
+                            one_arg(child)?;
+                            site.proxy.h2c_retry_stale_get =
+                                Some(parse_on_off(child_args[0], &child.args[0])?);
                         }
                         "lb_policy" => {
                             no_children(child)?;
@@ -1910,10 +2064,16 @@ impl Builder {
                                     proxy_protocol: proxy_cfg.proxy_protocol,
                                     remote_ip: parsed.remote_ip.clone(),
                                     remote_ip_file: parsed.remote_ip_file.clone(),
+                                    lb_policy: proxy_cfg.lb_policy,
                                     fail_duration_secs: proxy_cfg.fail_duration_secs,
                                     max_fails: proxy_cfg.max_fails,
                                     health_interval_secs: proxy_cfg.health_interval_secs,
                                     health_timeout_secs: proxy_cfg.health_timeout_secs,
+                                    health_check_type: proxy_cfg.health_check_type,
+                                    health_tls_sni: proxy_cfg.health_tls_sni.clone(),
+                                    health_http_path: proxy_cfg.health_http_path.clone(),
+                                    health_rise: proxy_cfg.health_rise,
+                                    health_fall: proxy_cfg.health_fall,
                                 });
                             }
                         } else {
@@ -1923,10 +2083,16 @@ impl Builder {
                                 proxy_protocol: proxy_cfg.proxy_protocol,
                                 remote_ip: parsed.remote_ip.clone(),
                                 remote_ip_file: parsed.remote_ip_file.clone(),
+                                lb_policy: proxy_cfg.lb_policy,
                                 fail_duration_secs: proxy_cfg.fail_duration_secs,
                                 max_fails: proxy_cfg.max_fails,
                                 health_interval_secs: proxy_cfg.health_interval_secs,
                                 health_timeout_secs: proxy_cfg.health_timeout_secs,
+                                health_check_type: proxy_cfg.health_check_type,
+                                health_tls_sni: proxy_cfg.health_tls_sni,
+                                health_http_path: proxy_cfg.health_http_path,
+                                health_rise: proxy_cfg.health_rise,
+                                health_fall: proxy_cfg.health_fall,
                             });
                         }
                     } else {
@@ -1934,10 +2100,16 @@ impl Builder {
                             sni: None,
                             upstreams: proxy_cfg.upstreams,
                             proxy_protocol: proxy_cfg.proxy_protocol,
+                            lb_policy: proxy_cfg.lb_policy,
                             fail_duration_secs: proxy_cfg.fail_duration_secs,
                             max_fails: proxy_cfg.max_fails,
                             health_interval_secs: proxy_cfg.health_interval_secs,
                             health_timeout_secs: proxy_cfg.health_timeout_secs,
+                            health_check_type: proxy_cfg.health_check_type,
+                            health_tls_sni: proxy_cfg.health_tls_sni,
+                            health_http_path: proxy_cfg.health_http_path,
+                            health_rise: proxy_cfg.health_rise,
+                            health_fall: proxy_cfg.health_fall,
                             ..StreamRouteConfig::default()
                         });
                     }
@@ -2090,10 +2262,16 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
         proxy_protocol: proxy_cfg.proxy_protocol,
         remote_ip,
         remote_ip_file,
+        lb_policy: proxy_cfg.lb_policy,
         fail_duration_secs: proxy_cfg.fail_duration_secs,
         max_fails: proxy_cfg.max_fails,
         health_interval_secs: proxy_cfg.health_interval_secs,
         health_timeout_secs: proxy_cfg.health_timeout_secs,
+        health_check_type: proxy_cfg.health_check_type,
+        health_tls_sni: proxy_cfg.health_tls_sni,
+        health_http_path: proxy_cfg.health_http_path,
+        health_rise: proxy_cfg.health_rise,
+        health_fall: proxy_cfg.health_fall,
     })
 }
 
@@ -2220,10 +2398,16 @@ fn parse_tls_matcher_rule(
 struct ParsedLayer4Proxy {
     upstreams: Vec<String>,
     proxy_protocol: Option<crate::proxy_protocol::Version>,
+    lb_policy: StreamLbPolicy,
     fail_duration_secs: Option<u64>,
     max_fails: u32,
     health_interval_secs: Option<u64>,
     health_timeout_secs: Option<u64>,
+    health_check_type: StreamHealthCheckType,
+    health_tls_sni: Option<String>,
+    health_http_path: Option<String>,
+    health_rise: u32,
+    health_fall: u32,
 }
 
 fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
@@ -2238,10 +2422,16 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
         .map(|upstream| tcp_upstream(upstream, &directive.name))
         .collect::<Result<Vec<_>>>()?;
     let mut proxy_protocol = None;
+    let mut lb_policy = StreamLbPolicy::RoundRobin;
     let mut fail_duration_secs = None;
     let mut max_fails: Option<u32> = None;
     let mut health_interval_secs = None;
     let mut health_timeout_secs = None;
+    let mut health_check_type = StreamHealthCheckType::Tcp;
+    let mut health_tls_sni = None;
+    let mut health_http_path = None;
+    let mut health_rise: u32 = 1;
+    let mut health_fall: u32 = 1;
     for child in &directive.children {
         let args = strings(&child.args);
         match child.name.text.as_str() {
@@ -2312,7 +2502,72 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
                     return Err(at(&child.name, "duplicate health_timeout"));
                 }
             }
-            "lb_policy" if args == ["round_robin"] && child.children.is_empty() => {}
+            "health_check_type" => {
+                no_children(child)?;
+                one_arg(child)?;
+                health_check_type = match args[0].to_ascii_lowercase().as_str() {
+                    "tcp" => StreamHealthCheckType::Tcp,
+                    "tls" => StreamHealthCheckType::Tls,
+                    "xhttp" | "http" | "https" => StreamHealthCheckType::Xhttp,
+                    other => {
+                        return Err(at(
+                            &child.args[0],
+                            format!(
+                                "unsupported health_check_type {other:?}; expected tcp, tls, or xhttp"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "health_tls_sni" => {
+                no_children(child)?;
+                one_arg(child)?;
+                health_tls_sni = Some(args[0].to_owned());
+            }
+            "health_http_path" => {
+                no_children(child)?;
+                one_arg(child)?;
+                if !args[0].starts_with('/') {
+                    return Err(at(&child.args[0], "health_http_path must start with '/'"));
+                }
+                health_http_path = Some(args[0].to_owned());
+            }
+            "health_rise" => {
+                no_children(child)?;
+                one_arg(child)?;
+                let count: u32 = parse_number(args[0], &child.args[0])?;
+                if count == 0 {
+                    return Err(at(&child.args[0], "health_rise must be at least 1"));
+                }
+                health_rise = count;
+            }
+            "health_fall" => {
+                no_children(child)?;
+                one_arg(child)?;
+                let count: u32 = parse_number(args[0], &child.args[0])?;
+                if count == 0 {
+                    return Err(at(&child.args[0], "health_fall must be at least 1"));
+                }
+                health_fall = count;
+            }
+            "lb_policy" => {
+                no_children(child)?;
+                one_arg(child)?;
+                lb_policy = match args[0].to_ascii_lowercase().as_str() {
+                    "round_robin" => StreamLbPolicy::RoundRobin,
+                    "least_conn" => StreamLbPolicy::LeastConn,
+                    "lowest_latency" => StreamLbPolicy::LowestLatency,
+                    "ip_hash" => StreamLbPolicy::IpHash,
+                    other => {
+                        return Err(at(
+                            &child.args[0],
+                            format!(
+                                "unsupported layer4 lb_policy {other:?}; expected round_robin, least_conn, lowest_latency, or ip_hash"
+                            ),
+                        ));
+                    }
+                };
+            }
             option => {
                 return Err(at(
                     &child.name,
@@ -2327,11 +2582,94 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
     Ok(ParsedLayer4Proxy {
         upstreams,
         proxy_protocol,
+        lb_policy,
         fail_duration_secs,
         max_fails: max_fails.unwrap_or(1),
         health_interval_secs,
         health_timeout_secs,
+        health_check_type,
+        health_tls_sni,
+        health_http_path,
+        health_rise,
+        health_fall,
     })
+}
+
+fn parse_on_off(value: &str, token: &Token) -> Result<bool> {
+    match value {
+        "on" | "true" => Ok(true),
+        "off" | "false" => Ok(false),
+        other => Err(at(
+            token,
+            format!("unsupported boolean value {other:?}; expected on or off"),
+        )),
+    }
+}
+
+fn parse_blocking_telemetry(directive: &Directive) -> Result<BlockingTelemetryConfig> {
+    let mut cfg = BlockingTelemetryConfig {
+        enabled: true,
+        ..BlockingTelemetryConfig::default()
+    };
+    let args = strings(&directive.args);
+    match args.as_slice() {
+        [] => {}
+        ["on"] => cfg.enabled = true,
+        ["off"] => cfg.enabled = false,
+        _ => {
+            return Err(at(
+                &directive.name,
+                "blocking_telemetry expects optional on/off and/or a configuration block",
+            ));
+        }
+    }
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "asn_db" | "asn_mmdb" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.asn_db = Some(resolve_source_path(&child.args[0]));
+            }
+            "top_asns" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.top_asns = parse_number(child_args[0], &child.args[0])?;
+            }
+            "small_drop_min_bytes" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.small_drop_min_bytes = parse_size_bytes(child_args[0], &child.args[0])?;
+            }
+            "small_drop_max_bytes" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.small_drop_max_bytes = parse_size_bytes(child_args[0], &child.args[0])?;
+            }
+            "capture_failed_hellos" => {
+                no_children(child)?;
+                one_arg(child)?;
+                let on = parse_on_off(child_args[0], &child.args[0])?;
+                if on && cfg.failed_hello_ring == 0 {
+                    cfg.failed_hello_ring = 256;
+                } else if !on {
+                    cfg.failed_hello_ring = 0;
+                }
+            }
+            "failed_hello_ring" | "failed_hello_ring_size" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.failed_hello_ring = parse_number(child_args[0], &child.args[0])?;
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported blocking_telemetry option {other:?}"),
+                ));
+            }
+        }
+    }
+    Ok(cfg)
 }
 
 fn set_proxy_protocol(

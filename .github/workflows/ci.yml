@@ -55,3 +55,9 @@ jobs:
           python3 -B tests/v06_features.py target/debug/raddy
           python3 -B tests/v06_observability.py target/debug/raddy
           python3 -B tests/v06_security_dns.py target/debug/raddy
+          python3 -B tests/v06_rc9_parity.py target/debug/raddy
+      - name: Compare wire parity with real nginx (B1 diff harness)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nginx-light
+          python3 -B tests/nginx_parity.py target/debug/raddy /usr/sbin/nginx
