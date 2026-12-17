@@ -182,7 +182,16 @@ def main() -> int:
         n_http, n_https = free_port(), free_port()
         r_http, r_https = free_port(), free_port()
 
-        # nginx config with server_tokens off + http2 on + default_server catchall
+        # Detect nginx version: `http2 on;` was introduced in nginx 1.25.1; older versions use `listen ... ssl http2;`
+        ver_out = subprocess.run([nginx_bin, "-v"], capture_output=True, text=True).stderr
+        vm = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", ver_out)
+        nginx_ver = tuple(int(x) for x in vm.groups()) if vm else (1, 26, 0)
+        if nginx_ver >= (1, 25, 1):
+            https_listen = f"listen 127.0.0.1:{n_https} ssl default_server;\n        http2 on;"
+        else:
+            https_listen = f"listen 127.0.0.1:{n_https} ssl http2 default_server;"
+
+        # nginx config with server_tokens off + http2 + default_server catchall
         nginx_conf = os.path.join(tmp, "nginx.conf")
         for sub in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"):
             os.makedirs(os.path.join(tmp, sub), exist_ok=True)
@@ -218,8 +227,7 @@ http {{
     }}
 
     server {{
-        listen 127.0.0.1:{n_https} ssl default_server;
-        http2 on;
+        {https_listen}
         server_name diff.test _;
         ssl_certificate {cert};
         ssl_certificate_key {key};
@@ -282,8 +290,12 @@ https://*:{r_https} {{
         )
         diffs = []
         try:
-            wait_port(n_http)
-            wait_port(n_https)
+            try:
+                wait_port(n_http)
+                wait_port(n_https)
+            except RuntimeError:
+                print("nginx stderr:\n" + (nginx_proc.stderr.read() if nginx_proc.stderr else ""), file=sys.stderr)
+                raise
             try:
                 wait_port(r_http)
                 wait_port(r_https)
