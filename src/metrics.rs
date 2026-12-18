@@ -60,6 +60,7 @@ pub struct L4BackendMetricsSnapshot {
 }
 
 pub type L4BackendCollector = Arc<dyn Fn() -> Vec<L4BackendMetricsSnapshot> + Send + Sync>;
+pub type ExtraMetricsRenderer = Arc<dyn Fn(&mut String) + Send + Sync>;
 
 /// Lock-free runtime metrics exported in Prometheus `0.0.4` text and JSON formats.
 pub struct Metrics {
@@ -68,6 +69,7 @@ pub struct Metrics {
     pub active_stream_conns: AtomicI64,
     pub active_ws_tunnels: AtomicI64,
     pub draining_connections: AtomicI64,
+    pub inherited_draining_connections: AtomicI64,
     pub pool_waiters: AtomicI64,
     pub pool_active_conns: AtomicI64,
     pub pool_active_streams: AtomicI64,
@@ -92,9 +94,12 @@ pub struct Metrics {
     pub total_stream_bytes_out: AtomicU64,
     pub total_reloads_ok: AtomicU64,
     pub total_reloads_err: AtomicU64,
+    pub core_down_decoy_responses: AtomicU64,
 
     cert_expiries: RwLock<Vec<(String, i64)>>,
     l4_backend_collectors: RwLock<Vec<L4BackendCollector>>,
+    core_health_states: RwLock<Vec<(String, Arc<std::sync::atomic::AtomicBool>)>>,
+    extra_prom_renderers: RwLock<Vec<ExtraMetricsRenderer>>,
     started_at: Instant,
 }
 
@@ -112,6 +117,7 @@ impl Metrics {
             active_stream_conns: AtomicI64::new(0),
             active_ws_tunnels: AtomicI64::new(0),
             draining_connections: AtomicI64::new(0),
+            inherited_draining_connections: AtomicI64::new(0),
             pool_waiters: AtomicI64::new(0),
             pool_active_conns: AtomicI64::new(0),
             pool_active_streams: AtomicI64::new(0),
@@ -135,8 +141,11 @@ impl Metrics {
             total_stream_bytes_out: AtomicU64::new(0),
             total_reloads_ok: AtomicU64::new(0),
             total_reloads_err: AtomicU64::new(0),
+            core_down_decoy_responses: AtomicU64::new(0),
             cert_expiries: RwLock::new(Vec::new()),
             l4_backend_collectors: RwLock::new(Vec::new()),
+            core_health_states: RwLock::new(Vec::new()),
+            extra_prom_renderers: RwLock::new(Vec::new()),
             started_at: Instant::now(),
         }
     }
@@ -246,6 +255,31 @@ impl Metrics {
             out.extend(c());
         }
         out
+    }
+
+    pub fn set_core_health_states(
+        &self,
+        states: Vec<(String, Arc<std::sync::atomic::AtomicBool>)>,
+    ) {
+        let mut guard = self
+            .core_health_states
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = states;
+    }
+
+    pub fn set_extra_prom_renderers(&self, renderers: Vec<ExtraMetricsRenderer>) {
+        let mut guard = self
+            .extra_prom_renderers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = renderers;
+    }
+
+    #[inline]
+    pub fn record_core_down_decoy_response(&self) {
+        self.core_down_decoy_responses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Seconds elapsed since this metrics instance was created.
@@ -472,7 +506,11 @@ impl Metrics {
             "# HELP raddy_draining_connections Active connections/tunnels currently draining during a graceful reload or SIGUSR2 binary upgrade."
         );
         let _ = writeln!(out, "# TYPE raddy_draining_connections gauge");
-        let draining = self.draining_connections.load(Ordering::Relaxed).max(0);
+        let draining = self.draining_connections.load(Ordering::Relaxed).max(0)
+            + self
+                .inherited_draining_connections
+                .load(Ordering::Relaxed)
+                .max(0);
         let _ = writeln!(out, "raddy_draining_connections {draining}");
 
         let _ = writeln!(
@@ -564,6 +602,51 @@ impl Metrics {
         }
 
         crate::blocking_telemetry::global().render_prometheus(&mut out);
+        crate::client_reports::global().render_prometheus(&mut out);
+        crate::shaping::global_telemetry().render_prometheus(&mut out);
+        crate::mesh::MeshMetrics::global().render_prometheus(&mut out);
+        crate::probe_detector::ProbeDetector::global().render_prometheus(&mut out);
+        crate::bridge_probe::BridgeProbeMetrics::global().render_prometheus(&mut out);
+
+        let core_states = self
+            .core_health_states
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !core_states.is_empty() {
+            let _ = writeln!(
+                out,
+                "# HELP raddy_core_healthy Core h2c upstream liveness state (1=healthy, 0=unhealthy)."
+            );
+            let _ = writeln!(out, "# TYPE raddy_core_healthy gauge");
+            for (upstream, flag) in &core_states {
+                let _ = writeln!(
+                    out,
+                    "raddy_core_healthy{{upstream=\"{}\"}} {}",
+                    escape_prom_label(upstream),
+                    u8::from(flag.load(Ordering::Acquire))
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP raddy_core_down_decoy_responses_total Total decoy responses served while core was unhealthy."
+        );
+        let _ = writeln!(out, "# TYPE raddy_core_down_decoy_responses_total counter");
+        let _ = writeln!(
+            out,
+            "raddy_core_down_decoy_responses_total {}",
+            self.core_down_decoy_responses.load(Ordering::Relaxed)
+        );
+
+        let extra_renderers = self
+            .extra_prom_renderers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for renderer in extra_renderers {
+            renderer(&mut out);
+        }
 
         out
     }
@@ -590,6 +673,11 @@ impl Metrics {
                 "stream": self.active_stream_conns.load(Ordering::Relaxed).max(0),
                 "websocket": self.active_ws_tunnels.load(Ordering::Relaxed).max(0),
             },
+            "draining_connections": self.draining_connections.load(Ordering::Relaxed).max(0)
+                + self
+                    .inherited_draining_connections
+                    .load(Ordering::Relaxed)
+                    .max(0),
             "http_requests": {
                 "2xx": self.total_http_requests_2xx.load(Ordering::Relaxed),
                 "3xx": self.total_http_requests_3xx.load(Ordering::Relaxed),
@@ -623,6 +711,8 @@ impl Metrics {
                 "ok": self.total_reloads_ok.load(Ordering::Relaxed),
                 "error": self.total_reloads_err.load(Ordering::Relaxed),
             },
+            "core_down_decoy_responses_total": self.core_down_decoy_responses.load(Ordering::Relaxed),
+            "probe_masked_subnets": crate::probe_detector::ProbeDetector::global().masked_subnets_count(),
             "cert_expiry_seconds": certs,
         });
         value.to_string()

@@ -593,6 +593,7 @@ pub enum HttpAction {
     Respond {
         response: RespondConfig,
     },
+    S3Decoy(crate::s3_decoy::S3DecoyConfig),
     ReverseProxy {
         upstreams: Vec<String>,
         #[serde(default)]
@@ -796,6 +797,7 @@ pub(crate) fn validate_routes(routes: &[HttpRoute], depth: usize) -> Result<()> 
                 }
                 response.validate()?;
             }
+            HttpAction::S3Decoy(cfg) => cfg.validate()?,
             HttpAction::FileServer { root, index } => {
                 if root.as_os_str().is_empty() {
                     bail!("file_server requires a non-empty root path");

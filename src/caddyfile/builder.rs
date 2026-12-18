@@ -9,10 +9,11 @@ use anyhow::{Result, anyhow};
 use http::{HeaderName, HeaderValue};
 
 use crate::config::{
-    BlockingTelemetryConfig, CloudflareSettings, Config, DnsChallengeProvider, H2Profile,
-    HostupSettings, Http1Profile, ProxyHeader, ProxyPolicy, RespondConfig, ServerProfile,
-    SiteConfig, StreamConfig, StreamHealthCheckType, StreamLbPolicy, StreamMode, StreamRouteConfig,
-    TcpKeepaliveConfig, TlsAlpnMode, TlsCipherPreference, TlsMinVersion,
+    BlockingTelemetryConfig, CloudflareSettings, Config, CoreDownDecoy, CoreHealthConfig,
+    DnsChallengeProvider, H2Profile, HostupSettings, Http1Profile, ProxyHeader, ProxyPolicy,
+    RespondConfig, ServerProfile, SiteConfig, StreamConfig, StreamHealthCheckType, StreamLbPolicy,
+    StreamMode, StreamRouteConfig, TcpKeepaliveConfig, TlsAlpnMode, TlsCipherPreference,
+    TlsMinVersion,
 };
 
 use crate::routes::{
@@ -47,7 +48,7 @@ struct Builder {
     directive_order: Vec<&'static str>,
 }
 
-const DEFAULT_DIRECTIVE_ORDER: [&str; 12] = [
+const DEFAULT_DIRECTIVE_ORDER: [&str; 13] = [
     "waf",
     "rate_limit",
     "access_log",
@@ -57,6 +58,7 @@ const DEFAULT_DIRECTIVE_ORDER: [&str; 12] = [
     "handle",
     "route",
     "error",
+    "s3_decoy",
     "respond",
     "reverse_proxy",
     "file_server",
@@ -99,6 +101,7 @@ impl Builder {
             HttpAction::Route { .. } => "route",
             HttpAction::Error { .. } => "error",
             HttpAction::Respond { .. } => "respond",
+            HttpAction::S3Decoy(_) => "s3_decoy",
             HttpAction::ReverseProxy { .. } => "reverse_proxy",
             HttpAction::FileServer { .. } => "file_server",
         };
@@ -217,21 +220,18 @@ impl Builder {
                         "tls_ciphers expects at least one cipher suite name or colon-separated OpenSSL list",
                     ));
                 }
+                let mut parsed_tokens = Vec::new();
                 for token in &directive.args {
                     for part in token.text.split(':') {
                         let part = part.trim();
-                        if part.is_empty() {
-                            continue;
+                        if !part.is_empty() {
+                            parsed_tokens.push(part.to_owned());
                         }
-                        if crate::config::parse_tls_cipher_suite_name(part).is_none() {
-                            return Err(at(
-                                token,
-                                format!("unsupported TLS cipher suite {part:?}"),
-                            ));
-                        }
-                        self.config.tls_ciphers.push(part.to_owned());
                     }
                 }
+                crate::config::resolve_tls_cipher_suites(&parsed_tokens)
+                    .map_err(|err| at(&directive.name, err))?;
+                self.config.tls_ciphers.extend(parsed_tokens);
             }
             "tls_prefer_server_ciphers" => {
                 no_children(directive)?;
@@ -328,6 +328,24 @@ impl Builder {
             }
             "blocking_telemetry" => {
                 self.config.blocking_telemetry = parse_blocking_telemetry(directive)?;
+            }
+            "xhttp_resumption" => {
+                self.config.xhttp_resumption = parse_xhttp_resumption(directive)?;
+            }
+            "client_reports" => {
+                self.config.client_reports = parse_client_reports(directive)?;
+            }
+            "packet_shaping" => {
+                self.config.packet_shaping = parse_packet_shaping(directive)?;
+            }
+            "mesh" => {
+                self.config.mesh = parse_mesh(directive)?;
+            }
+            "drr" => {
+                self.config.drr = parse_drr(directive)?;
+            }
+            "probe_detector" => {
+                self.config.probe_detector = parse_probe_detector(directive)?;
             }
             "auto_https" => {
                 no_children(directive)?;
@@ -433,6 +451,51 @@ impl Builder {
                 no_children(directive)?;
                 one_arg(directive)?;
                 self.config.max_header_size = parse_number(args[0], &directive.args[0])?;
+            }
+            "max_request_line_size" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                let limit = if args[0].eq_ignore_ascii_case("off") {
+                    0
+                } else {
+                    usize::try_from(parse_size_bytes(args[0], &directive.args[0])?)
+                        .map_err(|_| at(&directive.args[0], "max_request_line_size overflow"))?
+                };
+                self.config.max_request_line_size = Some(limit);
+            }
+            "large_client_header_buffers" => {
+                no_children(directive)?;
+                let size_token = match args.as_slice() {
+                    [size] => {
+                        let _ = size;
+                        &directive.args[0]
+                    }
+                    [count, _size] => {
+                        let n: usize = parse_number(count, &directive.args[0])?;
+                        if n == 0 {
+                            return Err(at(
+                                &directive.args[0],
+                                "large_client_header_buffers count must be positive",
+                            ));
+                        }
+                        &directive.args[1]
+                    }
+                    _ => {
+                        return Err(at(
+                            &directive.name,
+                            "large_client_header_buffers expects <size> or <count> <size>",
+                        ));
+                    }
+                };
+                let size = usize::try_from(parse_size_bytes(&size_token.text, size_token)?)
+                    .map_err(|_| at(size_token, "large_client_header_buffers size overflow"))?;
+                if size == 0 {
+                    return Err(at(
+                        size_token,
+                        "large_client_header_buffers size must be positive",
+                    ));
+                }
+                self.config.max_request_line_size = Some(size);
             }
             "static_cache_entries" => {
                 no_children(directive)?;
@@ -640,6 +703,41 @@ impl Builder {
                     _ => unreachable!(),
                 }
             }
+            "h2_stream_window_limit" | "client_body_buffer_size" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                let size: u32 = parse_size_bytes(args[0], &directive.args[0])?
+                    .try_into()
+                    .map_err(|_| {
+                        at(
+                            &directive.args[0],
+                            "h2_stream_window_limit exceeds 134217728 bytes",
+                        )
+                    })?;
+                if !(65_536..=134_217_728).contains(&size) {
+                    return Err(at(
+                        &directive.args[0],
+                        format!(
+                            "{} must be between 65536 and 134217728 bytes",
+                            directive.name.text
+                        ),
+                    ));
+                }
+                self.config.h2_stream_window_limit = Some(size);
+            }
+            "upgrade_binary" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                if args[0].is_empty() {
+                    return Err(at(&directive.args[0], "upgrade_binary must not be empty"));
+                }
+                self.config.upgrade_binary = Some(resolve_source_path(&directive.args[0]));
+            }
+            "freebind" => {
+                no_children(directive)?;
+                one_arg(directive)?;
+                self.config.freebind = parse_on_off(args[0], &directive.args[0])?;
+            }
             "h2_max_frame_size" => {
                 no_children(directive)?;
                 one_arg(directive)?;
@@ -766,6 +864,7 @@ impl Builder {
                             "route" => "route",
                             "error" => "error",
                             "respond" => "respond",
+                            "s3_decoy" => "s3_decoy",
                             "reverse_proxy" => "reverse_proxy",
                             "file_server" => "file_server",
                             other => {
@@ -902,7 +1001,14 @@ impl Builder {
                     > 1;
             if multiple_handlers || directive.children.iter().any(needs_http_routes) {
                 for child in &directive.children {
-                    if child.name.text == "tls" {
+                    if child.name.text == "tls"
+                        || child.name.text == "xhttp_resumption"
+                        || (child.name.text == "s3_decoy"
+                            && child
+                                .args
+                                .first()
+                                .is_none_or(|t| t.text == "on" || t.text == "off"))
+                    {
                         self.site_directive(child, &mut site, &mut false, explicit_http)?;
                     }
                 }
@@ -1002,7 +1108,7 @@ impl Builder {
             ));
         }
         let address = stream_address(&directive.name)?;
-        let mut listen_ip = address.listen.unwrap_or(self.default_bind);
+        let listen_ip = address.listen.unwrap_or(self.default_bind);
         let mut handled_routes = Vec::new();
         let mut default_route: Option<StreamRouteConfig> = None;
         let mut settings = StreamConfig {
@@ -1040,6 +1146,8 @@ impl Builder {
                         health_http_path: parsed.health_http_path,
                         health_rise: parsed.health_rise,
                         health_fall: parsed.health_fall,
+                        health_expected_statuses: parsed.health_expected_statuses,
+                        bridge_probe: parsed.bridge_probe,
                         ..StreamRouteConfig::default()
                     });
                 }
@@ -1056,7 +1164,6 @@ impl Builder {
                             "bind address conflicts with the IP in tcp:// listener address",
                         ));
                     }
-                    listen_ip = ip;
                     settings.listen.set_ip(ip);
                 }
                 "connect_timeout" => {
@@ -1101,24 +1208,13 @@ impl Builder {
         if routes.is_empty() {
             return Err(at(&directive.name, "stream block requires proxy"));
         }
-        if let Some(index) =
-            self.config.streams.iter().position(|stream| {
-                stream.listen.port() == address.port && stream.mode == address.mode
-            })
+        if let Some(index) = self
+            .config
+            .streams
+            .iter()
+            .position(|stream| stream.listen == settings.listen && stream.mode == address.mode)
         {
             let stream = &mut self.config.streams[index];
-            if stream.listen.ip() != listen_ip {
-                return Err(at(
-                    &directive.name,
-                    format!(
-                        "all {:?} blocks on port {} must use the same bind address: {} != {}",
-                        address.mode,
-                        address.port,
-                        stream.listen.ip(),
-                        listen_ip
-                    ),
-                ));
-            }
             if address.mode == StreamMode::Tcp {
                 return Err(at(
                     &directive.name,
@@ -1184,7 +1280,15 @@ impl Builder {
         let mut routes = Vec::new();
         for directive in directives {
             let name = directive.name.text.as_str();
-            if name.starts_with('@') || top && matches!(name, "tls" | "bind" | "handle_errors") {
+            if name.starts_with('@')
+                || top
+                    && (matches!(name, "tls" | "bind" | "handle_errors" | "xhttp_resumption")
+                        || (name == "s3_decoy"
+                            && directive
+                                .args
+                                .first()
+                                .is_none_or(|t| t.text == "on" || t.text == "off")))
+            {
                 continue;
             }
             if name == "root" {
@@ -1376,6 +1480,11 @@ impl Builder {
                 "respond" => HttpAction::Respond {
                     response: respond_body(directive, None, args)?,
                 },
+                "s3_decoy" => {
+                    let mut sub = directive.clone();
+                    sub.args = args.to_vec();
+                    HttpAction::S3Decoy(parse_s3_decoy(&sub)?)
+                }
                 "reverse_proxy" | "file_server" => {
                     let mut handler = SiteConfig::default();
                     let mut directive = directive.clone();
@@ -1754,6 +1863,9 @@ impl Builder {
                         "proxy_protocol" => {
                             set_proxy_protocol(child, &mut site.proxy.proxy_protocol)?
                         }
+                        "core_health" => {
+                            site.proxy.core_health = parse_core_health(child)?;
+                        }
                         "header_up" | "header_down" => {
                             no_children(child)?;
                             let (name, value) = match child_args.as_slice() {
@@ -1806,6 +1918,10 @@ impl Builder {
                     .map_err(|error| at(&directive.name, error))?;
             }
             "respond" => site.responses.push(respond(directive)?),
+            "s3_decoy" => site.s3_decoy = parse_s3_decoy(directive)?,
+            "xhttp_resumption" => {
+                site.xhttp_resumption = Some(parse_xhttp_resumption(directive)?);
+            }
             "header" => {
                 if !args.is_empty() && !directive.children.is_empty() {
                     return Err(at(
@@ -1865,8 +1981,21 @@ impl Builder {
                     }
                     [_certificate, _key] => {
                         site.tls = true;
-                        site.certificate_file = Some(resolve_source_path(&directive.args[0]));
-                        site.private_key_file = Some(resolve_source_path(&directive.args[1]));
+                        let cert = resolve_source_path(&directive.args[0]);
+                        let key = resolve_source_path(&directive.args[1]);
+                        if site.certificate_file.is_none() && site.certificates.is_empty() {
+                            site.certificate_file = Some(cert);
+                            site.private_key_file = Some(key);
+                        } else if site
+                            .configured_certificates()
+                            .into_iter()
+                            .all(|(c, k)| c != cert.as_path() || k != key.as_path())
+                        {
+                            site.certificates.push(crate::config::CertificateFilePair {
+                                certificate_file: cert,
+                                private_key_file: key,
+                            });
+                        }
                     }
                     _ => {
                         return Err(at(
@@ -2074,6 +2203,10 @@ impl Builder {
                                     health_http_path: proxy_cfg.health_http_path.clone(),
                                     health_rise: proxy_cfg.health_rise,
                                     health_fall: proxy_cfg.health_fall,
+                                    health_expected_statuses: proxy_cfg
+                                        .health_expected_statuses
+                                        .clone(),
+                                    bridge_probe: proxy_cfg.bridge_probe.clone(),
                                 });
                             }
                         } else {
@@ -2093,6 +2226,8 @@ impl Builder {
                                 health_http_path: proxy_cfg.health_http_path,
                                 health_rise: proxy_cfg.health_rise,
                                 health_fall: proxy_cfg.health_fall,
+                                health_expected_statuses: proxy_cfg.health_expected_statuses,
+                                bridge_probe: proxy_cfg.bridge_probe,
                             });
                         }
                     } else {
@@ -2110,6 +2245,8 @@ impl Builder {
                             health_http_path: proxy_cfg.health_http_path,
                             health_rise: proxy_cfg.health_rise,
                             health_fall: proxy_cfg.health_fall,
+                            health_expected_statuses: proxy_cfg.health_expected_statuses,
+                            bridge_probe: proxy_cfg.bridge_probe,
                             ..StreamRouteConfig::default()
                         });
                     }
@@ -2150,20 +2287,17 @@ impl Builder {
                 }
             }
         }
-        if let Some(index) = self.config.streams.iter().position(|current| {
-            current.listen.port() == stream.listen.port() && current.mode == stream.mode
-        }) {
+        if let Some(index) = self
+            .config
+            .streams
+            .iter()
+            .position(|current| current.listen == stream.listen && current.mode == stream.mode)
+        {
             let current = &mut self.config.streams[index];
             if current.mode == StreamMode::Tcp {
                 return Err(at(
                     &directive.name,
                     "TCP listener is already configured on this port",
-                ));
-            }
-            if current.listen.ip() != stream.listen.ip() {
-                return Err(at(
-                    &directive.name,
-                    "all TLS blocks on one port must use the same bind address",
                 ));
             }
             let previous = self.stream_settings.entry(stream.listen).or_default();
@@ -2272,6 +2406,8 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
         health_http_path: proxy_cfg.health_http_path,
         health_rise: proxy_cfg.health_rise,
         health_fall: proxy_cfg.health_fall,
+        health_expected_statuses: proxy_cfg.health_expected_statuses,
+        bridge_probe: proxy_cfg.bridge_probe,
     })
 }
 
@@ -2408,6 +2544,8 @@ struct ParsedLayer4Proxy {
     health_http_path: Option<String>,
     health_rise: u32,
     health_fall: u32,
+    health_expected_statuses: Vec<u16>,
+    bridge_probe: crate::bridge_probe::BridgeProbeConfig,
 }
 
 fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
@@ -2432,6 +2570,8 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
     let mut health_http_path = None;
     let mut health_rise: u32 = 1;
     let mut health_fall: u32 = 1;
+    let mut health_expected_statuses: Vec<u16> = Vec::new();
+    let mut bridge_probe = crate::bridge_probe::BridgeProbeConfig::default();
     for child in &directive.children {
         let args = strings(&child.args);
         match child.name.text.as_str() {
@@ -2550,6 +2690,25 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
                 }
                 health_fall = count;
             }
+            "health_expected_status" => {
+                no_children(child)?;
+                if args.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "health_expected_status expects at least one HTTP status code",
+                    ));
+                }
+                for (arg, token) in args.iter().zip(&child.args) {
+                    let code: u16 = parse_number(arg, token)?;
+                    if !(100..=599).contains(&code) {
+                        return Err(at(
+                            token,
+                            "health_expected_status code must be between 100 and 599",
+                        ));
+                    }
+                    health_expected_statuses.push(code);
+                }
+            }
             "lb_policy" => {
                 no_children(child)?;
                 one_arg(child)?;
@@ -2567,6 +2726,9 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
                         ));
                     }
                 };
+            }
+            "bridge_probe" => {
+                bridge_probe = parse_bridge_probe(child)?;
             }
             option => {
                 return Err(at(
@@ -2592,6 +2754,8 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
         health_http_path,
         health_rise,
         health_fall,
+        health_expected_statuses,
+        bridge_probe,
     })
 }
 
@@ -2661,6 +2825,10 @@ fn parse_blocking_telemetry(directive: &Directive) -> Result<BlockingTelemetryCo
                 one_arg(child)?;
                 cfg.failed_hello_ring = parse_number(child_args[0], &child.args[0])?;
             }
+            "stall_timeout" => {
+                no_children(child)?;
+                cfg.stall_timeout_secs = duration_or_off_arg(child)?;
+            }
             other => {
                 return Err(at(
                     &child.name,
@@ -2669,6 +2837,614 @@ fn parse_blocking_telemetry(directive: &Directive) -> Result<BlockingTelemetryCo
             }
         }
     }
+    Ok(cfg)
+}
+
+fn parse_optional_enable_block(directive: &Directive, name: &str) -> Result<bool> {
+    let args = strings(&directive.args);
+    match args.as_slice() {
+        [] => Ok(true),
+        ["on" | "true"] => Ok(true),
+        ["off" | "false"] => Ok(false),
+        _ => Err(at(
+            &directive.name,
+            format!("{name} expects optional on/off and/or a configuration block"),
+        )),
+    }
+}
+
+fn parse_xhttp_resumption(
+    directive: &Directive,
+) -> Result<crate::xhttp_session::XhttpResumptionConfig> {
+    let mut cfg = crate::xhttp_session::XhttpResumptionConfig {
+        enabled: parse_optional_enable_block(directive, "xhttp_resumption")?,
+        ..Default::default()
+    };
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "path_prefix" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.path_prefix = child_args[0].to_owned();
+            }
+            "session_idle_timeout" | "session_idle_timeout_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.session_idle_timeout_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            "per_session_ring_bytes" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.per_session_ring_bytes =
+                    usize::try_from(parse_size_bytes(child_args[0], &child.args[0])?)
+                        .map_err(|_| at(&child.args[0], "per_session_ring_bytes out of range"))?;
+            }
+            "max_total_ring_bytes" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_total_ring_bytes =
+                    usize::try_from(parse_size_bytes(child_args[0], &child.args[0])?)
+                        .map_err(|_| at(&child.args[0], "max_total_ring_bytes out of range"))?;
+            }
+            "max_sessions" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_sessions = parse_number(child_args[0], &child.args[0])?;
+            }
+            "stall_reconnect" | "stall_reconnect_secs" => {
+                no_children(child)?;
+                cfg.stall_reconnect_secs = duration_or_off_arg(child)?;
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported xhttp_resumption option {other:?}"),
+                ));
+            }
+        }
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
+    Ok(cfg)
+}
+
+fn parse_client_reports(
+    directive: &Directive,
+) -> Result<crate::client_reports::ClientReportsConfig> {
+    let mut cfg = crate::client_reports::ClientReportsConfig {
+        enabled: parse_optional_enable_block(directive, "client_reports")?,
+        ..Default::default()
+    };
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "path" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.path = child_args[0].to_owned();
+            }
+            "hmac_secret" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.hmac_secret = child_args[0].to_owned();
+            }
+            "max_skew" | "max_skew_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_skew_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            "top_asns" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.top_asns = parse_number(child_args[0], &child.args[0])?;
+            }
+            "max_entries" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_entries = parse_number(child_args[0], &child.args[0])?;
+            }
+            "ru_asn_alert_threshold" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.ru_asn_alert_threshold = parse_number(child_args[0], &child.args[0])?;
+            }
+            "failure_window" | "failure_window_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.failure_window_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported client_reports option {other:?}"),
+                ));
+            }
+        }
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
+    Ok(cfg)
+}
+
+fn parse_packet_shaping(directive: &Directive) -> Result<crate::shaping::PacketShapingConfig> {
+    let mut cfg = crate::shaping::PacketShapingConfig {
+        enabled: parse_optional_enable_block(directive, "packet_shaping")?,
+        rules: Vec::new(),
+    };
+    for child in &directive.children {
+        if child.name.text != "rule" {
+            return Err(at(
+                &child.name,
+                format!(
+                    "unsupported packet_shaping directive {:?}; expected rule {{ ... }}",
+                    child.name.text
+                ),
+            ));
+        }
+        let mut rule = crate::shaping::ShapingRule {
+            variant: child
+                .args
+                .first()
+                .map(|t| t.text.clone())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        if child.args.len() > 1 {
+            return Err(at(&child.args[1], "rule expects at most one variant name"));
+        }
+        for opt in &child.children {
+            let opt_args = strings(&opt.args);
+            match opt.name.text.as_str() {
+                "variant" => {
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    rule.variant = opt_args[0].to_owned();
+                }
+                "subnets" => {
+                    no_children(opt)?;
+                    if opt_args.is_empty() {
+                        return Err(at(&opt.name, "subnets requires at least one CIDR"));
+                    }
+                    rule.subnets
+                        .extend(opt_args.iter().map(|s| (*s).to_owned()));
+                }
+                "sni" => {
+                    no_children(opt)?;
+                    if opt_args.is_empty() {
+                        return Err(at(&opt.name, "sni requires at least one pattern"));
+                    }
+                    rule.sni.extend(opt_args.iter().map(|s| (*s).to_owned()));
+                }
+                "fraction" => {
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    rule.fraction = parse_number(opt_args[0], &opt.args[0])?;
+                }
+                "tls_record_max_bytes" => {
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    rule.tls_record_max_bytes = Some(
+                        usize::try_from(parse_size_bytes(opt_args[0], &opt.args[0])?)
+                            .map_err(|_| at(&opt.args[0], "tls_record_max_bytes out of range"))?,
+                    );
+                }
+                "initial_window_bytes" => {
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    rule.initial_window_bytes =
+                        usize::try_from(parse_size_bytes(opt_args[0], &opt.args[0])?)
+                            .map_err(|_| at(&opt.args[0], "initial_window_bytes out of range"))?;
+                }
+                "chunk_bytes" => {
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    rule.chunk_bytes =
+                        usize::try_from(parse_size_bytes(opt_args[0], &opt.args[0])?)
+                            .map_err(|_| at(&opt.args[0], "chunk_bytes out of range"))?;
+                }
+                "chunk_delay_ms" => {
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    rule.chunk_delay_ms = parse_number(opt_args[0], &opt.args[0])?;
+                }
+                "h2_padding_bytes" => {
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    rule.h2_padding_bytes = parse_number(opt_args[0], &opt.args[0])?;
+                }
+                other => {
+                    return Err(at(
+                        &opt.name,
+                        format!("unsupported packet_shaping rule option {other:?}"),
+                    ));
+                }
+            }
+        }
+        cfg.rules.push(rule);
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
+    Ok(cfg)
+}
+
+fn parse_mesh(directive: &Directive) -> Result<crate::mesh::MeshConfig> {
+    let mut cfg = crate::mesh::MeshConfig {
+        enabled: parse_optional_enable_block(directive, "mesh")?,
+        ..Default::default()
+    };
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "node_id" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.node_id = child_args[0].to_owned();
+            }
+            "shared_secret" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.shared_secret = child_args[0].to_owned();
+            }
+            "marker_header" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.marker_header = child_args[0].to_owned();
+            }
+            "peer" => {
+                no_children(child)?;
+                if child_args.len() != 2 {
+                    return Err(at(&child.name, "mesh peer expects: peer <node_id> <url>"));
+                }
+                cfg.peers
+                    .insert(child_args[0].to_owned(), child_args[1].to_owned());
+            }
+            "proxy_protocol" => {
+                no_children(child)?;
+                cfg.proxy_protocol = parse_optional_bool_flag(child)?;
+            }
+            "max_transit_conns" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_transit_conns = parse_number(child_args[0], &child.args[0])?;
+            }
+            "max_transit_bps" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_transit_bps = parse_number(child_args[0], &child.args[0])?;
+            }
+            "marker_ttl" | "marker_ttl_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.marker_ttl_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported mesh option {other:?}"),
+                ));
+            }
+        }
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
+    Ok(cfg)
+}
+
+fn parse_drr(directive: &Directive) -> Result<crate::drr::DrrConfig> {
+    let mut cfg = crate::drr::DrrConfig {
+        enabled: parse_optional_enable_block(directive, "drr")?,
+        ..Default::default()
+    };
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "quantum_bytes" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.quantum_bytes =
+                    usize::try_from(parse_size_bytes(child_args[0], &child.args[0])?)
+                        .map_err(|_| at(&child.args[0], "quantum_bytes out of range"))?;
+            }
+            "interactive_threshold_bytes" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.interactive_threshold_bytes =
+                    usize::try_from(parse_size_bytes(child_args[0], &child.args[0])?).map_err(
+                        |_| at(&child.args[0], "interactive_threshold_bytes out of range"),
+                    )?;
+            }
+            "per_user_rate_bps" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.per_user_rate_bps = parse_number(child_args[0], &child.args[0])?;
+            }
+            "node_rate_bps" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.node_rate_bps = parse_number(child_args[0], &child.args[0])?;
+            }
+            "max_queued_bytes_per_user" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_queued_bytes_per_user =
+                    usize::try_from(parse_size_bytes(child_args[0], &child.args[0])?).map_err(
+                        |_| at(&child.args[0], "max_queued_bytes_per_user out of range"),
+                    )?;
+            }
+            other => {
+                return Err(at(&child.name, format!("unsupported drr option {other:?}")));
+            }
+        }
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
+    Ok(cfg)
+}
+
+fn parse_probe_detector(
+    directive: &Directive,
+) -> Result<crate::probe_detector::ProbeDetectorConfig> {
+    let mut cfg = crate::probe_detector::ProbeDetectorConfig {
+        enabled: parse_optional_enable_block(directive, "probe_detector")?,
+        ..Default::default()
+    };
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "sni_pair_window" | "sni_pair_window_ms" => {
+                no_children(child)?;
+                one_arg(child)?;
+                let ms = if child_args[0].ends_with("ms") {
+                    let trimmed = child_args[0].trim_end_matches("ms");
+                    parse_number(trimmed, &child.args[0])?
+                } else if child_args[0].ends_with('s') {
+                    parse_duration_secs(child_args[0], &child.args[0])?.saturating_mul(1000)
+                } else {
+                    parse_number(child_args[0], &child.args[0])?
+                };
+                cfg.sni_pair_window_ms = ms;
+            }
+            "path_enum_threshold" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.path_enum_threshold = parse_number(child_args[0], &child.args[0])?;
+            }
+            "path_enum_window" | "path_enum_window_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.path_enum_window_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            "mask_duration" | "mask_duration_secs" => {
+                no_children(child)?;
+                cfg.mask_duration_secs = duration_or_off_arg(child)?;
+            }
+            "protected_paths" | "protected_path" => {
+                no_children(child)?;
+                if child_args.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "protected_paths requires at least one path",
+                    ));
+                }
+                cfg.protected_paths
+                    .extend(child_args.iter().map(|s| (*s).to_owned()));
+            }
+            "max_subnets" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_subnets = parse_number(child_args[0], &child.args[0])?;
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported probe_detector option {other:?}"),
+                ));
+            }
+        }
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
+    Ok(cfg)
+}
+
+fn parse_core_health(directive: &Directive) -> Result<CoreHealthConfig> {
+    let mut cfg = CoreHealthConfig {
+        enabled: parse_optional_enable_block(directive, "core_health")?,
+        ..Default::default()
+    };
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "ping_interval" | "ping_interval_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.ping_interval_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            "ping_timeout" | "ping_timeout_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.ping_timeout_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            "fall" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.fall = parse_number(child_args[0], &child.args[0])?;
+            }
+            "rise" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.rise = parse_number(child_args[0], &child.args[0])?;
+            }
+            "secret_paths" | "secret_path" => {
+                no_children(child)?;
+                if child_args.is_empty() {
+                    return Err(at(&child.name, "secret_paths requires at least one path"));
+                }
+                cfg.secret_paths
+                    .extend(child_args.iter().map(|s| (*s).to_owned()));
+            }
+            "decoy_mode" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.decoy_mode = match child_args[0].to_ascii_lowercase().as_str() {
+                    "s3_403" => CoreDownDecoy::S3403,
+                    "site_decoy" => CoreDownDecoy::SiteDecoy,
+                    other => {
+                        return Err(at(
+                            &child.args[0],
+                            format!(
+                                "unsupported decoy_mode {other:?}; expected s3_403 or site_decoy"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "restart_grace" | "restart_grace_secs" => {
+                no_children(child)?;
+                cfg.restart_grace_secs = duration_or_off_arg(child)?;
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported core_health option {other:?}"),
+                ));
+            }
+        }
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
+    Ok(cfg)
+}
+
+fn parse_bridge_probe(directive: &Directive) -> Result<crate::bridge_probe::BridgeProbeConfig> {
+    let mut cfg = crate::bridge_probe::BridgeProbeConfig {
+        enabled: parse_optional_enable_block(directive, "bridge_probe")?,
+        ..Default::default()
+    };
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "interval" | "interval_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.interval_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            "timeout" | "timeout_secs" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.timeout_secs = parse_duration_secs(child_args[0], &child.args[0])?;
+            }
+            "sni" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.sni = child_args[0].to_owned();
+            }
+            "xhttp_path" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.xhttp_path = child_args[0].to_owned();
+            }
+            "transfer_bytes" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.transfer_bytes =
+                    usize::try_from(parse_size_bytes(child_args[0], &child.args[0])?)
+                        .map_err(|_| at(&child.args[0], "transfer_bytes out of range"))?;
+            }
+            "tls_fingerprint" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.tls_fingerprint = match child_args[0].to_ascii_lowercase().as_str() {
+                    "rustls_ferrum_aligned" => {
+                        crate::bridge_probe::FerrumTlsFingerprint::RustlsFerrumAligned
+                    }
+                    "external_ferrum" => crate::bridge_probe::FerrumTlsFingerprint::ExternalFerrum,
+                    other => {
+                        return Err(at(
+                            &child.args[0],
+                            format!(
+                                "unsupported tls_fingerprint {other:?}; expected rustls_ferrum_aligned or external_ferrum"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "ferrum_binary" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.ferrum_binary = Some(resolve_source_path(&child.args[0]));
+            }
+            "fall" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.fall = parse_number(child_args[0], &child.args[0])?;
+            }
+            "rise" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.rise = parse_number(child_args[0], &child.args[0])?;
+            }
+            "insecure_skip_verify" => {
+                no_children(child)?;
+                cfg.insecure_skip_verify = parse_optional_bool_flag(child)?;
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported bridge_probe option {other:?}"),
+                ));
+            }
+        }
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
+    Ok(cfg)
+}
+
+fn parse_s3_decoy(directive: &Directive) -> Result<crate::s3_decoy::S3DecoyConfig> {
+    let mut cfg = crate::s3_decoy::S3DecoyConfig {
+        enabled: parse_optional_enable_block(directive, "s3_decoy")?,
+        ..Default::default()
+    };
+    for child in &directive.children {
+        let child_args = strings(&child.args);
+        match child.name.text.as_str() {
+            "region" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.region = child_args[0].to_owned();
+            }
+            "server_header" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.server_header = child_args[0].to_owned();
+            }
+            "bucket_domains" | "bucket_domain" => {
+                no_children(child)?;
+                if child_args.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "bucket_domains requires at least one domain",
+                    ));
+                }
+                cfg.bucket_domains
+                    .extend(child_args.iter().map(|s| (*s).to_owned()));
+            }
+            "console_hosts" | "console_host" => {
+                no_children(child)?;
+                if child_args.is_empty() {
+                    return Err(at(&child.name, "console_hosts requires at least one host"));
+                }
+                cfg.console_hosts
+                    .extend(child_args.iter().map(|s| (*s).to_owned()));
+            }
+            "cors_allow_origin" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.cors_allow_origin = Some(child_args[0].to_owned());
+            }
+            other => {
+                return Err(at(
+                    &child.name,
+                    format!("unsupported s3_decoy option {other:?}"),
+                ));
+            }
+        }
+    }
+    cfg.validate().map_err(|e| at(&directive.name, e))?;
     Ok(cfg)
 }
 
@@ -3813,12 +4589,13 @@ fn needs_http_routes(directive: &Directive) -> bool {
                         || child.name.text.starts_with(['+', '-', '?', '>'])
                         || child.args.len() > 1
                 }))
-        || matches!(name, "reverse_proxy" | "file_server" | "header" | "respond")
-            && directive.args.first().is_some_and(|token| {
-                !token.quoted
-                    && (token.text.starts_with('@')
-                        || name != "respond" && token.text.starts_with('/'))
-            })
+        || matches!(
+            name,
+            "reverse_proxy" | "file_server" | "header" | "respond" | "s3_decoy"
+        ) && directive.args.first().is_some_and(|token| {
+            !token.quoted
+                && (token.text.starts_with('@') || name != "respond" && token.text.starts_with('/'))
+        })
 }
 
 fn route_root(directive: &Directive, root: &mut PathBuf, used: &mut bool) -> Result<()> {
@@ -4222,7 +4999,8 @@ fn respond_body(
         }
     };
     let mut close = false;
-    let mut headers = BTreeMap::new();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut headers_ordered = Vec::new();
     for option in &directive.children {
         no_children(option)?;
         match option.name.text.as_str() {
@@ -4250,7 +5028,26 @@ fn respond_body(
                         format!("invalid respond header name {name:?}"),
                     )
                 })?;
-                headers.insert(name, value);
+                let stale_keys: Vec<String> = headers
+                    .keys()
+                    .filter(|existing| existing.eq_ignore_ascii_case(&name))
+                    .cloned()
+                    .collect();
+                for stale in stale_keys {
+                    headers.remove(&stale);
+                }
+                headers.insert(name.clone(), value.clone());
+                if let Some(entry) =
+                    headers_ordered
+                        .iter_mut()
+                        .find(|(existing, _): &&mut (String, String)| {
+                            existing.eq_ignore_ascii_case(&name)
+                        })
+                {
+                    *entry = (name, value);
+                } else {
+                    headers_ordered.push((name, value));
+                }
             }
             other => {
                 return Err(at(
@@ -4267,6 +5064,7 @@ fn respond_body(
         body: body.unwrap_or_default(),
         close,
         headers,
+        headers_ordered,
     };
     response
         .validate()
@@ -4294,7 +5092,27 @@ fn response_header(site: &mut SiteConfig, token: &Token, values: &[&str]) -> Res
                 token.column
             )
         })?;
-        site.response_headers.insert((*name).to_owned(), value);
+        let stale_keys: Vec<String> = site
+            .response_headers
+            .keys()
+            .filter(|existing| existing.eq_ignore_ascii_case(name))
+            .cloned()
+            .collect();
+        for stale in stale_keys {
+            site.response_headers.remove(&stale);
+        }
+        site.response_headers
+            .insert((*name).to_owned(), value.clone());
+        if let Some(entry) = site
+            .response_headers_ordered
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            *entry = ((*name).to_owned(), value);
+        } else {
+            site.response_headers_ordered
+                .push(((*name).to_owned(), value));
+        }
         return Ok(());
     }
     Err(at(

@@ -33,9 +33,9 @@ use crate::{
     server::{Body, BoxError, empty_body},
 };
 
-const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
+const INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 const INITIAL_CONN_WINDOW: u32 = 512 * 1024 * 1024;
-const DEFAULT_INBOUND_STREAM_WINDOW: u32 = 1024 * 1024;
+const DEFAULT_INBOUND_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 const DEFAULT_INBOUND_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 const DEFAULT_INBOUND_MAX_STREAMS: u32 = 512;
 const MAX_H2C_CONNS: usize = 1024;
@@ -68,6 +68,7 @@ pub(crate) struct H2Config {
     pub(crate) max_concurrent_streams: u32,
     pub(crate) initial_stream_window_size: u32,
     pub(crate) initial_connection_window_size: u32,
+    pub(crate) stream_window_limit: u32,
     pub(crate) h2c_initial_stream_window_size: u32,
     pub(crate) h2c_initial_connection_window_size: u32,
     pub(crate) profile: crate::config::H2Profile,
@@ -83,6 +84,7 @@ impl Default for H2Config {
             max_concurrent_streams: DEFAULT_INBOUND_MAX_STREAMS,
             initial_stream_window_size: DEFAULT_INBOUND_STREAM_WINDOW,
             initial_connection_window_size: DEFAULT_INBOUND_CONN_WINDOW,
+            stream_window_limit: 4 * 1024 * 1024,
             h2c_initial_stream_window_size: INITIAL_STREAM_WINDOW,
             h2c_initial_connection_window_size: INITIAL_CONN_WINDOW,
             profile: crate::config::H2Profile::Default,

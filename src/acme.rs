@@ -245,8 +245,46 @@ impl Dns01Client {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SiteCertificates {
+    fallback: Arc<CertifiedKey>,
+    by_host: HashMap<String, Arc<CertifiedKey>>,
+    by_exact_san: HashMap<String, Arc<CertifiedKey>>,
+    certs: Vec<Arc<CertifiedKey>>,
+}
+
+impl SiteCertificates {
+    fn single(hosts: &[String], cert: Arc<CertifiedKey>) -> Self {
+        let by_host = hosts
+            .iter()
+            .map(|host| (normalize_host(host), cert.clone()))
+            .collect();
+        Self {
+            fallback: cert.clone(),
+            by_host,
+            by_exact_san: HashMap::new(),
+            certs: vec![cert],
+        }
+    }
+
+    fn resolve(
+        &self,
+        sni: Option<&str>,
+        matched_pattern: Option<&str>,
+    ) -> Option<Arc<CertifiedKey>> {
+        match sni {
+            Some(sni) => self
+                .by_exact_san
+                .get(sni)
+                .or_else(|| matched_pattern.and_then(|p| self.by_host.get(p)))
+                .cloned(),
+            None => Some(self.fallback.clone()),
+        }
+    }
+}
+
 pub struct CertificateStore {
-    certificates: Vec<RwLock<Option<Arc<CertifiedKey>>>>,
+    certificates: Vec<RwLock<Option<SiteCertificates>>>,
     config: Arc<Config>,
     cloudflare: OnceCell<Option<Arc<Cloudflare>>>,
     hostup: OnceCell<Option<Arc<HostupClient>>>,
@@ -301,7 +339,7 @@ impl CertificateStore {
     }
 
     fn site_dns_provider(&self, site: &SiteConfig) -> Option<DnsChallengeProvider> {
-        if !site.tls || site.certificate_file.is_some() {
+        if !site.tls || site.has_configured_certificates() {
             return None;
         }
         if let Some(provider) = self.config.effective_dns_provider(site) {
@@ -399,7 +437,9 @@ impl CertificateStore {
                 if normalized == "*" {
                     catchall.get_or_insert(index);
                 } else if let Some(suffix) = normalized.strip_prefix("*.") {
-                    wildcard.entry(suffix.to_owned()).or_insert(index);
+                    wildcard
+                        .entry(suffix.to_owned())
+                        .or_insert_with(|| (index, normalized));
                 } else {
                     if ip_fallback.is_none()
                         && normalized
@@ -435,7 +475,9 @@ impl CertificateStore {
 
     pub(crate) fn needs_http01(&self) -> bool {
         self.config.sites.iter().any(|site| {
-            site.tls && site.certificate_file.is_none() && self.site_dns_provider(site).is_none()
+            site.tls
+                && !site.has_configured_certificates()
+                && self.site_dns_provider(site).is_none()
         })
     }
 
@@ -445,19 +487,19 @@ impl CertificateStore {
         }
         for (index, site) in self.config.sites.iter().enumerate() {
             if !site.tls
-                || site.certificate_file.is_some()
+                || site.has_configured_certificates()
                 || self.site_dns_provider(site).is_some()
             {
                 continue;
             }
-            let Some(certificate) = self
+            let Some(site_certs) = self
                 .certificates
                 .get(index)
                 .and_then(|slot| read_lock(slot).clone())
             else {
                 return true;
             };
-            let Ok(validity) = inspect_certificate_validity(&certificate) else {
+            let Ok(validity) = inspect_certificate_validity(&site_certs.fallback) else {
                 return true;
             };
             if validity.needs_renewal() {
@@ -482,20 +524,24 @@ impl CertificateStore {
                 _ => None,
             }
         }
-        type CertGroupKey = (Vec<String>, Option<PathBuf>, Option<PathBuf>, u8);
+        type CertGroupKey = (Vec<String>, Vec<(PathBuf, PathBuf)>, u8);
         let mut groups: BTreeMap<CertGroupKey, (Vec<usize>, Vec<Vec<String>>)> = BTreeMap::new();
         for (index, site) in self
             .config
             .sites
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.tls && (!renewal || s.certificate_file.is_none()))
+            .filter(|(_, s)| s.tls && (!renewal || !s.has_configured_certificates()))
         {
+            let pairs = site
+                .configured_certificates()
+                .into_iter()
+                .map(|(cert, key)| (cert.to_path_buf(), key.to_path_buf()))
+                .collect();
             let entry = groups
                 .entry((
                     canonical_hosts(&site.hosts),
-                    site.certificate_file.clone(),
-                    site.private_key_file.clone(),
+                    pairs,
                     provider_tag(self.site_dns_provider(site)),
                 ))
                 .or_default();
@@ -505,7 +551,7 @@ impl CertificateStore {
             }
         }
 
-        let concurrency = if groups.keys().any(|(_, _, _, tag)| *tag != 0) {
+        let concurrency = if groups.keys().any(|(_, _, tag)| *tag != 0) {
             CONCURRENT_ISSUANCES
         } else {
             1
@@ -516,14 +562,25 @@ impl CertificateStore {
         let mut complete = true;
         let mut first_error: Option<anyhow::Error> = None;
         let mut results = stream::iter(groups.into_iter().map(
-            |((hosts, cert, key, dns_tag), (sites, raw_host_lists))| async move {
+            |((hosts, pairs, dns_tag), (sites, raw_host_lists))| async move {
                 let dns_provider = provider_from_tag(dns_tag);
                 if group_stop.is_cancelled() {
                     return Ok::<_, anyhow::Error>((false, None));
                 }
-                let result = if let Some((cert_path, key_path)) = cert.as_ref().zip(key.as_ref()) {
-                    load_pem_pair(cert_path, key_path, &hosts).await
-                } else if !renewal && dns_provider.is_none() {
+                if !pairs.is_empty() {
+                    let pair_refs: Vec<(&Path, &Path)> = pairs
+                        .iter()
+                        .map(|(c, k)| (c.as_path(), k.as_path()))
+                        .collect();
+                    let mut cache = HashMap::new();
+                    let site_certs = load_site_pem_pairs(&pair_refs, &hosts, &mut cache)
+                        .await
+                        .with_context(|| {
+                            format!("could not provision certificate for {hosts:?}")
+                        })?;
+                    return Ok((true, Some((sites, site_certs))));
+                }
+                let result = if !renewal && dns_provider.is_none() {
                     // Load existing keys before publishing this listener generation; new HTTP-01 orders need a live HTTP endpoint.
                     let Some((cached, _)) = self
                         .load_existing_with_legacy(&hosts, &raw_host_lists)
@@ -554,10 +611,9 @@ impl CertificateStore {
                         return Ok((false, None));
                     }
                     Err(error) => {
-                        if cert.is_none()
-                            && let Some((old, _)) = self
-                                .load_existing_with_legacy(&hosts, &raw_host_lists)
-                                .await
+                        if let Some((old, _)) = self
+                            .load_existing_with_legacy(&hosts, &raw_host_lists)
+                            .await
                         {
                             warn!(
                                 ?hosts,
@@ -572,7 +628,10 @@ impl CertificateStore {
                         }
                     }
                 };
-                Ok((true, Some((sites, certificate))))
+                Ok((
+                    true,
+                    Some((sites, SiteCertificates::single(&hosts, certificate))),
+                ))
             },
         ))
         .buffer_unordered(concurrency);
@@ -584,10 +643,10 @@ impl CertificateStore {
                     if !group_ok {
                         complete = false;
                     }
-                    if let Some((sites, certificate)) = loaded {
+                    if let Some((sites, site_certs)) = loaded {
                         for index in sites {
                             if let Some(slot) = self.certificates.get(index) {
-                                *write_lock(slot) = Some(certificate.clone());
+                                *write_lock(slot) = Some(site_certs.clone());
                             }
                         }
                     }
@@ -615,22 +674,41 @@ impl CertificateStore {
             if !site.tls {
                 continue;
             }
-            let Some(certificate) = self
+            let Some(site_certs) = self
                 .certificates
                 .get(index)
                 .and_then(|slot| read_lock(slot).clone())
             else {
                 continue;
             };
-            let Ok(validity) = inspect_certificate_validity(&certificate) else {
+            let cert_validities: Vec<(&Arc<CertifiedKey>, i64)> = site_certs
+                .certs
+                .iter()
+                .filter_map(|cert| {
+                    inspect_certificate_validity(cert)
+                        .ok()
+                        .map(|v| (cert, v.not_after_unix))
+                })
+                .collect();
+            if cert_validities.is_empty() {
                 continue;
-            };
+            }
             for host in &site.hosts {
                 let normalized = normalize_host(host);
-                expiries
-                    .entry(normalized)
-                    .and_modify(|existing| *existing = (*existing).min(validity.not_after_unix))
-                    .or_insert(validity.not_after_unix);
+                let mut earliest: Option<i64> = None;
+                for &(cert, not_after) in &cert_validities {
+                    let covers = normalized == "*"
+                        || certificate_host_match_score(cert, &normalized).unwrap_or(0) > 0;
+                    if covers {
+                        earliest = Some(earliest.map_or(not_after, |e| e.min(not_after)));
+                    }
+                }
+                if let Some(not_after) = earliest {
+                    expiries
+                        .entry(normalized)
+                        .and_modify(|existing| *existing = (*existing).min(not_after))
+                        .or_insert(not_after);
+                }
             }
         }
         expiries.into_iter().collect()
@@ -642,17 +720,19 @@ impl CertificateStore {
 
     fn any_automatic_cert_needs_renewal(&self) -> bool {
         for (index, site) in self.config.sites.iter().enumerate() {
-            if !site.tls || site.certificate_file.is_some() {
+            if !site.tls || site.has_configured_certificates() {
                 continue;
             }
-            let Some(certificate) = self
+            let Some(site_certs) = self
                 .certificates
                 .get(index)
                 .and_then(|slot| read_lock(slot).clone())
             else {
                 return true;
             };
-            if inspect_certificate_validity(&certificate).map_or(true, |v| v.needs_renewal()) {
+            if inspect_certificate_validity(&site_certs.fallback)
+                .map_or(true, |v| v.needs_renewal())
+            {
                 return true;
             }
         }
@@ -662,17 +742,17 @@ impl CertificateStore {
     fn next_renewal_delay(&self) -> Duration {
         let mut delay = RENEW_INTERVAL;
         for (index, site) in self.config.sites.iter().enumerate() {
-            if !site.tls || site.certificate_file.is_some() {
+            if !site.tls || site.has_configured_certificates() {
                 continue;
             }
-            let Some(certificate) = self
+            let Some(site_certs) = self
                 .certificates
                 .get(index)
                 .and_then(|slot| read_lock(slot).clone())
             else {
                 return INITIAL_RETRY_BACKOFF;
             };
-            if let Ok(validity) = inspect_certificate_validity(&certificate) {
+            if let Ok(validity) = inspect_certificate_validity(&site_certs.fallback) {
                 let until_renewal = validity.time_until_renewal();
                 if until_renewal < delay {
                     delay = until_renewal.max(MIN_RENEW_INTERVAL);
@@ -1613,12 +1693,13 @@ impl std::fmt::Debug for CertificateStore {
 struct ListenerCertificates {
     store: Arc<CertificateStore>,
     exact: HashMap<String, usize>,
-    wildcard: HashMap<String, usize>,
+    wildcard: HashMap<String, (usize, String)>,
     catchall: Option<usize>,
     fallback: Option<usize>,
 }
 
 impl ListenerCertificates {
+    #[cfg(test)]
     fn resolve_index(&self, server_name: Option<&str>) -> Option<usize> {
         match server_name {
             Some(server_name) => {
@@ -1631,7 +1712,7 @@ impl ListenerCertificates {
                         if label.is_empty() {
                             return None;
                         }
-                        self.wildcard.get(suffix).copied()
+                        self.wildcard.get(suffix).map(|(idx, _)| *idx)
                     })
                     .or(self.catchall)
             }
@@ -1642,8 +1723,34 @@ impl ListenerCertificates {
 
 impl ResolvesServerCert for ListenerCertificates {
     fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let index = self.resolve_index(client_hello.server_name())?;
-        read_lock(self.store.certificates.get(index)?).clone()
+        match client_hello.server_name() {
+            Some(raw_sni) => {
+                let host = normalize_host_cow(raw_sni);
+                if let Some(&index) = self.exact.get(host.as_ref()) {
+                    let guard = read_lock(self.store.certificates.get(index)?);
+                    return guard
+                        .as_ref()?
+                        .resolve(Some(host.as_ref()), Some(host.as_ref()));
+                }
+                if let Some((label, suffix)) = host.split_once('.')
+                    && !label.is_empty()
+                    && let Some((index, pattern)) = self.wildcard.get(suffix)
+                {
+                    let guard = read_lock(self.store.certificates.get(*index)?);
+                    return guard
+                        .as_ref()?
+                        .resolve(Some(host.as_ref()), Some(pattern.as_str()));
+                }
+                let index = self.catchall?;
+                let guard = read_lock(self.store.certificates.get(index)?);
+                guard.as_ref()?.resolve(Some(host.as_ref()), Some("*"))
+            }
+            None => {
+                let index = self.fallback?;
+                let guard = read_lock(self.store.certificates.get(index)?);
+                guard.as_ref()?.resolve(None, None)
+            }
+        }
     }
 }
 
@@ -1666,9 +1773,11 @@ fn parse_certified_key(
 }
 
 pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
+    let mut cache: HashMap<(PathBuf, PathBuf), Arc<CertifiedKey>> = HashMap::new();
     for site in config.sites.iter().filter(|site| site.tls) {
-        if let (Some(cert), Some(key)) = (&site.certificate_file, &site.private_key_file) {
-            load_pem_pair(cert, key, &site.hosts)
+        let pairs = site.configured_certificates();
+        if !pairs.is_empty() {
+            load_site_pem_pairs(&pairs, &site.hosts, &mut cache)
                 .await
                 .with_context(|| format!("invalid configured certificate for {:?}", site.hosts))?;
         }
@@ -1676,9 +1785,155 @@ pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
     Ok(())
 }
 
-async fn load_pem_pair(cert: &Path, key: &Path, hosts: &[String]) -> Result<Arc<CertifiedKey>> {
-    let (certificate, _) = load_pem_pair_with_validity(cert, key, hosts).await?;
-    Ok(certificate)
+async fn load_site_pem_pairs(
+    pairs: &[(&Path, &Path)],
+    hosts: &[String],
+    cache: &mut HashMap<(PathBuf, PathBuf), Arc<CertifiedKey>>,
+) -> Result<SiteCertificates> {
+    let mut loaded = Vec::with_capacity(pairs.len());
+    for &(cert_path, key_path) in pairs {
+        let cache_key = (cert_path.to_path_buf(), key_path.to_path_buf());
+        let cert = if let Some(existing) = cache.get(&cache_key) {
+            existing.clone()
+        } else {
+            let (certificate, private_key) =
+                tokio::try_join!(tokio::fs::read(cert_path), tokio::fs::read(key_path))?;
+            let cert = parse_certified_key(&certificate, &private_key)?;
+            validate_certificate_validity(&cert)?;
+            cache.insert(cache_key, cert.clone());
+            cert
+        };
+        loaded.push(cert);
+    }
+
+    build_site_certificates(&loaded, hosts)
+}
+
+fn build_site_certificates(
+    loaded: &[Arc<CertifiedKey>],
+    hosts: &[String],
+) -> Result<SiteCertificates> {
+    use x509_parser::extensions::{GeneralName, ParsedExtension};
+
+    if loaded.is_empty() {
+        bail!("site has no configured certificates");
+    }
+
+    let mut by_host = HashMap::with_capacity(hosts.len());
+    for host in hosts {
+        let normalized = normalize_host(host);
+        if normalized == "*" {
+            by_host.insert(normalized, loaded[0].clone());
+            continue;
+        }
+        let mut best: Option<(u8, &Arc<CertifiedKey>)> = None;
+        for cert in loaded {
+            let score = certificate_host_match_score(cert, &normalized)?;
+            if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, cert));
+            }
+        }
+        let Some((_, chosen)) = best else {
+            bail!("certificate does not include host {normalized} in Subject Alternative Names");
+        };
+        by_host.insert(normalized, chosen.clone());
+    }
+
+    let mut by_exact_san = HashMap::new();
+    for cert in loaded {
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert.end_entity_cert()?.as_ref())
+            .map_err(|error| anyhow!("invalid X.509 certificate: {error}"))?;
+        for extension in parsed.extensions() {
+            if let ParsedExtension::SubjectAlternativeName(san) = extension.parsed_extension() {
+                for name in &san.general_names {
+                    match name {
+                        GeneralName::DNSName(dns) if !dns.starts_with("*.") => {
+                            by_exact_san
+                                .entry(normalize_host(dns))
+                                .or_insert_with(|| cert.clone());
+                        }
+                        GeneralName::IPAddress(bytes) => {
+                            let ip_str = match bytes.len() {
+                                4 => Some(
+                                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                                        bytes[0], bytes[1], bytes[2], bytes[3],
+                                    ))
+                                    .to_string(),
+                                ),
+                                16 => <[u8; 16]>::try_from(*bytes).ok().map(|octets| {
+                                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+                                        .to_string()
+                                }),
+                                _ => None,
+                            };
+                            if let Some(ip_str) = ip_str {
+                                by_exact_san.entry(ip_str).or_insert_with(|| cert.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(SiteCertificates {
+        fallback: loaded[0].clone(),
+        by_host,
+        by_exact_san,
+        certs: loaded.to_vec(),
+    })
+}
+
+fn validate_certificate_validity(certificate: &CertifiedKey) -> Result<()> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(certificate.end_entity_cert()?.as_ref())
+        .map_err(|error| anyhow!("invalid X.509 certificate: {error}"))?;
+    if !parsed.validity().is_valid() {
+        bail!("TLS certificate is expired or not yet valid");
+    }
+    Ok(())
+}
+
+fn certificate_host_match_score(certificate: &CertifiedKey, normalized_host: &str) -> Result<u8> {
+    use x509_parser::extensions::{GeneralName, ParsedExtension};
+
+    let (_, parsed) = x509_parser::parse_x509_certificate(certificate.end_entity_cert()?.as_ref())
+        .map_err(|error| anyhow!("invalid X.509 certificate: {error}"))?;
+    let ip_candidate = normalized_host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .ok();
+    let mut best = 0u8;
+    for extension in parsed.extensions() {
+        if let ParsedExtension::SubjectAlternativeName(san) = extension.parsed_extension() {
+            for name in &san.general_names {
+                let score = match name {
+                    GeneralName::DNSName(pattern) if ip_candidate.is_none() => {
+                        if pattern.eq_ignore_ascii_case(normalized_host) {
+                            2
+                        } else if dns_pattern_matches(pattern, normalized_host) {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    GeneralName::IPAddress(address) => {
+                        if ip_candidate.is_some_and(|ip| match ip {
+                            std::net::IpAddr::V4(ip) => ip.octets().as_slice() == *address,
+                            std::net::IpAddr::V6(ip) => ip.octets().as_slice() == *address,
+                        }) {
+                            2
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                };
+                best = best.max(score);
+            }
+        }
+    }
+    Ok(best)
 }
 
 async fn load_pem_pair_with_validity(
@@ -3022,5 +3277,143 @@ mod tests {
 
         drop(_held);
         let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn multiple_tls_certificates_per_site_resolve_by_sni_and_prefer_exact_over_wildcard() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-multi-tls-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_cert =
+            |name: &str, sans: &[&str], days: i64| -> (PathBuf, PathBuf, Vec<u8>, i64) {
+                let (cert_pem, key_pem, exp) = self_signed_with_days(sans, days);
+                let cert_path = dir.join(format!("{name}.crt"));
+                let key_path = dir.join(format!("{name}.key"));
+                std::fs::write(&cert_path, &cert_pem).unwrap();
+                std::fs::write(&key_path, &key_pem).unwrap();
+                let parsed = parse_certified_key(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+                (
+                    cert_path,
+                    key_path,
+                    parsed.end_entity_cert().unwrap().as_ref().to_vec(),
+                    exp,
+                )
+            };
+
+        let (wild_crt, wild_key, wild_der, wild_exp) = write_cert("wild", &["*.example.test"], 90);
+        let (a_crt, a_key, a_der, a_exp) = write_cert("a", &["a.example.test"], 15);
+        let (b_crt, b_key, b_der, b_exp) = write_cert("b", &["b.other.test"], 45);
+
+        let cfg = crate::caddyfile::parse(&format!(
+            "a.example.test, *.example.test, b.other.test {{\n\
+             tls {} {}\n\
+             tls {} {}\n\
+             tls {} {}\n\
+             respond ok\n\
+             }}",
+            wild_crt.display(),
+            wild_key.display(),
+            a_crt.display(),
+            a_key.display(),
+            b_crt.display(),
+            b_key.display(),
+        ))
+        .unwrap();
+
+        validate_configured_certificates(&cfg).await.unwrap();
+        let store = CertificateStore::new(Arc::new(cfg.clone()), None);
+        store.provision(None).await.unwrap();
+
+        let site_certs = read_lock(&store.certificates[0]).clone().unwrap();
+        assert_eq!(
+            site_certs
+                .resolve(Some("a.example.test"), Some("a.example.test"))
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            a_der.as_slice()
+        );
+        assert_eq!(
+            site_certs
+                .resolve(Some("a.example.test"), Some("*.example.test"))
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            a_der.as_slice()
+        );
+        assert_eq!(
+            site_certs
+                .resolve(Some("sub.example.test"), Some("*.example.test"))
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            wild_der.as_slice()
+        );
+        assert_eq!(
+            site_certs
+                .resolve(Some("b.other.test"), Some("b.other.test"))
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            b_der.as_slice()
+        );
+        // SNI-less handshake falls back to first configured cert (wild).
+        assert_eq!(
+            site_certs
+                .resolve(None, None)
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            wild_der.as_slice()
+        );
+
+        // cert_expiry_snapshot covers all certs for each site host (earliest per host).
+        let snap = store.cert_expiry_snapshot();
+        assert_eq!(
+            snap,
+            vec![
+                ("*.example.test".to_owned(), wild_exp),
+                ("a.example.test".to_owned(), a_exp),
+                ("b.other.test".to_owned(), b_exp),
+            ]
+        );
+
+        let missing_cfg = crate::caddyfile::parse(&format!(
+            "a.example.test, missing.test {{\n\
+             tls {} {}\n\
+             tls {} {}\n\
+             respond ok\n\
+             }}",
+            a_crt.display(),
+            a_key.display(),
+            b_crt.display(),
+            b_key.display(),
+        ))
+        .unwrap();
+        let err = validate_configured_certificates(&missing_cfg)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("missing.test") || err.contains("invalid configured certificate"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

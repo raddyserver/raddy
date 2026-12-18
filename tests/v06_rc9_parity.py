@@ -428,13 +428,13 @@ https://*:{https_port} {{
             assert b"HTTP/1.1 404 Not Found\r\n" in resp_404
             assert resp_404.endswith(expected_404_body), f"404 body mismatch: {resp_404!r}"
 
-            # 6) Partial header timeout -> 408 Request Time-out HTML page
+            # 6) Partial header timeout -> silent close (0 bytes, matching nginx)
             resp_408, closed_408 = raw_http1_exchange(
                 http_port,
                 b"GET /hello HTTP/1.1\r\nHost: parity.test\r\n",
                 read_timeout=4.0,
             )
-            assert b"408 Request Time-out" in resp_408, f"expected 408 Request Time-out, got {resp_408!r}"
+            assert resp_408 == b"", f"expected silent close (0 bytes) on partial header timeout, got {resp_408!r}"
             assert closed_408
 
             # 7) Plain HTTP sent to HTTPS port -> 497 nginx HTML page

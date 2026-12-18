@@ -320,11 +320,14 @@ async fn run_server(
         result = async {
             runtime.apply(config).await?;
             Runtime::signal_upgrade_ready();
+            raddy::runtime::sd_notify("READY=1");
             #[cfg(unix)]
             loop {
                 tokio::select! {
                     result = runtime.wait() => break result,
                     _ = reload.recv() => {
+                        let mono_usec = raddy::runtime::monotonic_usec();
+                        raddy::runtime::sd_notify(&format!("RELOADING=1\nMONOTONIC_USEC={mono_usec}"));
                         let result = async {
                             let new_config = Config::load(path).await?;
                             let new_log_level = new_config.log_level.clone();
@@ -335,6 +338,7 @@ async fn run_server(
                             Ok::<_, anyhow::Error>((new_upgrade_timeout, new_upgrade_drain))
                         }
                         .await;
+                        raddy::runtime::sd_notify("READY=1");
                         match result {
                             Ok((new_ut, new_ud)) => {
                                 upgrade_timeout = new_ut;

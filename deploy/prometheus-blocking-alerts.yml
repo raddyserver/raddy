@@ -45,3 +45,53 @@ groups:
         annotations:
           summary: "High post-ClientHello RST/timeout rate for {{ $labels.asn }}"
           description: "Over 30% of handshakes from {{ $labels.asn }} failed with RST/EOF/timeout in the last 5 minutes."
+
+      - alert: RaddyTspuTcpStallSpike
+        expr: |
+          sum by (asn, local_addr) (increase(raddy_tcp_stalls_total[5m])) >= 10
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High TCP send-queue stall rate for {{ $labels.asn }} on {{ $labels.local_addr }}"
+          description: "{{ $value }} connections to {{ $labels.local_addr }} from {{ $labels.asn }} stalled with unacknowledged send-queue bytes in the last 5 minutes (possible TSPU throttling)."
+
+      - alert: RaddyClientReportedEntryMultiAsnFailure
+        expr: |
+          count by (entry) (increase(raddy_client_reports_total{outcome!="ok"}[5m]) >= 3) >= 3
+          or
+          raddy_client_entry_failing_asns >= 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Client reports show entry {{ $labels.entry }} failing across multiple ASNs"
+          description: "Entry {{ $labels.entry }} reported non-ok transport failures across >= 3 ASNs in the last 5 minutes."
+
+      - alert: RaddyCoreUnhealthy
+        expr: raddy_core_healthy == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Core h2c upstream {{ $labels.upstream }} unhealthy"
+          description: "Active h2c PING health probe marked core upstream {{ $labels.upstream }} unhealthy; secret paths are serving decoy responses."
+
+      - alert: RaddyActiveProbeDetected
+        expr: |
+          sum by (local_addr, sni, pattern) (increase(raddy_probes_detected_total[5m])) >= 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Active probe pattern {{ $labels.pattern }} detected on {{ $labels.local_addr }} ({{ $labels.sni }})"
+          description: "Probe detector flagged {{ $value }} {{ $labels.pattern }} events on {{ $labels.local_addr }} / {{ $labels.sni }}."
+
+      - alert: RaddyBridgeProbeEntryDown
+        expr: raddy_bridge_probe_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RU bridge probe failed for {{ $labels.upstream }} ({{ $labels.sni }})"
+          description: "Active end-to-end bridge XHTTP probe on {{ $labels.listener }} marked upstream {{ $labels.upstream }} down."

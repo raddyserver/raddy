@@ -89,6 +89,285 @@ pub fn parse_tls_cipher_suite_name(raw: &str) -> Option<rustls::CipherSuite> {
     }
 }
 
+const SUPPORTED_TLS_CIPHERS: &[rustls::CipherSuite] = &[
+    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+    rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+    rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+];
+
+const SUPPORTED_TLS_CIPHER_HELP: &str = "supported TLS 1.2/1.3 AEAD suites: \
+TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256, \
+ECDHE-ECDSA-AES128-GCM-SHA256, ECDHE-RSA-AES128-GCM-SHA256, \
+ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-RSA-AES256-GCM-SHA384, \
+ECDHE-ECDSA-CHACHA20-POLY1305, ECDHE-RSA-CHACHA20-POLY1305 \
+(and OpenSSL aliases such as HIGH:!aNULL:!MD5)";
+
+fn suite_strength_bits(suite: rustls::CipherSuite) -> u16 {
+    match suite {
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => 256,
+        _ => 128,
+    }
+}
+
+fn match_openssl_cipher_term(term: &str) -> Result<Vec<rustls::CipherSuite>> {
+    if let Some(suite) = parse_tls_cipher_suite_name(term) {
+        return Ok(vec![suite]);
+    }
+    let norm = term.trim().to_ascii_uppercase().replace('-', "_");
+    let matched: Vec<rustls::CipherSuite> = match norm.as_str() {
+        "HIGH"
+        | "DEFAULT"
+        | "ALL"
+        | "COMPLEMENTOFDEFAULT"
+        | "COMPLEMENTOFALL"
+        | "KEECDH"
+        | "EECDH"
+        | "ECDHE"
+        | "AEAD"
+        | "SHA2" => SUPPORTED_TLS_CIPHERS.to_vec(),
+        "TLSV1.3" | "TLSV1_3" | "TLS13" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                        | rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+                )
+            })
+            .collect(),
+        "TLSV1.2" | "TLSV1_2" | "TLS12" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                !matches!(
+                    s,
+                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                        | rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+                )
+            })
+            .collect(),
+        "AES" | "AESGCM" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                !matches!(
+                    s,
+                    rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            })
+            .collect(),
+        "AES128" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                )
+            })
+            .collect(),
+        "AES256" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                )
+            })
+            .collect(),
+        "CHACHA20" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            })
+            .collect(),
+        "ECDSA" | "AECDSA" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            })
+            .collect(),
+        "RSA" | "ARSA" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            })
+            .collect(),
+        "SHA256" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                        | rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            })
+            .collect(),
+        "SHA384" => SUPPORTED_TLS_CIPHERS
+            .iter()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                )
+            })
+            .collect(),
+        "ANULL" | "ENULL" | "NULL" | "MD5" | "RC4" | "DES" | "3DES" | "LOW" | "MEDIUM" | "EXP"
+        | "EXPORT" | "EXPORT40" | "EXPORT56" | "PSK" | "SRP" | "DSS" | "SEED" | "IDEA"
+        | "CAMELLIA" | "ARIA" | "SHA" | "SHA1" | "KRSA" | "DH" | "DHE" | "EDH" | "ADH"
+        | "AECDH" | "SSLV2" | "SSLV3" | "TLSV1" | "TLSV1.0" | "TLSV1.1" | "AESCCM" | "AESCCM8" => {
+            Vec::new()
+        }
+        _ => {
+            bail!(
+                "unsupported TLS cipher or OpenSSL alias {term:?}; rustls only supports TLS 1.2/1.3 AEAD suites ({SUPPORTED_TLS_CIPHER_HELP})"
+            );
+        }
+    };
+    Ok(matched)
+}
+
+fn match_openssl_cipher_expr(expr: &str) -> Result<Vec<rustls::CipherSuite>> {
+    let mut parts = expr.split('+').map(str::trim).filter(|s| !s.is_empty());
+    let Some(first) = parts.next() else {
+        return Ok(Vec::new());
+    };
+    let mut set = match_openssl_cipher_term(first)?;
+    for part in parts {
+        let other = match_openssl_cipher_term(part)?;
+        set.retain(|suite| other.contains(suite));
+    }
+    Ok(set)
+}
+
+pub fn resolve_tls_cipher_suites(specs: &[String]) -> Result<Vec<rustls::CipherSuite>> {
+    let mut selected: Vec<rustls::CipherSuite> = Vec::new();
+    let mut permanently_excluded: Vec<rustls::CipherSuite> = Vec::new();
+    let mut had_token = false;
+
+    for spec in specs {
+        for raw in spec.split([':', ',', ' ']) {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            had_token = true;
+            if let Some(rest) = token.strip_prefix('!') {
+                let matched = match_openssl_cipher_expr(rest)?;
+                for suite in matched {
+                    if !permanently_excluded.contains(&suite) {
+                        permanently_excluded.push(suite);
+                    }
+                    selected.retain(|s| *s != suite);
+                }
+            } else if let Some(rest) = token.strip_prefix('-') {
+                let matched = match_openssl_cipher_expr(rest)?;
+                selected.retain(|s| !matched.contains(s));
+            } else if let Some(rest) = token.strip_prefix('+') {
+                let matched = match_openssl_cipher_expr(rest)?;
+                let mut moved = Vec::new();
+                selected.retain(|s| {
+                    if matched.contains(s) {
+                        moved.push(*s);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                selected.extend(moved);
+            } else if let Some(directive) = token.strip_prefix('@') {
+                let upper = directive.to_ascii_uppercase();
+                if upper == "STRENGTH" {
+                    selected.sort_by_key(|s| std::cmp::Reverse(suite_strength_bits(*s)));
+                } else if let Some(level) = upper.strip_prefix("SECLEVEL=") {
+                    let level: u8 = level
+                        .parse()
+                        .map_err(|_| anyhow!("invalid OpenSSL @SECLEVEL directive {token:?}"))?;
+                    if level >= 5 {
+                        selected.retain(|s| suite_strength_bits(*s) >= 256);
+                        permanently_excluded.extend(
+                            SUPPORTED_TLS_CIPHERS
+                                .iter()
+                                .copied()
+                                .filter(|s| suite_strength_bits(*s) < 256),
+                        );
+                    }
+                } else {
+                    bail!(
+                        "unsupported OpenSSL cipher directive {token:?}; {SUPPORTED_TLS_CIPHER_HELP}"
+                    );
+                }
+            } else {
+                let matched = match_openssl_cipher_expr(token)?;
+                if matched.is_empty() {
+                    bail!(
+                        "unsupported or legacy TLS cipher {token:?}: rustls supports only TLS 1.2/1.3 AEAD suites; {SUPPORTED_TLS_CIPHER_HELP}"
+                    );
+                }
+                for suite in matched {
+                    if !permanently_excluded.contains(&suite) && !selected.contains(&suite) {
+                        selected.push(suite);
+                    }
+                }
+            }
+        }
+    }
+
+    if !had_token || selected.is_empty() {
+        bail!(
+            "tls_ciphers produced an empty cipher suite list from {specs:?}; {SUPPORTED_TLS_CIPHER_HELP}"
+        );
+    }
+    Ok(selected)
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsMinVersion {
@@ -154,6 +433,18 @@ pub struct BlockingTelemetryConfig {
     pub failed_hello_ring: usize,
     pub small_drop_min_bytes: u64,
     pub small_drop_max_bytes: u64,
+    #[serde(default = "default_blocking_telemetry_stall_timeout_secs")]
+    pub stall_timeout_secs: u64,
+    #[serde(default = "default_blocking_telemetry_max_sni_labels")]
+    pub max_sni_labels: usize,
+}
+
+fn default_blocking_telemetry_stall_timeout_secs() -> u64 {
+    5
+}
+
+fn default_blocking_telemetry_max_sni_labels() -> usize {
+    64
 }
 
 impl Default for BlockingTelemetryConfig {
@@ -165,6 +456,8 @@ impl Default for BlockingTelemetryConfig {
             failed_hello_ring: 0,
             small_drop_min_bytes: 14 * 1024,
             small_drop_max_bytes: 64 * 1024,
+            stall_timeout_secs: default_blocking_telemetry_stall_timeout_secs(),
+            max_sni_labels: default_blocking_telemetry_max_sni_labels(),
         }
     }
 }
@@ -180,6 +473,9 @@ impl BlockingTelemetryConfig {
         }
         if self.top_asns == 0 || self.top_asns > 1024 {
             bail!("blocking_telemetry.top_asns must be between 1 and 1024");
+        }
+        if self.max_sni_labels == 0 || self.max_sni_labels > 1024 {
+            bail!("blocking_telemetry.max_sni_labels must be between 1 and 1024");
         }
         if self.failed_hello_ring > 4096 {
             bail!("blocking_telemetry.failed_hello_ring must be <= 4096");
@@ -290,6 +586,8 @@ pub struct Config {
     pub request_timeout_secs: u64,
     #[serde(default = "default_max_header_size")]
     pub max_header_size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_line_size: Option<usize>,
     #[serde(default)]
     pub max_connections: usize,
     #[serde(default)]
@@ -320,6 +618,8 @@ pub struct Config {
     pub h2_initial_stream_window_size: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub h2_initial_connection_window_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_stream_window_limit: Option<u32>,
     #[serde(default = "default_h2c_initial_stream_window_size")]
     pub h2c_initial_stream_window_size: u32,
     #[serde(default = "default_h2c_initial_connection_window_size")]
@@ -328,10 +628,38 @@ pub struct Config {
     pub h2c_retry_stale_get: bool,
     #[serde(default, skip_serializing_if = "BlockingTelemetryConfig::is_disabled")]
     pub blocking_telemetry: BlockingTelemetryConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::xhttp_session::XhttpResumptionConfig::is_disabled"
+    )]
+    pub xhttp_resumption: crate::xhttp_session::XhttpResumptionConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::client_reports::ClientReportsConfig::is_disabled"
+    )]
+    pub client_reports: crate::client_reports::ClientReportsConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::shaping::PacketShapingConfig::is_disabled"
+    )]
+    pub packet_shaping: crate::shaping::PacketShapingConfig,
+    #[serde(default, skip_serializing_if = "crate::mesh::MeshConfig::is_disabled")]
+    pub mesh: crate::mesh::MeshConfig,
+    #[serde(default, skip_serializing_if = "crate::drr::DrrConfig::is_disabled")]
+    pub drr: crate::drr::DrrConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::probe_detector::ProbeDetectorConfig::is_disabled"
+    )]
+    pub probe_detector: crate::probe_detector::ProbeDetectorConfig,
     #[serde(default = "default_upgrade_timeout_secs")]
     pub upgrade_timeout_secs: u64,
     #[serde(default = "default_upgrade_drain_timeout_secs")]
     pub upgrade_drain_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_binary: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub freebind: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_proxies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -443,6 +771,13 @@ pub struct StreamRouteConfig {
     pub health_rise: u32,
     #[serde(default = "default_stream_health_threshold")]
     pub health_fall: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health_expected_statuses: Vec<u16>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::bridge_probe::BridgeProbeConfig::is_disabled"
+    )]
+    pub bridge_probe: crate::bridge_probe::BridgeProbeConfig,
 }
 
 impl Default for StreamRouteConfig {
@@ -463,6 +798,8 @@ impl Default for StreamRouteConfig {
             health_http_path: None,
             health_rise: default_stream_health_threshold(),
             health_fall: default_stream_health_threshold(),
+            health_expected_statuses: Vec::new(),
+            bridge_probe: crate::bridge_probe::BridgeProbeConfig::default(),
         }
     }
 }
@@ -598,6 +935,13 @@ impl HostupSettings {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateFilePair {
+    pub certificate_file: PathBuf,
+    pub private_key_file: PathBuf,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
@@ -612,6 +956,8 @@ pub struct SiteConfig {
     pub certificate_file: Option<PathBuf>,
     #[serde(default)]
     pub private_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificates: Vec<CertificateFilePair>,
     #[serde(default)]
     pub upstreams: Vec<String>,
     #[serde(default)]
@@ -623,6 +969,8 @@ pub struct SiteConfig {
     #[serde(default)]
     pub response_headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers_ordered: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub responses: Vec<RespondConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<crate::routes::HttpRoute>,
@@ -630,6 +978,84 @@ pub struct SiteConfig {
     pub access_log: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_routes: Vec<crate::routes::ErrorRoute>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::s3_decoy::S3DecoyConfig::is_disabled"
+    )]
+    pub s3_decoy: crate::s3_decoy::S3DecoyConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_resumption: Option<crate::xhttp_session::XhttpResumptionConfig>,
+}
+
+impl SiteConfig {
+    pub fn effective_xhttp_resumption<'a>(
+        &'a self,
+        global: &'a crate::xhttp_session::XhttpResumptionConfig,
+    ) -> Option<&'a crate::xhttp_session::XhttpResumptionConfig> {
+        if let Some(site_cfg) = self.xhttp_resumption.as_ref() {
+            site_cfg.enabled.then_some(site_cfg)
+        } else {
+            global.enabled.then_some(global)
+        }
+    }
+
+    pub fn has_b6_to_b15_active(&self, config: &Config) -> bool {
+        fn route_has_b6_to_b15(route: &crate::routes::HttpRoute) -> bool {
+            match &route.action {
+                crate::routes::HttpAction::S3Decoy(_) => true,
+                crate::routes::HttpAction::ReverseProxy { proxy, .. } => proxy.core_health.enabled,
+                crate::routes::HttpAction::Handle { routes, .. }
+                | crate::routes::HttpAction::Route { routes } => {
+                    routes.iter().any(route_has_b6_to_b15)
+                }
+                _ => false,
+            }
+        }
+        config.client_reports.enabled
+            || config.mesh.enabled
+            || config.drr.enabled
+            || config.probe_detector.enabled
+            || self.s3_decoy.enabled
+            || self.proxy.core_health.enabled
+            || self
+                .effective_xhttp_resumption(&config.xhttp_resumption)
+                .is_some()
+            || self.routes.iter().any(route_has_b6_to_b15)
+            || self
+                .error_routes
+                .iter()
+                .any(|er| er.routes.iter().any(route_has_b6_to_b15))
+    }
+    pub fn configured_certificates(&self) -> Vec<(&Path, &Path)> {
+        let mut pairs = Vec::with_capacity(
+            usize::from(self.certificate_file.is_some()) + self.certificates.len(),
+        );
+        if let (Some(cert), Some(key)) = (&self.certificate_file, &self.private_key_file) {
+            pairs.push((cert.as_path(), key.as_path()));
+        }
+        for pair in &self.certificates {
+            pairs.push((
+                pair.certificate_file.as_path(),
+                pair.private_key_file.as_path(),
+            ));
+        }
+        pairs
+    }
+
+    pub fn has_configured_certificates(&self) -> bool {
+        self.certificate_file.is_some() || !self.certificates.is_empty()
+    }
+
+    pub fn ordered_response_headers(&self) -> Vec<(String, String)> {
+        if !self.response_headers_ordered.is_empty() {
+            self.response_headers_ordered.clone()
+        } else {
+            self.response_headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
+    }
 }
 
 pub fn default_h2c_max_streams_per_conn() -> usize {
@@ -657,7 +1083,111 @@ impl Default for ProxySettings {
             tls_trusted_ca_certs: None,
             tls_server_name: None,
             h2c_retry_stale_get: None,
+            core_health: CoreHealthConfig::default(),
         }
+    }
+}
+
+fn default_core_health_ping_interval_secs() -> u64 {
+    2
+}
+
+fn default_core_health_ping_timeout_secs() -> u64 {
+    1
+}
+
+fn default_core_health_fall() -> u32 {
+    2
+}
+
+fn default_core_health_rise() -> u32 {
+    1
+}
+
+fn default_core_health_restart_grace_secs() -> u64 {
+    15
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreDownDecoy {
+    #[default]
+    S3403,
+    SiteDecoy,
+}
+
+/// Core upstream `h2c` liveness & restart-resilience configuration (`B11`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CoreHealthConfig {
+    pub enabled: bool,
+    #[serde(default = "default_core_health_ping_interval_secs")]
+    pub ping_interval_secs: u64,
+    #[serde(default = "default_core_health_ping_timeout_secs")]
+    pub ping_timeout_secs: u64,
+    #[serde(default = "default_core_health_fall")]
+    pub fall: u32,
+    #[serde(default = "default_core_health_rise")]
+    pub rise: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_paths: Vec<String>,
+    pub decoy_mode: CoreDownDecoy,
+    #[serde(default = "default_core_health_restart_grace_secs")]
+    pub restart_grace_secs: u64,
+}
+
+impl Default for CoreHealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ping_interval_secs: default_core_health_ping_interval_secs(),
+            ping_timeout_secs: default_core_health_ping_timeout_secs(),
+            fall: default_core_health_fall(),
+            rise: default_core_health_rise(),
+            secret_paths: Vec::new(),
+            decoy_mode: CoreDownDecoy::S3403,
+            restart_grace_secs: default_core_health_restart_grace_secs(),
+        }
+    }
+}
+
+impl CoreHealthConfig {
+    pub fn is_disabled(&self) -> bool {
+        !self.enabled
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.ping_interval_secs == 0 {
+            bail!("core_health.ping_interval_secs must be positive");
+        }
+        if self.ping_timeout_secs == 0 {
+            bail!("core_health.ping_timeout_secs must be positive");
+        }
+        if self.fall == 0 {
+            bail!("core_health.fall must be at least 1");
+        }
+        if self.rise == 0 {
+            bail!("core_health.rise must be at least 1");
+        }
+        for path in &self.secret_paths {
+            if !path.starts_with('/') || path.contains(['\r', '\n', '\0', ' ']) {
+                bail!("core_health.secret_paths entry {path:?} must start with '/'");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn matches_secret_path(&self, path: &str) -> bool {
+        if self.secret_paths.is_empty() {
+            return true;
+        }
+        self.secret_paths.iter().any(|prefix| {
+            let prefix = prefix.trim();
+            !prefix.is_empty() && path.starts_with(prefix)
+        })
     }
 }
 
@@ -694,6 +1224,8 @@ pub struct ProxySettings {
     pub tls_server_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub h2c_retry_stale_get: Option<bool>,
+    #[serde(default, skip_serializing_if = "CoreHealthConfig::is_disabled")]
+    pub core_health: CoreHealthConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -781,6 +1313,7 @@ impl ProxySettings {
                 header.validate(upstream)?;
             }
         }
+        self.core_health.validate()?;
         Ok(())
     }
 }
@@ -889,13 +1422,40 @@ pub struct RespondConfig {
     pub close: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers_ordered: Vec<(String, String)>,
 }
 
 fn default_response_status() -> u16 {
     200
 }
 
+impl Default for RespondConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            status: default_response_status(),
+            implicit_status: false,
+            body: String::new(),
+            close: false,
+            headers: BTreeMap::new(),
+            headers_ordered: Vec::new(),
+        }
+    }
+}
+
 impl RespondConfig {
+    pub fn ordered_headers(&self) -> Vec<(String, String)> {
+        if !self.headers_ordered.is_empty() {
+            self.headers_ordered.clone()
+        } else {
+            self.headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if !(200..=599).contains(&self.status) {
             bail!("respond status must be a final HTTP status in 200..=599");
@@ -903,7 +1463,16 @@ impl RespondConfig {
         if let Some(path) = &self.path {
             crate::routes::validate_match_path(path)?;
         }
-        for (name, value) in &self.headers {
+        for (name, value) in self
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .chain(
+                self.headers_ordered
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+        {
             http::HeaderName::from_bytes(name.as_bytes())
                 .with_context(|| format!("invalid respond header name {name:?}"))?;
             if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
@@ -939,6 +1508,7 @@ impl Default for Config {
             redirect_http: true,
             request_timeout_secs: default_request_timeout(),
             max_header_size: default_max_header_size(),
+            max_request_line_size: None,
             max_connections: 0,
             max_connections_per_ip: 0,
             metrics_addr: None,
@@ -954,12 +1524,21 @@ impl Default for Config {
             h2_max_concurrent_streams: None,
             h2_initial_stream_window_size: None,
             h2_initial_connection_window_size: None,
+            h2_stream_window_limit: None,
             h2c_initial_stream_window_size: default_h2c_initial_stream_window_size(),
             h2c_initial_connection_window_size: default_h2c_initial_connection_window_size(),
             h2c_retry_stale_get: true,
             blocking_telemetry: BlockingTelemetryConfig::default(),
+            xhttp_resumption: crate::xhttp_session::XhttpResumptionConfig::default(),
+            client_reports: crate::client_reports::ClientReportsConfig::default(),
+            packet_shaping: crate::shaping::PacketShapingConfig::default(),
+            mesh: crate::mesh::MeshConfig::default(),
+            drr: crate::drr::DrrConfig::default(),
+            probe_detector: crate::probe_detector::ProbeDetectorConfig::default(),
             upgrade_timeout_secs: default_upgrade_timeout_secs(),
             upgrade_drain_timeout_secs: default_upgrade_drain_timeout_secs(),
+            upgrade_binary: None,
+            freebind: false,
             trusted_proxies: Vec::new(),
             trusted_proxies_file: Vec::new(),
             client_ip_headers: Vec::new(),
@@ -1060,6 +1639,14 @@ impl Config {
             {
                 *key = base_dir.join(&*key);
             }
+            for pair in &mut site.certificates {
+                if !pair.certificate_file.is_absolute() {
+                    pair.certificate_file = base_dir.join(&pair.certificate_file);
+                }
+                if !pair.private_key_file.is_absolute() {
+                    pair.private_key_file = base_dir.join(&pair.private_key_file);
+                }
+            }
             if let Some(ca) = &mut site.proxy.tls_trusted_ca_certs
                 && !ca.is_absolute()
             {
@@ -1134,6 +1721,28 @@ impl Config {
         }
     }
 
+    pub fn effective_server_header_for_apply(&self) -> Option<&str> {
+        match self.server_header.as_deref() {
+            Some("") | Some("off") => Some(""),
+            Some(value) => Some(value),
+            None => match self.effective_http1_profile() {
+                Http1Profile::Default => None,
+                Http1Profile::Nginx => Some("nginx"),
+            },
+        }
+    }
+
+    pub fn effective_max_request_line_size(&self) -> Option<usize> {
+        match self.max_request_line_size {
+            Some(0) => None,
+            Some(limit) => Some(limit),
+            None => match self.effective_http1_profile() {
+                Http1Profile::Default => None,
+                Http1Profile::Nginx => Some(8192),
+            },
+        }
+    }
+
     pub fn effective_client_header_timeout(&self) -> Duration {
         let secs =
             self.client_header_timeout_secs
@@ -1170,10 +1779,14 @@ impl Config {
             })
     }
 
+    pub fn effective_h2_stream_window_limit(&self) -> u32 {
+        self.h2_stream_window_limit.unwrap_or(4 * 1024 * 1024)
+    }
+
     pub fn effective_h2_initial_stream_window_size(&self) -> u32 {
         self.h2_initial_stream_window_size
-            .unwrap_or(match self.effective_h2_profile() {
-                H2Profile::Default => 1024 * 1024,
+            .unwrap_or_else(|| match self.effective_h2_profile() {
+                H2Profile::Default => self.effective_h2_stream_window_limit(),
                 H2Profile::Nginx => 64 * 1024,
             })
     }
@@ -1325,12 +1938,16 @@ impl Config {
         if self.upgrade_timeout_secs == 0 {
             bail!("upgrade_timeout_secs must be greater than zero");
         }
-        for cipher in &self.tls_ciphers {
-            if parse_tls_cipher_suite_name(cipher).is_none() {
-                bail!("unsupported TLS cipher suite {cipher:?}");
-            }
+        if !self.tls_ciphers.is_empty() {
+            resolve_tls_cipher_suites(&self.tls_ciphers)?;
         }
         self.blocking_telemetry.validate()?;
+        self.xhttp_resumption.validate()?;
+        self.client_reports.validate()?;
+        self.packet_shaping.validate()?;
+        self.mesh.validate()?;
+        self.drr.validate()?;
+        self.probe_detector.validate()?;
         self.tcp_keepalive.validate()?;
         if let Some(level) = &self.log_level {
             let trimmed = level.trim();
@@ -1354,6 +1971,16 @@ impl Config {
             if tracing_subscriber::EnvFilter::try_new(&directive).is_err() {
                 bail!("invalid log_level filter {level:?}");
             }
+        }
+        if let Some(limit) = self.h2_stream_window_limit
+            && !(65_536..=134_217_728).contains(&limit)
+        {
+            bail!("h2_stream_window_limit must be between 65536 and 134217728 bytes");
+        }
+        if let Some(path) = &self.upgrade_binary
+            && path.as_os_str().is_empty()
+        {
+            bail!("upgrade_binary must not be empty");
         }
         if let Some(max) = self.h2_max_concurrent_streams
             && !(1..=65_535).contains(&max)
@@ -1413,6 +2040,14 @@ impl Config {
             site.proxy
                 .validate()
                 .with_context(|| format!("invalid sites[{index}].proxy"))?;
+            site.s3_decoy
+                .validate()
+                .with_context(|| format!("invalid sites[{index}].s3_decoy"))?;
+            if let Some(xhttp) = &site.xhttp_resumption {
+                xhttp
+                    .validate()
+                    .with_context(|| format!("invalid sites[{index}].xhttp_resumption"))?;
+            }
             for (route, response) in site.responses.iter().enumerate() {
                 response
                     .validate()
@@ -1421,14 +2056,23 @@ impl Config {
             if site.certificate_file.is_some() != site.private_key_file.is_some() {
                 bail!("sites[{index}] must set both certificate_file and private_key_file");
             }
-            if !site.tls && site.certificate_file.is_some() {
+            for (cert_index, pair) in site.certificates.iter().enumerate() {
+                if pair.certificate_file.as_os_str().is_empty()
+                    || pair.private_key_file.as_os_str().is_empty()
+                {
+                    bail!(
+                        "sites[{index}].certificates[{cert_index}] must set both certificate_file and private_key_file"
+                    );
+                }
+            }
+            if !site.tls && site.has_configured_certificates() {
                 bail!(
-                    "sites[{index}] cannot configure certificate_file/private_key_file when tls is false"
+                    "sites[{index}] cannot configure certificate_file/private_key_file/certificates when tls is false"
                 );
             }
             crate::routes::validate_index_files(&site.index)
                 .with_context(|| format!("invalid sites[{index}].index"))?;
-            if site.tls && site.certificate_file.is_none() {
+            if site.tls && !site.has_configured_certificates() {
                 let dns_provider = self.effective_dns_provider(site);
                 match dns_provider {
                     Some(DnsChallengeProvider::Cloudflare) => {
@@ -1484,17 +2128,26 @@ impl Config {
                 {
                     bail!("empty or duplicate site name {host:?} in sites[{index}]");
                 }
-                if normalized == "*" && site.tls && site.certificate_file.is_none() {
+                if normalized == "*" && site.tls && !site.has_configured_certificates() {
                     bail!(
                         "a wildcard-only host cannot receive an ACME certificate; list concrete names"
                     );
                 }
             }
-            for (name, value) in &site.response_headers {
+            for (name, value) in site
+                .response_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .chain(
+                    site.response_headers_ordered
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str())),
+                )
+            {
                 http::HeaderName::from_bytes(name.as_bytes())?;
                 ProxyHeader {
-                    name: name.clone(),
-                    value: Some(value.clone()),
+                    name: name.to_owned(),
+                    value: Some(value.to_owned()),
                 }
                 .validate_literal(false)
                 .with_context(|| format!("invalid sites[{index}].response_headers"))?;
@@ -1550,6 +2203,15 @@ impl Config {
                 {
                     bail!("streams[{index}] route health_http_path must start with '/'");
                 }
+                if route
+                    .health_expected_statuses
+                    .iter()
+                    .any(|&code| !(100..=599).contains(&code))
+                {
+                    bail!(
+                        "streams[{index}] route health_expected_statuses values must be between 100 and 599"
+                    );
+                }
                 if route.health_timeout_secs.is_some() && route.health_interval_secs.is_none() {
                     bail!("streams[{index}] route health_timeout requires health_interval");
                 }
@@ -1580,6 +2242,10 @@ impl Config {
                 for upstream in &route.upstreams {
                     validate_tcp_upstream(upstream)?;
                 }
+                route
+                    .bridge_probe
+                    .validate()
+                    .with_context(|| format!("invalid streams[{index}] bridge_probe"))?;
             }
         }
         Ok(())
@@ -1594,85 +2260,130 @@ impl Config {
     }
 
     fn validate_listener_ports(&self) -> Result<()> {
-        let mut by_port = BTreeMap::new();
+        fn ips_overlap(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
+            if a == b {
+                return true;
+            }
+            if !a.is_unspecified() && !b.is_unspecified() {
+                return false;
+            }
+            a == std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                || b == std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                || (a.is_ipv4() == b.is_ipv4())
+        }
+
+        let mut by_port: BTreeMap<u16, Vec<SocketAddr>> = BTreeMap::new();
         let mut https_names = std::collections::BTreeSet::new();
         for site in self.sites.iter().filter(|s| s.tls) {
             let addr = site.listen.unwrap_or(self.https_addr);
-            if addr.port() == self.http_addr.port() {
+            if addr.port() == self.http_addr.port() && ips_overlap(addr.ip(), self.http_addr.ip()) {
                 bail!(
                     "HTTP and HTTPS listeners cannot share TCP port {}",
                     addr.port()
                 );
             }
-            if by_port
-                .insert(addr.port(), addr)
-                .is_some_and(|prev| prev != addr)
+            let addrs = by_port.entry(addr.port()).or_default();
+            if let Some(&prev) = addrs
+                .iter()
+                .find(|&&prev| prev != addr && ips_overlap(prev.ip(), addr.ip()))
             {
                 bail!(
-                    "HTTPS sites on port {} must use the same bind address",
-                    addr.port()
+                    "HTTPS sites on port {} must use the same bind address when overlapping: {} and {}",
+                    addr.port(),
+                    prev,
+                    addr
                 );
+            }
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
             }
             for host in &site.hosts {
                 https_names.insert((addr, host.trim_end_matches('.').to_ascii_lowercase()));
             }
         }
-        let mut streams: BTreeMap<u16, (SocketAddr, bool, bool)> = BTreeMap::new();
+        let mut streams: BTreeMap<u16, Vec<(SocketAddr, bool, bool)>> = BTreeMap::new();
         for (index, stream) in self.streams.iter().enumerate() {
             let port = stream.listen.port();
-            if !self.sites.is_empty() && port == self.http_addr.port() {
+            if !self.sites.is_empty()
+                && port == self.http_addr.port()
+                && ips_overlap(stream.listen.ip(), self.http_addr.ip())
+            {
                 bail!(
                     "streams[{index}] conflicts with the HTTP listener on TCP port {port}; use a separate stream port"
                 );
             }
-            if let Some(addr) = by_port.get(&port) {
-                if stream.listen != *addr {
-                    bail!(
-                        "streams[{index}] and HTTPS must use the same bind address to share TCP port {port}: {} != {}",
-                        stream.listen.ip(),
-                        addr.ip()
-                    );
-                }
-                if stream.mode == StreamMode::TlsPassthrough {
-                    for route in &stream.routes {
-                        if !route.has_ip_filter()
-                            && let Some(name) = &route.sni
-                            && https_names
-                                .contains(&(*addr, name.trim_end_matches('.').to_ascii_lowercase()))
-                        {
-                            bail!(
-                                "duplicate SNI pattern {name:?} between TLS passthrough and HTTPS on TCP port {port}"
-                            );
+            if let Some(https_addrs) = by_port.get(&port) {
+                for &addr in https_addrs {
+                    if stream.listen != addr && ips_overlap(stream.listen.ip(), addr.ip()) {
+                        bail!(
+                            "streams[{index}] and HTTPS must use the same bind address to share TCP port {port}: {} != {}",
+                            stream.listen.ip(),
+                            addr.ip()
+                        );
+                    }
+                    if stream.mode == StreamMode::TlsPassthrough
+                        && ips_overlap(stream.listen.ip(), addr.ip())
+                    {
+                        for route in &stream.routes {
+                            if !route.has_ip_filter()
+                                && let Some(name) = &route.sni
+                                && https_names.contains(&(
+                                    addr,
+                                    name.trim_end_matches('.').to_ascii_lowercase(),
+                                ))
+                            {
+                                bail!(
+                                    "duplicate SNI pattern {name:?} between TLS passthrough and HTTPS on TCP port {port}"
+                                );
+                            }
                         }
                     }
                 }
             }
-            let (address, tcp, tls) = streams.entry(port).or_insert((stream.listen, false, false));
-            if stream.listen != *address {
-                bail!(
-                    "stream blocks must use the same bind address to share TCP port {port}: {} != {}",
-                    stream.listen.ip(),
-                    address.ip()
-                );
+            let port_streams = streams.entry(port).or_default();
+            for &(prev_addr, prev_tcp, prev_tls) in port_streams.iter() {
+                if !ips_overlap(stream.listen.ip(), prev_addr.ip()) {
+                    continue;
+                }
+                if stream.listen != prev_addr {
+                    bail!(
+                        "stream blocks must use the same bind address to share TCP port {port}: {} != {}",
+                        stream.listen.ip(),
+                        prev_addr.ip()
+                    );
+                }
+                let same_mode = match stream.mode {
+                    StreamMode::Tcp => prev_tcp,
+                    StreamMode::TlsPassthrough => prev_tls,
+                };
+                if same_mode {
+                    bail!(
+                        "streams[{index}] conflicts with another stream listener of the same mode on TCP port {port}"
+                    );
+                }
             }
-            let used = match stream.mode {
-                StreamMode::Tcp => tcp,
-                StreamMode::TlsPassthrough => tls,
-            };
-            if std::mem::replace(used, true) {
-                bail!(
-                    "streams[{index}] conflicts with another stream listener of the same mode on TCP port {port}"
-                );
-            }
+            port_streams.push((
+                stream.listen,
+                stream.mode == StreamMode::Tcp,
+                stream.mode == StreamMode::TlsPassthrough,
+            ));
         }
         if let Some(metrics_addr) = self.metrics_addr {
             let port = metrics_addr.port();
             if port == 0 {
                 bail!("metrics_addr port must be in 1..65535");
             }
-            if (!self.sites.is_empty() && port == self.http_addr.port())
-                || by_port.contains_key(&port)
-                || streams.contains_key(&port)
+            if (!self.sites.is_empty()
+                && port == self.http_addr.port()
+                && ips_overlap(metrics_addr.ip(), self.http_addr.ip()))
+                || by_port.get(&port).is_some_and(|addrs| {
+                    addrs.iter().any(|a| ips_overlap(metrics_addr.ip(), a.ip()))
+                })
+                || streams.get(&port).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|(a, _, _)| ips_overlap(metrics_addr.ip(), a.ip()))
+                })
             {
                 bail!("metrics_addr conflicts with another listener on TCP port {port}");
             }
@@ -1742,7 +2453,7 @@ impl Config {
     }
 
     pub fn effective_dns_provider(&self, site: &SiteConfig) -> Option<DnsChallengeProvider> {
-        if !site.tls || site.certificate_file.is_some() {
+        if !site.tls || site.has_configured_certificates() {
             return None;
         }
         if let Some(provider) = site.dns_provider.or(self.default_dns_provider) {
@@ -2092,7 +2803,7 @@ fn default_h2_keepalive_timeout() -> u64 {
     10
 }
 fn default_h2c_initial_stream_window_size() -> u32 {
-    1024 * 1024
+    4 * 1024 * 1024
 }
 fn default_h2c_initial_connection_window_size() -> u32 {
     512 * 1024 * 1024
@@ -2222,6 +2933,27 @@ mod tests {
                 .to_string()
                 .contains("must use the same bind address")
         );
+
+        // Distinct non-unspecified IPs on the same port are allowed (B8 multi-IP entries).
+        let multi_ip = Config {
+            https_addr: "127.0.0.1:8443".parse().unwrap(),
+            sites: vec![
+                SiteConfig {
+                    listen: Some("127.0.0.1:8443".parse().unwrap()),
+                    certificate_file: Some("cert.pem".into()),
+                    private_key_file: Some("key.pem".into()),
+                    ..site(8443, true)
+                },
+                SiteConfig {
+                    listen: Some("127.0.0.2:8443".parse().unwrap()),
+                    certificate_file: Some("cert.pem".into()),
+                    private_key_file: Some("key.pem".into()),
+                    ..site(8443, true)
+                },
+            ],
+            ..Config::default()
+        };
+        multi_ip.validate().unwrap();
     }
 
     #[test]
@@ -3220,5 +3952,36 @@ mod tests {
         }
         cf_cfg.cloudflare.api_base = Some("https://api.cloudflare.com/client/v4".to_owned());
         cf_cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn openssl_tls_cipher_lists_resolve_and_reject_unsupported_suites_clearly() {
+        let high = resolve_tls_cipher_suites(&["HIGH:!aNULL:!MD5".to_owned()]).unwrap();
+        assert!(high.contains(&rustls::CipherSuite::TLS13_AES_256_GCM_SHA384));
+        assert!(high.contains(&rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256));
+        assert!(high.contains(&rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256));
+
+        let no_chacha = resolve_tls_cipher_suites(&["HIGH:!aNULL:!CHACHA20".to_owned()]).unwrap();
+        assert!(!no_chacha.contains(&rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256));
+        assert!(
+            !no_chacha.contains(&rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+        );
+        assert!(no_chacha.contains(&rustls::CipherSuite::TLS13_AES_128_GCM_SHA256));
+
+        let intersection = resolve_tls_cipher_suites(&["ECDHE+AESGCM".to_owned()]).unwrap();
+        assert!(
+            intersection.contains(&rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+        );
+        assert!(!intersection.contains(&rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256));
+
+        let err = resolve_tls_cipher_suites(&["RC4-SHA".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("supported TLS 1.2/1.3 AEAD suites"), "{err}");
+
+        let empty_err = resolve_tls_cipher_suites(&["HIGH:!HIGH".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(empty_err.contains("empty cipher suite list"), "{empty_err}");
     }
 }

@@ -1288,12 +1288,19 @@ struct ProtectedPaths {
 impl ProtectedPaths {
     fn new(root: &Path, config: &Config) -> io::Result<Self> {
         let mut protected = Self::default();
-        for path in config.source_files.iter().chain(
-            config
-                .sites
-                .iter()
-                .flat_map(|site| site.certificate_file.iter().chain(&site.private_key_file)),
-        ) {
+        for path in config
+            .source_files
+            .iter()
+            .chain(config.sites.iter().flat_map(|site| {
+                site.certificate_file
+                    .iter()
+                    .chain(&site.private_key_file)
+                    .chain(site.certificates.iter().flat_map(|pair| {
+                        std::iter::once(&pair.certificate_file)
+                            .chain(std::iter::once(&pair.private_key_file))
+                    }))
+            }))
+        {
             if let Ok(canonical) = canonicalize_best_effort(path) {
                 #[cfg(unix)]
                 if let Ok(metadata) = std::fs::metadata(&canonical) {

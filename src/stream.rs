@@ -519,6 +519,7 @@ async fn probe_stream_upstream(
     check_type: StreamHealthCheckType,
     sni_hint: Option<&str>,
     http_path: &str,
+    expected_statuses: &[u16],
 ) -> bool {
     let deadline = Instant::now() + budget;
     let Ok(mut stream) = target.connect(dns_cache, budget).await else {
@@ -583,9 +584,9 @@ async fn probe_stream_upstream(
                 timeout(rem, async {
                     tls.write_all(req.as_bytes()).await?;
                     tls.flush().await?;
-                    let mut buf = [0u8; 32];
+                    let mut buf = [0u8; 64];
                     let n = tls.read(&mut buf).await?;
-                    Ok::<bool, io::Error>(n >= 12 && buf[..n].starts_with(b"HTTP/1."))
+                    Ok::<bool, io::Error>(xhttp_status_acceptable(&buf[..n], expected_statuses))
                 })
                 .await
                 .is_ok_and(|r| r.unwrap_or(false))
@@ -593,9 +594,9 @@ async fn probe_stream_upstream(
                 timeout(rem, async {
                     stream.write_all(req.as_bytes()).await?;
                     stream.flush().await?;
-                    let mut buf = [0u8; 32];
+                    let mut buf = [0u8; 64];
                     let n = stream.read(&mut buf).await?;
-                    Ok::<bool, io::Error>(n >= 12 && buf[..n].starts_with(b"HTTP/1."))
+                    Ok::<bool, io::Error>(xhttp_status_acceptable(&buf[..n], expected_statuses))
                 })
                 .await
                 .is_ok_and(|r| r.unwrap_or(false))
@@ -604,11 +605,34 @@ async fn probe_stream_upstream(
     }
 }
 
+fn xhttp_status_acceptable(head: &[u8], expected_statuses: &[u16]) -> bool {
+    if head.len() < 12 || !head.starts_with(b"HTTP/1.") {
+        return false;
+    }
+    let Some(space) = head.iter().position(|&b| b == b' ') else {
+        return false;
+    };
+    let Some(code_bytes) = head.get(space + 1..space + 4) else {
+        return false;
+    };
+    let Ok(code_str) = std::str::from_utf8(code_bytes) else {
+        return false;
+    };
+    let Ok(code) = code_str.parse::<u16>() else {
+        return false;
+    };
+    if expected_statuses.is_empty() {
+        (200..=399).contains(&code)
+    } else {
+        expected_statuses.contains(&code)
+    }
+}
+
 struct UpstreamState {
     target: UpstreamTarget,
     consecutive_fails: AtomicU32,
     unhealthy_until_ms: AtomicU64,
-    active_healthy: AtomicBool,
+    active_healthy: Arc<AtomicBool>,
     consecutive_health_passes: AtomicU32,
     consecutive_health_fails: AtomicU32,
     active_conns: AtomicU64,
@@ -623,7 +647,7 @@ impl UpstreamState {
             target,
             consecutive_fails: AtomicU32::new(0),
             unhealthy_until_ms: AtomicU64::new(0),
-            active_healthy: AtomicBool::new(true),
+            active_healthy: Arc::new(AtomicBool::new(true)),
             consecutive_health_passes: AtomicU32::new(0),
             consecutive_health_fails: AtomicU32::new(0),
             active_conns: AtomicU64::new(0),
@@ -654,10 +678,12 @@ impl UpstreamState {
     }
 
     #[inline]
-    fn record_success(&self) {
+    fn record_success(&self, active_probe_controlled: bool) {
         self.consecutive_fails.store(0, Ordering::Relaxed);
         self.unhealthy_until_ms.store(0, Ordering::Relaxed);
-        self.active_healthy.store(true, Ordering::Relaxed);
+        if !active_probe_controlled {
+            self.active_healthy.store(true, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -750,6 +776,8 @@ pub(crate) struct StreamRoute {
     health_http_path: Option<String>,
     health_rise: u32,
     health_fall: u32,
+    health_expected_statuses: Vec<u16>,
+    bridge_probe: crate::bridge_probe::BridgeProbeConfig,
 }
 
 impl StreamProxy {
@@ -790,6 +818,8 @@ impl StreamProxy {
                 health_http_path: route.health_http_path.clone(),
                 health_rise: route.health_rise.max(1),
                 health_fall: route.health_fall.max(1),
+                health_expected_statuses: route.health_expected_statuses.clone(),
+                bridge_probe: route.bridge_probe.clone(),
             });
         }
         let needs_addresses = routes.iter().any(|route| route.proxy_protocol.is_some());
@@ -830,8 +860,55 @@ impl StreamProxy {
         out
     }
 
+    pub fn active_bridge_probe_keys(&self) -> Vec<(String, String, String)> {
+        let listener_label = self.listener.listen.to_string();
+        let mut keys = Vec::new();
+        for route in self.routes.iter() {
+            if !route.bridge_probe.enabled {
+                continue;
+            }
+            for u in &route.upstreams {
+                keys.push((
+                    listener_label.clone(),
+                    u.target.to_string(),
+                    route.bridge_probe.sni.clone(),
+                ));
+            }
+        }
+        keys
+    }
+
     pub(crate) fn spawn_health_checks(self: &Arc<Self>, cancel: &CancellationToken) {
         for (route_idx, route) in self.routes.iter().enumerate() {
+            if route.bridge_probe.enabled && !route.upstreams.is_empty() {
+                let listener_label = self.listener.listen.to_string();
+                let targets = route
+                    .upstreams
+                    .iter()
+                    .map(|u| {
+                        crate::bridge_probe::BridgeProbeTarget::new(
+                            listener_label.clone(),
+                            u.target.to_string(),
+                        )
+                        .with_active_healthy(Arc::clone(&u.active_healthy))
+                    })
+                    .collect();
+                match crate::bridge_probe::BridgeProbeRunner::with_global_metrics(
+                    route.bridge_probe.clone(),
+                    targets,
+                ) {
+                    Ok(runner) => {
+                        drop(Arc::new(runner).spawn(cancel.clone()));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            listener = %self.listener.listen,
+                            error = %format_args!("{err:#}"),
+                            "failed to start B14 bridge_probe runner"
+                        );
+                    }
+                }
+            }
             let Some(interval) = route.health_interval else {
                 continue;
             };
@@ -854,6 +931,7 @@ impl StreamProxy {
                 .health_http_path
                 .clone()
                 .unwrap_or_else(|| "/".to_owned());
+            let expected_statuses = route.health_expected_statuses.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -870,6 +948,7 @@ impl StreamProxy {
                         let cancel = cancel.clone();
                         let sni_hint = sni_hint.clone();
                         let http_path = http_path.clone();
+                        let expected_statuses = expected_statuses.clone();
                         probes.spawn(async move {
                             let upstream = &proxy.routes[route_idx].upstreams[upstream_idx];
                             let started = Instant::now();
@@ -883,6 +962,7 @@ impl StreamProxy {
                                     check_type,
                                     sni_hint.as_deref(),
                                     &http_path,
+                                    &expected_statuses,
                                 ) => result,
                             };
                             let lat = ok.then(|| started.elapsed());
@@ -993,6 +1073,15 @@ pub(crate) fn listener_workers_for(address: SocketAddr) -> usize {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn bind_listener(address: SocketAddr, reuse_port: bool) -> Result<TcpListener> {
+    bind_listener_with_freebind(address, reuse_port, false).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn bind_listener_with_freebind(
+    address: SocketAddr,
+    reuse_port: bool,
+    freebind: bool,
+) -> Result<TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(address),
         socket2::Type::STREAM,
@@ -1003,8 +1092,31 @@ pub(crate) async fn bind_listener(address: SocketAddr, reuse_port: bool) -> Resu
     if reuse_port && address.port() != 0 {
         socket.set_reuse_port(true)?;
     }
+    #[cfg(target_os = "linux")]
+    if freebind {
+        use std::os::unix::io::AsRawFd;
+        let enable: libc::c_int = 1;
+        let (level, optname) = if address.is_ipv6() {
+            (libc::IPPROTO_IPV6, libc::IPV6_FREEBIND)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_FREEBIND)
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                optname,
+                (&raw const enable).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to enable freebind socket option for {address}"));
+        }
+    }
     #[cfg(not(target_os = "linux"))]
-    let _ = reuse_port;
+    let _ = (reuse_port, freebind);
     socket.set_nonblocking(true)?;
     socket.bind(&socket2::SockAddr::from(address))?;
     socket.listen(4096)?;
@@ -1013,6 +1125,15 @@ pub(crate) async fn bind_listener(address: SocketAddr, reuse_port: bool) -> Resu
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) async fn bind_listener(address: SocketAddr, _reuse_port: bool) -> Result<TcpListener> {
+    bind_listener_with_freebind(address, false, false).await
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) async fn bind_listener_with_freebind(
+    address: SocketAddr,
+    _reuse_port: bool,
+    _freebind: bool,
+) -> Result<TcpListener> {
     Ok(TcpListener::bind(address).await?)
 }
 
@@ -1243,9 +1364,13 @@ impl StreamProxy {
                     order.sort_by_key(|&idx| {
                         let u = &route.upstreams[idx];
                         let lat = u.ewma_latency_us.load(Ordering::Relaxed);
+                        let active = u.active_conns.load(Ordering::Relaxed);
                         // Unmeasured upstreams get a neutral 50ms score so probes/initial traffic sample them
-                        let score = if lat == 0 { 50_000 } else { lat };
-                        (score, u.active_conns.load(Ordering::Relaxed))
+                        let base = if lat == 0 { 50_000 } else { lat };
+                        // Bucket into 5ms latency bands and penalize active connections (10ms/conn)
+                        // so concurrent tunnels spread cleanly across similar-latency healthy exits.
+                        let penalized = base.saturating_add(active.saturating_mul(10_000));
+                        (penalized / 5_000, active)
                     });
                 }
             }
@@ -1281,7 +1406,9 @@ impl StreamProxy {
                     Ok(stream) => {
                         upstream.record_latency(started.elapsed());
                         if count > 1 {
-                            upstream.record_success();
+                            upstream.record_success(
+                                route.health_interval.is_some() || route.bridge_probe.enabled,
+                            );
                         }
                         return Ok((stream, upstream));
                     }
@@ -4303,7 +4430,7 @@ mod tests {
         let flipper = tokio::spawn(async move {
             while !flipper_stop.is_cancelled() {
                 for upstream in &flipper_proxy.routes[0].upstreams[1..] {
-                    upstream.record_success();
+                    upstream.record_success(false);
                 }
                 tokio::task::yield_now().await;
             }
@@ -4322,5 +4449,186 @@ mod tests {
         stop.cancel();
         flipper.await.unwrap();
         live_task.abort();
+    }
+
+    #[tokio::test]
+    async fn xhttp_probe_rejects_502_and_honors_expected_statuses() {
+        assert!(xhttp_status_acceptable(b"HTTP/1.1 200 OK\r\n\r\n", &[]));
+        assert!(xhttp_status_acceptable(
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            &[]
+        ));
+        assert!(!xhttp_status_acceptable(
+            b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+            &[]
+        ));
+        assert!(!xhttp_status_acceptable(
+            b"HTTP/1.1 404 Not Found\r\n\r\n",
+            &[]
+        ));
+        assert!(xhttp_status_acceptable(
+            b"HTTP/1.1 404 Not Found\r\n\r\n",
+            &[200, 404]
+        ));
+        assert!(!xhttp_status_acceptable(b"NOT_HTTP", &[]));
+
+        let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = srv.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            for status in ["502 Bad Gateway", "200 OK"] {
+                let Ok((mut s, _)) = srv.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 256];
+                let _ = s.read(&mut req_buf).await;
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let target = UpstreamTarget::Addr(addr);
+        let dns = DnsCache::default();
+        assert!(
+            !probe_stream_upstream(
+                &target,
+                &dns,
+                Duration::from_secs(2),
+                StreamHealthCheckType::Xhttp,
+                None,
+                "/healthz",
+                &[],
+            )
+            .await
+        );
+        assert!(
+            probe_stream_upstream(
+                &target,
+                &dns,
+                Duration::from_secs(2),
+                StreamHealthCheckType::Xhttp,
+                None,
+                "/healthz",
+                &[],
+            )
+            .await
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn lowest_latency_spreads_concurrent_tunnels_across_comparable_healthy_backends() {
+        let b1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = b1.local_addr().unwrap();
+        let a2 = b2.local_addr().unwrap();
+        let t1 = tokio::spawn(async move { while let Ok((_s, _)) = b1.accept().await {} });
+        let t2 = tokio::spawn(async move { while let Ok((_s, _)) = b2.accept().await {} });
+
+        let proxy = StreamProxy::try_new(StreamConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: StreamMode::Tcp,
+            routes: vec![crate::config::StreamRouteConfig {
+                upstreams: vec![a1.to_string(), a2.to_string()],
+                lb_policy: StreamLbPolicy::LowestLatency,
+                ..Default::default()
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 5,
+            max_handshake_bytes: 16384,
+        })
+        .unwrap();
+
+        proxy.routes[0].upstreams[0]
+            .ewma_latency_us
+            .store(1_000, Ordering::Relaxed);
+        proxy.routes[0].upstreams[1]
+            .ewma_latency_us
+            .store(2_000, Ordering::Relaxed);
+
+        let route = &proxy.routes[0];
+        let (_s1, u1) = proxy.connect_upstream(route, None).await.unwrap();
+        u1.active_conns.fetch_add(1, Ordering::Relaxed);
+        let (_s2, u2) = proxy.connect_upstream(route, None).await.unwrap();
+        assert_ne!(u1.target.to_string(), u2.target.to_string());
+        u1.active_conns.fetch_sub(1, Ordering::Relaxed);
+
+        t1.abort();
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_probe_drained_backend_stays_unhealthy_on_fallback_tcp_connect() {
+        let b1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = b1.local_addr().unwrap();
+        let a2 = b2.local_addr().unwrap();
+        let t1 = tokio::spawn(async move { while let Ok((_s, _)) = b1.accept().await {} });
+        let t2 = tokio::spawn(async move { while let Ok((_s, _)) = b2.accept().await {} });
+
+        let proxy = StreamProxy::try_new(StreamConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: StreamMode::Tcp,
+            routes: vec![crate::config::StreamRouteConfig {
+                upstreams: vec![a1.to_string(), a2.to_string()],
+                bridge_probe: crate::bridge_probe::BridgeProbeConfig {
+                    enabled: true,
+                    sni: "bridge.example.test".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 5,
+            max_handshake_bytes: 16384,
+        })
+        .unwrap();
+
+        let route = &proxy.routes[0];
+        // Simulate bridge_probe draining both backends (e.g., TSPU 20KB stall while TCP port still accepts).
+        route.upstreams[0]
+            .active_healthy
+            .store(false, Ordering::Release);
+        route.upstreams[1]
+            .active_healthy
+            .store(false, Ordering::Release);
+
+        // Fallback TCP connect succeeds, but record_success MUST NOT override active_healthy back to true.
+        let (_s, picked) = proxy.connect_upstream(route, None).await.unwrap();
+        assert!(
+            !picked.active_healthy.load(Ordering::Acquire),
+            "bridge_probe-drained backend must stay active_healthy == false across fallback TCP connect"
+        );
+        assert!(!route.upstreams[0].active_healthy.load(Ordering::Acquire));
+        assert!(!route.upstreams[1].active_healthy.load(Ordering::Acquire));
+
+        // Same invariant holds when StreamRoute uses active xhttp health_interval_secs.
+        let xhttp_proxy = StreamProxy::try_new(StreamConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: StreamMode::Tcp,
+            routes: vec![crate::config::StreamRouteConfig {
+                upstreams: vec![a1.to_string(), a2.to_string()],
+                health_interval_secs: Some(30),
+                health_check_type: StreamHealthCheckType::Xhttp,
+                ..Default::default()
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 5,
+            max_handshake_bytes: 16384,
+        })
+        .unwrap();
+        let xroute = &xhttp_proxy.routes[0];
+        xroute.upstreams[0]
+            .active_healthy
+            .store(false, Ordering::Release);
+        xroute.upstreams[1]
+            .active_healthy
+            .store(false, Ordering::Release);
+        let (_xs, xpicked) = xhttp_proxy.connect_upstream(xroute, None).await.unwrap();
+        assert!(!xpicked.active_healthy.load(Ordering::Acquire));
+
+        t1.abort();
+        t2.abort();
     }
 }

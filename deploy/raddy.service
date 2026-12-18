@@ -5,7 +5,9 @@ After=network.target network-online.target
 Requires=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=all
+KillMode=process
 User=raddy
 Group=raddy
 ExecStart=/usr/local/bin/raddy run --config /etc/raddy/Raddyfile

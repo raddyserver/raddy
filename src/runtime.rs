@@ -1,9 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,11 +39,13 @@ const INITIAL_TLS_PREFIX_CAP: usize = 2048;
 #[derive(Clone, Default)]
 pub(crate) struct Connections {
     pub drain: CancellationToken,
+    pub h2_drain: CancellationToken,
     pub force: CancellationToken,
     pub tasks: TaskTracker,
     pub(crate) addresses: Option<Addresses>,
     pub(crate) admission: Option<Admission>,
     pub(crate) per_ip: Option<PerIpAdmission>,
+    pub(crate) monitor: Option<Arc<crate::blocking_telemetry::TcpConnMonitor>>,
 }
 
 #[derive(Clone)]
@@ -304,11 +307,111 @@ pub struct Runtime {
     connections: Connections,
     limit: Arc<ConnectionLimit>,
     per_ip_limit: Arc<PerIpLimit>,
+    upgrade_binary: Option<PathBuf>,
+    freebind: bool,
+    #[cfg(unix)]
+    pending_drain_status_fd: Mutex<Option<std::os::unix::io::OwnedFd>>,
+}
+
+static UPGRADE_READY_SIGNALED: AtomicBool = AtomicBool::new(false);
+static INHERITED_FDS_CONSUMED: AtomicBool = AtomicBool::new(false);
+static DRAIN_STATUS_FD_CONSUMED: AtomicBool = AtomicBool::new(false);
+
+pub fn monotonic_usec() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: zero-initialized timespec populated by POSIX clock_gettime(CLOCK_MONOTONIC).
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) } == 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add((ts.tv_nsec as u64) / 1000);
+        }
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// Sends a systemd `sd_notify` status datagram to `$NOTIFY_SOCKET` (supports both
+/// filesystem paths and Linux `@...` abstract sockets). No-op when `$NOTIFY_SOCKET` is unset.
+pub fn sd_notify(state: &str) {
+    #[cfg(unix)]
+    {
+        let Some(socket_os) = std::env::var_os("NOTIFY_SOCKET") else {
+            return;
+        };
+        send_sd_notify_to(&socket_os, state);
+    }
+    #[cfg(not(unix))]
+    let _ = state;
+}
+
+#[cfg(unix)]
+fn send_sd_notify_to(socket_os: &std::ffi::OsStr, state: &str) {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = socket_os.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() else {
+        return;
+    };
+    let send_res = if bytes[0] == b'@' {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            match std::os::unix::net::SocketAddr::from_abstract_name(&bytes[1..]) {
+                Ok(addr) => sock.send_to_addr(state.as_bytes(), &addr),
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = &sock;
+            return;
+        }
+    } else {
+        sock.send_to(state.as_bytes(), Path::new(socket_os))
+    };
+    if let Err(error) = send_res {
+        tracing::debug!(%error, "sd_notify failed");
+    }
+}
+
+fn resolve_upgrade_executable(configured: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = configured {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(arg0) = std::env::args_os().next() {
+        let arg0_path = PathBuf::from(&arg0);
+        if arg0_path.components().count() > 1 {
+            if arg0_path.is_absolute() {
+                return Ok(arg0_path);
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                return Ok(cwd.join(arg0_path));
+            }
+            return Ok(arg0_path);
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(&arg0);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    std::env::current_exe().context("could not resolve current executable path")
 }
 
 impl Runtime {
     pub fn new() -> Self {
         let (inherited_listeners, inherited_metrics) = adopt_inherited_fds_from_env();
+        start_drain_status_reader_from_env();
         Self {
             endpoints: watch::channel(HashMap::new()).0,
             listeners: HashMap::new(),
@@ -322,6 +425,10 @@ impl Runtime {
             connections: Connections::default(),
             limit: Arc::default(),
             per_ip_limit: Arc::new(PerIpLimit::new()),
+            upgrade_binary: None,
+            freebind: false,
+            #[cfg(unix)]
+            pending_drain_status_fd: Mutex::new(None),
         }
     }
 
@@ -331,14 +438,12 @@ impl Runtime {
         #[cfg(unix)]
         {
             use std::os::unix::io::FromRawFd;
+            if UPGRADE_READY_SIGNALED.swap(true, Ordering::AcqRel) {
+                return;
+            }
             let Ok(raw) = std::env::var("RADDY_UPGRADE_READY_FD") else {
                 return;
             };
-            // SAFETY: single-threaded or startup-only env cleanup before spawn_upgrade.
-            unsafe {
-                std::env::remove_var("RADDY_UPGRADE_READY_FD");
-                std::env::remove_var("RADDY_INHERITED_FDS");
-            }
             let Ok(fd) = raw.trim().parse::<libc::c_int>() else {
                 return;
             };
@@ -360,9 +465,9 @@ impl Runtime {
     /// kills the child and returns an error while keeping this process serving uninterrupted.
     #[cfg(unix)]
     pub async fn spawn_upgrade(&self, ready_timeout: Duration) -> Result<()> {
-        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
-        let exe = std::env::current_exe().context("could not resolve current executable path")?;
+        let exe = resolve_upgrade_executable(self.upgrade_binary.as_deref())?;
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
         // Duplicate all active listener FDs with FD_CLOEXEC cleared so the child inherits them.
@@ -428,28 +533,54 @@ impl Runtime {
             let _ = libc::fcntl(write_fd, libc::F_SETFD, 0);
         }
 
+        // Create drain status pipe: child reads (no CLOEXEC), draining parent writes (CLOEXEC).
+        let mut drain_pipe_fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(drain_pipe_fds.as_mut_ptr()) } != 0 {
+            close_raw_fds(&dup_fds);
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            anyhow::bail!(
+                "failed to create upgrade drain status pipe: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let drain_read_fd = drain_pipe_fds[0];
+        let drain_write_fd = drain_pipe_fds[1];
+        unsafe {
+            let _ = libc::fcntl(drain_read_fd, libc::F_SETFD, 0);
+            let _ = libc::fcntl(drain_write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(&args)
             .env("RADDY_INHERITED_FDS", fd_specs.join(","))
-            .env("RADDY_UPGRADE_READY_FD", write_fd.to_string());
+            .env("RADDY_UPGRADE_READY_FD", write_fd.to_string())
+            .env("RADDY_DRAIN_STATUS_FD", drain_read_fd.to_string());
 
         let child_res = cmd.spawn();
-        // Parent must close its copies of inherited FDs and pipe write end immediately
+        // Parent must close its copies of inherited FDs and pipe ends immediately
         // so EOF on read_fd is observed if the child crashes before signaling ready.
         close_raw_fds(&dup_fds);
         unsafe {
             libc::close(write_fd);
+            libc::close(drain_read_fd);
         }
 
         let mut child = match child_res {
             Ok(c) => c,
             Err(error) => {
-                unsafe { libc::close(read_fd) };
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(drain_write_fd);
+                }
                 return Err(error).with_context(|| {
                     format!("failed to spawn replacement binary {}", exe.display())
                 });
             }
         };
+        let drain_write_owned = unsafe { OwnedFd::from_raw_fd(drain_write_fd) };
         let child_pid = child.id();
         tracing::info!(pid = child_pid, exe = %exe.display(), "spawned replacement process for SIGUSR2 upgrade");
 
@@ -464,9 +595,14 @@ impl Runtime {
         match timeout(ready_timeout, read_task).await {
             Ok(Ok(Ok(bytes))) if bytes.starts_with(b"OK") => {
                 tracing::info!(pid = child_pid, "replacement process signaled readiness");
+                if let Ok(mut guard) = self.pending_drain_status_fd.lock() {
+                    *guard = Some(drain_write_owned);
+                }
+                sd_notify(&format!("MAINPID={child_pid}\nREADY=1"));
                 Ok(())
             }
             Ok(Ok(Ok(_))) => {
+                drop(drain_write_owned);
                 let status = child.try_wait().ok().flatten();
                 let _ = child.kill();
                 let _ = child.wait();
@@ -475,16 +611,19 @@ impl Runtime {
                 );
             }
             Ok(Ok(Err(error))) => {
+                drop(drain_write_owned);
                 let _ = child.kill();
                 let _ = child.wait();
                 Err(error).context("error reading upgrade readiness pipe; rolled back")
             }
             Ok(Err(join_err)) => {
+                drop(drain_write_owned);
                 let _ = child.kill();
                 let _ = child.wait();
                 Err(join_err).context("upgrade readiness reader panicked; rolled back")
             }
             Err(_) => {
+                drop(drain_write_owned);
                 let _ = child.kill();
                 let _ = child.wait();
                 anyhow::bail!(
@@ -495,9 +634,9 @@ impl Runtime {
         }
     }
 
-    /// Stops accepting new connections (transferring traffic cleanly to the upgraded process)
-    /// while allowing existing tunnels to live up to `max_drain` without sending GOAWAY until
-    /// `max_drain` expires or `force_signal` arrives.
+    /// Stops accepting new connections (transferring traffic cleanly to the upgraded process),
+    /// triggers HTTP/2 GOAWAY + fast-path HTTP/1 close immediately via `h2_drain`, and allows
+    /// existing tunnels to finish up to `max_drain` unless `force_signal` arrives.
     pub async fn drain_for_upgrade(
         mut self,
         max_drain: Duration,
@@ -512,6 +651,7 @@ impl Runtime {
         }
         self.renewals.cancel();
         self.generation.cancel();
+        self.connections.h2_drain.cancel();
         while let Some(result) = self.workers.join_next().await {
             match result {
                 Ok(Ok(())) => {}
@@ -527,6 +667,18 @@ impl Runtime {
         metrics::global()
             .draining_connections
             .store(remaining as i64, Ordering::Relaxed);
+        #[cfg(unix)]
+        let mut drain_status_file = self
+            .pending_drain_status_fd
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .map(std::fs::File::from);
+        #[cfg(unix)]
+        if let Some(file) = drain_status_file.as_mut() {
+            use std::io::Write as _;
+            let _ = writeln!(file, "{remaining}");
+        }
         tracing::info!(
             remaining,
             max_drain_secs = max_drain.as_secs(),
@@ -534,14 +686,27 @@ impl Runtime {
         );
 
         let drain_tasks = self.connections.tasks.clone();
+        #[cfg(unix)]
+        let monitor_file = Arc::new(Mutex::new(drain_status_file));
+        #[cfg(unix)]
+        let monitor_file_task = Arc::clone(&monitor_file);
         let monitor = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
             loop {
                 tick.tick().await;
                 let left = drain_tasks.len();
                 metrics::global()
                     .draining_connections
                     .store(left as i64, Ordering::Relaxed);
+                #[cfg(unix)]
+                if let Ok(mut guard) = monitor_file_task.lock()
+                    && let Some(file) = guard.as_mut()
+                {
+                    use std::io::Write as _;
+                    if writeln!(file, "{left}").is_err() {
+                        *guard = None;
+                    }
+                }
                 if left == 0 {
                     break;
                 }
@@ -572,6 +737,13 @@ impl Runtime {
             self.connections.force.cancel();
             let _ = timeout(Duration::from_secs(5), self.connections.tasks.wait()).await;
         }
+        #[cfg(unix)]
+        if let Ok(mut guard) = monitor_file.lock()
+            && let Some(mut file) = guard.take()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(file, "0");
+        }
         metrics::global()
             .draining_connections
             .store(0, Ordering::Relaxed);
@@ -579,6 +751,11 @@ impl Runtime {
 
     pub async fn apply(&mut self, config: Config) -> Result<()> {
         let blocking_telemetry_cfg = config.blocking_telemetry.clone();
+        let client_reports_cfg = config.client_reports.clone();
+        let packet_shaping_enabled = config.packet_shaping.enabled;
+        let probe_detector_cfg = config.probe_detector.clone();
+        let upgrade_binary = config.upgrade_binary.clone();
+        let freebind = config.freebind;
         let (
             max_connections,
             max_connections_per_ip,
@@ -628,7 +805,7 @@ impl Runtime {
                     && config
                         .sites
                         .iter()
-                        .any(|site| site.tls && site.certificate_file.is_none()))
+                        .any(|site| site.tls && !site.has_configured_certificates()))
                 .then(|| -> Result<_> {
                     Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?))
                 })
@@ -728,20 +905,19 @@ impl Runtime {
             .metrics_listener
             .as_ref()
             .is_some_and(|group| metrics_addr == Some(group.address) && group.address.port() != 0);
-        let removed_metrics_port = (!keep_metrics)
+        let removed_metrics_addr = (!keep_metrics)
             .then(|| {
                 self.metrics_listener
                     .as_ref()
-                    .map(|group| group.address.port())
-                    .filter(|&port| port != 0)
+                    .map(|group| group.address)
+                    .filter(|addr| addr.port() != 0)
             })
             .flatten();
-        let removed_ports: HashMap<u16, SocketAddr> = self
+        let removed_addrs: Vec<SocketAddr> = self
             .listeners
             .keys()
             .copied()
             .filter(|addr| addr.port() != 0 && !addresses.contains_key(addr))
-            .map(|addr| (addr.port(), addr))
             .collect();
 
         let mut bound_non_conflicting = Vec::new();
@@ -759,15 +935,17 @@ impl Runtime {
                 continue;
             }
             if address.port() != 0
-                && (removed_ports.contains_key(&address.port())
-                    || removed_metrics_port == Some(address.port()))
+                && (removed_addrs
+                    .iter()
+                    .any(|&old| addrs_conflict(old, address))
+                    || removed_metrics_addr.is_some_and(|old| addrs_conflict(old, address)))
             {
                 conflicting_to_bind.push((address, stream));
             } else if let Some(inherited) = self.inherited_listeners.remove(&address) {
                 tracing::info!(%address, sockets = inherited.len(), "adopted inherited listener socket(s) from parent process");
                 bound_non_conflicting.push((address, stream, inherited));
             } else {
-                match bind_sockets(address, stream).await {
+                match bind_sockets(address, stream, freebind).await {
                     Ok(sockets) => bound_non_conflicting.push((address, stream, sockets)),
                     Err(error) => {
                         self.restart_renewals_if_needed(renewals_paused);
@@ -782,8 +960,8 @@ impl Runtime {
         let metrics_is_conflicting = !keep_metrics
             && metrics_addr.is_some_and(|addr| {
                 addr.port() != 0
-                    && (removed_ports.contains_key(&addr.port())
-                        || removed_metrics_port == Some(addr.port()))
+                    && (removed_addrs.iter().any(|&old| addrs_conflict(old, addr))
+                        || removed_metrics_addr.is_some_and(|old| addrs_conflict(old, addr)))
             });
         let mut bound_metrics = if !keep_metrics
             && !metrics_is_conflicting
@@ -796,7 +974,7 @@ impl Runtime {
                 tracing::info!(address = %new_metrics_addr, "adopted inherited metrics listener from parent process");
                 Some((new_metrics_addr, inherited))
             } else {
-                match crate::stream::bind_listener(new_metrics_addr, false)
+                match crate::stream::bind_listener_with_freebind(new_metrics_addr, false, freebind)
                     .await
                     .with_context(|| {
                         format!("could not bind metrics listener on {new_metrics_addr}")
@@ -812,36 +990,38 @@ impl Runtime {
             None
         };
 
-        // For bind-IP changes or port swaps between regular and metrics listeners on the same
-        // port, stop and await the conflicting old listener first so its fd is closed before rebinding.
+        // For bind-IP changes or port swaps between regular and metrics listeners on overlapping
+        // addrs, stop and await the conflicting old listener first so its fd is closed before rebinding.
         let mut stopped_conflicting = Vec::new();
         let mut stopped_conflicting_metrics: Option<SocketAddr> = None;
         let mut bound_conflicting = Vec::new();
         for (new_addr, new_stream) in conflicting_to_bind {
-            if let Some(&old_addr) = removed_ports.get(&new_addr.port())
-                && let Some(group) = self.listeners.remove(&old_addr)
-            {
-                group.stop.cancel();
-                group.tracker.wait().await;
-                stopped_conflicting.push((old_addr, group.stream));
+            for &old_addr in &removed_addrs {
+                if addrs_conflict(old_addr, new_addr)
+                    && let Some(group) = self.listeners.remove(&old_addr)
+                {
+                    group.stop.cancel();
+                    group.tracker.wait().await;
+                    stopped_conflicting.push((old_addr, group.stream));
+                }
             }
             if !keep_metrics
                 && let Some(old_metrics) = self
                     .metrics_listener
-                    .take_if(|group| group.address.port() == new_addr.port())
+                    .take_if(|group| addrs_conflict(group.address, new_addr))
             {
                 old_metrics.stop.cancel();
                 old_metrics.tracker.wait().await;
                 stopped_conflicting_metrics = Some(old_metrics.address);
             }
-            match bind_sockets(new_addr, new_stream).await {
+            match bind_sockets(new_addr, new_stream, freebind).await {
                 Ok(sockets) => bound_conflicting.push((new_addr, new_stream, sockets)),
                 Err(error) => {
                     drop(bound_metrics);
                     drop(bound_conflicting);
                     drop(bound_non_conflicting);
                     for (old_addr, old_stream) in stopped_conflicting {
-                        match bind_sockets(old_addr, old_stream).await {
+                        match bind_sockets(old_addr, old_stream, self.freebind).await {
                             Ok(sockets) => self.spawn_listener(old_addr, old_stream, sockets),
                             Err(rebind_error) => tracing::error!(
                                 address = %old_addr,
@@ -851,7 +1031,13 @@ impl Runtime {
                         }
                     }
                     if let Some(old_metrics_addr) = stopped_conflicting_metrics {
-                        match crate::stream::bind_listener(old_metrics_addr, false).await {
+                        match crate::stream::bind_listener_with_freebind(
+                            old_metrics_addr,
+                            false,
+                            self.freebind,
+                        )
+                        .await
+                        {
                             Ok(listener) => self.spawn_metrics_listener(old_metrics_addr, listener),
                             Err(rebind_error) => tracing::error!(
                                 address = %old_metrics_addr,
@@ -870,22 +1056,24 @@ impl Runtime {
         // Bind a conflicting metrics listener after stopping the old conflicting listener so bind
         // errors preserve the active config via rollback.
         if metrics_is_conflicting && let Some(new_metrics_addr) = metrics_addr {
-            if let Some(&old_addr) = removed_ports.get(&new_metrics_addr.port())
-                && let Some(group) = self.listeners.remove(&old_addr)
-            {
-                group.stop.cancel();
-                group.tracker.wait().await;
-                stopped_conflicting.push((old_addr, group.stream));
+            for &old_addr in &removed_addrs {
+                if addrs_conflict(old_addr, new_metrics_addr)
+                    && let Some(group) = self.listeners.remove(&old_addr)
+                {
+                    group.stop.cancel();
+                    group.tracker.wait().await;
+                    stopped_conflicting.push((old_addr, group.stream));
+                }
             }
             if let Some(old_group) = self
                 .metrics_listener
-                .take_if(|group| group.address.port() == new_metrics_addr.port())
+                .take_if(|group| addrs_conflict(group.address, new_metrics_addr))
             {
                 old_group.stop.cancel();
                 old_group.tracker.wait().await;
                 stopped_conflicting_metrics = Some(old_group.address);
             }
-            match crate::stream::bind_listener(new_metrics_addr, false)
+            match crate::stream::bind_listener_with_freebind(new_metrics_addr, false, freebind)
                 .await
                 .with_context(|| format!("could not bind metrics listener on {new_metrics_addr}"))
             {
@@ -894,7 +1082,7 @@ impl Runtime {
                     drop(bound_conflicting);
                     drop(bound_non_conflicting);
                     for (old_addr, old_stream) in stopped_conflicting {
-                        match bind_sockets(old_addr, old_stream).await {
+                        match bind_sockets(old_addr, old_stream, self.freebind).await {
                             Ok(sockets) => self.spawn_listener(old_addr, old_stream, sockets),
                             Err(rebind_error) => tracing::error!(
                                 address = %old_addr,
@@ -904,7 +1092,13 @@ impl Runtime {
                         }
                     }
                     if let Some(old_metrics_addr) = stopped_conflicting_metrics {
-                        match crate::stream::bind_listener(old_metrics_addr, false).await {
+                        match crate::stream::bind_listener_with_freebind(
+                            old_metrics_addr,
+                            false,
+                            self.freebind,
+                        )
+                        .await
+                        {
                             Ok(listener) => self.spawn_metrics_listener(old_metrics_addr, listener),
                             Err(rebind_error) => tracing::error!(
                                 address = %old_metrics_addr,
@@ -969,14 +1163,22 @@ impl Runtime {
 
         if let Some(server) = health {
             server.spawn_health_checks(&generation);
+            server.spawn_b6_to_b15_tasks(&generation);
+            server.register_runtime_metrics();
+        } else {
+            metrics::global().set_core_health_states(Vec::new());
+            metrics::global().set_extra_prom_renderers(Vec::new());
         }
         let mut l4_collectors: Vec<
             Arc<dyn Fn() -> Vec<crate::metrics::L4BackendMetricsSnapshot> + Send + Sync>,
         > = Vec::with_capacity(stream_health.len());
+        let mut active_bridge_probe_keys = std::collections::HashSet::new();
         for proxy in stream_health {
+            active_bridge_probe_keys.extend(proxy.active_bridge_probe_keys());
             proxy.spawn_health_checks(&generation);
             l4_collectors.push(Arc::new(move || proxy.metrics_snapshots()));
         }
+        crate::bridge_probe::BridgeProbeMetrics::global().prune_inactive(&active_bridge_probe_keys);
         metrics::global().set_l4_backend_collectors(l4_collectors);
 
         // Drop any unused inherited FDs (e.g. listeners removed from the new config).
@@ -984,6 +1186,14 @@ impl Runtime {
         self.inherited_metrics = None;
 
         crate::blocking_telemetry::global().configure(&blocking_telemetry_cfg);
+        if let Err(err) = crate::client_reports::global().configure(&client_reports_cfg) {
+            tracing::warn!(error = %format_args!("{err:#}"), "failed to apply client_reports config");
+        }
+        crate::client_reports::global().set_max_sni_labels(blocking_telemetry_cfg.max_sni_labels);
+        crate::shaping::set_enabled(packet_shaping_enabled);
+        crate::probe_detector::ProbeDetector::global().configure(probe_detector_cfg);
+        self.upgrade_binary = upgrade_binary;
+        self.freebind = freebind;
 
         // Cancel old generation background tasks only (NOT active client connections).
         generation_guard.disarm();
@@ -1172,6 +1382,9 @@ fn adopt_inherited_fds_from_env() -> InheritedFds {
         use std::os::unix::io::FromRawFd;
         let mut listeners: HashMap<SocketAddr, Vec<TcpListener>> = HashMap::new();
         let mut metrics_listener: Option<(SocketAddr, TcpListener)> = None;
+        if INHERITED_FDS_CONSUMED.swap(true, Ordering::AcqRel) {
+            return (listeners, metrics_listener);
+        }
         let Ok(raw) = std::env::var("RADDY_INHERITED_FDS") else {
             return (listeners, metrics_listener);
         };
@@ -1218,7 +1431,69 @@ fn adopt_inherited_fds_from_env() -> InheritedFds {
     }
 }
 
-async fn bind_sockets(address: SocketAddr, stream: bool) -> Result<Vec<TcpListener>> {
+fn start_drain_status_reader_from_env() {
+    #[cfg(unix)]
+    {
+        use std::io::BufRead as _;
+        use std::os::unix::io::FromRawFd;
+        if DRAIN_STATUS_FD_CONSUMED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(raw) = std::env::var("RADDY_DRAIN_STATUS_FD") else {
+            return;
+        };
+        let Ok(fd) = raw.trim().parse::<libc::c_int>() else {
+            return;
+        };
+        if fd <= 2 {
+            return;
+        }
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(file);
+            for line in reader.lines() {
+                match line {
+                    Ok(txt) => {
+                        if let Ok(val) = txt.trim().parse::<i64>() {
+                            metrics::global()
+                                .inherited_draining_connections
+                                .store(val.max(0), Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            metrics::global()
+                .inherited_draining_connections
+                .store(0, Ordering::Relaxed);
+        });
+    }
+}
+
+fn addrs_conflict(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    let (ai, bi) = (a.ip(), b.ip());
+    if ai == bi {
+        return true;
+    }
+    if !ai.is_unspecified() && !bi.is_unspecified() {
+        return false;
+    }
+    ai == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        || bi == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        || (ai.is_ipv4() == bi.is_ipv4())
+}
+
+async fn bind_sockets(
+    address: SocketAddr,
+    stream: bool,
+    freebind: bool,
+) -> Result<Vec<TcpListener>> {
     let workers = if stream {
         crate::stream::listener_workers_for(address)
     } else {
@@ -1228,7 +1503,7 @@ async fn bind_sockets(address: SocketAddr, stream: bool) -> Result<Vec<TcpListen
     let mut sockets = Vec::with_capacity(workers);
     for _ in 0..workers {
         sockets.push(
-            crate::stream::bind_listener(address, stream)
+            crate::stream::bind_listener_with_freebind(address, stream, freebind)
                 .await
                 .with_context(|| format!("could not bind {label} listener on {address}"))?,
         );
@@ -1539,13 +1814,31 @@ async fn serve(
                     prefix,
                 } => {
                     configure_tcp_socket_with(&socket, server.tcp_keepalive());
-                    Box::pin(server.serve_tls(
-                        BufferedStream::new(prefix, socket),
-                        peer,
-                        acceptor,
-                        connections,
-                    ))
-                    .await;
+                    if server.needs_conn_monitor() {
+                        let local_addr = connections
+                            .addresses
+                            .map(|a| a.destination)
+                            .or_else(|| socket.local_addr().ok())
+                            .map_or_else(|| "unknown".to_owned(), |a| a.to_string());
+                        let monitor = crate::blocking_telemetry::global().new_conn_monitor(
+                            peer.ip().to_canonical(),
+                            local_addr,
+                            &socket,
+                        );
+                        connections.monitor = Some(monitor.clone());
+                        let buffered = BufferedStream::new(prefix, socket);
+                        let wrapped =
+                            crate::blocking_telemetry::MonitoredTcpStream::new(buffered, monitor);
+                        Box::pin(server.serve_tls(wrapped, peer, acceptor, connections)).await;
+                    } else {
+                        Box::pin(server.serve_tls(
+                            BufferedStream::new(prefix, socket),
+                            peer,
+                            acceptor,
+                            connections,
+                        ))
+                        .await;
+                    }
                 }
                 TlsDispatch::Stream {
                     proxy,
@@ -2675,6 +2968,7 @@ mod tests {
                 implicit_status: false,
                 body: "ok".to_owned(),
                 headers: Default::default(),
+                headers_ordered: Vec::new(),
                 close: false,
             }],
             ..Default::default()
@@ -3060,5 +3354,34 @@ mod tests {
         drop(occupied);
         runtime.shutdown(Duration::from_secs(1)).await;
         echo.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sd_notify_sends_datagram_and_upgrade_executable_prefers_explicit_path() {
+        let dir = std::env::temp_dir().join(format!("raddy-sd-notify-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("notify.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let receiver = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        send_sd_notify_to(sock_path.as_os_str(), "MAINPID=4242\nREADY=1");
+        let mut buf = [0u8; 64];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"MAINPID=4242\nREADY=1");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let explicit = PathBuf::from("/opt/custom/bin/raddy-new");
+        let resolved = resolve_upgrade_executable(Some(&explicit)).unwrap();
+        assert_eq!(resolved, explicit);
+        let fallback = resolve_upgrade_executable(None).unwrap();
+        assert!(!fallback.as_os_str().is_empty());
+
+        let t1 = monotonic_usec();
+        std::thread::sleep(Duration::from_millis(2));
+        let t2 = monotonic_usec();
+        assert!(t2 > t1, "monotonic_usec must advance monotonically");
     }
 }

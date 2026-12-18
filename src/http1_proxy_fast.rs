@@ -12,7 +12,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes, BytesMut};
-use http::{HeaderMap, StatusCode};
+use http::StatusCode;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::{
@@ -510,7 +510,17 @@ pub(crate) async fn serve_connection_with_drain<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match run_fast_loop(stream, &server, peer, secure, &connections.drain).await? {
+    match run_fast_loop(
+        stream,
+        &server,
+        peer,
+        secure,
+        &connections.drain,
+        &connections.h2_drain,
+        connections.monitor.as_ref(),
+    )
+    .await?
+    {
         FastExit::Done => Ok(()),
         FastExit::Delegate(stream, prefix) => {
             delegate_to_hyper(stream, prefix, server, peer, secure, connections).await
@@ -524,13 +534,17 @@ async fn run_fast_loop<S>(
     peer: SocketAddr,
     secure: bool,
     drain: &CancellationToken,
+    h2_drain: &CancellationToken,
+    monitor: Option<&Arc<crate::blocking_telemetry::TcpConnMonitor>>,
 ) -> Result<FastExit<S>, BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let max_header_size = server.max_header_size();
+    let max_request_line_size = server.max_request_line_size();
     let nginx_http1 = server.http1_profile() == crate::config::Http1Profile::Nginx;
     let server_header = server.server_header();
+    let server_header_apply = server.server_header_for_apply();
     let client_header_timeout = server
         .client_header_timeout()
         .unwrap_or(CLIENT_HEADER_TIMEOUT);
@@ -569,9 +583,12 @@ where
             &mut header_spans,
             &mut held,
             max_header_size,
+            max_request_line_size,
+            nginx_http1,
             client_header_timeout,
             client_idle_timeout,
             drain,
+            h2_drain,
         )
         .await;
         let parsed = match read_result {
@@ -587,21 +604,33 @@ where
                 }
                 return Ok(FastExit::Delegate(stream, down_read.freeze()));
             }
+            Ok(ReadHead::ErrorClose { status, is_head }) => {
+                if let Some(h) = held.take() {
+                    h.release();
+                }
+                let msg = if status == StatusCode::URI_TOO_LONG {
+                    "request URI too large\n"
+                } else {
+                    "bad request\n"
+                };
+                let _ = write_error_response(
+                    &mut stream,
+                    status,
+                    msg,
+                    is_head,
+                    true,
+                    nginx_http1,
+                    server_header,
+                )
+                .await;
+                let _ = timeout(WRITE_TIMEOUT, stream.shutdown()).await;
+                return Ok(FastExit::Done);
+            }
             Ok(ReadHead::Ready(meta)) => meta,
             Err(err) if nginx_http1 && err.kind() == io::ErrorKind::TimedOut => {
                 if let Some(h) = held.take() {
                     h.release();
                 }
-                let _ = write_error_response(
-                    &mut stream,
-                    StatusCode::REQUEST_TIMEOUT,
-                    "request timed out\n",
-                    false,
-                    true,
-                    true,
-                    server_header,
-                )
-                .await;
                 let _ = timeout(WRITE_TIMEOUT, stream.shutdown()).await;
                 return Ok(FastExit::Done);
             }
@@ -707,8 +736,14 @@ where
         down_read.advance(parsed.header_len + body_len);
 
         // Execute upstream exchange with retries, pooling, and streaming response relay.
-        let close_downstream = client_close || drain.is_cancelled();
-        let outcome = forward_exchange(
+        let close_downstream = client_close || drain.is_cancelled() || h2_drain.is_cancelled();
+        let mut telemetry_guard = monitor.map(|m| m.begin_stream());
+        if body_len > 0
+            && let Some(g) = telemetry_guard.as_mut()
+        {
+            g.add_upload_bytes(body_len as u64);
+        }
+        let (outcome, dl_bytes) = forward_exchange(
             &mut stream,
             server,
             site,
@@ -721,8 +756,19 @@ where
             is_head,
             replayable,
             close_downstream,
+            server_header_apply,
+            telemetry_guard.as_mut(),
         )
         .await?;
+        if let Some(mut g) = telemetry_guard.take() {
+            if dl_bytes > 0 {
+                g.defer_until_acked(dl_bytes);
+            } else if g.upload_bytes() > 0 {
+                g.defer_until_acked(0);
+            } else {
+                g.mark_clean();
+            }
+        }
 
         if outcome == ExchangeOutcome::CloseDownstream || close_downstream {
             if let Some(h) = held.take() {
@@ -753,7 +799,7 @@ where
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExchangeOutcome {
     KeepAlive,
     CloseDownstream,
@@ -786,7 +832,54 @@ impl ParsedRequest {
 enum ReadHead {
     Closed,
     Delegate,
+    ErrorClose { status: StatusCode, is_head: bool },
     Ready(ParsedRequest),
+}
+
+fn check_request_line_limit(buf: &[u8], limit: usize) -> Option<(StatusCode, bool)> {
+    let lf_pos = buf.iter().position(|&b| b == b'\n');
+    let is_head = buf.starts_with(b"HEAD ");
+    if let Some(pos) = lf_pos {
+        let line_len = pos + 1;
+        if line_len <= limit {
+            return None;
+        }
+        let raw_line = &buf[..pos];
+        if pos == 0 || buf[pos - 1] != b'\r' {
+            return Some((StatusCode::BAD_REQUEST, is_head));
+        }
+        let line = &raw_line[..raw_line.len() - 1];
+        if has_invalid_header_ctl(line) {
+            return Some((StatusCode::BAD_REQUEST, is_head));
+        }
+        let mut parts = line.split(|&b| b == b' ');
+        let (Some(method), Some(target), Some(version), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Some((StatusCode::BAD_REQUEST, is_head));
+        };
+        if method.is_empty()
+            || !method.iter().all(|&b| is_http_token_byte(b))
+            || target.is_empty()
+            || !(version == b"HTTP/1.1" || version == b"HTTP/1.0")
+        {
+            return Some((StatusCode::BAD_REQUEST, is_head));
+        }
+        Some((StatusCode::URI_TOO_LONG, is_head))
+    } else if buf.len() > limit {
+        if has_invalid_header_ctl(buf) {
+            return Some((StatusCode::BAD_REQUEST, is_head));
+        }
+        if let Some(sp) = buf.iter().position(|&b| b == b' ') {
+            let method = &buf[..sp];
+            if !method.is_empty() && method.iter().all(|&b| is_http_token_byte(b)) {
+                return Some((StatusCode::URI_TOO_LONG, is_head));
+            }
+        }
+        Some((StatusCode::BAD_REQUEST, is_head))
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -796,14 +889,22 @@ async fn read_request_headers<S: AsyncRead + Unpin>(
     header_spans: &mut Vec<HeaderSpan>,
     held: &mut Option<HeldUpstream>,
     max_header_size: usize,
+    max_request_line_size: Option<usize>,
+    nginx_http1: bool,
     client_header_timeout: Duration,
     client_idle_timeout: Duration,
     drain: &CancellationToken,
+    h2_drain: &CancellationToken,
 ) -> io::Result<ReadHead> {
     let mut header_deadline: Option<Instant> = None;
     loop {
         if !buf.is_empty() {
-            match try_parse_request(buf, header_spans) {
+            if let Some(limit) = max_request_line_size
+                && let Some((status, is_head)) = check_request_line_limit(buf, limit)
+            {
+                return Ok(ReadHead::ErrorClose { status, is_head });
+            }
+            match try_parse_request(buf, header_spans, nginx_http1) {
                 ParseAttempt::Complete(parsed) => {
                     if parsed.header_len > max_header_size {
                         return Ok(ReadHead::Delegate);
@@ -836,6 +937,7 @@ async fn read_request_headers<S: AsyncRead + Unpin>(
             header_deadline,
             client_idle_timeout,
             drain,
+            h2_drain,
         )
         .await?;
         if n == 0 {
@@ -854,6 +956,7 @@ async fn read_downstream_next<S: AsyncRead + Unpin>(
     header_deadline: Option<Instant>,
     client_idle_timeout: Duration,
     drain: &CancellationToken,
+    h2_drain: &CancellationToken,
 ) -> io::Result<usize> {
     // Fast path: try one non-blocking read before arming any idle/header timer.
     // If we hold a sticky upstream connection and the next request is already ready,
@@ -885,6 +988,7 @@ async fn read_downstream_next<S: AsyncRead + Unpin>(
     tokio::select! {
         biased;
         _ = drain.cancelled(), if buf.is_empty() => Ok(0),
+        _ = h2_drain.cancelled(), if buf.is_empty() => Ok(0),
         result = timeout(wait_dur, stream.read_buf(buf)) => match result {
             Ok(read) => read,
             Err(_) => {
@@ -952,7 +1056,11 @@ fn has_bare_lf(bytes: &[u8]) -> bool {
         .any(|(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
 }
 
-fn try_parse_request(buf: &[u8], header_spans: &mut Vec<HeaderSpan>) -> ParseAttempt {
+fn try_parse_request(
+    buf: &[u8],
+    header_spans: &mut Vec<HeaderSpan>,
+    nginx_http1: bool,
+) -> ParseAttempt {
     let mut raw_headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut raw_headers);
     let header_len = match req.parse(buf) {
@@ -963,7 +1071,8 @@ fn try_parse_request(buf: &[u8], header_spans: &mut Vec<HeaderSpan>) -> ParseAtt
     if has_bare_lf(&buf[..header_len]) {
         return ParseAttempt::Delegate;
     }
-    if req.version != Some(1) {
+    let is_http10 = req.version == Some(0);
+    if req.version != Some(1) && !(nginx_http1 && is_http10) {
         return ParseAttempt::Delegate;
     }
     let (Some(method), Some(path)) = (req.method, req.path) else {
@@ -990,7 +1099,7 @@ fn try_parse_request(buf: &[u8], header_spans: &mut Vec<HeaderSpan>) -> ParseAtt
     let mut host_slice: Span = (0, 0);
     let mut host_has_upper = false;
     let mut content_length: Option<usize> = None;
-    let mut client_close = false;
+    let mut client_close = is_http10;
     let mut custom_hop = [(0u32, 0u32); MAX_CUSTOM_HOP];
     let mut custom_hop_len = 0usize;
 
@@ -1395,7 +1504,9 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     is_head: bool,
     replayable: bool,
     close_downstream: bool,
-) -> Result<ExchangeOutcome, BoxError> {
+    server_header_apply: Option<&str>,
+    mut telemetry_guard: Option<&mut crate::blocking_telemetry::StreamDropGuard>,
+) -> Result<(ExchangeOutcome, u64), BoxError> {
     let settings = proxy.settings();
     let connect_timeout = Duration::from_secs(settings.connect_timeout_secs.unwrap_or(10));
     let header_timeout = settings.effective_response_header_timeout(server.request_timeout());
@@ -1463,7 +1574,7 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         upstream_id,
                         pool,
                         held,
-                        site.proxy_response_headers(),
+                        site.proxy_response_headers_ordered(),
                         proxy.header_down(),
                         up_read,
                         down_write,
@@ -1472,7 +1583,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         stream_idle_timeout,
                         close_downstream,
                         server.http1_profile() == crate::config::Http1Profile::Nginx,
-                        server.server_header(),
+                        server_header_apply,
+                        telemetry_guard.as_deref_mut(),
                     )
                     .await;
                 }
@@ -1493,11 +1605,14 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         server.server_header(),
                     )
                     .await?;
-                    return Ok(if close_downstream {
-                        ExchangeOutcome::CloseDownstream
-                    } else {
-                        ExchangeOutcome::KeepAlive
-                    });
+                    return Ok((
+                        if close_downstream {
+                            ExchangeOutcome::CloseDownstream
+                        } else {
+                            ExchangeOutcome::KeepAlive
+                        },
+                        0,
+                    ));
                 }
                 Err(SendError::Io(err)) => {
                     crate::metrics::global()
@@ -1548,11 +1663,14 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await?;
     }
-    Ok(if close_downstream {
-        ExchangeOutcome::CloseDownstream
-    } else {
-        ExchangeOutcome::KeepAlive
-    })
+    Ok((
+        if close_downstream {
+            ExchangeOutcome::CloseDownstream
+        } else {
+            ExchangeOutcome::KeepAlive
+        },
+        0,
+    ))
 }
 
 enum SendError {
@@ -2026,7 +2144,7 @@ fn format_downstream_response_headers(
     buf: &[u8],
     resp: &ParsedResponse,
     header_spans: &[HeaderSpan],
-    site_headers: &HeaderMap,
+    site_headers: &[(String, String)],
     header_down: &[HeaderOperation],
     close_downstream: bool,
     nginx_http1: bool,
@@ -2053,6 +2171,15 @@ fn format_downstream_response_headers(
     let has_down = !header_down.is_empty();
     let check_cl = resp.status == 204 || resp.duplicate_content_length;
     let mut emitted_cl = false;
+    let site_sets_server = site_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("server"));
+    let down_last_server = header_down
+        .iter()
+        .rev()
+        .find(|op| op.name().as_str().eq_ignore_ascii_case("server"));
+    let explicit_server_override = down_last_server.is_some() || site_sets_server;
+    let replace_upstream_server = server_header.is_some() || explicit_server_override;
 
     if nginx_http1 {
         type HeaderEntry<'a> = (std::borrow::Cow<'a, [u8]>, std::borrow::Cow<'a, [u8]>);
@@ -2082,8 +2209,9 @@ fn format_downstream_response_headers(
                 continue;
             }
             if has_site
-                && let Ok(hdr_name) = http::HeaderName::from_bytes(name)
-                && site_headers.contains_key(&hdr_name)
+                && site_headers
+                    .iter()
+                    .any(|(k, _)| k.as_bytes().eq_ignore_ascii_case(name))
             {
                 continue;
             }
@@ -2091,6 +2219,9 @@ fn format_downstream_response_headers(
                 continue;
             }
             if name.eq_ignore_ascii_case(b"server") {
+                if replace_upstream_server {
+                    continue;
+                }
                 has_server = true;
             } else if name.eq_ignore_ascii_case(b"date") {
                 has_date = true;
@@ -2102,7 +2233,7 @@ fn format_downstream_response_headers(
         }
         if has_site {
             for (name, value) in site_headers {
-                let raw = name.as_str().as_bytes();
+                let raw = name.as_bytes();
                 if has_down && header_op_suppresses(header_down, raw) {
                     continue;
                 }
@@ -2111,29 +2242,34 @@ fn format_downstream_response_headers(
                 } else if raw.eq_ignore_ascii_case(b"date") {
                     has_date = true;
                 }
-                collected.push((
-                    crate::nginx_parity::canonical_http1_header_name(raw),
-                    std::borrow::Cow::Borrowed(value.as_bytes()),
-                ));
+                let out_name = if crate::nginx_parity::nginx_header_rank(raw) < 100 {
+                    crate::nginx_parity::canonical_http1_header_name(raw)
+                } else {
+                    std::borrow::Cow::Borrowed(raw)
+                };
+                collected.push((out_name, std::borrow::Cow::Borrowed(value.as_bytes())));
             }
         }
         if has_down {
             for op in header_down {
                 if let Some(HeaderOpValue::Static(value)) = op.value() {
-                    let raw = op.name().as_str().as_bytes();
+                    let raw = op.raw_name().as_bytes();
                     if raw.eq_ignore_ascii_case(b"server") {
                         has_server = true;
                     } else if raw.eq_ignore_ascii_case(b"date") {
                         has_date = true;
                     }
-                    collected.push((
-                        crate::nginx_parity::canonical_http1_header_name(raw),
-                        std::borrow::Cow::Borrowed(value.as_bytes()),
-                    ));
+                    let out_name = if crate::nginx_parity::nginx_header_rank(raw) < 100 {
+                        crate::nginx_parity::canonical_http1_header_name(raw)
+                    } else {
+                        std::borrow::Cow::Borrowed(raw)
+                    };
+                    collected.push((out_name, std::borrow::Cow::Borrowed(value.as_bytes())));
                 }
             }
         }
         if !has_server
+            && !explicit_server_override
             && let Some(srv) = server_header
             && !srv.is_empty()
         {
@@ -2198,8 +2334,9 @@ fn format_downstream_response_headers(
             continue;
         }
         if has_site
-            && let Ok(hdr_name) = http::HeaderName::from_bytes(name)
-            && site_headers.contains_key(&hdr_name)
+            && site_headers
+                .iter()
+                .any(|(k, _)| k.as_bytes().eq_ignore_ascii_case(name))
         {
             continue;
         }
@@ -2207,6 +2344,9 @@ fn format_downstream_response_headers(
             continue;
         }
         if name.eq_ignore_ascii_case(b"server") {
+            if replace_upstream_server {
+                continue;
+            }
             has_server = true;
         }
         out.extend_from_slice(name);
@@ -2217,13 +2357,13 @@ fn format_downstream_response_headers(
 
     if has_site {
         for (name, value) in site_headers {
-            if has_down && header_op_suppresses(header_down, name.as_str().as_bytes()) {
+            if has_down && header_op_suppresses(header_down, name.as_bytes()) {
                 continue;
             }
-            if name.as_str().eq_ignore_ascii_case("server") {
+            if name.eq_ignore_ascii_case("server") {
                 has_server = true;
             }
-            out.extend_from_slice(name.as_str().as_bytes());
+            out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(b": ");
             out.extend_from_slice(value.as_bytes());
             out.extend_from_slice(b"\r\n");
@@ -2235,7 +2375,7 @@ fn format_downstream_response_headers(
                 if op.name().as_str().eq_ignore_ascii_case("server") {
                     has_server = true;
                 }
-                out.extend_from_slice(op.name().as_str().as_bytes());
+                out.extend_from_slice(op.raw_name().as_bytes());
                 out.extend_from_slice(b": ");
                 out.extend_from_slice(value.as_bytes());
                 out.extend_from_slice(b"\r\n");
@@ -2243,6 +2383,7 @@ fn format_downstream_response_headers(
         }
     }
     if !has_server
+        && !explicit_server_override
         && let Some(srv) = server_header
         && !srv.is_empty()
     {
@@ -2266,7 +2407,7 @@ async fn relay_response<S: AsyncWrite + Unpin>(
     upstream_id: usize,
     pool: &Arc<RawTcpPool>,
     held: &mut Option<HeldUpstream>,
-    site_headers: &HeaderMap,
+    site_headers: &[(String, String)],
     header_down: &[HeaderOperation],
     up_read: &mut BytesMut,
     down_write: &mut BytesMut,
@@ -2276,7 +2417,8 @@ async fn relay_response<S: AsyncWrite + Unpin>(
     mut close_downstream: bool,
     nginx_http1: bool,
     server_header: Option<&str>,
-) -> Result<ExchangeOutcome, BoxError> {
+    mut telemetry_guard: Option<&mut crate::blocking_telemetry::StreamDropGuard>,
+) -> Result<(ExchangeOutcome, u64), BoxError> {
     if matches!(resp.body_mode, RespBodyMode::CloseDelimited) {
         close_downstream = true;
     }
@@ -2303,6 +2445,13 @@ async fn relay_response<S: AsyncWrite + Unpin>(
         server_header,
     );
     up_read.advance(resp.header_len);
+    let mut dl_bytes = down_write.len() as u64;
+    if let Some(g) = telemetry_guard.as_deref_mut() {
+        if !matches!(resp.body_mode, RespBodyMode::None) || dl_bytes > 0 {
+            g.set_has_download();
+        }
+        g.add_download_bytes(dl_bytes);
+    }
 
     match resp.body_mode {
         RespBodyMode::None => {
@@ -2314,6 +2463,12 @@ async fn relay_response<S: AsyncWrite + Unpin>(
         RespBodyMode::ContentLength(total) => {
             let mut remaining = total;
             let avail = up_read.len().min(remaining);
+            dl_bytes = dl_bytes.saturating_add(avail as u64);
+            if avail > 0
+                && let Some(g) = telemetry_guard.as_deref_mut()
+            {
+                g.add_download_bytes(avail as u64);
+            }
             if avail > 0 && down_write.len() + avail <= COALESCE_LIMIT {
                 down_write.extend_from_slice(&up_read[..avail]);
                 up_read.advance(avail);
@@ -2338,6 +2493,12 @@ async fn relay_response<S: AsyncWrite + Unpin>(
                     .into());
                 }
                 let take = up_read.len().min(remaining);
+                dl_bytes = dl_bytes.saturating_add(take as u64);
+                if take > 0
+                    && let Some(g) = telemetry_guard.as_deref_mut()
+                {
+                    g.add_download_bytes(take as u64);
+                }
                 write_all_flush(downstream, &up_read[..take]).await?;
                 up_read.advance(take);
                 remaining -= take;
@@ -2352,7 +2513,7 @@ async fn relay_response<S: AsyncWrite + Unpin>(
             } else {
                 write_all_timed(downstream, down_write).await?;
             }
-            relay_chunked_body(
+            let chunked_bytes = relay_chunked_body(
                 &mut upstream,
                 downstream,
                 up_read,
@@ -2361,11 +2522,23 @@ async fn relay_response<S: AsyncWrite + Unpin>(
                 header_down,
             )
             .await?;
+            dl_bytes = dl_bytes.saturating_add(chunked_bytes);
+            if chunked_bytes > 0
+                && let Some(g) = telemetry_guard.as_deref_mut()
+            {
+                g.add_download_bytes(chunked_bytes);
+            }
             if !resp.upstream_close && up_read.is_empty() {
                 *held = Some(HeldUpstream::new(upstream_id, pool.clone(), upstream));
             }
         }
         RespBodyMode::CloseDelimited => {
+            dl_bytes = dl_bytes.saturating_add(up_read.len() as u64);
+            if !up_read.is_empty()
+                && let Some(g) = telemetry_guard.as_deref_mut()
+            {
+                g.add_download_bytes(up_read.len() as u64);
+            }
             if !up_read.is_empty() && down_write.len() + up_read.len() <= COALESCE_LIMIT {
                 down_write.extend_from_slice(up_read);
                 up_read.clear();
@@ -2383,17 +2556,26 @@ async fn relay_response<S: AsyncWrite + Unpin>(
                 if n == 0 {
                     break;
                 }
+                dl_bytes = dl_bytes.saturating_add(up_read.len() as u64);
+                if !up_read.is_empty()
+                    && let Some(g) = telemetry_guard.as_deref_mut()
+                {
+                    g.add_download_bytes(up_read.len() as u64);
+                }
                 write_all_flush(downstream, up_read).await?;
                 up_read.clear();
             }
         }
     }
 
-    Ok(if close_downstream {
-        ExchangeOutcome::CloseDownstream
-    } else {
-        ExchangeOutcome::KeepAlive
-    })
+    Ok((
+        if close_downstream {
+            ExchangeOutcome::CloseDownstream
+        } else {
+            ExchangeOutcome::KeepAlive
+        },
+        dl_bytes,
+    ))
 }
 
 async fn read_upstream_body_buf(
@@ -2510,7 +2692,8 @@ async fn relay_chunked_body<S: AsyncWrite + Unpin>(
     idle_timeout: Option<Duration>,
     custom_hop_names: &[Vec<u8>],
     header_down: &[HeaderOperation],
-) -> Result<(), BoxError> {
+) -> Result<u64, BoxError> {
+    let mut total_written = 0u64;
     loop {
         // Read chunk-size line ending in \r\n.
         let line_end = loop {
@@ -2564,6 +2747,7 @@ async fn relay_chunked_body<S: AsyncWrite + Unpin>(
         // Emit canonical chunk-size line (`<hex>\r\n`), stripping chunk extensions.
         let mut hdr_buf = [0u8; 20];
         let canonical = format_canonical_chunk_size(chunk_size, &mut hdr_buf);
+        total_written = total_written.saturating_add(canonical.len() as u64);
         write_all_timed(downstream, canonical).await?;
         buf.advance(line_end + 2);
 
@@ -2594,10 +2778,11 @@ async fn relay_chunked_body<S: AsyncWrite + Unpin>(
                     .into());
                 }
                 if trailer_end == 0 {
+                    total_written = total_written.saturating_add(2);
                     write_all_timed(downstream, b"\r\n").await?;
                     buf.advance(2);
                     flush_timed(downstream).await?;
-                    return Ok(());
+                    return Ok(total_written);
                 }
                 let line = &buf[..trailer_end];
                 let Some(colon) = line.iter().position(|&b| b == b':') else {
@@ -2641,6 +2826,7 @@ async fn relay_chunked_body<S: AsyncWrite + Unpin>(
                     || name.eq_ignore_ascii_case(b"content-type")
                     || name.eq_ignore_ascii_case(b"content-range");
                 if !forbidden {
+                    total_written = total_written.saturating_add(line_len as u64);
                     write_all_timed(downstream, &buf[..line_len]).await?;
                 }
                 buf.advance(line_len);
@@ -2675,6 +2861,7 @@ async fn relay_chunked_body<S: AsyncWrite + Unpin>(
                 )
                 .into());
             }
+            total_written = total_written.saturating_add(take as u64);
             write_all_flush(downstream, &buf[..take]).await?;
             buf.advance(take);
             remaining -= take;
@@ -2825,28 +3012,28 @@ mod tests {
         // Duplicate Host -> delegate
         let dup = b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n";
         assert!(matches!(
-            try_parse_request(dup, &mut spans),
+            try_parse_request(dup, &mut spans, false),
             ParseAttempt::Delegate
         ));
 
         // TE + CL -> delegate
         let te_cl = b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert!(matches!(
-            try_parse_request(te_cl, &mut spans),
+            try_parse_request(te_cl, &mut spans, false),
             ParseAttempt::Delegate
         ));
 
         // Upgrade -> delegate
         let ws = b"GET /ws HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
         assert!(matches!(
-            try_parse_request(ws, &mut spans),
+            try_parse_request(ws, &mut spans, false),
             ParseAttempt::Delegate
         ));
 
         // Absolute-form URI -> delegate
         let abs = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
         assert!(matches!(
-            try_parse_request(abs, &mut spans),
+            try_parse_request(abs, &mut spans, false),
             ParseAttempt::Delegate
         ));
 
@@ -2859,7 +3046,10 @@ mod tests {
             b"GET /a{b} HTTP/1.1\r\nHost: a.test\r\n\r\n".as_slice(),
         ] {
             assert!(
-                matches!(try_parse_request(bad, &mut spans), ParseAttempt::Delegate),
+                matches!(
+                    try_parse_request(bad, &mut spans, false),
+                    ParseAttempt::Delegate
+                ),
                 "expected Delegate for {:?}",
                 String::from_utf8_lossy(bad)
             );
@@ -2867,13 +3057,23 @@ mod tests {
 
         // Clean GET -> Complete
         let ok = b"GET /sample HTTP/1.1\r\nHost: localhost:8080\r\n\r\n";
-        match try_parse_request(ok, &mut spans) {
+        match try_parse_request(ok, &mut spans, false) {
             ParseAttempt::Complete(p) => {
                 assert_eq!(p.host_normalized(ok).as_deref(), Some("localhost"));
                 assert_eq!(p.content_length, 0);
                 assert!(!p.client_close);
             }
             _ => panic!("expected Complete"),
+        }
+
+        // HTTP/1.0 in nginx profile -> Complete with client_close = true
+        let h10 = b"GET /legacy HTTP/1.0\r\nHost: localhost:8080\r\nConnection: keep-alive\r\n\r\n";
+        match try_parse_request(h10, &mut spans, true) {
+            ParseAttempt::Complete(p) => {
+                assert_eq!(p.host_normalized(h10).as_deref(), Some("localhost"));
+                assert!(p.client_close);
+            }
+            _ => panic!("expected Complete for HTTP/1.0 in nginx profile"),
         }
     }
 
@@ -2907,7 +3107,7 @@ mod tests {
             dup_cl,
             &parsed,
             &spans,
-            &HeaderMap::new(),
+            &[],
             &[],
             false,
             false,
@@ -2927,7 +3127,7 @@ mod tests {
             no_content,
             &parsed_204,
             &spans,
-            &HeaderMap::new(),
+            &[],
             &[],
             false,
             false,
@@ -2957,7 +3157,7 @@ mod tests {
             big.as_bytes(),
             &parsed_big,
             &spans,
-            &HeaderMap::new(),
+            &[],
             &[],
             false,
             false,
@@ -3616,7 +3816,10 @@ mod tests {
         ];
         for raw in smuggling_requests {
             assert!(
-                matches!(try_parse_request(raw, &mut spans), ParseAttempt::Delegate),
+                matches!(
+                    try_parse_request(raw, &mut spans, false),
+                    ParseAttempt::Delegate
+                ),
                 "smuggling/malformed request must delegate: {:?}",
                 String::from_utf8_lossy(raw)
             );
@@ -3698,7 +3901,7 @@ mod tests {
                 };
                 buf.push(b);
             }
-            let _ = try_parse_request(&buf, &mut spans);
+            let _ = try_parse_request(&buf, &mut spans, false);
             let _ = parse_fast_host_span(&buf);
             let _ = parse_strict_content_length(&buf);
             let _ = parse_upstream_response(&buf, &mut spans, (next_u64() & 1) == 1);
@@ -4172,7 +4375,7 @@ mod tests {
         // 1) Bare LF in request delegates to hyper; bare LF in response is rejected
         let mut spans = Vec::new();
         assert!(matches!(
-            try_parse_request(b"GET / HTTP/1.1\nHost: a.test\n\n", &mut spans),
+            try_parse_request(b"GET / HTTP/1.1\nHost: a.test\n\n", &mut spans, false),
             ParseAttempt::Delegate
         ));
         assert!(matches!(
@@ -4238,7 +4441,7 @@ mod tests {
             );
             raw.extend_from_slice(b"\xff, 198.51.100.7\r\n\r\n");
             let mut req_spans = Vec::new();
-            let parsed = match try_parse_request(&raw, &mut req_spans) {
+            let parsed = match try_parse_request(&raw, &mut req_spans, false) {
                 ParseAttempt::Complete(p) => p,
                 _ => panic!("expected Complete request"),
             };
@@ -4445,7 +4648,7 @@ mod tests {
     fn dedicated_client_ip_header_rebuilds_xff_without_spoofed_prefix() {
         let raw = b"GET /test HTTP/1.1\r\nHost: cf.test\r\nCF-Connecting-IP: 198.51.100.42\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n";
         let mut req_spans = Vec::new();
-        let parsed = match try_parse_request(raw, &mut req_spans) {
+        let parsed = match try_parse_request(raw, &mut req_spans, false) {
             ParseAttempt::Complete(p) => p,
             _ => panic!("expected Complete request"),
         };
@@ -4472,5 +4675,206 @@ mod tests {
             !text.contains("6.6.6.6"),
             "spoofed XFF prefix must not leak: {text:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn nginx_fast_proxy_replaces_server_enforces_8k_uri_preserves_order_and_upgrades_http10()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_bg = seen_requests.clone();
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else {
+                    break;
+                };
+                let seen = seen_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nServer: UpstreamApache/2.4\r\nContent-Length: 2\r\n\r\nok",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    profile nginx-1.28-openssl-3
+}}
+http://parity.test {{
+    header x-Site-Second two
+    header X-site-first one
+    reverse_proxy {up_addr} {{
+        header_down x-Down-Last tail
+    }}
+}}
+"#
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(cfg).unwrap());
+
+        // 1) Request > 8192 bytes returns 414 before proxying (upstream never hit!)
+        let (mut c1, s1) = tokio::io::duplex(32 * 1024);
+        let t1 = tokio::spawn(serve_connection_with_drain(
+            s1,
+            server.clone(),
+            "127.0.0.1:52101".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        let big_uri = format!(
+            "GET /{} HTTP/1.1\r\nHost: parity.test\r\n\r\n",
+            "a".repeat(8200)
+        );
+        c1.write_all(big_uri.as_bytes()).await.unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        let r1_text = String::from_utf8_lossy(&r1);
+        assert!(
+            r1_text.starts_with("HTTP/1.1 414 Request-URI Too Large\r\n"),
+            "{r1_text}"
+        );
+        assert!(r1_text.contains("Connection: close\r\n"), "{r1_text}");
+        assert_eq!(seen_requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+        t1.await.unwrap().unwrap();
+
+        // 2) HTTP/1.0 request -> HTTP/1.1 + Connection: close + Server replaced + case/order kept
+        let (mut c2, s2) = tokio::io::duplex(16 * 1024);
+        let t2 = tokio::spawn(serve_connection_with_drain(
+            s2,
+            server.clone(),
+            "127.0.0.1:52102".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        c2.write_all(b"GET /ok HTTP/1.0\r\nHost: parity.test\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        let r2_text = String::from_utf8_lossy(&r2);
+        let lines: Vec<&str> = r2_text.split("\r\n").collect();
+        assert_eq!(lines[0], "HTTP/1.1 200 OK", "{r2_text}");
+        assert_eq!(lines[1], "Server: nginx", "{r2_text}");
+        assert!(!r2_text.contains("UpstreamApache"), "{r2_text}");
+        assert!(r2_text.contains("Connection: close\r\n"), "{r2_text}");
+        let idx_second = r2_text.find("x-Site-Second: two\r\n").unwrap();
+        let idx_first = r2_text.find("X-site-first: one\r\n").unwrap();
+        let idx_down = r2_text.find("x-Down-Last: tail\r\n").unwrap();
+        assert!(idx_second < idx_first && idx_first < idx_down, "{r2_text}");
+        assert!(r2_text.ends_with("\r\n\r\nok"), "{r2_text}");
+        t2.await.unwrap().unwrap();
+
+        up_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relay_response_sets_has_download_before_mid_write_client_rst_error() {
+        struct RstAfterLimitWriter {
+            written: usize,
+            limit: usize,
+        }
+
+        impl AsyncWrite for RstAfterLimitWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.written >= self.limit {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "simulated client RST",
+                    )));
+                }
+                let take = (self.limit - self.written).min(buf.len()).max(1);
+                self.written += take;
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (up_client, mut up_server) = UnixStream::pair().unwrap();
+        let writer_task = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 * 1024];
+            let _ = up_server.write_all(&chunk).await;
+        });
+
+        let mut up_read = BytesMut::from("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n");
+        let header_len = up_read.len();
+        let mut down_write = BytesMut::new();
+        let resp = ParsedResponse {
+            header_len,
+            status: 200,
+            reason: (13, 2),
+            body_mode: RespBodyMode::ContentLength(65536),
+            upstream_close: false,
+            duplicate_content_length: false,
+            custom_hop: [(0, 0); MAX_CUSTOM_HOP],
+            custom_hop_len: 0,
+            extra_custom_hop: Vec::new(),
+        };
+        let mon = crate::blocking_telemetry::TcpConnMonitor::new_detached(
+            "198.51.100.77".parse().unwrap(),
+            "127.0.0.1:8080".to_owned(),
+        );
+        let mut guard = mon.begin_stream();
+        let mut downstream = RstAfterLimitWriter {
+            written: 0,
+            limit: 22 * 1024,
+        };
+        let pool = Arc::new(RawTcpPool::default());
+        let mut held = None;
+        let err = relay_response(
+            &mut downstream,
+            UpstreamStream::Unix(up_client),
+            1,
+            &pool,
+            &mut held,
+            &[],
+            &[],
+            &mut up_read,
+            &mut down_write,
+            &[],
+            resp,
+            Some(Duration::from_secs(2)),
+            false,
+            false,
+            None,
+            Some(&mut guard),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated client RST") || !err.to_string().is_empty());
+        assert!(
+            guard.download_bytes() > 0,
+            "telemetry_guard must have recorded download state/bytes before mid-write RST error"
+        );
+        let _ = writer_task.await;
     }
 }

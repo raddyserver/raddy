@@ -769,7 +769,7 @@ fn short_stream_addresses_reject_ambiguous_ports_and_routes() {
             "conflicts with the HTTP listener",
         ),
         (
-            "tls://app.example.com:9443 { bind 127.0.0.1 proxy 127.0.0.1:4443 } tls://api.example.com:9443 { bind 127.0.0.2 proxy 127.0.0.1:4443 }",
+            "tls://app.example.com:9443 { proxy 127.0.0.1:4443 } tls://api.example.com:9443 { bind 127.0.0.2 proxy 127.0.0.1:4443 }",
             "must use the same bind address",
         ),
         (
@@ -2793,4 +2793,228 @@ http://bad.test:8080 {
         )
         .is_err()
     );
+}
+
+#[test]
+fn site_accepts_multiple_tls_certificate_directives() {
+    use std::path::Path;
+
+    let config = parse(
+        "a.example.test, b.example.test, *.c.example.test {\n\
+         tls certs/a.crt certs/a.key\n\
+         tls certs/b.crt certs/b.key\n\
+         tls certs/b.crt certs/b.key\n\
+         tls certs/c.crt certs/c.key\n\
+         respond ok\n\
+         }",
+    )
+    .unwrap();
+    let pairs = config.sites[0].configured_certificates();
+    assert_eq!(
+        pairs,
+        vec![
+            (Path::new("certs/a.crt"), Path::new("certs/a.key")),
+            (Path::new("certs/b.crt"), Path::new("certs/b.key")),
+            (Path::new("certs/c.crt"), Path::new("certs/c.key")),
+        ]
+    );
+}
+
+#[test]
+fn parses_max_request_line_size_openssl_tls_ciphers_and_ordered_headers() {
+    let cfg = parse(
+        r#"
+{
+    tls_ciphers HIGH:!aNULL:!MD5
+    large_client_header_buffers 4 16k
+}
+http://order.test:8080 {
+    header x-Second 2
+    header X-First 1
+    respond 403 {
+        header x-amz-request-id {request_id}
+        header X-Amz-Id-2 opq
+        body "denied"
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.max_request_line_size, Some(16 * 1024));
+    assert_eq!(cfg.effective_max_request_line_size(), Some(16 * 1024));
+    assert_eq!(
+        cfg.sites[0].ordered_response_headers(),
+        vec![
+            ("x-Second".to_owned(), "2".to_owned()),
+            ("X-First".to_owned(), "1".to_owned()),
+        ]
+    );
+    assert_eq!(
+        cfg.sites[0].responses[0].ordered_headers(),
+        vec![
+            ("x-amz-request-id".to_owned(), "{request_id}".to_owned()),
+            ("X-Amz-Id-2".to_owned(), "opq".to_owned()),
+        ]
+    );
+
+    let err = parse("{ tls_ciphers RC4-SHA }\nhttp://a:8080 { respond ok }")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("supported TLS 1.2/1.3 AEAD suites"), "{err}");
+
+    let limit_cfg = parse("{ max_request_line_size 4k }\nhttp://a:8080 { respond ok }").unwrap();
+    assert_eq!(limit_cfg.effective_max_request_line_size(), Some(4096));
+}
+
+#[test]
+fn parses_b6_to_b15_directives_and_rejects_invalid_values() {
+    let cfg = parse(
+        r#"
+{
+    xhttp_resumption {
+        path_prefix /xhttp
+        session_idle_timeout 90s
+        per_session_ring_bytes 4MiB
+        max_total_ring_bytes 128MiB
+        max_sessions 4096
+        stall_reconnect 5s
+    }
+    client_reports {
+        path /_raddy/report
+        hmac_secret deadbeef01020304
+        max_skew 300s
+        top_asns 16
+        max_entries 64
+        ru_asn_alert_threshold 3
+        failure_window 10m
+    }
+    packet_shaping {
+        rule rec512 {
+            subnets 185.0.0.0/8
+            sni cdn.example.test
+            fraction 0.5
+            tls_record_max_bytes 512
+            initial_window_bytes 32768
+            chunk_bytes 1024
+            chunk_delay_ms 10
+            h2_padding_bytes 16
+        }
+    }
+    mesh {
+        node_id entry-1
+        shared_secret super-mesh-secret
+        marker_header x-padding
+        peer exit-1 h2c://100.64.0.2:8080
+        proxy_protocol off
+        max_transit_conns 2048
+        max_transit_bps 10000000
+        marker_ttl 300s
+    }
+    drr {
+        quantum_bytes 16384
+        interactive_threshold_bytes 4096
+        per_user_rate_bps 1000000
+        node_rate_bps 10000000
+        max_queued_bytes_per_user 4MiB
+    }
+    probe_detector {
+        sni_pair_window 15ms
+        path_enum_threshold 8
+        path_enum_window 60s
+        mask_duration 1h
+        protected_paths /xhttp /_raddy/report
+        max_subnets 8192
+    }
+}
+http://edge.example.test:8080 {
+    s3_decoy {
+        region eu-central-1
+        server_header AmazonS3
+        bucket_domains static.example.test
+        console_hosts console.example.test
+    }
+    reverse_proxy 127.0.0.1:9001 {
+        core_health {
+            ping_interval 2s
+            ping_timeout 1s
+            fall 2
+            rise 1
+            secret_paths /xhttp /_raddy/report
+            decoy_mode s3_403
+            restart_grace 15s
+        }
+    }
+}
+http://route-decoy.example.test:8080 {
+    @secret path /secret/*
+    s3_decoy @secret {
+        region us-west-2
+    }
+    respond "ok" 200
+}
+tls://cdn.example.test:9443 {
+    proxy 198.51.100.10:443 {
+        bridge_probe {
+            interval 60s
+            timeout 15s
+            sni cdn.example.test
+            xhttp_path /xhttp/probe
+            transfer_bytes 163840
+            tls_fingerprint rustls_ferrum_aligned
+            fall 2
+            rise 1
+            insecure_skip_verify on
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    assert!(cfg.xhttp_resumption.enabled);
+    assert_eq!(cfg.xhttp_resumption.path_prefix, "/xhttp");
+    assert_eq!(cfg.xhttp_resumption.session_idle_timeout_secs, 90);
+    assert!(cfg.client_reports.enabled);
+    assert_eq!(cfg.client_reports.path, "/_raddy/report");
+    assert!(cfg.packet_shaping.enabled);
+    assert_eq!(cfg.packet_shaping.rules.len(), 1);
+    assert_eq!(cfg.packet_shaping.rules[0].variant, "rec512");
+    assert!(cfg.mesh.enabled);
+    assert_eq!(cfg.mesh.node_id, "entry-1");
+    assert_eq!(
+        cfg.mesh.peers.get("exit-1").map(String::as_str),
+        Some("h2c://100.64.0.2:8080")
+    );
+    assert!(cfg.drr.enabled);
+    assert_eq!(cfg.drr.quantum_bytes, 16_384);
+    assert!(cfg.probe_detector.enabled);
+    assert_eq!(cfg.probe_detector.sni_pair_window_ms, 15);
+    assert_eq!(cfg.probe_detector.mask_duration_secs, 3600);
+    assert!(cfg.sites[0].s3_decoy.enabled);
+    assert_eq!(cfg.sites[0].s3_decoy.region, "eu-central-1");
+    assert!(cfg.sites[0].proxy.core_health.enabled);
+    assert_eq!(
+        cfg.sites[0].proxy.core_health.secret_paths,
+        vec!["/xhttp", "/_raddy/report"]
+    );
+    assert!(matches!(
+        cfg.sites[1].routes[0].action,
+        crate::routes::HttpAction::S3Decoy(_)
+    ));
+    let bp = &cfg.streams[0].routes[0].bridge_probe;
+    assert!(bp.enabled);
+    assert_eq!(bp.sni, "cdn.example.test");
+    assert_eq!(bp.transfer_bytes, 163_840);
+    assert!(bp.insecure_skip_verify);
+
+    let json = serde_json::to_string(&cfg).unwrap();
+    let round_trip: crate::config::Config = serde_json::from_str(&json).unwrap();
+    round_trip.validate().unwrap();
+
+    // Missing hmac_secret in client_reports must be rejected.
+    assert!(parse("{ client_reports on }\nhttp://a:8080 { respond ok }").is_err());
+    // Missing node_id in mesh must be rejected.
+    assert!(parse("{ mesh on }\nhttp://a:8080 { respond ok }").is_err());
+    // Missing sni in bridge_probe must be rejected.
+    assert!(parse("tls://a:9443 {\n proxy 127.0.0.1:443 {\n bridge_probe on\n }\n}").is_err());
 }
