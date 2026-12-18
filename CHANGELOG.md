@@ -4,6 +4,52 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.10] - 2026-12-19
+
+### Added
+
+- **Multi-TLS certificates per site block (`src/config.rs`, `src/caddyfile/builder.rs`, `src/acme.rs`, `src/static_files.rs`, `src/runtime.rs`)**:
+  - Sites can now declare multiple `tls <cert> <key>` directives (JSON: `certificates: [{ certificate_file, private_key_file }]`) inside a single site block—including `https://*` catchall sites—with automatic SNI certificate selection prioritizing exact SAN → single-label wildcard SAN → configured host → fallback, expiry metrics across all SAN entries, and protection of every configured certificate/key from static file serving.
+- **Resumable XHTTP sessions (B6, `src/xhttp_session.rs`, `src/server.rs`)**:
+  - Decoupled XHTTP upstream sessions from client TCP connections via session IDs (minimum length 16), byte offsets, bounded per-session/global ring buffers for GET resume, bounded packet-up buffering, idle timeout, and `TCP_INFO`-driven stall reconnect signaling.
+- **Signed client blocking reports (B7, `src/client_reports.rs`, `deploy/prometheus-blocking-alerts.yml`)**:
+  - Added an HMAC-signed client report endpoint behind the XHTTP path with replay deduplication, transient MMDB ASN lookup (zero client IPs stored in memory, logs, or metrics), bounded-cardinality Prometheus metrics, and `RaddyClientReportedEntryMultiAsnFailure` alerting.
+- **Per-entry telemetry & dynamic listener bind/unbind (B8, `src/runtime.rs`, `src/stream.rs`, `src/blocking_telemetry.rs`)**:
+  - Added `local_addr` and `sni` labels on blocking/entry metrics (`raddy_entry_*`) and zero-restart listener add/remove on `SIGUSR1` using `IP_FREEBIND` / `IPV6_FREEBIND`.
+- **Experimental packet shaping (B9, `src/shaping.rs`)**:
+  - Added rule-matched (subnet, SNI, connection fraction) TLS record sizing (`apply_tls_record_limit`), chunked/paced initial sends, and per-variant A/B telemetry while preserving RFC 9113 HTTP/2 flow-control safety.
+- **Front-to-exit mesh forwarding (B10, `src/mesh.rs`, `src/server.rs`)**:
+  - Added signed 29-byte `X-Padding` transit markers, pooled `h2c` forwarding with PROXY protocol v2 client IP propagation, transit bandwidth limits, and cross-entry `B6` session continuity.
+- **Core health probing & restart resilience (B11, `src/server.rs`, `src/xhttp_session.rs`)**:
+  - Added active `h2c` core socket health checks, transparent S3 `403` decoy fallback instead of `502` when the core is down (`RaddyCoreUnhealthy`), and preservation of client TLS/XHTTP sessions across core restarts.
+- **Deficit Round Robin (DRR) outbound fair sharing (B12, `src/drr.rs`)**:
+  - Added per-session/per-IP DRR scheduling with interactive-stream priority, fairness cap, and optional per-user/node rate caps.
+- **Active probe detector (B13, `src/probe_detector.rs`)**:
+  - Detects SNI/no-SNI pairs within `<= 10 ms`, path enumeration, and malformed ALPN bursts with per-IP auto-masking (escalating to `/24` / `/48` only at `>= 3` distinct IPs) and `RaddyActiveProbeDetected` alerts.
+- **RU bridge active end-to-end probe (B14, `src/bridge_probe.rs`, `src/stream.rs`)**:
+  - Periodic 160 KiB XHTTP probe from bridge nodes (with `ferrum` binary support, isolated `0700`/`0600` temp workspace, RFC 1929 SOCKS5 auth, and `kill_on_drop`) that emits `RaddyBridgeProbeEntryDown` and automatically drains failing entries.
+- **Deep stateless S3 decoy mode (B15, `src/s3_decoy.rs`)**:
+  - Built-in no-access S3 decoy producing S3-consistent XML errors, `x-amz-*` headers, `ListBuckets`, `SignatureDoesNotMatch`, region `400`, `HEAD`, CORS `OPTIONS`, `/?location`, `console`, and catchall responses.
+
+### Changed
+
+- **Fixed HTTP/2 upload window bottleneck (`src/server.rs`, `src/nginx_parity.rs`, `src/config.rs`)**:
+  - Raised default `h2_stream_window_limit` to `4 MiB` (adaptive outside nginx profile); in `profile nginx-1.28-openssl-3`, advertises `SETTINGS_INITIAL_WINDOW_SIZE = 65536` on the wire while expanding stream windows via `WINDOW_UPDATE` up to the configured buffer so high-RTT uploads run at full throughput.
+- **Performance optimizations (`src/static_files.rs`, `src/runtime.rs`, `src/http1_pool.rs`, `src/h2c_pool.rs`, `src/server.rs`)**:
+  - Raised `MAX_CACHED_BODY` from `16 KiB` to `128 KiB` (with a `64 MiB` global cache cap), enabled `TCP_NODELAY` on accepted client sockets, raised HTTP/1 idle pool limits from `128` to `512`, and added `h2c` pool scale-out on `Poll::Pending` with bounded windows (`32 MiB` conn / `8 MiB` Exclusive) and idle sweeping—cutting 64 KiB H2 static CPU by ~65%, RSS by ~66%, and thread count by ~95% while improving plain HTTP/1.1 static throughput by +31.6% and H2→H1 proxy RPS by +14.6%.
+
+### Fixed
+
+- **Hardened `SIGUSR2` binary upgrade & systemd integration (`src/runtime.rs`, `deploy/raddy.service`, `src/metrics.rs`)**:
+  - Spawns replacements via `upgrade_binary` / `argv[0]` instead of `/proc/self/exe` `(deleted)`, adds pure-Rust `sd_notify` (`Type=notify`, `READY=1`, `RELOADING=1`, `MAINPID=`), sends HTTP/2 `GOAWAY` at drain start, reports `raddy_draining_connections` across processes via `RADDY_DRAIN_STATUS_FD`, uses cancel-safe `UpgradeChildGuard` with `O_CLOEXEC`, and removes `unsafe env::remove_var`.
+- **Upgraded TSPU blocking telemetry to `TCP_INFO` (`src/blocking_telemetry.rs`, `deploy/prometheus-blocking-alerts.yml`)**:
+  - Measures confirmed client bytes via `tcpi_bytes_acked` and send-queue depth via `TIOCOUTQ` across HTTP/2, HTTP/1, fast-path, and uploads, adds stall detection (`raddy_tcp_stalls_total`, `RaddyTspuTcpStallSpike`), and hardens the MMDB decoder with checked arithmetic and decode-step/container budgets.
+- **Closed remaining nginx wire-parity & stability gaps (`src/nginx_parity.rs`, `src/server.rs`, `src/http1_proxy_fast.rs`, `src/stream.rs`, `tests/nginx_parity.py`)**:
+  - Closed all 10 post-rc.9 nginx parity gaps (60s pre-ClientHello / silent-close timeouts, 75s keep-alive, immediate 400 on plaintext junk on `:443`, upstream `Server` override, 8 KiB URI 414/400 before proxy, preserved case/order on `respond`/`header`, 32-hex `{request_id}`, HTTP/1.0 `HTTP/1.1` + `Connection: close`, and expanded `tests/nginx_parity.py` H2 probes passing with 0 diffs on nginx 1.24+).
+  - Fixed slice panic on headerless `204`/`304` responses in `nginx_parity.rs`, expanded ClientHello SNI buffer beyond 1.7 KB for post-quantum keys, switched HTTP/1 proxy nginx-profile body relay to zero-copy, fixed idle WebSocket/SSE termination by disabling keep-alive timers during in-flight/upgraded streams, fixed duplicate `Host` header on HTTPS H2 upstreams with `tls_server_name`, fixed `s3_decoy false/off`, validated `server_header`, and improved L4 `xhttp` expected-status probes and `lowest_latency` load distribution.
+- **WAF & security hardening (`src/waf.rs`, `src/server.rs`, `src/rate_limit.rs`, `src/cloudflare.rs`, `src/hostup.rs`)**:
+  - Fixed SecLang `pass` vs `allow` semantics, implemented default `ProcessPartial` body inspection with safe replay, moved inspectable content-type checks to a fail-closed binary deny-list, moved B6/B10/B7 behind route/host validation, randomized rate-limit shard keys with CSPRNG, and blocked `.`/`..` segments in DNS API URL builders.
+
 ## [0.6.0-rc.9] - 2026-12-17
 
 ### Added

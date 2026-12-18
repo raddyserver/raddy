@@ -75,6 +75,9 @@ pub enum WafAction {
     Deny,
     Log,
     Pass,
+    /// Non-disruptive continuation (SecLang `pass` without `log`): does not block, log, or
+    /// short-circuit subsequent rules.
+    Continue,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -82,6 +85,7 @@ pub enum WafAction {
 pub enum WafBodyLimitAction {
     Reject,
     #[default]
+    ProcessPartial,
     Skip,
 }
 
@@ -246,7 +250,7 @@ impl Default for WafConfig {
             status: default_waf_status(),
             inspect_body: false,
             max_body_bytes: default_max_body_bytes(),
-            body_limit_action: WafBodyLimitAction::Skip,
+            body_limit_action: WafBodyLimitAction::ProcessPartial,
             exclude_paths: Vec::new(),
             exclude_rules: Vec::new(),
             exclude_categories: Vec::new(),
@@ -562,10 +566,11 @@ fn parse_seclang_inner(
                 };
                 cfg.body_limit_action = match action.to_ascii_lowercase().as_str() {
                     "reject" => WafBodyLimitAction::Reject,
-                    "processpartial" => WafBodyLimitAction::Skip,
+                    "processpartial" | "process_partial" => WafBodyLimitAction::ProcessPartial,
+                    "skip" => WafBodyLimitAction::Skip,
                     other => {
                         bail!(
-                            "line {line_no}: unsupported SecRequestBodyLimitAction {other:?}; expected Reject or ProcessPartial"
+                            "line {line_no}: unsupported SecRequestBodyLimitAction {other:?}; expected Reject, ProcessPartial, or Skip"
                         );
                     }
                 };
@@ -858,8 +863,9 @@ fn parse_secrule(vars_str: &str, op_str: &str, actions_str: &str) -> Result<WafR
                 if words.is_empty() {
                     bail!("@pm operator requires at least one phrase");
                 }
-                case_insensitive = true;
-                format!("(?:{})", words.join("|"))
+                // Per ModSecurity/Coraza semantics, `@pm` is inherently case-insensitive even
+                // when `t:none` is specified, so embed `(?i:...)` directly in the operator regex.
+                format!("(?i:{})", words.join("|"))
             }
             other => bail!("unsupported SecRule operator @{other}"),
         }
@@ -871,7 +877,10 @@ fn parse_secrule(vars_str: &str, op_str: &str, actions_str: &str) -> Result<WafR
     };
 
     let mut id: Option<u32> = None;
-    let mut action: Option<WafAction> = None;
+    let mut disruptive_action: Option<WafAction> = None;
+    let mut saw_pass = false;
+    let mut saw_log = false;
+    let mut saw_nolog = false;
     let mut status: Option<u16> = None;
     let mut score: u32 = DEFAULT_ANOMALY_THRESHOLD;
     let mut category: Option<String> = None;
@@ -901,17 +910,25 @@ fn parse_secrule(vars_str: &str, op_str: &str, actions_str: &str) -> Result<WafR
                 id = Some(parsed);
             }
             "deny" | "block" => {
-                action = Some(WafAction::Deny);
+                disruptive_action = Some(WafAction::Deny);
+            }
+            "allow" => {
+                disruptive_action = Some(WafAction::Pass);
             }
             "pass" => {
-                action = Some(WafAction::Pass);
+                // SecLang `pass` is non-disruptive (continue evaluating subsequent rules).
+                // It must NEVER act as a short-circuit allowlist (`WafAction::Pass`).
+                saw_pass = true;
             }
             "log" => {
-                if action.is_none() {
-                    action = Some(WafAction::Log);
-                }
+                saw_log = true;
+                saw_nolog = false;
             }
-            "nolog" | "auditlog" | "noauditlog" | "capture" | "multiMatch" | "multimatch" => {}
+            "nolog" => {
+                saw_nolog = true;
+                saw_log = false;
+            }
+            "auditlog" | "noauditlog" | "capture" | "multiMatch" | "multimatch" => {}
             "status" => {
                 let v = val.ok_or_else(|| anyhow!("SecRule status action requires a value"))?;
                 let parsed: u16 = v
@@ -981,13 +998,26 @@ fn parse_secrule(vars_str: &str, op_str: &str, actions_str: &str) -> Result<WafR
     }
 
     let id = id.ok_or_else(|| anyhow!("SecRule requires an id:<N> action"))?;
+    let resolved_action = if let Some(act) = disruptive_action {
+        act
+    } else if saw_pass {
+        if saw_log && !saw_nolog {
+            WafAction::Log
+        } else {
+            WafAction::Continue
+        }
+    } else if saw_log && !saw_nolog {
+        WafAction::Log
+    } else {
+        WafAction::Deny
+    };
     let rule = WafRuleConfig {
         id,
         targets,
         pattern,
         case_insensitive,
         negate,
-        action: action.unwrap_or(WafAction::Deny),
+        action: resolved_action,
         status,
         score,
         category,
@@ -1542,7 +1572,7 @@ impl WafEngine {
         }
         if files_cfg.explicit_overrides.body_limit_action
             && !effective.explicit_overrides.body_limit_action
-            && effective.body_limit_action == WafBodyLimitAction::Skip
+            && effective.body_limit_action == WafBodyLimitAction::default()
         {
             effective.body_limit_action = files_cfg.body_limit_action;
         }
@@ -1837,7 +1867,8 @@ impl WafEngine {
         let mut saw_nonempty_content_type = false;
         for ct_val in headers.get_all(header::CONTENT_TYPE) {
             let Ok(ct_str) = ct_val.to_str() else {
-                continue;
+                // Fail-closed on non-ASCII/malformed Content-Type headers.
+                return true;
             };
             for part in ct_str.split(',') {
                 let mime = part
@@ -2400,6 +2431,7 @@ impl WafEngine {
                 };
                 return true;
             }
+            WafAction::Continue => {}
             WafAction::Log => {
                 if !decision.matched_rules.iter().any(|m| m.id == rule.id) {
                     decision.detected = true;
@@ -2451,24 +2483,15 @@ fn headers_are_form_urlencoded(headers: &HeaderMap) -> bool {
 }
 
 fn is_inspectable_content_type(mime: &str) -> bool {
-    if mime.is_empty()
-        || mime == "text/event-stream"
+    !(mime.is_empty()
         || mime == "application/grpc"
         || mime.starts_with("application/grpc+")
         || mime == "application/octet-stream"
-    {
-        return false;
-    }
-    mime.starts_with("text/")
-        || mime == "application/json"
-        || mime.ends_with("+json")
-        || mime == "application/x-www-form-urlencoded"
-        || mime == "application/xml"
-        || mime.ends_with("+xml")
-        || mime == "multipart/form-data"
-        || mime == "application/graphql"
-        || mime == "application/javascript"
-        || mime == "application/ecmascript"
+        || mime == "application/wasm"
+        || mime.starts_with("image/")
+        || mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("font/"))
 }
 
 /// Applies up to 4 passes of percent-decoding (plus `+` -> space when `plus_as_space` is true)
@@ -2816,8 +2839,11 @@ mod tests {
             "application/grpc",
             "application/grpc+proto",
             "application/octet-stream",
-            "text/event-stream",
+            "application/wasm",
             "image/png",
+            "video/mp4",
+            "audio/mpeg",
+            "font/woff2",
         ] {
             let mut m = HeaderMap::new();
             m.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -2832,7 +2858,11 @@ mod tests {
             "application/problem+json",
             "multipart/form-data; boundary=abc",
             "text/plain",
+            "text/event-stream",
             "application/javascript",
+            "application/x-ndjson",
+            "multipart/mixed",
+            "x/y",
             "application/octet-stream, application/json; charset=utf-8",
         ] {
             let mut m = HeaderMap::new();
@@ -3245,8 +3275,8 @@ SecRule REQUEST_METHOD "!@streq GET" "id:2003,phase:1,log,msg:'Non-GET method'"
         };
         parse_seclang_directives(
             r#"
-SecRule QUERY_STRING "@contains allow_token=secret" "id:5001,phase:1,pass"
-SecRule REQUEST_HEADERS:X-Bypass "@streq trusted-internal" "id:5002,phase:1,pass"
+SecRule QUERY_STRING "@contains allow_token=secret" "id:5001,phase:1,allow"
+SecRule REQUEST_HEADERS:X-Bypass "@streq trusted-internal" "id:5002,phase:1,allow"
 "#,
             None,
             &mut cfg,
@@ -3483,8 +3513,8 @@ SecRule REQUEST_BODY "@contains badbody" "id:6003,phase:2,deny"
         };
         parse_seclang_directives(
             r#"
-SecRule REQUEST_FILENAME "!@contains /admin" "id:7001,phase:1,pass"
-SecRule REQUEST_HEADERS:X-Custom "!@contains evil" "id:7002,phase:1,pass"
+SecRule REQUEST_FILENAME "!@contains /admin" "id:7001,phase:1,allow"
+SecRule REQUEST_HEADERS:X-Custom "!@contains evil" "id:7002,phase:1,allow"
 "#,
             None,
             &mut neg_cfg,
@@ -3562,6 +3592,98 @@ SecRule REQUEST_URI "@contains secret=1" \
         assert!(
             bad_excl.validate(None).is_err(),
             "mid-path '*' must fail validation"
+        );
+    }
+
+    #[test]
+    fn seclang_pass_is_non_disruptive_process_partial_default_and_pm_t_none_case_insensitive() {
+        // HIGH-12: Default body_limit_action is ProcessPartial and SecLang ProcessPartial maps to it.
+        assert_eq!(
+            WafConfig::default().body_limit_action,
+            WafBodyLimitAction::ProcessPartial
+        );
+        let mut pp_cfg = WafConfig {
+            body_limit_action: WafBodyLimitAction::Reject,
+            ..WafConfig::default()
+        };
+        parse_seclang_directives(
+            "SecRequestBodyLimitAction ProcessPartial",
+            None,
+            &mut pp_cfg,
+        )
+        .unwrap();
+        assert_eq!(pp_cfg.body_limit_action, WafBodyLimitAction::ProcessPartial);
+
+        // HIGH-11: SecLang `pass` + `log` / `pass` + `nolog` must NEVER bypass OWASP `Deny` rules.
+        let mut cfg = WafConfig {
+            mode: WafMode::On,
+            preset_owasp: true,
+            inspect_body: true,
+            ..WafConfig::default()
+        };
+        parse_seclang_directives(
+            r#"
+SecRule REQUEST_METHOD "@streq POST" "id:8001,phase:1,pass,log,msg:'Audit POST'"
+SecRule REQUEST_URI "@beginsWith /" "id:8002,phase:1,pass,nolog"
+"#,
+            None,
+            &mut cfg,
+        )
+        .unwrap();
+        assert_eq!(cfg.rules[0].action, WafAction::Log);
+        assert_eq!(cfg.rules[1].action, WafAction::Continue);
+        let engine = WafEngine::compile(&cfg).unwrap();
+
+        let p1 = engine.inspect_request(
+            "POST",
+            "/search",
+            Some("q=1+UNION+SELECT+1+FROM+users"),
+            &HeaderMap::new(),
+            None,
+        );
+        assert!(
+            p1.blocked && !p1.passed,
+            "SecLang pass must not bypass OWASP Deny rules: {p1:?}"
+        );
+        assert!(
+            p1.matched_rules.iter().any(|m| m.id == 8001),
+            "pass,log rule should still be recorded in matched_rules"
+        );
+        assert!(
+            !p1.matched_rules.iter().any(|m| m.id == 8002),
+            "pass,nolog rule should continue silently without adding to matched_rules"
+        );
+
+        // Benign POST with pass,nolog and pass,log still allowed and proceeds to Phase 2 body check.
+        let clean_p1 = engine.inspect_request("POST", "/submit", None, &HeaderMap::new(), None);
+        assert!(!clean_p1.blocked && !clean_p1.passed);
+        let sqli_p2 = engine.inspect_body(
+            "/submit",
+            None,
+            b"1 UNION SELECT password FROM users",
+            clean_p1,
+        );
+        assert!(
+            sqli_p2.blocked && !sqli_p2.passed,
+            "SecLang pass in Phase 1 must NOT skip Phase 2 body inspection: {sqli_p2:?}"
+        );
+
+        // MED-16: `@pm` with `t:none` remains case-insensitive.
+        let mut pm_cfg = WafConfig::default();
+        parse_seclang_directives(
+            r#"SecRule REQUEST_HEADERS:User-Agent "@pm sqlmap nikto" "id:8003,phase:1,t:none,deny""#,
+            None,
+            &mut pm_cfg,
+        )
+        .unwrap();
+        let pm_engine = WafEngine::compile(&pm_cfg).unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::USER_AGENT, HeaderValue::from_static("SQLMap/1.8"));
+        assert!(
+            pm_engine
+                .inspect_request("GET", "/", None, &hdrs, None)
+                .blocked,
+            "@pm with t:none must remain case-insensitive"
         );
     }
 }

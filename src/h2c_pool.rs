@@ -34,7 +34,7 @@ use crate::{
 };
 
 const INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
-const INITIAL_CONN_WINDOW: u32 = 512 * 1024 * 1024;
+const INITIAL_CONN_WINDOW: u32 = 32 * 1024 * 1024;
 const DEFAULT_INBOUND_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 const DEFAULT_INBOUND_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 const DEFAULT_INBOUND_MAX_STREAMS: u32 = 512;
@@ -137,12 +137,21 @@ fn h2_builder(
     is_unix: bool,
     is_exclusive: bool,
 ) -> http2::Builder<TokioExecutor> {
+    let conn_window = if is_exclusive {
+        // Exclusive 1-stream connections only ever run one active stream at a time;
+        // bounding the connection window to 2x stream window (8 MiB default) keeps
+        // full multi-GB/s throughput while preventing 512 MiB per-connection RSS spikes.
+        config
+            .h2c_initial_connection_window_size
+            .min(config.h2c_initial_stream_window_size.saturating_mul(2))
+    } else {
+        config.h2c_initial_connection_window_size
+    };
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
-        .adaptive_window(true)
         .initial_stream_window_size(config.h2c_initial_stream_window_size)
-        .initial_connection_window_size(config.h2c_initial_connection_window_size)
+        .initial_connection_window_size(conn_window)
         .max_frame_size(Some(config.max_frame_size));
     if is_exclusive {
         // Dedicated 1-stream-per-connection mode does not benefit from a 4 KiB per-connection
@@ -786,6 +795,15 @@ struct MultiplexedPool {
     waiters: Arc<AtomicUsize>,
     slot_freed: Arc<Notify>,
     dial: tokio::sync::Mutex<()>,
+    sweeper: OnceLock<JoinHandle<()>>,
+}
+
+impl Drop for MultiplexedPool {
+    fn drop(&mut self) {
+        if let Some(task) = self.sweeper.get() {
+            task.abort();
+        }
+    }
 }
 
 impl MultiplexedPool {
@@ -798,13 +816,52 @@ impl MultiplexedPool {
             waiters: Arc::new(AtomicUsize::new(0)),
             slot_freed: Arc::new(Notify::new()),
             dial: tokio::sync::Mutex::new(()),
+            sweeper: OnceLock::new(),
+        }
+    }
+
+    fn ensure_sweeper(self: &Arc<Self>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.sweeper.get_or_init(|| {
+                let pool = Arc::downgrade(self);
+                handle.spawn(async move {
+                    loop {
+                        let Some(pool) = pool.upgrade() else { break };
+                        let mut evicted = Vec::new();
+                        let sleep_ms = {
+                            let mut guard = pool.active.lock().unwrap_or_else(|e| e.into_inner());
+                            let now_ms = monotonic_ms();
+                            prune_active(&mut guard, now_ms, &mut evicted);
+                            if guard.len() > 1 {
+                                guard
+                                    .iter()
+                                    .filter(|a| a.state.in_flight.load(Ordering::Acquire) == 0)
+                                    .map(|a| {
+                                        IDLE_EVICT_MS
+                                            .saturating_sub(now_ms.saturating_sub(
+                                                a.state.last_used_ms.load(Ordering::Relaxed),
+                                            ))
+                                            .max(1)
+                                    })
+                                    .min()
+                                    .unwrap_or(IDLE_EVICT_MS)
+                            } else {
+                                IDLE_EVICT_MS
+                            }
+                        };
+                        drop(evicted);
+                        drop(pool);
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    }
+                })
+            });
         }
     }
 }
 
 enum PoolInner {
     Exclusive { idle: Arc<ExclusiveIdle> },
-    Multiplexed(MultiplexedPool),
+    Multiplexed(Arc<MultiplexedPool>),
 }
 
 /// Per-upstream HTTP/2 cleartext (h2c) connection pool.
@@ -823,10 +880,17 @@ pub(crate) struct Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        if let PoolInner::Exclusive { idle, .. } = &self.inner
-            && let Some(task) = idle.sweeper.get()
-        {
-            task.abort();
+        match &self.inner {
+            PoolInner::Exclusive { idle, .. } => {
+                if let Some(task) = idle.sweeper.get() {
+                    task.abort();
+                }
+            }
+            PoolInner::Multiplexed(pool) => {
+                if let Some(task) = pool.sweeper.get() {
+                    task.abort();
+                }
+            }
         }
     }
 }
@@ -846,10 +910,10 @@ impl Pool {
                 },
             },
             0 => Self {
-                inner: PoolInner::Multiplexed(MultiplexedPool::new(None)),
+                inner: PoolInner::Multiplexed(Arc::new(MultiplexedPool::new(None))),
             },
             cap => Self {
-                inner: PoolInner::Multiplexed(MultiplexedPool::new(Some(cap))),
+                inner: PoolInner::Multiplexed(Arc::new(MultiplexedPool::new(Some(cap)))),
             },
         }
     }
@@ -1250,7 +1314,7 @@ impl MultiplexedPool {
     }
 
     async fn dial_new(
-        &self,
+        self: &Arc<Self>,
         target: H2cTarget<'_>,
         h2_config: H2Config,
     ) -> Result<
@@ -1354,19 +1418,21 @@ impl MultiplexedPool {
                 }
             }
             drop(evicted);
+            self.ensure_sweeper();
             self.slot_freed.notify_waiters();
         }
         Ok((generation, tx, state, dialer_permit))
     }
 
     async fn connect(
-        &self,
+        self: &Arc<Self>,
         target: H2cTarget<'_>,
         h2_config: H2Config,
         skip_generations: &[u64],
     ) -> Result<(AcquiredConn, bool), BoxError> {
         let wait_started = tokio::time::Instant::now();
         let mut warned_slow_wait = false;
+        let mut pending_retries = 0u8;
         loop {
             let _waiter = WaiterGuard::new(&self.waiters);
             let slot_notified = self.slot_freed.notified();
@@ -1376,14 +1442,33 @@ impl MultiplexedPool {
             match self.try_acquire_ready(skip_generations).await {
                 AcquireResult::Ready(acquired) => return Ok((acquired, true)),
                 AcquireResult::Pending(mut pending_tx) => {
-                    drop(_waiter);
-                    tokio::select! {
-                        _ = pending_tx.ready() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    let can_scale_out = (self.live_count() < MAX_H2C_CONNS
+                        || !self.has_unskipped_live(skip_generations))
+                        && !self.all_unskipped_live_zero_limit(skip_generations);
+                    if pending_retries < 2 || !can_scale_out {
+                        pending_retries = pending_retries.saturating_add(1);
+                        if !warned_slow_wait && wait_started.elapsed() >= POOL_WAIT_WARN_THRESHOLD {
+                            warned_slow_wait = true;
+                            tracing::warn!(
+                                wait_secs = wait_started.elapsed().as_secs(),
+                                waiters = self.waiters.load(Ordering::Relaxed),
+                                live_conns = self.live_count(),
+                                "h2c upstream pool request waiting for a connection slot"
+                            );
+                        }
+                        drop(_waiter);
+                        tokio::select! {
+                            _ = pending_tx.ready() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                        }
+                        continue;
                     }
-                    continue;
+                    // After 2 consecutive Pending yields on existing connections, fall through
+                    // to `dial_new()` scale-out instead of spinning at 500 Hz.
                 }
-                AcquireResult::None => {}
+                AcquireResult::None => {
+                    pending_retries = 0;
+                }
             }
 
             // Race `dial.lock()` against `slot_freed` so callers waiting behind a slow
@@ -1419,15 +1504,23 @@ impl MultiplexedPool {
             match self.try_acquire_ready(skip_generations).await {
                 AcquireResult::Ready(acquired) => return Ok((acquired, true)),
                 AcquireResult::Pending(mut pending_tx) => {
-                    drop(_dial);
-                    drop(_waiter);
-                    tokio::select! {
-                        _ = pending_tx.ready() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    let can_scale_out = (self.live_count() < MAX_H2C_CONNS
+                        || !self.has_unskipped_live(skip_generations))
+                        && !self.all_unskipped_live_zero_limit(skip_generations);
+                    if pending_retries < 2 || !can_scale_out {
+                        pending_retries = pending_retries.saturating_add(1);
+                        drop(_dial);
+                        drop(_waiter);
+                        tokio::select! {
+                            _ = pending_tx.ready() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                        }
+                        continue;
                     }
-                    continue;
                 }
-                AcquireResult::None => {}
+                AcquireResult::None => {
+                    pending_retries = 0;
+                }
             }
 
             if (self.live_count() < MAX_H2C_CONNS || !self.has_unskipped_live(skip_generations))
@@ -1435,6 +1528,7 @@ impl MultiplexedPool {
             {
                 let (generation, tx, state, dialer_permit) =
                     self.dial_new(target, h2_config).await?;
+                pending_retries = 0;
                 if let Some(permit) = dialer_permit {
                     return Ok(((generation, tx, state, permit), false));
                 }
@@ -1454,6 +1548,15 @@ impl MultiplexedPool {
             match self.try_acquire_ready(skip_generations).await {
                 AcquireResult::Ready(acquired) => return Ok((acquired, true)),
                 AcquireResult::Pending(mut pending_tx) => {
+                    if !warned_slow_wait && wait_started.elapsed() >= POOL_WAIT_WARN_THRESHOLD {
+                        warned_slow_wait = true;
+                        tracing::warn!(
+                            wait_secs = wait_started.elapsed().as_secs(),
+                            waiters = self.waiters.load(Ordering::Relaxed),
+                            live_conns = self.live_count(),
+                            "h2c upstream pool request waiting for a connection slot"
+                        );
+                    }
                     drop(_waiter);
                     tokio::select! {
                         _ = pending_tx.ready() => {}
@@ -1461,7 +1564,9 @@ impl MultiplexedPool {
                     }
                     continue;
                 }
-                AcquireResult::None => {}
+                AcquireResult::None => {
+                    pending_retries = 0;
+                }
             }
             if (self.live_count() < MAX_H2C_CONNS || !self.has_unskipped_live(skip_generations))
                 && !self.all_unskipped_live_zero_limit(skip_generations)
@@ -1490,7 +1595,7 @@ impl MultiplexedPool {
     }
 
     async fn request(
-        &self,
+        self: &Arc<Self>,
         target: H2cTarget<'_>,
         mut request: Request<Body>,
         h2_config: H2Config,
@@ -2624,7 +2729,7 @@ mod tests {
         );
 
         // 2. WaiterGuard + H2StreamPermit::drop notifies waiters even when prev < max_streams
-        let pool = MultiplexedPool::new(None);
+        let pool = Arc::new(MultiplexedPool::new(None));
         let s1 = Arc::new(ConnState {
             in_flight: AtomicUsize::new(0),
             max_streams: AtomicUsize::new(10),

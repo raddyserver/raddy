@@ -584,9 +584,8 @@ async fn probe_stream_upstream(
                 timeout(rem, async {
                     tls.write_all(req.as_bytes()).await?;
                     tls.flush().await?;
-                    let mut buf = [0u8; 64];
-                    let n = tls.read(&mut buf).await?;
-                    Ok::<bool, io::Error>(xhttp_status_acceptable(&buf[..n], expected_statuses))
+                    let head = read_xhttp_status_line(&mut tls).await?;
+                    Ok::<bool, io::Error>(xhttp_status_acceptable(&head, expected_statuses))
                 })
                 .await
                 .is_ok_and(|r| r.unwrap_or(false))
@@ -594,9 +593,8 @@ async fn probe_stream_upstream(
                 timeout(rem, async {
                     stream.write_all(req.as_bytes()).await?;
                     stream.flush().await?;
-                    let mut buf = [0u8; 64];
-                    let n = stream.read(&mut buf).await?;
-                    Ok::<bool, io::Error>(xhttp_status_acceptable(&buf[..n], expected_statuses))
+                    let head = read_xhttp_status_line(&mut stream).await?;
+                    Ok::<bool, io::Error>(xhttp_status_acceptable(&head, expected_statuses))
                 })
                 .await
                 .is_ok_and(|r| r.unwrap_or(false))
@@ -605,14 +603,31 @@ async fn probe_stream_upstream(
     }
 }
 
+async fn read_xhttp_status_line<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>> {
+    let mut buf = [0u8; 64];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = stream.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+        if buf[..filled].contains(&b'\n') {
+            break;
+        }
+    }
+    Ok(buf[..filled].to_vec())
+}
+
 fn xhttp_status_acceptable(head: &[u8], expected_statuses: &[u16]) -> bool {
-    if head.len() < 12 || !head.starts_with(b"HTTP/1.") {
+    if head.len() < 12
+        || !head.starts_with(b"HTTP/1.")
+        || !matches!(head[7], b'0' | b'1')
+        || head[8] != b' '
+    {
         return false;
     }
-    let Some(space) = head.iter().position(|&b| b == b' ') else {
-        return false;
-    };
-    let Some(code_bytes) = head.get(space + 1..space + 4) else {
+    let Some(code_bytes) = head.get(9..12) else {
         return false;
     };
     let Ok(code_str) = std::str::from_utf8(code_bytes) else {
@@ -633,6 +648,7 @@ struct UpstreamState {
     consecutive_fails: AtomicU32,
     unhealthy_until_ms: AtomicU64,
     active_healthy: Arc<AtomicBool>,
+    bridge_probe_healthy: Arc<AtomicBool>,
     consecutive_health_passes: AtomicU32,
     consecutive_health_fails: AtomicU32,
     active_conns: AtomicU64,
@@ -648,6 +664,7 @@ impl UpstreamState {
             consecutive_fails: AtomicU32::new(0),
             unhealthy_until_ms: AtomicU64::new(0),
             active_healthy: Arc::new(AtomicBool::new(true)),
+            bridge_probe_healthy: Arc::new(AtomicBool::new(true)),
             consecutive_health_passes: AtomicU32::new(0),
             consecutive_health_fails: AtomicU32::new(0),
             active_conns: AtomicU64::new(0),
@@ -660,21 +677,30 @@ impl UpstreamState {
     #[inline]
     fn is_healthy(&self, now_ms: u64) -> bool {
         self.active_healthy.load(Ordering::Relaxed)
+            && self.bridge_probe_healthy.load(Ordering::Relaxed)
             && self.unhealthy_until_ms.load(Ordering::Relaxed) <= now_ms
     }
 
     #[inline]
     fn record_latency(&self, elapsed: Duration) {
         let sample = elapsed.as_micros().clamp(1, u64::MAX as u128) as u64;
-        let _ = self
-            .ewma_latency_us
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
-                if prev == 0 {
-                    Some(sample)
-                } else {
-                    Some((prev.saturating_mul(3).saturating_add(sample)) / 4)
-                }
-            });
+        let mut prev = self.ewma_latency_us.load(Ordering::Relaxed);
+        loop {
+            let next = if prev == 0 {
+                sample
+            } else {
+                (prev.saturating_mul(3).saturating_add(sample)) / 4
+            };
+            match self.ewma_latency_us.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     #[inline]
@@ -890,7 +916,7 @@ impl StreamProxy {
                             listener_label.clone(),
                             u.target.to_string(),
                         )
-                        .with_active_healthy(Arc::clone(&u.active_healthy))
+                        .with_active_healthy(Arc::clone(&u.bridge_probe_healthy))
                     })
                     .collect();
                 match crate::bridge_probe::BridgeProbeRunner::with_global_metrics(
@@ -4587,20 +4613,24 @@ mod tests {
         let route = &proxy.routes[0];
         // Simulate bridge_probe draining both backends (e.g., TSPU 20KB stall while TCP port still accepts).
         route.upstreams[0]
-            .active_healthy
+            .bridge_probe_healthy
             .store(false, Ordering::Release);
         route.upstreams[1]
-            .active_healthy
+            .bridge_probe_healthy
             .store(false, Ordering::Release);
 
-        // Fallback TCP connect succeeds, but record_success MUST NOT override active_healthy back to true.
+        // Fallback TCP connect succeeds, and neither record_success nor active health probes may override bridge_probe_healthy.
         let (_s, picked) = proxy.connect_upstream(route, None).await.unwrap();
         assert!(
-            !picked.active_healthy.load(Ordering::Acquire),
-            "bridge_probe-drained backend must stay active_healthy == false across fallback TCP connect"
+            !picked.bridge_probe_healthy.load(Ordering::Acquire),
+            "bridge_probe-drained backend must stay bridge_probe_healthy == false across fallback TCP connect"
         );
-        assert!(!route.upstreams[0].active_healthy.load(Ordering::Acquire));
-        assert!(!route.upstreams[1].active_healthy.load(Ordering::Acquire));
+        assert!(!route.upstreams[0].is_healthy(proxy.elapsed_ms()));
+        assert!(!route.upstreams[1].is_healthy(proxy.elapsed_ms()));
+        // MED-23: Passing an active TCP probe must not flip a bridge_probe-unhealthy upstream back to healthy.
+        route.upstreams[0].record_probe_result(true, None, 1, 1);
+        assert!(route.upstreams[0].active_healthy.load(Ordering::Acquire));
+        assert!(!route.upstreams[0].is_healthy(proxy.elapsed_ms()));
 
         // Same invariant holds when StreamRoute uses active xhttp health_interval_secs.
         let xhttp_proxy = StreamProxy::try_new(StreamConfig {
@@ -4630,5 +4660,38 @@ mod tests {
 
         t1.abort();
         t2.abort();
+    }
+
+    #[tokio::test]
+    async fn xhttp_health_probe_handles_split_status_line_segments() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            sock.write_all(b"HTTP/1.1").await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sock.write_all(b" 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let dns_cache = DnsCache::default();
+        let ok = probe_stream_upstream(
+            &UpstreamTarget::Addr(addr),
+            &dns_cache,
+            Duration::from_secs(2),
+            StreamHealthCheckType::Xhttp,
+            None,
+            "/xhttp",
+            &[200],
+        )
+        .await;
+        assert!(ok, "split HTTP status line must pass xhttp health probe");
+        assert!(!xhttp_status_acceptable(b"HTTP/1.9 200 OK\r\n", &[200]));
+        srv.abort();
     }
 }

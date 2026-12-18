@@ -2,11 +2,13 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+
+use ring::rand::{SecureRandom, SystemRandom};
 
 const SHARDS: usize = 64;
 const MAX_ENTRIES_PER_SHARD: usize = 1024;
@@ -14,25 +16,47 @@ const EVICT_BATCH: usize = 16;
 const EVICT_SAMPLE: usize = 64;
 
 static JITTER_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+static SHARD_SECRET: OnceLock<[u8; 16]> = OnceLock::new();
+
+#[inline]
+fn shard_secret() -> &'static [u8; 16] {
+    SHARD_SECRET.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        if SystemRandom::new().fill(&mut bytes).is_err() {
+            let fallback = JITTER_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+            bytes[..8].copy_from_slice(&fallback.to_le_bytes());
+            bytes[8..].copy_from_slice(&fallback.rotate_left(29).to_le_bytes());
+        }
+        bytes
+    })
+}
 
 #[inline]
 fn shard_index(ip: IpAddr) -> usize {
+    let secret = shard_secret();
+    let k0 = u64::from_le_bytes(secret[..8].try_into().expect("16-byte secret"));
+    let k1 = u64::from_le_bytes(secret[8..16].try_into().expect("16-byte secret"));
     let mut h: u64 = match ip {
-        IpAddr::V4(v4) => u32::from(v4) as u64,
+        IpAddr::V4(v4) => (u32::from(v4) as u64) ^ k0,
         IpAddr::V6(v6) => {
             let bits = u128::from(v6);
-            (bits as u64) ^ ((bits >> 64) as u64).rotate_left(17)
+            ((bits as u64) ^ k0) ^ (((bits >> 64) as u64) ^ k1).rotate_left(17)
         }
     };
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     h ^= h >> 33;
     (h as usize) & (SHARDS - 1)
 }
 
 #[inline]
 fn hash_str_key(key: &str) -> ([u8; 16], usize) {
-    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(shard_secret());
+    ctx.update(key.as_bytes());
+    let digest = ctx.finish();
     let bytes = digest.as_ref();
     let mut out = [0u8; 16];
     out.copy_from_slice(&bytes[..16]);
@@ -189,6 +213,9 @@ impl Drop for PerIpGuard {
         if let Some(count) = map.get_mut(&self.ip) {
             if *count <= 1 {
                 map.remove(&self.ip);
+                if map.capacity() > 4096 && map.len().saturating_mul(4) < map.capacity() {
+                    map.shrink_to(1024);
+                }
             } else {
                 *count -= 1;
             }
@@ -201,6 +228,7 @@ struct SlidingEntry {
     window_start: Instant,
     prev_count: u32,
     curr_count: u32,
+    rejected_hits: u32,
 }
 
 impl SlidingEntry {
@@ -210,6 +238,7 @@ impl SlidingEntry {
             window_start: now,
             prev_count: 0,
             curr_count: 1,
+            rejected_hits: 0,
         }
     }
 
@@ -226,12 +255,14 @@ impl SlidingEntry {
             self.window_start = now;
             self.prev_count = 0;
             self.curr_count = 1;
+            self.rejected_hits = 0;
             return Ok(());
         }
         if elapsed >= window {
             self.window_start += window;
             self.prev_count = self.curr_count;
             self.curr_count = 0;
+            self.rejected_hits /= 2;
             elapsed = now.saturating_duration_since(self.window_start);
         }
 
@@ -244,6 +275,10 @@ impl SlidingEntry {
             self.curr_count = self.curr_count.saturating_add(1);
             return Ok(());
         }
+
+        // Bump rejected hit weight so rate-limited entries are not trivially evicted ahead of
+        // fresh spray entries when a shard hits capacity.
+        self.rejected_hits = self.rejected_hits.saturating_add(1);
 
         // Exact time until effective + 1.0 <= limit.
         let retry_secs = if self.curr_count >= limit {
@@ -274,6 +309,7 @@ struct ZoneShard {
     ip_entries: HashMap<IpAddr, SlidingEntry>,
     text_entries: HashMap<[u8; 16], SlidingEntry>,
     last_sweep: Option<Instant>,
+    sample_cursor: usize,
 }
 
 impl ZoneShard {
@@ -300,20 +336,33 @@ impl ZoneShard {
         }
 
         let mut candidates: Vec<(u32, Instant, EvictKey)> = Vec::with_capacity(EVICT_SAMPLE * 2);
-        for (&ip, e) in self.ip_entries.iter().take(EVICT_SAMPLE) {
-            candidates.push((
-                e.prev_count.saturating_add(e.curr_count),
-                e.window_start,
-                EvictKey::Ip(ip),
-            ));
+        let ip_len = self.ip_entries.len();
+        let ip_skip = if ip_len > EVICT_SAMPLE {
+            self.sample_cursor % ip_len
+        } else {
+            0
+        };
+        for (&ip, e) in self.ip_entries.iter().skip(ip_skip).take(EVICT_SAMPLE) {
+            let weight = e
+                .prev_count
+                .saturating_add(e.curr_count)
+                .saturating_add(e.rejected_hits);
+            candidates.push((weight, e.window_start, EvictKey::Ip(ip)));
         }
-        for (&k, e) in self.text_entries.iter().take(EVICT_SAMPLE) {
-            candidates.push((
-                e.prev_count.saturating_add(e.curr_count),
-                e.window_start,
-                EvictKey::Text(k),
-            ));
+        let text_len = self.text_entries.len();
+        let text_skip = if text_len > EVICT_SAMPLE {
+            self.sample_cursor % text_len
+        } else {
+            0
+        };
+        for (&k, e) in self.text_entries.iter().skip(text_skip).take(EVICT_SAMPLE) {
+            let weight = e
+                .prev_count
+                .saturating_add(e.curr_count)
+                .saturating_add(e.rejected_hits);
+            candidates.push((weight, e.window_start, EvictKey::Text(k)));
         }
+        self.sample_cursor = self.sample_cursor.wrapping_add(EVICT_SAMPLE);
         let evict_count = EVICT_BATCH.min(candidates.len());
         if evict_count == 0 {
             return;

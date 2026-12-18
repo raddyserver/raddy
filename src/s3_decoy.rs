@@ -63,11 +63,20 @@ impl S3DecoyConfig {
         if self.region.trim().is_empty() {
             anyhow::bail!("s3_decoy.region must not be empty");
         }
+        HeaderValue::from_str(self.region.trim())
+            .map_err(|e| anyhow::anyhow!("invalid s3_decoy.region: {e}"))?;
         if self.server_header.trim().is_empty() {
             anyhow::bail!("s3_decoy.server_header must not be empty");
         }
         HeaderValue::from_str(self.server_header.trim())
             .map_err(|e| anyhow::anyhow!("invalid s3_decoy.server_header: {e}"))?;
+        if let Some(origin) = &self.cors_allow_origin {
+            let trimmed = origin.trim();
+            if !trimmed.is_empty() {
+                HeaderValue::from_str(trimmed)
+                    .map_err(|e| anyhow::anyhow!("invalid s3_decoy.cors_allow_origin: {e}"))?;
+            }
+        }
         Ok(())
     }
 }
@@ -418,14 +427,16 @@ fn handle_signed_request(
             let body = if is_head {
                 Bytes::new()
             } else {
-                let amz_dt = amz_date.as_deref().unwrap_or("19700101T000000Z");
-                let scope_region = if req_region.is_empty() {
+                let amz_dt = truncate_reflected(amz_date.as_deref().unwrap_or("19700101T000000Z"));
+                let scope_region = truncate_reflected(if req_region.is_empty() {
                     region
                 } else {
                     req_region
-                };
-                let scope_service = if service.is_empty() { "s3" } else { service };
-                let scope_date = if date.is_empty() { "19700101" } else { date };
+                });
+                let scope_service =
+                    truncate_reflected(if service.is_empty() { "s3" } else { service });
+                let scope_date =
+                    truncate_reflected(if date.is_empty() { "19700101" } else { date });
                 let canonical_hash = placeholder_canonical_hash(req_head, signed_headers);
                 let string_to_sign = format!(
                     "AWS4-HMAC-SHA256\n{amz_dt}\n{scope_date}/{scope_region}/{scope_service}/aws4_request\n{canonical_hash}"
@@ -443,9 +454,9 @@ fn handle_signed_request(
                      <RequestId>{}</RequestId>\
                      <HostId>{}</HostId>\
                      </Error>",
-                    xml_escape(access_key),
+                    xml_escape(truncate_reflected(access_key)),
                     xml_escape(&string_to_sign),
-                    xml_escape(signature),
+                    xml_escape(truncate_reflected(signature)),
                     string_to_sign_bytes,
                     xml_escape(request_id),
                     xml_escape(host_id),
@@ -474,7 +485,7 @@ fn handle_signed_request(
                     "{}\n\n\n{}\n{}",
                     req_head.method().as_str(),
                     date_header,
-                    req_head.uri().path(),
+                    truncate_reflected(req_head.uri().path()),
                 );
                 let string_to_sign_bytes = to_spaced_hex(string_to_sign.as_bytes());
                 Bytes::from(format!(
@@ -489,9 +500,9 @@ fn handle_signed_request(
                      <RequestId>{}</RequestId>\
                      <HostId>{}</HostId>\
                      </Error>",
-                    xml_escape(access_key),
+                    xml_escape(truncate_reflected(access_key)),
                     xml_escape(&string_to_sign),
-                    xml_escape(signature),
+                    xml_escape(truncate_reflected(signature)),
                     string_to_sign_bytes,
                     xml_escape(request_id),
                     xml_escape(host_id),
@@ -890,7 +901,7 @@ fn generate_host_id() -> String {
     let mut bytes = [0u8; 64];
     if SystemRandom::new().fill(&mut bytes).is_err() {
         let seq = FALLBACK_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-        for (idx, chunk) in bytes.chunks_exact_mut(8).enumerate() {
+        for (idx, chunk) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             chunk.copy_from_slice(&(seq.wrapping_add(idx as u64)).to_be_bytes());
         }
     }
@@ -931,6 +942,19 @@ fn to_spaced_hex(bytes: &[u8]) -> String {
     out
 }
 
+const MAX_REFLECTED_FIELD_BYTES: usize = 256;
+
+fn truncate_reflected(s: &str) -> &str {
+    if s.len() <= MAX_REFLECTED_FIELD_BYTES {
+        return s;
+    }
+    let mut end = MAX_REFLECTED_FIELD_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -940,6 +964,13 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            // Strip XML 1.0 illegal control characters and non-characters.
+            '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}' => {}
             _ => out.push(ch),
         }
     }

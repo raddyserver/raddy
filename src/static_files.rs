@@ -54,7 +54,8 @@ impl StaticError {
 }
 
 #[cfg(unix)]
-const MAX_CACHED_BODY: usize = 16 * 1024;
+const MAX_CACHED_BODY: usize = 128 * 1024;
+const GLOBAL_CACHED_BODY_BUDGET: usize = 64 * 1024 * 1024;
 
 pub struct CachedFile {
     pub(crate) file: Option<Arc<File>>,
@@ -497,6 +498,9 @@ struct Cache {
     open_fds: usize,
     global_fds: Arc<AtomicUsize>,
     global_fd_limit: usize,
+    cached_body_bytes: usize,
+    global_body_bytes: Arc<AtomicUsize>,
+    global_body_limit: usize,
 }
 
 impl Drop for Cache {
@@ -505,12 +509,24 @@ impl Drop for Cache {
             self.global_fds.fetch_sub(self.open_fds, Ordering::AcqRel);
             self.open_fds = 0;
         }
+        if self.cached_body_bytes > 0 {
+            self.global_body_bytes
+                .fetch_sub(self.cached_body_bytes, Ordering::AcqRel);
+            self.cached_body_bytes = 0;
+        }
     }
 }
 
 fn global_cached_fds() -> Arc<AtomicUsize> {
     static GLOBAL_FDS: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
     GLOBAL_FDS
+        .get_or_init(|| Arc::new(AtomicUsize::new(0)))
+        .clone()
+}
+
+fn global_cached_body_bytes() -> Arc<AtomicUsize> {
+    static GLOBAL_BODY_BYTES: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+    GLOBAL_BODY_BYTES
         .get_or_init(|| Arc::new(AtomicUsize::new(0)))
         .clone()
 }
@@ -529,8 +545,47 @@ fn try_acquire_global_fd(counter: &AtomicUsize, limit: usize) -> bool {
     false
 }
 
+fn try_acquire_global_bytes(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
+    if amount == 0 {
+        return true;
+    }
+    if amount > limit {
+        return false;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    while cur.saturating_add(amount) <= limit {
+        match counter.compare_exchange_weak(cur, cur + amount, Ordering::AcqRel, Ordering::Relaxed)
+        {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+enum EvictFilter {
+    Any,
+    FdOnly,
+    BodyOnly,
+}
+
 impl Cache {
     fn new(global_fds: Arc<AtomicUsize>, global_fd_limit: usize) -> Self {
+        Self::with_body_budget(
+            global_fds,
+            global_fd_limit,
+            global_cached_body_bytes(),
+            GLOBAL_CACHED_BODY_BUDGET,
+        )
+    }
+
+    fn with_body_budget(
+        global_fds: Arc<AtomicUsize>,
+        global_fd_limit: usize,
+        global_body_bytes: Arc<AtomicUsize>,
+        global_body_limit: usize,
+    ) -> Self {
         Self {
             entries: HashMap::new(),
             slots: Vec::new(),
@@ -539,6 +594,9 @@ impl Cache {
             open_fds: 0,
             global_fds,
             global_fd_limit,
+            cached_body_bytes: 0,
+            global_body_bytes,
+            global_body_limit,
         }
     }
 
@@ -564,6 +622,13 @@ impl Cache {
                 self.open_fds = self.open_fds.saturating_sub(1);
                 self.global_fds.fetch_sub(1, Ordering::AcqRel);
             }
+            if let Some(body) = &old.value.body {
+                let len = body.len();
+                if len > 0 {
+                    self.cached_body_bytes = self.cached_body_bytes.saturating_sub(len);
+                    self.global_body_bytes.fetch_sub(len, Ordering::AcqRel);
+                }
+            }
             self.entries.remove(&old.key);
             self.free.push(slot_index);
         }
@@ -575,7 +640,7 @@ impl Cache {
         }
     }
 
-    fn evict_one(&mut self, ttl: Duration, fd_only: bool) -> bool {
+    fn evict_one(&mut self, ttl: Duration, filter: EvictFilter) -> bool {
         let len = self.slots.len();
         if len == 0 {
             return false;
@@ -586,8 +651,13 @@ impl Cache {
             let Some(slot) = self.slots[idx].as_ref() else {
                 continue;
             };
-            if fd_only && slot.value.file.is_none() {
-                continue;
+            match filter {
+                EvictFilter::Any => {}
+                EvictFilter::FdOnly if slot.value.file.is_none() => continue,
+                EvictFilter::BodyOnly if slot.value.body.as_ref().is_none_or(Bytes::is_empty) => {
+                    continue;
+                }
+                _ => {}
             }
             if slot.value.opened_at.elapsed() >= ttl || !slot.visited.swap(false, Ordering::Relaxed)
             {
@@ -603,7 +673,7 @@ impl Cache {
             return false;
         }
         while self.open_fds >= fd_capacity {
-            if !self.evict_one(ttl, true) {
+            if !self.evict_one(ttl, EvictFilter::FdOnly) {
                 return false;
             }
         }
@@ -612,11 +682,34 @@ impl Cache {
             return true;
         }
         // Global FD budget reached across instances; try freeing one local FD and re-acquiring.
-        if self.evict_one(ttl, true)
+        if self.evict_one(ttl, EvictFilter::FdOnly)
             && try_acquire_global_fd(&self.global_fds, self.global_fd_limit)
         {
             self.open_fds += 1;
             return true;
+        }
+        false
+    }
+
+    fn acquire_body_budget(&mut self, bytes: usize, ttl: Duration) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if bytes > self.global_body_limit {
+            return false;
+        }
+        if try_acquire_global_bytes(&self.global_body_bytes, bytes, self.global_body_limit) {
+            self.cached_body_bytes += bytes;
+            return true;
+        }
+        while self.cached_body_bytes > 0 {
+            if !self.evict_one(ttl, EvictFilter::BodyOnly) {
+                break;
+            }
+            if try_acquire_global_bytes(&self.global_body_bytes, bytes, self.global_body_limit) {
+                self.cached_body_bytes += bytes;
+                return true;
+            }
         }
         false
     }
@@ -634,19 +727,34 @@ impl Cache {
         }
         let mut stored = file;
         if let Some(&slot_index) = self.entries.get(&key) {
-            let had_fd = self.slots[slot_index]
-                .as_ref()
-                .is_some_and(|slot| slot.value.file.is_some());
+            let (had_fd, old_body_len) =
+                self.slots[slot_index].as_ref().map_or((false, 0), |slot| {
+                    (
+                        slot.value.file.is_some(),
+                        slot.value.body.as_ref().map_or(0, Bytes::len),
+                    )
+                });
             if had_fd {
                 self.open_fds = self.open_fds.saturating_sub(1);
                 self.global_fds.fetch_sub(1, Ordering::AcqRel);
-                if let Some(slot) = self.slots[slot_index].as_mut() {
-                    // Temporarily clear FD ownership before potential eviction scan.
-                    slot.value = Arc::new(slot.value.without_fd());
-                }
+            }
+            if old_body_len > 0 {
+                self.cached_body_bytes = self.cached_body_bytes.saturating_sub(old_body_len);
+                self.global_body_bytes
+                    .fetch_sub(old_body_len, Ordering::AcqRel);
+            }
+            if (had_fd || old_body_len > 0)
+                && let Some(slot) = self.slots[slot_index].as_mut()
+            {
+                // Temporarily release FD and body ownership before potential eviction scans.
+                slot.value = Arc::new(slot.value.without_fd_and_body());
             }
             if stored.file.is_some() && !self.acquire_fd_slot(ttl, fd_capacity) {
                 stored = Arc::new(stored.without_fd());
+            }
+            let body_len = stored.body.as_ref().map_or(0, Bytes::len);
+            if body_len > 0 && !self.acquire_body_budget(body_len, ttl) {
+                stored = Arc::new(stored.without_body());
             }
             if let Some(&idx) = self.entries.get(&key)
                 && let Some(slot) = self.slots[idx].as_mut()
@@ -655,24 +763,30 @@ impl Cache {
                 slot.visited.store(true, Ordering::Relaxed);
                 return;
             }
-            // Key's slot was evicted during acquire_fd_slot; fall through to fresh insert.
+            // Key's slot was evicted during budget acquisition; refund and fall through to fresh insert.
             if stored.file.is_some() {
                 self.open_fds = self.open_fds.saturating_sub(1);
                 self.global_fds.fetch_sub(1, Ordering::AcqRel);
             }
-        }
-        let mut acquired_fd = false;
-        if stored.file.is_some() {
-            if self.acquire_fd_slot(ttl, fd_capacity) {
-                acquired_fd = true;
-            } else {
-                stored = Arc::new(stored.without_fd());
+            if let Some(body) = &stored.body {
+                let len = body.len();
+                if len > 0 {
+                    self.cached_body_bytes = self.cached_body_bytes.saturating_sub(len);
+                    self.global_body_bytes.fetch_sub(len, Ordering::AcqRel);
+                }
             }
         }
         while self.entries.len() >= capacity {
-            if !self.evict_one(ttl, false) {
+            if !self.evict_one(ttl, EvictFilter::Any) {
                 break;
             }
+        }
+        if stored.file.is_some() && !self.acquire_fd_slot(ttl, fd_capacity) {
+            stored = Arc::new(stored.without_fd());
+        }
+        let body_len = stored.body.as_ref().map_or(0, Bytes::len);
+        if body_len > 0 && !self.acquire_body_budget(body_len, ttl) {
+            stored = Arc::new(stored.without_body());
         }
         let slot = CacheSlot {
             key: key.clone(),
@@ -687,7 +801,6 @@ impl Cache {
             self.slots.push(Some(slot));
             idx
         };
-        let _ = acquired_fd;
         self.entries.insert(key, slot_index);
     }
 }
@@ -697,6 +810,52 @@ impl CachedFile {
         Self {
             file: None,
             body: self.body.clone(),
+            relative: self.relative.clone(),
+            length: self.length,
+            content_type: self.content_type.clone(),
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+            identity: FileIdentity {
+                length: self.identity.length,
+                modified: self.identity.modified,
+                #[cfg(unix)]
+                inode: self.identity.inode,
+            },
+            modified: self.modified,
+            redirect: self.redirect.clone(),
+            cache_key: self.cache_key.clone(),
+            response_header_prefix: self.response_header_prefix.clone(),
+            opened_at: self.opened_at,
+        }
+    }
+
+    fn without_body(&self) -> Self {
+        Self {
+            file: self.file.clone(),
+            body: None,
+            relative: self.relative.clone(),
+            length: self.length,
+            content_type: self.content_type.clone(),
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+            identity: FileIdentity {
+                length: self.identity.length,
+                modified: self.identity.modified,
+                #[cfg(unix)]
+                inode: self.identity.inode,
+            },
+            modified: self.modified,
+            redirect: self.redirect.clone(),
+            cache_key: self.cache_key.clone(),
+            response_header_prefix: self.response_header_prefix.clone(),
+            opened_at: self.opened_at,
+        }
+    }
+
+    fn without_fd_and_body(&self) -> Self {
+        Self {
+            file: None,
+            body: None,
             relative: self.relative.clone(),
             length: self.length,
             content_type: self.content_type.clone(),
@@ -1383,11 +1542,11 @@ impl ProtectedPaths {
 }
 
 fn component_eq_fs(a: &OsStr, b: &OsStr) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
+        if a == b {
+            return true;
+        }
         match (a.to_str(), b.to_str()) {
             (Some(a), Some(b)) if a.is_ascii() && b.is_ascii() => a.eq_ignore_ascii_case(b),
             (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
@@ -1396,7 +1555,7 @@ fn component_eq_fs(a: &OsStr, b: &OsStr) -> bool {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        false
+        a == b
     }
 }
 
@@ -2755,6 +2914,77 @@ mod tests {
             files.protected.contains_metadata(&new_meta),
             "recreated data_dir must still match contains_metadata after inode change"
         );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn caches_64k_and_128k_bodies_within_bounded_global_budget_and_refunds_on_drop() {
+        let root =
+            std::env::temp_dir().join(format!("raddy-static-body-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let data_64k = vec![b'A'; 64 * 1024];
+        let data_128k = vec![b'B'; 128 * 1024];
+        let data_192k = vec![b'C'; 192 * 1024];
+        std::fs::write(root.join("f64k.bin"), &data_64k).unwrap();
+        std::fs::write(root.join("f128k.bin"), &data_128k).unwrap();
+        std::fs::write(root.join("f192k.bin"), &data_192k).unwrap();
+
+        let cfg = config(root.clone(), 60);
+        let shared_budget = Arc::new(AtomicUsize::new(0));
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+        {
+            let mut cache = files.cache.write().unwrap();
+            cache.global_body_bytes = shared_budget.clone();
+            cache.global_body_limit = 160 * 1024;
+        }
+
+        // 64 KiB file fits inside MAX_CACHED_BODY (128 KiB) and 160 KiB budget, releasing FD.
+        let f64 = files.resolve("/f64k.bin").await.unwrap();
+        assert_eq!(f64.body.as_ref().map(Bytes::len), Some(64 * 1024));
+        assert!(f64.file.is_none());
+        assert_eq!(shared_budget.load(Ordering::Acquire), 64 * 1024);
+
+        // 128 KiB file exceeds remaining 96 KiB -> evicts 64 KiB cached body and fits in 160 KiB.
+        let f128 = files.resolve("/f128k.bin").await.unwrap();
+        assert_eq!(f128.body.as_ref().map(Bytes::len), Some(128 * 1024));
+        assert!(f128.file.is_none());
+        assert_eq!(shared_budget.load(Ordering::Acquire), 128 * 1024);
+
+        // 192 KiB file exceeds MAX_CACHED_BODY -> never cached in memory.
+        let f192 = files.resolve("/f192k.bin").await.unwrap();
+        assert!(f192.body.is_none());
+        assert_eq!(shared_budget.load(Ordering::Acquire), 128 * 1024);
+
+        // If external peer holds the entire budget, new <=128 KiB entries skip caching body
+        // instead of exceeding the global cap.
+        shared_budget.fetch_add(32 * 1024, Ordering::AcqRel);
+        // Now used == 160 KiB (128 KiB local + 32 KiB external).
+        // Evicting local 128 KiB leaves 128 KiB free so 64 KiB fits; if external uses all 160 KiB:
+        drop(files);
+        assert_eq!(
+            shared_budget.load(Ordering::Acquire),
+            32 * 1024,
+            "dropping StaticFiles/Cache must refund all local cached_body_bytes"
+        );
+
+        let files2 = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+        {
+            let mut cache = files2.cache.write().unwrap();
+            cache.global_body_bytes = shared_budget.clone();
+            cache.global_body_limit = 64 * 1024; // only 32 KiB remaining after external 32 KiB
+        }
+        let _ = files2.resolve("/f64k.bin").await.unwrap();
+        let cached = files2.resolve_cached("/f64k.bin").unwrap();
+        assert!(
+            cached.body.is_none(),
+            "cache must strip body when global budget cannot accommodate it"
+        );
+        assert_eq!(shared_budget.load(Ordering::Acquire), 32 * 1024);
+        drop(files2);
+        assert_eq!(shared_budget.load(Ordering::Acquire), 32 * 1024);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

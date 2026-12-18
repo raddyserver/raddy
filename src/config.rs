@@ -471,6 +471,11 @@ impl BlockingTelemetryConfig {
         if !self.enabled {
             return Ok(());
         }
+        if let Some(path) = &self.asn_db
+            && path.as_os_str().is_empty()
+        {
+            bail!("blocking_telemetry.asn_db must not be empty");
+        }
         if self.top_asns == 0 || self.top_asns > 1024 {
             bail!("blocking_telemetry.top_asns must be between 1 and 1024");
         }
@@ -1002,7 +1007,7 @@ impl SiteConfig {
     pub fn has_b6_to_b15_active(&self, config: &Config) -> bool {
         fn route_has_b6_to_b15(route: &crate::routes::HttpRoute) -> bool {
             match &route.action {
-                crate::routes::HttpAction::S3Decoy(_) => true,
+                crate::routes::HttpAction::S3Decoy(cfg) => cfg.enabled,
                 crate::routes::HttpAction::ReverseProxy { proxy, .. } => proxy.core_health.enabled,
                 crate::routes::HttpAction::Handle { routes, .. }
                 | crate::routes::HttpAction::Route { routes } => {
@@ -1011,7 +1016,8 @@ impl SiteConfig {
                 _ => false,
             }
         }
-        config.client_reports.enabled
+        config.blocking_telemetry.enabled
+            || config.client_reports.enabled
             || config.mesh.enabled
             || config.drr.enabled
             || config.probe_detector.enabled
@@ -1184,9 +1190,32 @@ impl CoreHealthConfig {
         if self.secret_paths.is_empty() {
             return true;
         }
+        let normalized_path = crate::server::normalize_match_path(path);
+        let path_lc = normalized_path.to_ascii_lowercase();
+        let trimmed_path = if path_lc.len() > 1 {
+            path_lc.trim_end_matches('/')
+        } else {
+            path_lc.as_str()
+        };
         self.secret_paths.iter().any(|prefix| {
             let prefix = prefix.trim();
-            !prefix.is_empty() && path.starts_with(prefix)
+            if prefix.is_empty() {
+                return false;
+            }
+            let normalized_prefix = crate::server::normalize_match_path(prefix);
+            let prefix_lc = normalized_prefix.to_ascii_lowercase();
+            let trimmed_prefix = if prefix_lc.len() > 1 {
+                prefix_lc.trim_end_matches('/')
+            } else {
+                prefix_lc.as_str()
+            };
+            if trimmed_prefix == "/" {
+                return trimmed_path.starts_with('/');
+            }
+            trimmed_path == trimmed_prefix
+                || trimmed_path
+                    .strip_prefix(trimmed_prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
         })
     }
 }
@@ -1589,11 +1618,14 @@ impl Config {
     }
 
     fn resolve_ip_set_paths(&mut self, base_dir: &Path) {
+        fn resolve_one(path: &mut PathBuf, base_dir: &Path) {
+            if !path.as_os_str().is_empty() && !path.is_absolute() {
+                *path = base_dir.join(&*path);
+            }
+        }
         fn resolve_list(paths: &mut [PathBuf], base_dir: &Path) {
             for path in paths {
-                if !path.is_absolute() {
-                    *path = base_dir.join(&*path);
-                }
+                resolve_one(path, base_dir);
             }
         }
         fn resolve_http_routes(routes: &mut [crate::routes::HttpRoute], base_dir: &Path) {
@@ -1617,10 +1649,8 @@ impl Config {
                         cfg.resolve_relative_paths(base_dir);
                     }
                     crate::routes::HttpAction::ReverseProxy { proxy, .. } => {
-                        if let Some(ca) = &mut proxy.tls_trusted_ca_certs
-                            && !ca.is_absolute()
-                        {
-                            *ca = base_dir.join(&*ca);
+                        if let Some(ca) = &mut proxy.tls_trusted_ca_certs {
+                            resolve_one(ca, base_dir);
                         }
                     }
                     _ => {}
@@ -1629,42 +1659,36 @@ impl Config {
         }
         resolve_list(&mut self.trusted_proxies_file, base_dir);
         for site in &mut self.sites {
-            if let Some(cert) = &mut site.certificate_file
-                && !cert.is_absolute()
-            {
-                *cert = base_dir.join(&*cert);
+            if let Some(cert) = &mut site.certificate_file {
+                resolve_one(cert, base_dir);
             }
-            if let Some(key) = &mut site.private_key_file
-                && !key.is_absolute()
-            {
-                *key = base_dir.join(&*key);
+            if let Some(key) = &mut site.private_key_file {
+                resolve_one(key, base_dir);
             }
             for pair in &mut site.certificates {
-                if !pair.certificate_file.is_absolute() {
-                    pair.certificate_file = base_dir.join(&pair.certificate_file);
-                }
-                if !pair.private_key_file.is_absolute() {
-                    pair.private_key_file = base_dir.join(&pair.private_key_file);
-                }
+                resolve_one(&mut pair.certificate_file, base_dir);
+                resolve_one(&mut pair.private_key_file, base_dir);
             }
-            if let Some(ca) = &mut site.proxy.tls_trusted_ca_certs
-                && !ca.is_absolute()
-            {
-                *ca = base_dir.join(&*ca);
+            if let Some(ca) = &mut site.proxy.tls_trusted_ca_certs {
+                resolve_one(ca, base_dir);
             }
             resolve_http_routes(&mut site.routes, base_dir);
             for err_route in &mut site.error_routes {
                 resolve_http_routes(&mut err_route.routes, base_dir);
             }
         }
-        if let Some(asn_db) = &mut self.blocking_telemetry.asn_db
-            && asn_db.is_relative()
-        {
-            *asn_db = base_dir.join(&*asn_db);
+        if let Some(asn_db) = &mut self.blocking_telemetry.asn_db {
+            resolve_one(asn_db, base_dir);
+        }
+        if let Some(upgrade_binary) = &mut self.upgrade_binary {
+            resolve_one(upgrade_binary, base_dir);
         }
         for stream in &mut self.streams {
             for route in &mut stream.routes {
                 resolve_list(&mut route.remote_ip_file, base_dir);
+                if let Some(ferrum_binary) = &mut route.bridge_probe.ferrum_binary {
+                    resolve_one(ferrum_binary, base_dir);
+                }
             }
         }
     }
@@ -1712,7 +1736,7 @@ impl Config {
 
     pub fn effective_server_header(&self) -> Option<&str> {
         match self.server_header.as_deref() {
-            Some("") | Some("off") => None,
+            Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => None,
             Some(value) => Some(value),
             None => match self.effective_http1_profile() {
                 Http1Profile::Default => None,
@@ -1723,7 +1747,7 @@ impl Config {
 
     pub fn effective_server_header_for_apply(&self) -> Option<&str> {
         match self.server_header.as_deref() {
-            Some("") | Some("off") => Some(""),
+            Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => Some(""),
             Some(value) => Some(value),
             None => match self.effective_http1_profile() {
                 Http1Profile::Default => None,
@@ -1837,6 +1861,9 @@ impl Config {
 
     pub(crate) fn record_ip_set_source_files(&mut self) {
         fn push_unique(files: &mut Vec<PathBuf>, path: &Path) {
+            if path.as_os_str().is_empty() {
+                return;
+            }
             let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
             if !files.contains(&resolved) {
                 files.push(resolved);
@@ -1895,10 +1922,19 @@ impl Config {
                 collect_http_routes(&mut extra, &err_route.routes);
             }
         }
+        if let Some(asn_db) = &self.blocking_telemetry.asn_db {
+            push_unique(&mut extra, asn_db);
+        }
+        if let Some(upgrade_binary) = &self.upgrade_binary {
+            push_unique(&mut extra, upgrade_binary);
+        }
         for stream in &self.streams {
             for route in &stream.routes {
                 for path in &route.remote_ip_file {
                     push_unique(&mut extra, path);
+                }
+                if let Some(ferrum_binary) = &route.bridge_probe.ferrum_binary {
+                    push_unique(&mut extra, ferrum_binary);
                 }
             }
         }
@@ -1929,14 +1965,18 @@ impl Config {
         {
             bail!("h2_max_frame_size must be between 16384 and 16777215 bytes");
         }
-        if self.client_header_timeout_secs == Some(0) {
-            bail!("client_header_timeout_secs must be greater than zero");
-        }
-        if self.keepalive_timeout_secs == Some(0) {
-            bail!("keepalive_timeout_secs must be greater than zero");
+        if let Some(value) = &self.server_header
+            && !value.is_empty()
+            && !value.eq_ignore_ascii_case("off")
+        {
+            http::HeaderValue::from_str(value)
+                .with_context(|| format!("invalid server_header value {value:?}"))?;
         }
         if self.upgrade_timeout_secs == 0 {
             bail!("upgrade_timeout_secs must be greater than zero");
+        }
+        if self.upgrade_drain_timeout_secs == 0 {
+            bail!("upgrade_drain_timeout_secs must be greater than zero");
         }
         if !self.tls_ciphers.is_empty() {
             resolve_tls_cipher_suites(&self.tls_ciphers)?;
@@ -2055,6 +2095,17 @@ impl Config {
             }
             if site.certificate_file.is_some() != site.private_key_file.is_some() {
                 bail!("sites[{index}] must set both certificate_file and private_key_file");
+            }
+            if site
+                .certificate_file
+                .as_ref()
+                .is_some_and(|p| p.as_os_str().is_empty())
+                || site
+                    .private_key_file
+                    .as_ref()
+                    .is_some_and(|p| p.as_os_str().is_empty())
+            {
+                bail!("sites[{index}] certificate_file and private_key_file must not be empty");
             }
             for (cert_index, pair) in site.certificates.iter().enumerate() {
                 if pair.certificate_file.as_os_str().is_empty()
@@ -2199,9 +2250,19 @@ impl Config {
                     bail!("streams[{index}] route health_rise and health_fall must be at least 1");
                 }
                 if let Some(path) = &route.health_http_path
-                    && (!path.starts_with('/') || path.contains(['\r', '\n', ' ']))
+                    && (!path.starts_with('/')
+                        || http::uri::PathAndQuery::try_from(path.as_str()).is_err())
                 {
-                    bail!("streams[{index}] route health_http_path must start with '/'");
+                    bail!(
+                        "streams[{index}] route health_http_path {path:?} must be a valid path starting with '/'"
+                    );
+                }
+                if let Some(sni) = &route.health_tls_sni
+                    && rustls::pki_types::ServerName::try_from(sni.as_str()).is_err()
+                {
+                    bail!(
+                        "streams[{index}] route health_tls_sni {sni:?} must be a valid TLS server name"
+                    );
                 }
                 if route
                     .health_expected_statuses
@@ -2446,7 +2507,12 @@ impl Config {
                         }
                         Ok(network)
                     })
-                    .collect::<Result<_>>()?;
+                    .collect::<Result<Vec<_>>>()?;
+                let ip_set = crate::ip_set::IpSet::from_cidrs(sources, &[])
+                    .context("invalid proxy_protocol_accept trusted sources")?;
+                if ip_set.contains_all() {
+                    bail!("proxy_protocol_accept cannot trust all addresses");
+                }
                 Ok((port, ProxyTrust { networks, direct_tls }))
             })
             .collect()
@@ -3983,5 +4049,119 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(empty_err.contains("empty cipher suite list"), "{empty_err}");
+    }
+
+    #[test]
+    fn high16_server_header_validation_and_case_insensitive_off() {
+        let mut cfg = Config {
+            sites: vec![SiteConfig {
+                hosts: vec!["example.test".to_owned()],
+                tls: false,
+                responses: vec![RespondConfig::default()],
+                ..Default::default()
+            }],
+            profile: ServerProfile::Nginx128Openssl3,
+            ..Default::default()
+        };
+
+        // CRLF injection in JSON server_header must be rejected by Config::validate().
+        cfg.server_header = Some("nginx\r\nX-Injected: 1".to_owned());
+        assert!(cfg.validate().is_err());
+
+        // Case-insensitive "OFF" disables Server header in both effective helpers.
+        cfg.server_header = Some("OFF".to_owned());
+        cfg.validate().unwrap();
+        assert_eq!(cfg.effective_server_header(), None);
+        assert_eq!(cfg.effective_server_header_for_apply(), Some(""));
+
+        cfg.server_header = Some("custom-edge".to_owned());
+        cfg.validate().unwrap();
+        assert_eq!(cfg.effective_server_header(), Some("custom-edge"));
+        assert_eq!(cfg.effective_server_header_for_apply(), Some("custom-edge"));
+    }
+
+    #[test]
+    fn high01_med04_med07_med25_config_validation_and_helpers() {
+        // HIGH-01 & MED-25: keepalive_timeout_secs = Some(0) and client_header_timeout_secs = Some(0)
+        // are allowed (representing `off`), while upgrade_drain_timeout_secs = 0 is rejected.
+        let mut cfg = Config {
+            sites: vec![SiteConfig {
+                hosts: vec!["example.test".to_owned()],
+                tls: false,
+                responses: vec![RespondConfig::default()],
+                ..Default::default()
+            }],
+            keepalive_timeout_secs: Some(0),
+            client_header_timeout_secs: Some(0),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.effective_keepalive_timeout(), Duration::ZERO);
+        assert_eq!(cfg.effective_client_header_timeout(), Duration::ZERO);
+
+        cfg.upgrade_drain_timeout_secs = 0;
+        assert!(cfg.validate().is_err());
+        cfg.upgrade_drain_timeout_secs = 30;
+
+        // MED-25: split /1 wildcard bypass in proxy_protocol_accept is rejected.
+        cfg.proxy_protocol_accept.insert(
+            cfg.http_addr.port(),
+            ProxyAccept::Required(vec!["0.0.0.0/1".to_owned(), "128.0.0.0/1".to_owned()]),
+        );
+        assert!(cfg.validate().is_err());
+        cfg.proxy_protocol_accept.clear();
+
+        // MED-25: empty path strings are not rewritten to base_dir and fail validation.
+        cfg.sites[0].tls = true;
+        cfg.sites[0].certificate_file = Some(PathBuf::new());
+        cfg.sites[0].private_key_file = Some(PathBuf::new());
+        cfg.resolve_ip_set_paths(Path::new("/tmp"));
+        assert!(
+            cfg.sites[0]
+                .certificate_file
+                .as_ref()
+                .unwrap()
+                .as_os_str()
+                .is_empty()
+        );
+        assert!(cfg.validate().is_err());
+        cfg.sites[0].tls = false;
+        cfg.sites[0].certificate_file = None;
+        cfg.sites[0].private_key_file = None;
+
+        // MED-25: asn_db, upgrade_binary, and ferrum_binary are recorded in source_files.
+        cfg.blocking_telemetry.asn_db = Some(PathBuf::from("/etc/raddy/asn.mmdb"));
+        cfg.upgrade_binary = Some(PathBuf::from("/usr/local/bin/raddy-next"));
+        cfg.record_ip_set_source_files();
+        assert!(cfg.source_files.iter().any(|p| p.ends_with("asn.mmdb")));
+        assert!(cfg.source_files.iter().any(|p| p.ends_with("raddy-next")));
+
+        // HIGH-15 & MED-07: disabled S3Decoy route does not mark site B6-B15 active,
+        // while blocking_telemetry.enabled does.
+        let s3_off = crate::s3_decoy::S3DecoyConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        cfg.sites[0].routes.push(crate::routes::HttpRoute {
+            matcher: crate::routes::RequestMatcher::default(),
+            action: crate::routes::HttpAction::S3Decoy(s3_off),
+        });
+        assert!(!cfg.sites[0].has_b6_to_b15_active(&cfg));
+        cfg.blocking_telemetry.enabled = true;
+        assert!(cfg.sites[0].has_b6_to_b15_active(&cfg));
+
+        // MED-04: CoreHealthConfig::matches_secret_path normalizes encoded/dot/case/slash variants.
+        let ch = CoreHealthConfig {
+            enabled: true,
+            secret_paths: vec!["/xhttp/".to_owned()],
+            ..Default::default()
+        };
+        assert!(ch.matches_secret_path("/xhttp"));
+        assert!(ch.matches_secret_path("//xhttp"));
+        assert!(ch.matches_secret_path("/./xhttp/sub"));
+        assert!(ch.matches_secret_path("/%78http/abc"));
+        assert!(ch.matches_secret_path("/XHTTP/abc"));
+        assert!(!ch.matches_secret_path("/xhttp-other"));
+        assert!(!ch.matches_secret_path("/public"));
     }
 }

@@ -857,6 +857,7 @@ impl Builder {
                         let canonical_target = match *target {
                             "waf" | "coraza_waf" => "waf",
                             "rate_limit" => "rate_limit",
+                            "access_log" => "access_log",
                             "header" => "header",
                             "rewrite" => "rewrite",
                             "try_files" => "try_files",
@@ -1004,10 +1005,9 @@ impl Builder {
                     if child.name.text == "tls"
                         || child.name.text == "xhttp_resumption"
                         || (child.name.text == "s3_decoy"
-                            && child
-                                .args
-                                .first()
-                                .is_none_or(|t| t.text == "on" || t.text == "off"))
+                            && child.args.first().is_none_or(|t| {
+                                matches!(t.text.as_str(), "on" | "off" | "true" | "false")
+                            }))
                     {
                         self.site_directive(child, &mut site, &mut false, explicit_http)?;
                     }
@@ -1284,10 +1284,9 @@ impl Builder {
                 || top
                     && (matches!(name, "tls" | "bind" | "handle_errors" | "xhttp_resumption")
                         || (name == "s3_decoy"
-                            && directive
-                                .args
-                                .first()
-                                .is_none_or(|t| t.text == "on" || t.text == "off")))
+                            && directive.args.first().is_none_or(|t| {
+                                matches!(t.text.as_str(), "on" | "off" | "true" | "false")
+                            })))
             {
                 continue;
             }
@@ -1483,7 +1482,11 @@ impl Builder {
                 "s3_decoy" => {
                     let mut sub = directive.clone();
                     sub.args = args.to_vec();
-                    HttpAction::S3Decoy(parse_s3_decoy(&sub)?)
+                    let cfg = parse_s3_decoy(&sub)?;
+                    if !cfg.enabled {
+                        continue;
+                    }
+                    HttpAction::S3Decoy(cfg)
                 }
                 "reverse_proxy" | "file_server" => {
                     let mut handler = SiteConfig::default();
@@ -2829,6 +2832,11 @@ fn parse_blocking_telemetry(directive: &Directive) -> Result<BlockingTelemetryCo
                 no_children(child)?;
                 cfg.stall_timeout_secs = duration_or_off_arg(child)?;
             }
+            "max_sni_labels" => {
+                no_children(child)?;
+                one_arg(child)?;
+                cfg.max_sni_labels = parse_number(child_args[0], &child.args[0])?;
+            }
             other => {
                 return Err(at(
                     &child.name,
@@ -3190,8 +3198,7 @@ fn parse_probe_detector(
             "sni_pair_window" | "sni_pair_window_ms" => {
                 no_children(child)?;
                 one_arg(child)?;
-                let ms = if child_args[0].ends_with("ms") {
-                    let trimmed = child_args[0].trim_end_matches("ms");
+                let ms = if let Some(trimmed) = child_args[0].strip_suffix("ms") {
                     parse_number(trimmed, &child.args[0])?
                 } else if child_args[0].ends_with('s') {
                     parse_duration_secs(child_args[0], &child.args[0])?.saturating_mul(1000)
@@ -3917,11 +3924,14 @@ fn parse_waf_block(directive: &Directive) -> Result<crate::waf::WafConfig> {
                 one_arg(child)?;
                 cfg.body_limit_action = match args[0] {
                     "reject" => WafBodyLimitAction::Reject,
+                    "process_partial" | "processpartial" => WafBodyLimitAction::ProcessPartial,
                     "skip" => WafBodyLimitAction::Skip,
                     other => {
                         return Err(at(
                             &child.args[0],
-                            format!("body_limit_action expects reject or skip, got {other:?}"),
+                            format!(
+                                "body_limit_action expects reject, process_partial, or skip, got {other:?}"
+                            ),
                         ));
                     }
                 };
@@ -4596,6 +4606,11 @@ fn needs_http_routes(directive: &Directive) -> bool {
             !token.quoted
                 && (token.text.starts_with('@') || name != "respond" && token.text.starts_with('/'))
         })
+        || name == "access_log"
+            && (directive.args.len() > 1
+                || directive.args.first().is_some_and(|token| {
+                    !token.quoted && (token.text.starts_with(['@', '/']) || token.text == "*")
+                }))
 }
 
 fn route_root(directive: &Directive, root: &mut PathBuf, used: &mut bool) -> Result<()> {
@@ -5177,7 +5192,7 @@ fn tcp_upstream(upstream: &str, token: &Token) -> Result<String> {
 
 fn resolve_source_path(token: &Token) -> PathBuf {
     let path = PathBuf::from(&token.text);
-    if path.is_absolute() {
+    if path.as_os_str().is_empty() || path.is_absolute() {
         return path;
     }
     if let Some(parent) = token.source.as_deref().and_then(|source| source.parent())

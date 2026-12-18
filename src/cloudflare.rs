@@ -257,7 +257,7 @@ impl Cloudflare {
         config.validate()?;
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(config.timeout)
+            .timeout(config.timeout.max(Duration::from_secs(1)))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(32)
             .tcp_keepalive(Duration::from_secs(60))
@@ -433,7 +433,8 @@ impl Cloudflare {
                         ));
                     }
                     let payload = api_record(record, zone);
-                    let update_path = format!("{path}/{}", encode_path_segment(&existing.id));
+                    let encoded_id = encode_path_segment(&existing.id)?;
+                    let update_path = format!("{path}/{encoded_id}");
                     let result: ApiResult<DnsRecord> = self
                         .request(Method::PATCH, &update_path, None, Some(payload), false)
                         .await?;
@@ -477,7 +478,8 @@ impl Cloudflare {
                 let zone = &zone;
                 let base_path = &base_path;
                 async move {
-                    let path = format!("{base_path}/{}", encode_path_segment(&existing.id));
+                    let encoded_id = encode_path_segment(&existing.id)?;
+                    let path = format!("{base_path}/{encoded_id}");
                     match self
                         .send_request::<serde_json::Value, ()>(
                             Method::DELETE,
@@ -734,7 +736,7 @@ impl Cloudflare {
         };
         let url = format!(
             "{}/{}",
-            self.config.api_base.trim_end_matches('/'),
+            self.config.api_base.trim().trim_end_matches('/'),
             path.trim_start_matches('/')
         );
         let idempotent = is_idempotent_method(&method);
@@ -877,8 +879,14 @@ async fn read_bounded_body(
     Ok(buf)
 }
 
-fn encode_path_segment(segment: &str) -> String {
-    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
+fn encode_path_segment(segment: &str) -> Result<String> {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(CloudflareError::InvalidResponse(format!(
+            "invalid Cloudflare identifier segment {segment:?}"
+        )));
+    }
+    Ok(utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string())
 }
 
 fn zone_records_path(zone_id: &str) -> Result<String> {
@@ -889,7 +897,7 @@ fn zone_records_path(zone_id: &str) -> Result<String> {
     }
     Ok(format!(
         "/zones/{}/dns_records",
-        encode_path_segment(zone_id)
+        encode_path_segment(zone_id)?
     ))
 }
 
@@ -2140,5 +2148,16 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn encode_path_segment_rejects_dot_segments() {
+        assert!(encode_path_segment(".").is_err());
+        assert!(encode_path_segment("..").is_err());
+        assert!(encode_path_segment(" .. ").is_err());
+        assert!(encode_path_segment("").is_err());
+        assert!(encode_path_segment("   ").is_err());
+        assert_eq!(encode_path_segment("z/1?a").unwrap(), "z%2F1%3Fa");
+        assert_eq!(encode_path_segment("abc123").unwrap(), "abc123");
     }
 }

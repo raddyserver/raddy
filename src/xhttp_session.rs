@@ -102,11 +102,16 @@ fn normalize_prefix(raw: &str) -> &str {
     trimmed.trim_end_matches('/')
 }
 
-/// Validates that a session ID is 1..=128 ASCII URL-safe characters.
+/// Minimum session ID length (16 URL-safe ASCII characters) to prevent trivial guessing/hijacking.
+pub const MIN_SESSION_ID_LEN: usize = 16;
+/// Maximum session ID length (128 URL-safe ASCII characters).
+pub const MAX_SESSION_ID_LEN: usize = 128;
+
+/// Validates that a session ID is 16..=128 ASCII URL-safe characters.
 #[inline]
 pub fn is_valid_session_id(id: &str) -> bool {
     let len = id.len();
-    if !(1..=128).contains(&len) {
+    if !(MIN_SESSION_ID_LEN..=MAX_SESSION_ID_LEN).contains(&len) {
         return false;
     }
     id.bytes()
@@ -499,15 +504,18 @@ pub struct XhttpSession {
     idle_timeout: Duration,
     per_session_ring_bytes: usize,
     total_ring_bytes: Arc<AtomicUsize>,
+    total_pending_packet_bytes: Arc<AtomicUsize>,
     max_total_ring_bytes: usize,
 }
 
 impl XhttpSession {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: String,
         per_session_ring_bytes: usize,
         max_total_ring_bytes: usize,
         total_ring_bytes: Arc<AtomicUsize>,
+        total_pending_packet_bytes: Arc<AtomicUsize>,
         uplink_tx: Option<mpsc::Sender<Bytes>>,
         idle_timeout: Duration,
         epoch: Instant,
@@ -552,6 +560,7 @@ impl XhttpSession {
             idle_timeout,
             per_session_ring_bytes,
             total_ring_bytes,
+            total_pending_packet_bytes,
             max_total_ring_bytes,
         }
     }
@@ -685,7 +694,7 @@ impl XhttpSession {
         if next_chunk_len == 0 || self.per_session_ring_bytes == 0 {
             return !self.downlink_closed.load(Ordering::Acquire);
         }
-        let needed = next_chunk_len.min(self.per_session_ring_bytes) as u64;
+        let raw_needed = next_chunk_len.min(self.per_session_ring_bytes) as u64;
 
         loop {
             let has_tcp_info = self
@@ -694,6 +703,14 @@ impl XhttpSession {
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
                 .is_some_and(|t| t.has_tcp_info);
+            // Under Linux TCP_INFO, compute_safe_client_cursor_floor holds up to 5/8 of the ring
+            // as RX/framing slack; cap effective needed wait threshold to 1/4 of the ring so
+            // large chunks cannot permanently deadlock when outq == 0.
+            let needed = if has_tcp_info && self.is_attached() {
+                raw_needed.min(((self.per_session_ring_bytes / 4).max(1)) as u64)
+            } else {
+                raw_needed
+            };
             let slice_wait = if has_tcp_info && self.is_attached() {
                 Duration::from_millis(20)
             } else {
@@ -822,8 +839,29 @@ impl XhttpSession {
     }
 
     pub fn close_uplink_sender(&self) {
-        let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
-        ul.upstream_tx.take();
+        let freed = {
+            let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
+            ul.upstream_tx.take();
+            ul.pending_packets.clear();
+            std::mem::take(&mut ul.pending_packet_bytes)
+        };
+        if freed > 0 {
+            self.total_pending_packet_bytes
+                .fetch_sub(freed, Ordering::AcqRel);
+        }
+    }
+
+    fn clear_pending_packets(&self) -> usize {
+        let freed = {
+            let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
+            ul.pending_packets.clear();
+            std::mem::take(&mut ul.pending_packet_bytes)
+        };
+        if freed > 0 {
+            self.total_pending_packet_bytes
+                .fetch_sub(freed, Ordering::AcqRel);
+        }
+        freed
     }
 
     /// Marks the session as stalled and supersedes the active downlink writer without
@@ -876,6 +914,9 @@ impl XhttpSession {
         }
         let waker = {
             let mut dl = self.downlink.lock().unwrap_or_else(|p| p.into_inner());
+            if self.downlink_closed.load(Ordering::Acquire) {
+                return;
+            }
             let before = dl.ring.buffered_bytes();
             let chunk_start = dl.ring.head_offset();
             dl.ring.push(chunk.clone());
@@ -953,11 +994,25 @@ impl XhttpSession {
     }
 
     fn close_downlink_session(&self) {
-        self.downlink_closed.store(true, Ordering::Release);
-        self.clear_ring();
+        let (waker, space_waker) = {
+            let mut dl = self.downlink.lock().unwrap_or_else(|p| p.into_inner());
+            self.downlink_closed.store(true, Ordering::Release);
+            let before = dl.ring.buffered_bytes();
+            let _ = dl.ring.clear();
+            let after = dl.ring.buffered_bytes();
+            adjust_atomic_bytes(&self.total_ring_bytes, before, after);
+            dl.live_tail.clear();
+            dl.upstream_eof = true;
+            self.has_space_waiter.store(false, Ordering::SeqCst);
+            (dl.waiter.take(), dl.space_waiter.take())
+        };
         self.close_uplink_sender();
-        self.finish_downlink();
-        self.wake_space_waiter();
+        if let Some(w) = waker {
+            w.wake();
+        }
+        if let Some(w) = space_waker {
+            w.wake();
+        }
     }
 
     fn evict_ring_at_least(&self, target_bytes: usize) -> usize {
@@ -974,6 +1029,7 @@ impl XhttpSession {
         let before = dl.ring.buffered_bytes();
         let freed = dl.ring.clear();
         let after = dl.ring.buffered_bytes();
+        dl.live_tail.clear();
         adjust_atomic_bytes(&self.total_ring_bytes, before, after);
         freed
     }
@@ -999,8 +1055,18 @@ impl XhttpSession {
         start_offset: u64,
         monitor: Option<Arc<crate::blocking_telemetry::TcpConnMonitor>>,
     ) -> std::result::Result<DownlinkResponse, XhttpError> {
-        let initial_chunks = {
-            let dl = self.downlink.lock().unwrap_or_else(|p| p.into_inner());
+        let track = monitor.map(|m| {
+            let (baseline_acked, _, _, has_tcp_info) = m.socket_counters_with_source();
+            DownlinkAckTrack {
+                monitor: m,
+                attach_offset: start_offset,
+                baseline_acked,
+                has_tcp_info,
+            }
+        });
+
+        let (initial_chunks, my_gen, prev_waker) = {
+            let mut dl = self.downlink.lock().unwrap_or_else(|p| p.into_inner());
             let base = dl.ring.base_offset();
             let head = dl.ring.head_offset();
             if start_offset < base {
@@ -1015,31 +1081,24 @@ impl XhttpSession {
                     head_offset: head,
                 });
             }
-            dl.ring
-                .read_from(start_offset)
-                .map_err(|b| XhttpError::OffsetEvicted {
-                    requested: start_offset,
-                    base_offset: b,
-                })?
+            let chunks =
+                dl.ring
+                    .read_from(start_offset)
+                    .map_err(|b| XhttpError::OffsetEvicted {
+                        requested: start_offset,
+                        base_offset: b,
+                    })?;
+
+            let my_gen = self.writer_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            self.stalled.store(false, Ordering::Release);
+            self.active_downlink_writers.fetch_add(1, Ordering::AcqRel);
+            self.client_cursor.store(start_offset, Ordering::SeqCst);
+            self.pulled_cursor.store(start_offset, Ordering::SeqCst);
+            dl.live_tail.clear();
+            let prev_waker = dl.waiter.take();
+            (chunks, my_gen, prev_waker)
         };
 
-        let my_gen = self.writer_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.stalled.store(false, Ordering::Release);
-        self.active_downlink_writers.fetch_add(1, Ordering::AcqRel);
-        if start_offset > 0 {
-            self.client_cursor.store(start_offset, Ordering::SeqCst);
-        }
-        self.pulled_cursor.store(start_offset, Ordering::SeqCst);
-
-        let track = monitor.map(|m| {
-            let (baseline_acked, _, _, has_tcp_info) = m.socket_counters_with_source();
-            DownlinkAckTrack {
-                monitor: m,
-                attach_offset: start_offset,
-                baseline_acked,
-                has_tcp_info,
-            }
-        });
         {
             let mut ack_guard = self
                 .downlink_ack_monitor
@@ -1050,11 +1109,6 @@ impl XhttpSession {
         self.touch();
 
         // Wake any previous wedged writer so it observes writer_gen != my_gen and exits cleanly.
-        let prev_waker = {
-            let mut dl = self.downlink.lock().unwrap_or_else(|p| p.into_inner());
-            dl.live_tail.clear();
-            dl.waiter.take()
-        };
         if let Some(w) = prev_waker {
             w.wake();
         }
@@ -1153,6 +1207,15 @@ impl XhttpSession {
                             acked: ul.upload_acked_bytes,
                         });
                     }
+                    if !try_reserve_exact_global_bytes(
+                        &self.total_pending_packet_bytes,
+                        self.max_total_ring_bytes,
+                        payload.len(),
+                    ) {
+                        return Err(XhttpError::PacketReorderWindowExceeded {
+                            acked: ul.upload_acked_bytes,
+                        });
+                    }
                     ul.pending_packet_bytes = ul.pending_packet_bytes.saturating_add(payload.len());
                     ul.pending_packets.insert(seq, payload);
                     (tx, Vec::new(), false, ul.upload_acked_bytes)
@@ -1161,11 +1224,17 @@ impl XhttpSession {
                 let mut ready = Vec::new();
                 ready.push(payload);
                 let mut next_seq = ul.next_expected_seq.saturating_add(1);
+                let mut flushed_pending_bytes = 0usize;
                 while let Some(next_payload) = ul.pending_packets.remove(&next_seq) {
-                    ul.pending_packet_bytes =
-                        ul.pending_packet_bytes.saturating_sub(next_payload.len());
+                    let nlen = next_payload.len();
+                    ul.pending_packet_bytes = ul.pending_packet_bytes.saturating_sub(nlen);
+                    flushed_pending_bytes = flushed_pending_bytes.saturating_add(nlen);
                     next_seq = next_seq.saturating_add(1);
                     ready.push(next_payload);
+                }
+                if flushed_pending_bytes > 0 {
+                    self.total_pending_packet_bytes
+                        .fetch_sub(flushed_pending_bytes, Ordering::AcqRel);
                 }
                 ul.next_expected_seq = next_seq;
                 (tx, ready, false, ul.upload_acked_bytes)
@@ -1216,6 +1285,14 @@ impl XhttpSession {
     }
 }
 
+impl Drop for XhttpSession {
+    fn drop(&mut self) {
+        self.downlink_closed.store(true, Ordering::Release);
+        self.clear_ring();
+        self.clear_pending_packets();
+    }
+}
+
 #[inline]
 fn compute_safe_client_cursor_floor(
     per_session_ring_bytes: usize,
@@ -1242,6 +1319,30 @@ fn adjust_atomic_bytes(total: &AtomicUsize, before: usize, after: usize) {
         total.fetch_add(after - before, Ordering::AcqRel);
     } else if before > after {
         total.fetch_sub(before - after, Ordering::AcqRel);
+    }
+}
+
+/// Atomically reserves exactly `want` bytes in `total` without exceeding `cap`.
+#[inline]
+fn try_reserve_exact_global_bytes(total: &AtomicUsize, cap: usize, want: usize) -> bool {
+    if want == 0 {
+        return true;
+    }
+    if want > cap {
+        return false;
+    }
+    let mut cur = total.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(want) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match total.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
     }
 }
 
@@ -1511,7 +1612,7 @@ impl UplinkWriterGuard {
         }
 
         let chunk_len = chunk.len() as u64;
-        let to_send = {
+        {
             let mut ul = self
                 .session
                 .uplink
@@ -1525,20 +1626,16 @@ impl UplinkWriterGuard {
             let chunk_end = self.cursor.saturating_add(chunk_len);
             if chunk_end <= current_ack {
                 self.cursor = chunk_end;
-                None
+                drop(permit);
             } else {
                 let skip = current_ack.saturating_sub(self.cursor) as usize;
                 let slice = if skip > 0 { chunk.slice(skip..) } else { chunk };
                 ul.upload_acked_bytes = ul.upload_acked_bytes.saturating_add(slice.len() as u64);
                 self.cursor = chunk_end;
-                Some(slice)
+                // Send under `self.uplink` mutex (O(1), non-blocking on pre-reserved permit)
+                // so a concurrent stream-up generation handover cannot reorder channel writes.
+                permit.send(slice);
             }
-        };
-
-        if let Some(bytes) = to_send {
-            permit.send(bytes);
-        } else {
-            drop(permit);
         }
         self.session.touch();
         Ok(true)
@@ -1609,6 +1706,7 @@ pub struct XhttpSessionManager {
     config: XhttpResumptionConfig,
     sessions: Mutex<HashMap<String, Arc<XhttpSession>>>,
     total_ring_bytes: Arc<AtomicUsize>,
+    total_pending_packet_bytes: Arc<AtomicUsize>,
     epoch: Instant,
     resumed_down_total: AtomicU64,
     resumed_up_total: AtomicU64,
@@ -1623,6 +1721,7 @@ impl XhttpSessionManager {
             config,
             sessions: Mutex::new(HashMap::new()),
             total_ring_bytes: Arc::new(AtomicUsize::new(0)),
+            total_pending_packet_bytes: Arc::new(AtomicUsize::new(0)),
             epoch: Instant::now(),
             resumed_down_total: AtomicU64::new(0),
             resumed_up_total: AtomicU64::new(0),
@@ -1630,6 +1729,10 @@ impl XhttpSessionManager {
             expired_evicted_total: AtomicU64::new(0),
             expired_upstream_closed_total: AtomicU64::new(0),
         }
+    }
+
+    pub fn total_pending_packet_bytes(&self) -> usize {
+        self.total_pending_packet_bytes.load(Ordering::Acquire)
     }
 
     pub fn config(&self) -> &XhttpResumptionConfig {
@@ -1696,6 +1799,7 @@ impl XhttpSessionManager {
             self.config.per_session_ring_bytes,
             self.config.max_total_ring_bytes,
             Arc::clone(&self.total_ring_bytes),
+            Arc::clone(&self.total_pending_packet_bytes),
             Some(tx),
             Duration::from_secs(self.config.session_idle_timeout_secs),
             self.epoch,
@@ -2123,11 +2227,12 @@ mod tests {
         );
 
         // Path extraction.
-        let p = extract_session_from_request("/xhttp", &headers, "/xhttp/sess-1_a.b~9").unwrap();
+        let p =
+            extract_session_from_request("/xhttp", &headers, "/xhttp/sess-1_a.b~9-abcdef").unwrap();
         assert_eq!(
             p,
             Some(ParsedXhttpTarget {
-                session_id: "sess-1_a.b~9".to_owned(),
+                session_id: "sess-1_a.b~9-abcdef".to_owned(),
                 seq: None,
                 from_header: false,
                 is_control: false,
@@ -2136,11 +2241,12 @@ mod tests {
 
         // Path extraction with packet-up seq and control query.
         let p =
-            extract_session_from_request("/xhttp/", &headers, "/xhttp/sess123/42?ctrl=1").unwrap();
+            extract_session_from_request("/xhttp/", &headers, "/xhttp/sess1234567890ab/42?ctrl=1")
+                .unwrap();
         assert_eq!(
             p,
             Some(ParsedXhttpTarget {
-                session_id: "sess123".to_owned(),
+                session_id: "sess1234567890ab".to_owned(),
                 seq: Some(42),
                 from_header: false,
                 is_control: true,
@@ -2148,28 +2254,48 @@ mod tests {
         );
 
         // Header precedence.
-        headers.insert(HEADER_SESSION, HeaderValue::from_static("hdr-session-77"));
-        let p = extract_session_from_request("/xhttp", &headers, "/xhttp/path-id/7").unwrap();
+        headers.insert(HEADER_SESSION, HeaderValue::from_static("hdr-session-7700"));
+        let p =
+            extract_session_from_request("/xhttp", &headers, "/xhttp/path-id-01234567/7").unwrap();
         assert_eq!(
             p,
             Some(ParsedXhttpTarget {
-                session_id: "hdr-session-77".to_owned(),
+                session_id: "hdr-session-7700".to_owned(),
                 seq: Some(7),
                 from_header: true,
                 is_control: false,
             })
         );
 
+        // Short / weak session IDs (< MIN_SESSION_ID_LEN) must be rejected (HIGH-05).
+        headers.clear();
+        for short_id in ["a", "1", "s1", "short-15-chars!"] {
+            assert!(!is_valid_session_id(short_id));
+        }
+        assert_eq!(
+            extract_session_from_request("/xhttp", &headers, "/xhttp/s1"),
+            Err(XhttpError::InvalidSessionId)
+        );
+        assert_eq!(
+            extract_session_from_request("/xhttp", &headers, "/xhttp/123456789012345"),
+            Err(XhttpError::InvalidSessionId)
+        );
+        assert!(is_valid_session_id("1234567890123456"));
+        assert!(is_valid_session_id("550e8400-e29b-41d4-a716-446655440000"));
+
         // Invalid session IDs (>128 chars or invalid chars).
         let long_id = "a".repeat(129);
         headers.insert(HEADER_SESSION, HeaderValue::from_str(&long_id).unwrap());
         assert_eq!(
-            extract_session_from_request("/xhttp", &headers, "/xhttp/ok"),
+            extract_session_from_request("/xhttp", &headers, "/xhttp/valid-session-0001"),
             Err(XhttpError::InvalidSessionId)
         );
-        headers.insert(HEADER_SESSION, HeaderValue::from_static("bad space"));
+        headers.insert(
+            HEADER_SESSION,
+            HeaderValue::from_static("bad space session-id"),
+        );
         assert_eq!(
-            extract_session_from_request("/xhttp", &headers, "/xhttp/ok"),
+            extract_session_from_request("/xhttp", &headers, "/xhttp/valid-session-0001"),
             Err(XhttpError::InvalidSessionId)
         );
 
@@ -2203,13 +2329,14 @@ mod tests {
             ..Default::default()
         }));
 
-        let (sess, _rx) = mgr.create_session("s1").unwrap();
-        let mut resp = mgr.open_downlink("s1", None).unwrap();
+        let sid = "session-test-0001";
+        let (sess, _rx) = mgr.create_session(sid).unwrap();
+        let mut resp = mgr.open_downlink(sid, None).unwrap();
         assert_eq!(resp.status, StatusCode::OK);
-        assert_eq!(resp.headers.get(HEADER_SESSION).unwrap(), "s1");
+        assert_eq!(resp.headers.get(HEADER_SESSION).unwrap(), sid);
         assert_eq!(resp.headers.get(HEADER_OFFSET).unwrap(), "0");
 
-        assert!(mgr.push_downlink_chunk("s1", Bytes::from_static(b"hello-")));
+        assert!(mgr.push_downlink_chunk(sid, Bytes::from_static(b"hello-")));
         let first = resp
             .body
             .frame()
@@ -2222,12 +2349,12 @@ mod tests {
 
         // Push more data while client TCP drops before reading it.
         drop(resp);
-        assert!(mgr.push_downlink_chunk("s1", Bytes::from_static(b"world-")));
+        assert!(mgr.push_downlink_chunk(sid, Bytes::from_static(b"world-")));
 
         // Resume via Range at offset 6.
         let resume_resp = mgr
             .open_downlink(
-                "s1",
+                sid,
                 Some(ResumeOffset {
                     offset: 6,
                     is_range: true,
@@ -2242,7 +2369,7 @@ mod tests {
         let sess2 = Arc::clone(&sess);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(15)).await;
-            mgr2.push_downlink_chunk("s1", Bytes::from_static(b"tail!"));
+            mgr2.push_downlink_chunk(sid, Bytes::from_static(b"tail!"));
             sess2.finish_downlink();
         });
 
@@ -2262,18 +2389,20 @@ mod tests {
             ..Default::default()
         }));
 
-        mgr.create_session("s1").unwrap();
-        mgr.create_session("s2").unwrap();
+        let s1 = "session-ring-0001";
+        let s2 = "session-ring-0002";
+        mgr.create_session(s1).unwrap();
+        mgr.create_session(s2).unwrap();
 
         // Push 90 bytes into s1, then 90 bytes into s2 (exceeds 150 global cap -> evicts s1).
-        mgr.push_downlink_chunk("s1", Bytes::from(vec![b'a'; 90]));
-        mgr.push_downlink_chunk("s2", Bytes::from(vec![b'b'; 90]));
+        mgr.push_downlink_chunk(s1, Bytes::from(vec![b'a'; 90]));
+        mgr.push_downlink_chunk(s2, Bytes::from(vec![b'b'; 90]));
         assert!(mgr.metrics_snapshot().ring_bytes <= 150);
 
         // Requesting offset 0 on s1 must return 410 Gone with base_offset > 0.
         let err = mgr
             .open_downlink(
-                "s1",
+                s1,
                 Some(ResumeOffset {
                     offset: 0,
                     is_range: false,
@@ -2290,13 +2419,13 @@ mod tests {
         ));
 
         // Exceeding per-session cap on s2 evicts front of s2.
-        mgr.push_downlink_chunk("s2", Bytes::from(vec![b'c'; 60]));
-        let (base, head) = mgr.get_session("s2").unwrap().downlink_offsets();
+        mgr.push_downlink_chunk(s2, Bytes::from(vec![b'c'; 60]));
+        let (base, head) = mgr.get_session(s2).unwrap().downlink_offsets();
         assert_eq!(head, 150);
         assert!(base >= 50);
         let err = mgr
             .open_downlink(
-                "s2",
+                s2,
                 Some(ResumeOffset {
                     offset: 10,
                     is_range: false,
@@ -2312,10 +2441,11 @@ mod tests {
             enabled: true,
             ..Default::default()
         }));
-        let (_sess, mut rx) = mgr.create_session("up1").unwrap();
+        let sid = "uplink-session-01";
+        let (_sess, mut rx) = mgr.create_session(sid).unwrap();
 
         // Initial stream-up writes 10 bytes.
-        let mut g1 = mgr.open_stream_up("up1", Some(0)).unwrap();
+        let mut g1 = mgr.open_stream_up(sid, Some(0)).unwrap();
         assert!(!g1.is_resumed());
         assert!(
             g1.write_chunk(Bytes::from_static(b"0123456789"))
@@ -2326,7 +2456,7 @@ mod tests {
         drop(g1);
 
         // Gap offset > acked (11 > 10) -> 409 Conflict.
-        let err = mgr.open_stream_up("up1", Some(11)).err().unwrap();
+        let err = mgr.open_stream_up(sid, Some(11)).err().unwrap();
         assert_eq!(err.status_code(), StatusCode::CONFLICT);
         assert_eq!(
             err,
@@ -2337,7 +2467,7 @@ mod tests {
         );
 
         // Overlapping retry offset < acked (4 < 10) -> skips 6 bytes and forwards "ABCDEF".
-        let mut g2 = mgr.open_stream_up("up1", Some(4)).unwrap();
+        let mut g2 = mgr.open_stream_up(sid, Some(4)).unwrap();
         assert!(g2.is_resumed());
         assert!(g2.write_chunk(Bytes::from_static(b"4567")).await.unwrap());
         assert!(
@@ -2349,7 +2479,7 @@ mod tests {
         assert_eq!(g2.ack_headers().get(HEADER_ACK).unwrap(), "16");
         drop(g2);
 
-        mgr.get_session("up1").unwrap().close_uplink_sender();
+        mgr.get_session(sid).unwrap().close_uplink_sender();
         let mut collected = Vec::new();
         while let Some(c) = rx.recv().await {
             collected.extend_from_slice(&c);
@@ -2364,42 +2494,45 @@ mod tests {
             enabled: true,
             ..Default::default()
         }));
-        let (_sess, mut rx) = mgr.create_session("pkt1").unwrap();
+        let sid = "packet-session-01";
+        let (_sess, mut rx) = mgr.create_session(sid).unwrap();
 
         // Out-of-order seq 2 then seq 1, duplicate seq 1, then seq 0 flushes all three in order.
         let o2 = mgr
-            .handle_packet_up("pkt1", 2, Bytes::from_static(b"-two"))
+            .handle_packet_up(sid, 2, Bytes::from_static(b"-two"))
             .await
             .unwrap();
         assert_eq!(o2.ack_bytes, 0);
 
         let o1 = mgr
-            .handle_packet_up("pkt1", 1, Bytes::from_static(b"-one"))
+            .handle_packet_up(sid, 1, Bytes::from_static(b"-one"))
             .await
             .unwrap();
         assert_eq!(o1.ack_bytes, 0);
+        assert_eq!(mgr.total_pending_packet_bytes(), 8);
 
         let o1_dup = mgr
-            .handle_packet_up("pkt1", 1, Bytes::from_static(b"-dup"))
+            .handle_packet_up(sid, 1, Bytes::from_static(b"-dup"))
             .await
             .unwrap();
         assert_eq!(o1_dup.ack_bytes, 0);
 
         let o0 = mgr
-            .handle_packet_up("pkt1", 0, Bytes::from_static(b"zero"))
+            .handle_packet_up(sid, 0, Bytes::from_static(b"zero"))
             .await
             .unwrap();
         assert_eq!(o0.ack_bytes, 12);
+        assert_eq!(mgr.total_pending_packet_bytes(), 0);
 
         // Duplicate seq 0 after flush -> deduplicated, ack stays 12.
         let o0_dup = mgr
-            .handle_packet_up("pkt1", 0, Bytes::from_static(b"again"))
+            .handle_packet_up(sid, 0, Bytes::from_static(b"again"))
             .await
             .unwrap();
         assert!(o0_dup.duplicate);
         assert_eq!(o0_dup.ack_bytes, 12);
 
-        mgr.get_session("pkt1").unwrap().close_uplink_sender();
+        mgr.get_session(sid).unwrap().close_uplink_sender();
         let mut collected = Vec::new();
         while let Some(c) = rx.recv().await {
             collected.extend_from_slice(&c);
@@ -2413,13 +2546,14 @@ mod tests {
             enabled: true,
             ..Default::default()
         }));
-        let (sess, _rx) = mgr.create_session("gen1").unwrap();
+        let sid = "gen-session-00001";
+        let (sess, _rx) = mgr.create_session(sid).unwrap();
 
-        let old_resp = mgr.open_downlink("gen1", None).unwrap();
+        let old_resp = mgr.open_downlink(sid, None).unwrap();
         let old_gen = old_resp.body.generation();
 
         // Simulate TCP_INFO stall detection detaching wedged downlink writer.
-        assert!(mgr.mark_stalled("gen1"));
+        assert!(mgr.mark_stalled(sid));
         assert!(sess.is_stalled());
 
         // Control request sees X-Raddy-Reconnect: 1.
@@ -2432,9 +2566,9 @@ mod tests {
         assert_ne!(sess.writer_gen.load(Ordering::Acquire), old_gen);
 
         // New client connection attaches and clears stalled flag, receiving new upstream chunks.
-        let mut new_resp = mgr.open_downlink("gen1", None).unwrap();
+        let mut new_resp = mgr.open_downlink(sid, None).unwrap();
         assert!(!sess.is_stalled());
-        assert!(mgr.push_downlink_chunk("gen1", Bytes::from_static(b"recovered")));
+        assert!(mgr.push_downlink_chunk(sid, Bytes::from_static(b"recovered")));
         let data = new_resp
             .body
             .frame()
@@ -2446,8 +2580,8 @@ mod tests {
         assert_eq!(&data[..], b"recovered");
 
         // Uplink generation handover also supersedes old writer cleanly.
-        let mut u1 = mgr.open_stream_up("gen1", Some(0)).unwrap();
-        let mut u2 = mgr.open_stream_up("gen1", Some(0)).unwrap();
+        let mut u1 = mgr.open_stream_up(sid, Some(0)).unwrap();
+        let mut u2 = mgr.open_stream_up(sid, Some(0)).unwrap();
         assert!(u1.is_superseded());
         assert!(!u1.write_chunk(Bytes::from_static(b"stale")).await.unwrap());
         assert!(u2.write_chunk(Bytes::from_static(b"fresh")).await.unwrap());
@@ -2462,9 +2596,11 @@ mod tests {
             ..Default::default()
         }));
 
-        mgr.create_session("idle_sess").unwrap();
-        mgr.create_session("held_sess").unwrap();
-        mgr.set_hold_for_restart("held_sess", true, Duration::from_secs(15));
+        let idle_sid = "idle_session_0001";
+        let held_sid = "held_session_0001";
+        mgr.create_session(idle_sid).unwrap();
+        mgr.create_session(held_sid).unwrap();
+        mgr.set_hold_for_restart(held_sid, true, Duration::from_secs(15));
 
         let now = Instant::now();
         // Before timeout -> 0 reaped.
@@ -2472,12 +2608,12 @@ mod tests {
 
         // Past 5s timeout -> idle_sess reaped, held_sess preserved while within 15s grace.
         assert_eq!(mgr.reap_expired_at(now + Duration::from_secs(6)), 1);
-        assert!(mgr.get_session("idle_sess").is_none());
-        assert!(mgr.get_session("held_sess").is_some());
+        assert!(mgr.get_session(idle_sid).is_none());
+        assert!(mgr.get_session(held_sid).is_some());
 
         // Past 15s grace -> held_sess reaped as idle.
         assert_eq!(mgr.reap_expired_at(now + Duration::from_secs(20)), 1);
-        assert!(mgr.get_session("held_sess").is_none());
+        assert!(mgr.get_session(held_sid).is_none());
 
         let mut prom = String::new();
         mgr.render_prometheus(&mut prom);
@@ -2495,7 +2631,8 @@ mod tests {
             max_total_ring_bytes: 16 * 1024 * 1024,
             ..Default::default()
         }));
-        let (sess, _rx) = mgr.create_session("big-xfer").unwrap();
+        let sid = "big-xfer-session1";
+        let (sess, _rx) = mgr.create_session(sid).unwrap();
 
         let expected: Vec<u8> = (0..total_bytes).map(|i| (i % 251) as u8).collect();
         let expected_clone = expected.clone();
@@ -2504,7 +2641,7 @@ mod tests {
         let producer = tokio::spawn(async move {
             let chunk_size = 32 * 1024;
             for chunk in expected_clone.chunks(chunk_size) {
-                assert!(mgr_prod.push_downlink_chunk("big-xfer", Bytes::copy_from_slice(chunk)));
+                assert!(mgr_prod.push_downlink_chunk(sid, Bytes::copy_from_slice(chunk)));
                 tokio::task::yield_now().await;
             }
             sess_prod.finish_downlink();
@@ -2522,7 +2659,7 @@ mod tests {
                     is_range: false,
                 })
             };
-            let mut resp = mgr.open_downlink("big-xfer", resume).unwrap();
+            let mut resp = mgr.open_downlink(sid, resume).unwrap();
             let mut bytes_this_conn = 0usize;
             while let Some(frame) = resp.body.frame().await {
                 let data = frame.unwrap().into_data().unwrap();
@@ -2551,9 +2688,10 @@ mod tests {
         }));
 
         // POST-before-GET creates session without claiming downlink start.
-        let (sess, _rx) = mgr.get_or_create_session("post-first").unwrap();
+        let sid = "post-first-sess01";
+        let (sess, _rx) = mgr.get_or_create_session(sid).unwrap();
         assert!(!sess.is_downlink_started());
-        let mut up = mgr.open_stream_up("post-first", Some(0)).unwrap();
+        let mut up = mgr.open_stream_up(sid, Some(0)).unwrap();
         assert!(up.write_chunk(Bytes::from_static(b"hello")).await.unwrap());
         drop(up);
 
@@ -2568,21 +2706,21 @@ mod tests {
         assert!(sess.is_downlink_started());
 
         // Generation-guarded stall marking ignores stale socket generation.
-        let r1 = mgr.open_downlink("post-first", None).unwrap();
+        let r1 = mgr.open_downlink(sid, None).unwrap();
         let gen1 = r1.body.generation();
-        let mut r2 = mgr.open_downlink("post-first", None).unwrap();
+        let mut r2 = mgr.open_downlink(sid, None).unwrap();
         let gen2 = r2.body.generation();
         assert_ne!(gen1, gen2);
 
         // Stale gen1 must NOT mark the new healthy r2 stalled.
-        assert!(!mgr.mark_stalled_if_gen("post-first", gen1));
+        assert!(!mgr.mark_stalled_if_gen(sid, gen1));
         assert!(!sess.is_stalled());
-        assert!(mgr.push_downlink_chunk("post-first", Bytes::from_static(b"alive")));
+        assert!(mgr.push_downlink_chunk(sid, Bytes::from_static(b"alive")));
         let data = r2.body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(&data[..], b"alive");
 
         // Matching gen2 marks stalled and detaches r2.
-        assert!(mgr.mark_stalled_if_gen("post-first", gen2));
+        assert!(mgr.mark_stalled_if_gen(sid, gen2));
         assert!(sess.is_stalled());
         assert!(r2.body.frame().await.is_none());
     }
@@ -2597,9 +2735,10 @@ mod tests {
             ..Default::default()
         }));
 
-        let (sess, _rx) = mgr.create_session("bp-1").unwrap();
+        let bp_sid = "backpressure-0001";
+        let (sess, _rx) = mgr.create_session(bp_sid).unwrap();
         assert!(sess.wait_for_ring_space(1024).await);
-        assert!(mgr.push_downlink_chunk("bp-1", Bytes::from(vec![0xaa; 1024])));
+        assert!(mgr.push_downlink_chunk(bp_sid, Bytes::from(vec![0xaa; 1024])));
 
         // Ring is now full ahead of client_cursor (0); wait_for_ring_space must block!
         let sess_wait = Arc::clone(&sess);
@@ -2612,7 +2751,7 @@ mod tests {
         );
 
         // Client attaches and reads 1024 bytes -> advances client_cursor -> wakes upstream.
-        let mut resp = mgr.open_downlink("bp-1", None).unwrap();
+        let mut resp = mgr.open_downlink(bp_sid, None).unwrap();
         let frame = resp
             .body
             .frame()
@@ -2630,7 +2769,7 @@ mod tests {
         );
 
         // Next chunk fits without evicting any unread byte.
-        assert!(mgr.push_downlink_chunk("bp-1", Bytes::from(vec![0xbb; 512])));
+        assert!(mgr.push_downlink_chunk(bp_sid, Bytes::from(vec![0xbb; 512])));
         sess.finish_downlink();
         let frame2 = resp
             .body
@@ -2646,7 +2785,7 @@ mod tests {
         // Concurrent pushes across 8 sessions never overshoot max_total_ring_bytes (2048).
         let mut pushers = Vec::new();
         for i in 0..8usize {
-            let sid = format!("conc-{i}");
+            let sid = format!("concurrent-sess-{i:02}");
             mgr.create_session(&sid).unwrap();
             let m = Arc::clone(&mgr);
             pushers.push(tokio::spawn(async move {
@@ -2663,12 +2802,13 @@ mod tests {
         assert!(mgr.metrics_snapshot().ring_bytes <= 2048);
 
         // Closing session wakes any parked wait_for_ring_space with false.
-        let (sess_close, _rx2) = mgr.create_session("close-bp").unwrap();
-        mgr.push_downlink_chunk("close-bp", Bytes::from(vec![1u8; 1024]));
+        let close_sid = "close-bp-sess0001";
+        let (sess_close, _rx2) = mgr.create_session(close_sid).unwrap();
+        mgr.push_downlink_chunk(close_sid, Bytes::from(vec![1u8; 1024]));
         let s_c = Arc::clone(&sess_close);
         let parked = tokio::spawn(async move { s_c.wait_for_ring_space(256).await });
         tokio::time::sleep(Duration::from_millis(15)).await;
-        assert!(mgr.close_session("close-bp", ExpireReason::Idle));
+        assert!(mgr.close_session(close_sid, ExpireReason::Idle));
         assert!(!parked.await.unwrap());
     }
 
@@ -2682,7 +2822,8 @@ mod tests {
             ..Default::default()
         }));
 
-        let (sess, _rx) = mgr.create_session("mon-1").unwrap();
+        let mon_sid = "monitor-sess-0001";
+        let (sess, _rx) = mgr.create_session(mon_sid).unwrap();
         let monitor = crate::blocking_telemetry::TcpConnMonitor::new_detached(
             "192.0.2.10".parse().unwrap(),
             "127.0.0.1:443".to_owned(),
@@ -2690,7 +2831,7 @@ mod tests {
 
         // Buffer 1024 bytes (full ring) and wait_for_ring_space blocks until consumer reads.
         assert!(sess.wait_for_ring_space(1024).await);
-        assert!(mgr.push_downlink_chunk("mon-1", Bytes::from(vec![0xab; 1024])));
+        assert!(mgr.push_downlink_chunk(mon_sid, Bytes::from(vec![0xab; 1024])));
         let s_wait = Arc::clone(&sess);
         let waiter = tokio::spawn(async move { s_wait.wait_for_ring_space(512).await });
 
@@ -2698,7 +2839,7 @@ mod tests {
         assert!(!waiter.is_finished());
 
         let mut resp = mgr
-            .open_downlink_with_monitor("mon-1", 0, Some(Arc::clone(&monitor)))
+            .open_downlink_with_monitor(mon_sid, 0, Some(Arc::clone(&monitor)))
             .unwrap();
         assert_eq!(sess.pulled_cursor(), 0);
         let frame = resp
@@ -2774,11 +2915,10 @@ mod tests {
             max_total_ring_bytes: 16384,
             ..Default::default()
         }));
-        let (sess, _rx) = mgr.create_session("resume-reset").unwrap();
-        assert!(mgr.push_downlink_chunk("resume-reset", Bytes::from(vec![0x33; 2048])));
-        let mut r1 = mgr
-            .open_downlink_with_monitor("resume-reset", 0, None)
-            .unwrap();
+        let reset_sid = "resume-reset-0001";
+        let (sess, _rx) = mgr.create_session(reset_sid).unwrap();
+        assert!(mgr.push_downlink_chunk(reset_sid, Bytes::from(vec![0x33; 2048])));
+        let mut r1 = mgr.open_downlink_with_monitor(reset_sid, 0, None).unwrap();
         let _ = r1.body.frame().await.unwrap().unwrap();
         assert_eq!(sess.client_cursor(), 2048);
         drop(r1);
@@ -2786,5 +2926,78 @@ mod tests {
         // Client actually only received 1024 bytes before TCP drop and resumes at 1024.
         let _r2 = sess.attach_downlink_with_monitor(1024, None).unwrap();
         assert_eq!(sess.client_cursor(), 1024);
+        // Re-attaching at start_offset == 0 also resets client_cursor to 0.
+        let _r3 = sess.attach_downlink_with_monitor(0, None).unwrap();
+        assert_eq!(sess.client_cursor(), 0);
+    }
+
+    #[tokio::test]
+    async fn closed_session_push_does_not_leak_ring_bytes_and_packet_up_enforces_global_cap() {
+        // HIGH-03: pushing into an already-closed session must not leak total_ring_bytes.
+        let mgr = Arc::new(XhttpSessionManager::new(XhttpResumptionConfig {
+            enabled: true,
+            per_session_ring_bytes: 1024,
+            max_total_ring_bytes: 2048,
+            ..Default::default()
+        }));
+        let sid_a = "leak-check-sess-01";
+        let (sess_a, _rx_a) = mgr.create_session(sid_a).unwrap();
+        assert!(mgr.push_downlink_chunk(sid_a, Bytes::from(vec![0x55; 512])));
+        assert_eq!(mgr.metrics_snapshot().ring_bytes, 512);
+
+        // Simulate close_session racing between get_session and push_downlink_chunk_local.
+        assert!(mgr.close_session(sid_a, ExpireReason::Idle));
+        assert_eq!(mgr.metrics_snapshot().ring_bytes, 0);
+        sess_a.push_downlink_chunk_local(Bytes::from(vec![0x66; 512]));
+        drop(sess_a);
+        assert_eq!(
+            mgr.metrics_snapshot().ring_bytes,
+            0,
+            "ring_bytes must stay 0 after closed session push + drop"
+        );
+
+        // HIGH-04: pending packet-up reorder buffers are bounded globally by max_total_ring_bytes
+        // and refunded cleanly on flush, close, and Drop.
+        let sid_b = "packet-cap-sess-01";
+        let sid_c = "packet-cap-sess-02";
+        let sid_d = "packet-cap-sess-03";
+        let (_sb, _rxb) = mgr.create_session(sid_b).unwrap();
+        let (_sc, _rxc) = mgr.create_session(sid_c).unwrap();
+        let (_sd, _rxd) = mgr.create_session(sid_d).unwrap();
+
+        mgr.handle_packet_up(sid_b, 1, Bytes::from(vec![1u8; 1024]))
+            .await
+            .unwrap();
+        mgr.handle_packet_up(sid_c, 1, Bytes::from(vec![2u8; 1024]))
+            .await
+            .unwrap();
+        assert_eq!(mgr.total_pending_packet_bytes(), 2048);
+
+        // Third session's out-of-order packet exceeds global cap (2048) -> rejected!
+        let err = mgr
+            .handle_packet_up(sid_d, 1, Bytes::from(vec![3u8; 64]))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            XhttpError::PacketReorderWindowExceeded { .. }
+        ));
+        assert_eq!(mgr.total_pending_packet_bytes(), 2048);
+
+        // Closing sid_b refunds its 1024 pending bytes so sid_d can now enqueue.
+        assert!(mgr.close_session(sid_b, ExpireReason::Idle));
+        assert_eq!(mgr.total_pending_packet_bytes(), 1024);
+        mgr.handle_packet_up(sid_d, 1, Bytes::from(vec![3u8; 64]))
+            .await
+            .unwrap();
+        assert_eq!(mgr.total_pending_packet_bytes(), 1088);
+
+        // Flushing sid_c refunds its 1024 bytes; closing sid_d refunds the remaining 64.
+        mgr.handle_packet_up(sid_c, 0, Bytes::from_static(b"hdr"))
+            .await
+            .unwrap();
+        assert_eq!(mgr.total_pending_packet_bytes(), 64);
+        assert!(mgr.close_session(sid_d, ExpireReason::Idle));
+        assert_eq!(mgr.total_pending_packet_bytes(), 0);
     }
 }

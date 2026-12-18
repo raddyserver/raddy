@@ -3018,3 +3018,117 @@ tls://cdn.example.test:9443 {
     // Missing sni in bridge_probe must be rejected.
     assert!(parse("tls://a:9443 {\n proxy 127.0.0.1:443 {\n bridge_probe on\n }\n}").is_err());
 }
+
+#[test]
+fn high01_keepalive_timeout_and_client_header_timeout_off_validate() {
+    let cfg = parse(
+        r#"
+{
+    auto_https off
+    keepalive_timeout off
+    client_header_timeout off
+}
+http://ws.example.test:8080 {
+    respond ok
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.keepalive_timeout_secs, Some(0));
+    assert_eq!(cfg.client_header_timeout_secs, Some(0));
+    assert_eq!(cfg.effective_keepalive_timeout(), Duration::ZERO);
+    assert_eq!(cfg.effective_client_header_timeout(), Duration::ZERO);
+}
+
+#[test]
+fn high15_s3_decoy_false_and_routed_off_do_not_emit_blocking_route() {
+    let cfg = parse(
+        r#"
+http://app.example.test:8080 {
+    s3_decoy false
+    s3_decoy /disabled off
+    handle /api/* {
+        respond "api" 200
+    }
+    respond "root" 200
+}
+"#,
+    )
+    .unwrap();
+    assert!(!cfg.sites[0].s3_decoy.enabled);
+    assert!(
+        !cfg.sites[0]
+            .routes
+            .iter()
+            .any(|r| matches!(r.action, crate::routes::HttpAction::S3Decoy(_))),
+        "disabled s3_decoy must never emit HttpAction::S3Decoy: {:?}",
+        cfg.sites[0].routes
+    );
+    assert!(!cfg.sites[0].has_b6_to_b15_active(&cfg));
+}
+
+#[test]
+fn high12_waf_body_limit_action_process_partial_and_med25_directives() {
+    let cfg = parse(
+        r#"
+{
+    auto_https off
+    order waf before access_log
+    layer4 {
+        :9443 {
+            @multi {
+                tls sni a.example.test b.example.test
+            }
+            route @multi {
+                proxy 127.0.0.1:8443
+            }
+        }
+    }
+}
+http://waf.example.test:8080 {
+    access_log /healthz off
+    waf {
+        mode on
+        inspect_body on
+        body_limit_action process_partial
+    }
+    respond ok
+}
+"#,
+    )
+    .unwrap();
+
+    // MED-25: block-form multi-SNI tls sni parses both SNIs.
+    assert_eq!(cfg.streams.len(), 1);
+    assert_eq!(cfg.streams[0].routes.len(), 2);
+    assert_eq!(
+        cfg.streams[0].routes[0].sni.as_deref(),
+        Some("a.example.test")
+    );
+    assert_eq!(
+        cfg.streams[0].routes[1].sni.as_deref(),
+        Some("b.example.test")
+    );
+
+    // MED-25: matcher-qualified `access_log /healthz off` parses into HttpAction::AccessLog.
+    assert!(cfg.sites[0].routes.iter().any(|r| {
+        matches!(
+            r.action,
+            crate::routes::HttpAction::AccessLog { enabled: false }
+        ) && r.matcher.paths == vec!["/healthz".to_owned()]
+    }));
+
+    // HIGH-12: `body_limit_action process_partial` parses to WafBodyLimitAction::ProcessPartial.
+    let waf = cfg.sites[0]
+        .routes
+        .iter()
+        .find_map(|r| match &r.action {
+            crate::routes::HttpAction::Waf(w) => Some(w),
+            _ => None,
+        })
+        .expect("expected Waf route");
+    assert_eq!(
+        waf.body_limit_action,
+        crate::waf::WafBodyLimitAction::ProcessPartial
+    );
+}

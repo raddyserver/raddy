@@ -84,10 +84,18 @@ fn fixed_argument_count(directive: &Directive) -> Option<usize> {
     match directive.name.text.as_str() {
         "tls" => match directive.args.first().map(|token| token.text.as_str()) {
             Some("off" | "force_automate" | "internal") => Some(1),
+            Some("sni") => None,
             Some(value) if value.contains('@') && !value.contains('/') && !value.contains('\\') => {
                 Some(1)
             }
             Some(_) => Some(2),
+            None => None,
+        },
+        "access_log" => match directive.args.first().map(|token| token.text.as_str()) {
+            Some(value) if value.starts_with('/') || value.starts_with('@') || value == "*" => {
+                Some(2)
+            }
+            Some(_) => Some(1),
             None => None,
         },
         "root" if directive.args.first().map(|token| token.text.as_str()) == Some("*") => Some(2),
@@ -129,12 +137,12 @@ fn fixed_argument_count(directive: &Directive) -> Option<usize> {
         | "failed_hello_ring"
         | "failed_hello_ring_size"
         | "stall_timeout"
+        | "max_sni_labels"
         | "auto_https"
         | "request_timeout"
         | "max_connections"
         | "max_connections_per_ip"
         | "metrics_addr"
-        | "access_log"
         | "log_level"
         | "max_header_size"
         | "max_request_line_size"

@@ -534,8 +534,10 @@ def main() -> int:
         nginx_ver = tuple(int(x) for x in vm.groups()) if vm else (1, 26, 0)
         if nginx_ver >= (1, 25, 1):
             https_listen = f"listen 127.0.0.1:{n_https} ssl default_server;\n        http2 on;"
+            https_listen_vhost = f"listen 127.0.0.1:{n_https} ssl;\n        http2 on;"
         else:
             https_listen = f"listen 127.0.0.1:{n_https} ssl http2 default_server;"
+            https_listen_vhost = f"listen 127.0.0.1:{n_https} ssl http2;"
 
         # nginx config with server_tokens off + http2 + default_server catchall
         nginx_conf = os.path.join(tmp, "nginx.conf")
@@ -591,8 +593,7 @@ http {{
     }}
 
     server {{
-        listen 127.0.0.1:{n_https} ssl;
-        http2 on;
+        {https_listen_vhost}
         server_name diff.test;
         ssl_certificate {cert};
         ssl_certificate_key {key};

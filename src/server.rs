@@ -337,6 +337,51 @@ pub struct Server {
 }
 
 const MAX_SNI_CLIENTS_CACHE: usize = 128;
+const SNI_CLIENTS_DYNAMIC_THRESHOLD: usize = 8;
+
+#[derive(Default)]
+struct SniClientCache {
+    entries: std::collections::HashMap<
+        (rustls::pki_types::ServerName<'static>, bool),
+        (ProxyClient, u64),
+    >,
+    tick: u64,
+}
+
+impl SniClientCache {
+    fn get(&mut self, key: &(rustls::pki_types::ServerName<'static>, bool)) -> Option<ProxyClient> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.1 = self.tick;
+        Some(entry.0.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: (rustls::pki_types::ServerName<'static>, bool),
+        client: ProxyClient,
+    ) -> (ProxyClient, Option<ProxyClient>) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            existing.1 = self.tick;
+            return (existing.0.clone(), None);
+        }
+        let evicted = if self.entries.len() >= MAX_SNI_CLIENTS_CACHE {
+            let lru_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone());
+            lru_key.and_then(|k| self.entries.remove(&k).map(|(c, _)| c))
+        } else {
+            None
+        };
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.insert(key, (client.clone(), tick));
+        (client, evicted)
+    }
+}
 
 struct ProxyClients {
     client: ProxyClient,
@@ -346,9 +391,7 @@ struct ProxyClients {
     tls: rustls::ClientConfig,
     connect_timeout: Duration,
     h2_config: crate::h2c_pool::H2Config,
-    sni_clients: std::sync::Mutex<
-        std::collections::HashMap<(rustls::pki_types::ServerName<'static>, bool), ProxyClient>,
-    >,
+    sni_clients: std::sync::Mutex<SniClientCache>,
 }
 
 impl ProxyClients {
@@ -392,7 +435,7 @@ impl ProxyClients {
         client_builder
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(128)
+            .pool_max_idle_per_host(512)
             .http2_adaptive_window(true)
             .http2_initial_stream_window_size(h2_config.h2c_initial_stream_window_size)
             .http2_initial_connection_window_size(64 * 1024 * 1024)
@@ -406,7 +449,7 @@ impl ProxyClients {
         let http1_client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(128)
+            .pool_max_idle_per_host(512)
             .build(http1_connector);
         let websocket_client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(0)
@@ -419,7 +462,7 @@ impl ProxyClients {
             tls,
             connect_timeout,
             h2_config,
-            sni_clients: std::sync::Mutex::new(std::collections::HashMap::new()),
+            sni_clients: std::sync::Mutex::new(SniClientCache::default()),
         }
     }
 
@@ -429,15 +472,20 @@ impl ProxyClients {
         force_http1_tls: bool,
     ) -> ProxyClient {
         let key = (server_name.clone(), force_http1_tls);
-        {
-            let guard = self
+        let max_idle_per_host = {
+            let mut guard = self
                 .sni_clients
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             if let Some(client) = guard.get(&key) {
-                return client.clone();
+                return client;
             }
-        }
+            if guard.entries.len() < SNI_CLIENTS_DYNAMIC_THRESHOLD {
+                512
+            } else {
+                32
+            }
+        };
         let resolver = hyper_rustls::FixedServerNameResolver::new(server_name);
         let built = if force_http1_tls {
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -449,7 +497,7 @@ impl ProxyClients {
             Client::builder(TokioExecutor::new())
                 .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(128)
+                .pool_max_idle_per_host(max_idle_per_host)
                 .build(connector)
         } else {
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -463,7 +511,7 @@ impl ProxyClients {
             client_builder
                 .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(128)
+                .pool_max_idle_per_host(max_idle_per_host)
                 .http2_adaptive_window(true)
                 .http2_initial_stream_window_size(self.h2_config.h2c_initial_stream_window_size)
                 .http2_initial_connection_window_size(64 * 1024 * 1024)
@@ -475,18 +523,16 @@ impl ProxyClients {
             }
             client_builder.build(connector)
         };
-        let mut guard = self
-            .sni_clients
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(existing) = guard.get(&key) {
-            return existing.clone();
-        }
-        if guard.len() >= MAX_SNI_CLIENTS_CACHE {
-            guard.clear();
-        }
-        guard.insert(key, built.clone());
-        built
+        let (chosen, evicted) = {
+            let mut guard = self
+                .sni_clients
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.insert(key, built)
+        };
+        // Drop any LRU-evicted client pool outside the mutex.
+        drop(evicted);
+        chosen
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -557,6 +603,11 @@ impl ProxyClients {
             .await;
         }
         *request.version_mut() = http::Version::HTTP_11;
+        if !request.headers().contains_key(HOST) {
+            request
+                .headers_mut()
+                .insert(HOST, upstream.host_header.clone());
+        }
         if request.uri().scheme().is_some()
             || request.uri().authority().is_some()
             || request.uri().path_and_query().is_none()
@@ -862,6 +913,7 @@ pub(crate) struct ProxyHandler {
     fast_http1_eligible: bool,
     next_upstream: AtomicUsize,
     core_healthy: Arc<AtomicBool>,
+    core_health_probed: Arc<AtomicBool>,
 }
 
 fn header_ops_have_duplicates(ops: &[HeaderOperation]) -> bool {
@@ -936,6 +988,7 @@ impl ProxyHandler {
             fast_http1_eligible,
             next_upstream: AtomicUsize::new(0),
             core_healthy: Arc::new(AtomicBool::new(true)),
+            core_health_probed: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -1976,6 +2029,16 @@ fn resolve_client_ip(
 enum BufferedRequestBody {
     Complete(Bytes),
     Prefix(Bytes),
+}
+
+enum ClientReportOutcome {
+    Handled(Response<Body>),
+    Fallthrough(Option<BufferedRequestBody>),
+}
+
+enum XhttpDispatch {
+    Handled(Response<Body>),
+    PassThrough(Option<BufferedRequestBody>),
 }
 
 impl BufferedRequestBody {
@@ -3680,6 +3743,7 @@ impl Server {
                 if site_static_fast
                     && site.static_files.is_some()
                     && site.routes.is_empty()
+                    && !config.blocking_telemetry.enabled
                     && !site.config.has_b6_to_b15_active(&config)
                 {
                     has_static_http = true;
@@ -4008,6 +4072,7 @@ impl Server {
                             }
                         }
                     }
+                    proxy.core_health_probed.store(true, Ordering::Release);
                     tokio::select! {
                         biased;
                         _ = stop.cancelled() => return,
@@ -4142,35 +4207,100 @@ impl Server {
         &self,
         request: &mut Request<Option<Incoming>>,
         peer: Option<&Peer>,
-    ) -> Option<Response<Body>> {
-        let ts_header = request
+        precomputed_ips: Option<Option<ClientIpInfo>>,
+    ) -> ClientReportOutcome {
+        const CLIENT_REPORT_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+        let Some(ts_header) = request
             .headers()
             .get(crate::client_reports::HEADER_REPORT_TS)
-            .and_then(|v| v.to_str().ok())?
-            .to_owned();
-        let sig_header = request
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| s.parse::<u64>().is_ok())
+            .map(str::to_owned)
+        else {
+            return ClientReportOutcome::Fallthrough(None);
+        };
+        let Some(sig_header) = request
             .headers()
             .get(crate::client_reports::HEADER_REPORT_SIG)
-            .and_then(|v| v.to_str().ok())?
-            .to_owned();
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+        else {
+            return ClientReportOutcome::Fallthrough(None);
+        };
+        let declared_too_large = request.headers().get(header::TRANSFER_ENCODING).is_none()
+            && request
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_some_and(|len| len > crate::client_reports::MAX_REPORT_BODY_BYTES);
+        if declared_too_large {
+            return ClientReportOutcome::Fallthrough(None);
+        }
+
         let mut raw = Vec::new();
-        if let Some(mut body) = request.body_mut().take() {
-            while let Some(frame_res) = body.frame().await {
-                let Ok(frame) = frame_res else {
-                    return None;
-                };
-                if let Some(data) = frame.data_ref() {
-                    if raw.len().saturating_add(data.len())
-                        > crate::client_reports::MAX_REPORT_BODY_BYTES
-                    {
-                        return None;
+        let mut exceeded = false;
+        let deadline = Instant::now() + CLIENT_REPORT_BODY_TIMEOUT;
+        if let Some(incoming) = request.body_mut().as_mut() {
+            if incoming.is_end_stream() {
+                let _ = request.body_mut().take();
+            } else {
+                loop {
+                    match timeout_at(deadline, incoming.frame()).await {
+                        Ok(Some(Ok(frame))) => {
+                            if let Some(data) = frame.data_ref()
+                                && !data.is_empty()
+                            {
+                                raw.extend_from_slice(data);
+                                if raw.len() > crate::client_reports::MAX_REPORT_BODY_BYTES {
+                                    exceeded = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(Some(Err(_))) => {
+                            let _ = request.body_mut().take();
+                            return ClientReportOutcome::Handled(text_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid request body\n",
+                            ));
+                        }
+                        Ok(None) => {
+                            let _ = request.body_mut().take();
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = request.body_mut().take();
+                            return ClientReportOutcome::Handled(text_response(
+                                StatusCode::REQUEST_TIMEOUT,
+                                "request body read timed out\n",
+                            ));
+                        }
                     }
-                    raw.extend_from_slice(data);
                 }
             }
         }
-        let client_ip = peer
-            .map(|p| p.address.ip().to_canonical())
+        if exceeded {
+            return ClientReportOutcome::Fallthrough(Some(BufferedRequestBody::Prefix(
+                Bytes::from(raw),
+            )));
+        }
+
+        let resolved_ips = precomputed_ips.unwrap_or_else(|| {
+            peer.map(|p| {
+                resolve_client_ip_info(
+                    p.address.ip().to_canonical(),
+                    self.trusted_proxies.as_deref(),
+                    request.headers(),
+                    &self.client_ip_headers,
+                )
+            })
+        });
+        let client_ip = resolved_ips
+            .map(|info| info.client_ip)
             .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let mmdb = crate::blocking_telemetry::global().asn_reader();
         if matches!(
@@ -4183,28 +4313,70 @@ impl Server {
             ),
             crate::client_reports::ReportVerifyResult::Accepted(_)
         ) {
-            return Some(
+            return ClientReportOutcome::Handled(
                 Response::builder()
                     .status(StatusCode::NO_CONTENT)
                     .body(Body::Empty)
                     .unwrap(),
             );
         }
-        None
+        ClientReportOutcome::Fallthrough(Some(BufferedRequestBody::Complete(Bytes::from(raw))))
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn handle_xhttp_request(
+    fn apply_xhttp_response_headers(
+        &self,
+        response: &mut Response<Body>,
+        site: &Site,
+        proxy: &ProxyHandler,
+        method: &Method,
+        uri: &Uri,
+        req_headers: &HeaderMap,
+        ips: Option<ClientIpInfo>,
+        secure: bool,
+    ) {
+        site.apply_proxy_response_headers(response.headers_mut());
+        let mut ordered = site.proxy_response_headers_ordered.clone();
+        let mut suppress_server = false;
+        let upstream_hostport = proxy.upstreams.first().map_or("", |u| u.authority.as_str());
+        let down_ctx = ProxyPlaceholderCtx {
+            method,
+            uri,
+            headers: Some(req_headers),
+            ips,
+            secure,
+            upstream_hostport,
+        };
+        HeaderOperation::apply_all_with_ordered(
+            &proxy.header_down,
+            response.headers_mut(),
+            Some(&down_ctx),
+            Some(&mut ordered),
+            Some(&mut suppress_server),
+        );
+        if !ordered.is_empty() {
+            response
+                .extensions_mut()
+                .insert(OrderedCustomHeaders(ordered));
+        }
+        if suppress_server {
+            response.extensions_mut().insert(ServerHeaderSuppressed);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_handle_xhttp_proxy(
         &self,
         site: &Site,
         mgr: &Arc<crate::xhttp_session::XhttpSessionManager>,
-        mut request: Request<Option<Incoming>>,
+        proxy: &Arc<ProxyHandler>,
+        request: &mut Request<Option<Incoming>>,
+        mut buffered_body: Option<BufferedRequestBody>,
         peer: Option<&Peer>,
         ips: Option<ClientIpInfo>,
         secure: bool,
         connections: &crate::runtime::Connections,
-        site_log: bool,
-    ) -> (Response<Body>, bool) {
+    ) -> XhttpDispatch {
         let path_and_query = request
             .uri()
             .path_and_query()
@@ -4212,30 +4384,18 @@ impl Server {
         let target = match mgr.extract_session(request.headers(), path_and_query) {
             Ok(Some(t)) => t,
             Ok(None) | Err(crate::xhttp_session::XhttpError::MissingSessionId) => {
-                if let Some(proxy) = site_find_proxy(site, request.uri().path()) {
-                    return (
-                        Box::pin(self.proxy_response(
-                            request,
-                            site,
-                            proxy,
-                            peer,
-                            ips,
-                            secure,
-                            connections,
-                        ))
-                        .await,
-                        site_log,
-                    );
-                }
-                return (route_empty_response(), site_log);
+                return XhttpDispatch::PassThrough(buffered_body);
             }
-            Err(err) => return (xhttp_error_http_response(&err), site_log),
+            Err(err) => return XhttpDispatch::Handled(xhttp_error_http_response(&err)),
         };
 
-        let site_proxy = site_find_proxy(site, request.uri().path());
+        let req_method = request.method().clone();
+        let req_uri = request.uri().clone();
+        let req_headers_snapshot = request.headers().clone();
+        let client_host = request_host(request).map(Cow::into_owned);
+
         let is_existing = mgr.get_session(&target.session_id).is_some();
         if !is_existing
-            && let Some(proxy) = site_proxy
             && proxy.settings.core_health.enabled
             && proxy
                 .settings
@@ -4243,7 +4403,10 @@ impl Server {
                 .matches_secret_path(request.uri().path())
         {
             let mut is_down = !proxy.core_healthy.load(Ordering::Acquire);
-            if !is_down && !proxy.upstreams.is_empty() {
+            if !is_down
+                && !proxy.core_health_probed.load(Ordering::Acquire)
+                && !proxy.upstreams.is_empty()
+            {
                 let connect_timeout =
                     Duration::from_secs(proxy.settings.core_health.ping_timeout_secs.max(1));
                 let mut any_reachable = false;
@@ -4258,10 +4421,11 @@ impl Server {
                 }
             }
             if is_down {
-                return (
-                    core_down_decoy_response(site, &proxy.settings.core_health, &request),
-                    site_log,
-                );
+                return XhttpDispatch::Handled(core_down_decoy_response(
+                    site,
+                    &proxy.settings.core_health,
+                    request,
+                ));
             }
         }
 
@@ -4269,12 +4433,9 @@ impl Server {
             || (*request.method() == Method::GET && target.is_control)
         {
             let Some(sess) = mgr.get_session(&target.session_id) else {
-                return (
-                    xhttp_error_http_response(&crate::xhttp_session::XhttpError::SessionExpired {
-                        base_offset: 0,
-                    }),
-                    site_log,
-                );
+                return XhttpDispatch::Handled(xhttp_error_http_response(
+                    &crate::xhttp_session::XhttpError::SessionExpired { base_offset: 0 },
+                ));
             };
             let mut builder = Response::builder().status(StatusCode::OK);
             builder = builder
@@ -4290,28 +4451,34 @@ impl Server {
             if sess.is_stalled() {
                 builder = builder.header(crate::xhttp_session::HEADER_RECONNECT, "1");
             }
-            return (builder.body(Body::Empty).unwrap(), site_log);
+            let mut resp = builder.body(Body::Empty).unwrap();
+            self.apply_xhttp_response_headers(
+                &mut resp,
+                site,
+                proxy,
+                &req_method,
+                &req_uri,
+                &req_headers_snapshot,
+                ips,
+                secure,
+            );
+            return XhttpDispatch::Handled(resp);
         }
 
         if *request.method() == Method::GET {
             let resume = match crate::xhttp_session::parse_resume_offset(request.headers()) {
                 Ok(r) => r,
-                Err(err) => return (xhttp_error_http_response(&err), site_log),
+                Err(err) => return XhttpDispatch::Handled(xhttp_error_http_response(&err)),
             };
             let sess = if !is_existing {
                 if resume.as_ref().is_some_and(|r| r.offset > 0) {
-                    return (
-                        xhttp_error_http_response(
-                            &crate::xhttp_session::XhttpError::SessionExpired { base_offset: 0 },
-                        ),
-                        site_log,
-                    );
+                    return XhttpDispatch::Handled(xhttp_error_http_response(
+                        &crate::xhttp_session::XhttpError::SessionExpired { base_offset: 0 },
+                    ));
                 }
                 match mgr.get_or_create_session(&target.session_id) {
                     Ok((sess, opt_rx)) => {
-                        if let Some(proxy) = site_proxy
-                            && let Some(rx) = opt_rx
-                        {
+                        if let Some(rx) = opt_rx {
                             self.spawn_xhttp_upstream_uplink(
                                 Arc::clone(mgr),
                                 Arc::clone(&sess),
@@ -4319,6 +4486,7 @@ impl Server {
                                 rx,
                                 request.uri().path().to_owned(),
                                 request.headers().clone(),
+                                client_host.clone(),
                                 peer,
                                 ips,
                                 secure,
@@ -4327,31 +4495,24 @@ impl Server {
                         }
                         sess
                     }
-                    Err(err) => return (xhttp_error_http_response(&err), site_log),
+                    Err(err) => return XhttpDispatch::Handled(xhttp_error_http_response(&err)),
                 }
             } else {
                 match mgr.get_session(&target.session_id) {
                     Some(s) => s,
                     None => {
-                        return (
-                            xhttp_error_http_response(
-                                &crate::xhttp_session::XhttpError::SessionExpired {
-                                    base_offset: 0,
-                                },
-                            ),
-                            site_log,
-                        );
+                        return XhttpDispatch::Handled(xhttp_error_http_response(
+                            &crate::xhttp_session::XhttpError::SessionExpired { base_offset: 0 },
+                        ));
                     }
                 }
             };
-            if let Some(proxy) = site_proxy
-                && sess.try_claim_downlink_start()
-            {
+            if sess.try_claim_downlink_start() {
                 self.spawn_xhttp_upstream_downlink(
                     Arc::clone(mgr),
                     Arc::clone(&sess),
                     Arc::clone(proxy),
-                    &request,
+                    request,
                     peer,
                     ips,
                     secure,
@@ -4412,9 +4573,20 @@ impl Server {
                     } else {
                         Body::Boxed(downlink.body.boxed())
                     };
-                    return (builder.body(resp_body).unwrap(), site_log);
+                    let mut resp = builder.body(resp_body).unwrap();
+                    self.apply_xhttp_response_headers(
+                        &mut resp,
+                        site,
+                        proxy,
+                        &req_method,
+                        &req_uri,
+                        &req_headers_snapshot,
+                        ips,
+                        secure,
+                    );
+                    return XhttpDispatch::Handled(resp);
                 }
-                Err(err) => return (xhttp_error_http_response(&err), site_log),
+                Err(err) => return XhttpDispatch::Handled(xhttp_error_http_response(&err)),
             }
         }
 
@@ -4423,57 +4595,73 @@ impl Server {
                 if !is_existing {
                     match mgr.get_or_create_session(&target.session_id) {
                         Ok((sess, Some(rx))) => {
-                            if let Some(proxy) = site_proxy {
-                                let base_path = format!(
-                                    "{}/{}",
-                                    mgr.config().normalized_prefix(),
-                                    target.session_id
-                                );
-                                self.spawn_xhttp_upstream_uplink(
-                                    Arc::clone(mgr),
-                                    Arc::clone(&sess),
-                                    Arc::clone(proxy),
-                                    rx,
-                                    base_path,
-                                    request.headers().clone(),
-                                    peer,
-                                    ips,
-                                    secure,
-                                    connections.addresses,
-                                );
-                            }
+                            let base_path = format!(
+                                "{}/{}",
+                                mgr.config().normalized_prefix(),
+                                target.session_id
+                            );
+                            self.spawn_xhttp_upstream_uplink(
+                                Arc::clone(mgr),
+                                Arc::clone(&sess),
+                                Arc::clone(proxy),
+                                rx,
+                                base_path,
+                                request.headers().clone(),
+                                client_host.clone(),
+                                peer,
+                                ips,
+                                secure,
+                                connections.addresses,
+                            );
                         }
                         Ok(_) => {}
-                        Err(err) => return (xhttp_error_http_response(&err), site_log),
+                        Err(err) => return XhttpDispatch::Handled(xhttp_error_http_response(&err)),
                     }
                 }
                 let max_pkt = mgr.config().per_session_ring_bytes.min(16 * 1024 * 1024);
                 let mut payload = Vec::new();
-                if let Some(mut body) = request.body_mut().take() {
-                    while let Some(frame_res) = body.frame().await {
-                        match frame_res {
-                            Ok(frame) => {
+                let mut body_complete = false;
+                if let Some(buffered) = buffered_body.take() {
+                    let (bytes, complete) = match buffered {
+                        BufferedRequestBody::Complete(b) => (b, true),
+                        BufferedRequestBody::Prefix(b) => (b, false),
+                    };
+                    if bytes.len() > max_pkt {
+                        return XhttpDispatch::Handled(text_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "packet-up payload too large\n",
+                        ));
+                    }
+                    payload.extend_from_slice(&bytes);
+                    body_complete = complete;
+                }
+                if !body_complete && let Some(mut body) = request.body_mut().take() {
+                    let deadline = Instant::now() + self.config.request_timeout();
+                    loop {
+                        match timeout_at(deadline, body.frame()).await {
+                            Ok(Some(Ok(frame))) => {
                                 if let Some(data) = frame.data_ref() {
                                     if payload.len().saturating_add(data.len()) > max_pkt {
-                                        return (
-                                            text_response(
-                                                StatusCode::PAYLOAD_TOO_LARGE,
-                                                "packet-up payload too large\n",
-                                            ),
-                                            site_log,
-                                        );
+                                        return XhttpDispatch::Handled(text_response(
+                                            StatusCode::PAYLOAD_TOO_LARGE,
+                                            "packet-up payload too large\n",
+                                        ));
                                     }
                                     payload.extend_from_slice(data);
                                 }
                             }
+                            Ok(Some(Err(_))) => {
+                                return XhttpDispatch::Handled(text_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid request body\n",
+                                ));
+                            }
+                            Ok(None) => break,
                             Err(_) => {
-                                return (
-                                    text_response(
-                                        StatusCode::BAD_REQUEST,
-                                        "invalid request body\n",
-                                    ),
-                                    site_log,
-                                );
+                                return XhttpDispatch::Handled(text_response(
+                                    StatusCode::REQUEST_TIMEOUT,
+                                    "request body read timed out\n",
+                                ));
                             }
                         }
                     }
@@ -4493,9 +4681,20 @@ impl Server {
                         if outcome.stalled {
                             builder = builder.header(crate::xhttp_session::HEADER_RECONNECT, "1");
                         }
-                        (builder.body(Body::Empty).unwrap(), site_log)
+                        let mut resp = builder.body(Body::Empty).unwrap();
+                        self.apply_xhttp_response_headers(
+                            &mut resp,
+                            site,
+                            proxy,
+                            &req_method,
+                            &req_uri,
+                            &req_headers_snapshot,
+                            ips,
+                            secure,
+                        );
+                        XhttpDispatch::Handled(resp)
                     }
-                    Err(err) => (xhttp_error_http_response(&err), site_log),
+                    Err(err) => XhttpDispatch::Handled(xhttp_error_http_response(&err)),
                 };
             }
 
@@ -4503,54 +4702,85 @@ impl Server {
                 Some(v) => match v.to_str().ok().and_then(|s| s.trim().parse::<u64>().ok()) {
                     Some(off) => Some(off),
                     None => {
-                        return (
-                            xhttp_error_http_response(
-                                &crate::xhttp_session::XhttpError::InvalidOffsetHeader,
-                            ),
-                            site_log,
-                        );
+                        return XhttpDispatch::Handled(xhttp_error_http_response(
+                            &crate::xhttp_session::XhttpError::InvalidOffsetHeader,
+                        ));
                     }
                 },
                 None => None,
             };
             if !is_existing {
                 if upload_offset.is_some_and(|o| o > 0) {
-                    return (
-                        xhttp_error_http_response(
-                            &crate::xhttp_session::XhttpError::SessionExpired { base_offset: 0 },
-                        ),
-                        site_log,
-                    );
+                    return XhttpDispatch::Handled(xhttp_error_http_response(
+                        &crate::xhttp_session::XhttpError::SessionExpired { base_offset: 0 },
+                    ));
                 }
                 match mgr.get_or_create_session(&target.session_id) {
                     Ok((sess, Some(rx))) => {
-                        if let Some(proxy) = site_proxy {
-                            self.spawn_xhttp_upstream_uplink(
-                                Arc::clone(mgr),
-                                Arc::clone(&sess),
-                                Arc::clone(proxy),
-                                rx,
-                                request.uri().path().to_owned(),
-                                request.headers().clone(),
-                                peer,
-                                ips,
-                                secure,
-                                connections.addresses,
-                            );
-                        }
+                        self.spawn_xhttp_upstream_uplink(
+                            Arc::clone(mgr),
+                            Arc::clone(&sess),
+                            Arc::clone(proxy),
+                            rx,
+                            request.uri().path().to_owned(),
+                            request.headers().clone(),
+                            client_host.clone(),
+                            peer,
+                            ips,
+                            secure,
+                            connections.addresses,
+                        );
                     }
                     Ok(_) => {}
-                    Err(err) => return (xhttp_error_http_response(&err), site_log),
+                    Err(err) => return XhttpDispatch::Handled(xhttp_error_http_response(&err)),
                 }
             }
             let mut guard = match mgr.open_stream_up(&target.session_id, upload_offset) {
                 Ok(g) => g,
-                Err(err) => return (xhttp_error_http_response(&err), site_log),
+                Err(err) => return XhttpDispatch::Handled(xhttp_error_http_response(&err)),
             };
-            if let Some(mut body) = request.body_mut().take() {
-                while let Some(frame_res) = body.frame().await {
-                    match frame_res {
-                        Ok(frame) => {
+            let mut body_complete = false;
+            if let Some(buffered) = buffered_body.take() {
+                let (bytes, complete) = match buffered {
+                    BufferedRequestBody::Complete(b) => (b, true),
+                    BufferedRequestBody::Prefix(b) => (b, false),
+                };
+                if !bytes.is_empty() {
+                    match guard.write_chunk(bytes).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let mut builder = Response::builder().status(StatusCode::OK);
+                            for (k, v) in &guard.ack_headers() {
+                                builder = builder.header(k, v);
+                            }
+                            let mut resp = builder.body(Body::Empty).unwrap();
+                            self.apply_xhttp_response_headers(
+                                &mut resp,
+                                site,
+                                proxy,
+                                &req_method,
+                                &req_uri,
+                                &req_headers_snapshot,
+                                ips,
+                                secure,
+                            );
+                            return XhttpDispatch::Handled(resp);
+                        }
+                        Err(err) => return XhttpDispatch::Handled(xhttp_error_http_response(&err)),
+                    }
+                }
+                body_complete = complete;
+            }
+            if !body_complete && let Some(mut body) = request.body_mut().take() {
+                let idle_timeout = proxy
+                    .settings
+                    .effective_stream_idle_timeout()
+                    .unwrap_or_else(|| {
+                        Duration::from_secs(mgr.config().session_idle_timeout_secs.max(1))
+                    });
+                loop {
+                    match timeout(idle_timeout, body.frame()).await {
+                        Ok(Some(Ok(frame))) => {
                             if let Some(data) = frame.data_ref() {
                                 match guard.write_chunk(data.clone()).await {
                                     Ok(true) => {}
@@ -4560,18 +4790,64 @@ impl Server {
                                         for (k, v) in &guard.ack_headers() {
                                             builder = builder.header(k, v);
                                         }
-                                        return (builder.body(Body::Empty).unwrap(), site_log);
+                                        let mut resp = builder.body(Body::Empty).unwrap();
+                                        self.apply_xhttp_response_headers(
+                                            &mut resp,
+                                            site,
+                                            proxy,
+                                            &req_method,
+                                            &req_uri,
+                                            &req_headers_snapshot,
+                                            ips,
+                                            secure,
+                                        );
+                                        return XhttpDispatch::Handled(resp);
                                     }
-                                    Err(err) => return (xhttp_error_http_response(&err), site_log),
+                                    Err(err) => {
+                                        return XhttpDispatch::Handled(xhttp_error_http_response(
+                                            &err,
+                                        ));
+                                    }
                                 }
                             }
                         }
-                        Err(_) => {
+                        Ok(Some(Err(_))) => {
                             let mut builder = Response::builder().status(StatusCode::OK);
                             for (k, v) in &guard.ack_headers() {
                                 builder = builder.header(k, v);
                             }
-                            return (builder.body(Body::Empty).unwrap(), site_log);
+                            let mut resp = builder.body(Body::Empty).unwrap();
+                            self.apply_xhttp_response_headers(
+                                &mut resp,
+                                site,
+                                proxy,
+                                &req_method,
+                                &req_uri,
+                                &req_headers_snapshot,
+                                ips,
+                                secure,
+                            );
+                            return XhttpDispatch::Handled(resp);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            let mut builder =
+                                Response::builder().status(StatusCode::REQUEST_TIMEOUT);
+                            for (k, v) in &guard.ack_headers() {
+                                builder = builder.header(k, v);
+                            }
+                            let mut resp = builder.body(Body::Empty).unwrap();
+                            self.apply_xhttp_response_headers(
+                                &mut resp,
+                                site,
+                                proxy,
+                                &req_method,
+                                &req_uri,
+                                &req_headers_snapshot,
+                                ips,
+                                secure,
+                            );
+                            return XhttpDispatch::Handled(resp);
                         }
                     }
                 }
@@ -4580,13 +4856,24 @@ impl Server {
             for (k, v) in &guard.ack_headers() {
                 builder = builder.header(k, v);
             }
-            return (builder.body(Body::Empty).unwrap(), site_log);
+            let mut resp = builder.body(Body::Empty).unwrap();
+            self.apply_xhttp_response_headers(
+                &mut resp,
+                site,
+                proxy,
+                &req_method,
+                &req_uri,
+                &req_headers_snapshot,
+                ips,
+                secure,
+            );
+            return XhttpDispatch::Handled(resp);
         }
 
-        (
-            text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n"),
-            site_log,
-        )
+        XhttpDispatch::Handled(text_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed\n",
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4629,71 +4916,185 @@ impl Server {
         );
         let sid = sess.id.clone();
         tokio::spawn(async move {
-            let Some(upstream) = proxy.upstreams.first() else {
+            if proxy.upstreams.is_empty() {
                 sess.finish_downlink();
                 return;
+            }
+            let start = match proxy.settings.lb_policy {
+                ProxyPolicy::RoundRobin if proxy.upstreams.len() > 1 => {
+                    proxy.next_upstream.fetch_add(1, Ordering::Relaxed) % proxy.upstreams.len()
+                }
+                _ => 0,
             };
             let grace = Duration::from_secs(proxy.settings.core_health.restart_grace_secs);
             let deadline = tokio::time::Instant::now() + grace;
-            loop {
-                let Ok(uri) = upstream.uri(pq.clone()) else {
-                    break;
-                };
-                let mut builder = Request::get(uri).version(if upstream.h2c {
-                    http::Version::HTTP_2
-                } else {
-                    http::Version::HTTP_11
-                });
-                if let Some(h) = builder.headers_mut() {
-                    *h = req_headers.clone();
-                    upstream.apply_host(h);
-                }
-                let Ok(req) = builder.body(empty_body()) else {
-                    break;
-                };
-                let pc = proxy.clients.as_deref().unwrap_or(&clients);
-                match pc
-                    .request_upstream(
-                        upstream,
-                        false,
-                        false,
-                        tls_sni.clone(),
-                        proxy.settings.proxy_protocol,
-                        proxy_addresses,
-                        req,
-                        h2_config,
-                    )
-                    .await
-                {
-                    Ok((resp, _permit)) => {
-                        let mut body = resp.into_body();
-                        while let Some(frame_res) = body.frame().await {
-                            match frame_res {
-                                Ok(frame) => {
-                                    if let Some(data) = frame.data_ref() {
-                                        if !mgr.wait_for_ring_space(&sid, data.len()).await {
-                                            break;
+            'outer: loop {
+                let now_ms = monotonic_ms();
+                let mut tried_any = false;
+                for offset in 0..proxy.upstreams.len() {
+                    let upstream = &proxy.upstreams[(start + offset) % proxy.upstreams.len()];
+                    if (!upstream.is_healthy() || upstream.is_in_cooldown(now_ms))
+                        && proxy.upstreams.len() > 1
+                    {
+                        continue;
+                    }
+                    tried_any = true;
+                    let Ok(uri) = upstream.uri(pq.clone()) else {
+                        continue;
+                    };
+                    let mut headers = req_headers.clone();
+                    let orig_headers = headers.clone();
+                    upstream.apply_host(&mut headers);
+                    let up_ctx = ProxyPlaceholderCtx {
+                        method: &Method::GET,
+                        uri: &req_uri,
+                        headers: Some(&orig_headers),
+                        ips,
+                        secure,
+                        upstream_hostport: upstream.authority.as_str(),
+                    };
+                    HeaderOperation::apply_all_with(&proxy.header_up, &mut headers, Some(&up_ctx));
+                    let force_http1_tls = upstream.scheme == http::uri::Scheme::HTTPS
+                        && !upstream.h2c
+                        && (tls_sni.is_none() || proxy.settings.proxy_protocol.is_none())
+                        && headers
+                            .get(HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|h| !authorities_match(h, upstream.authority.as_str()));
+                    if force_http1_tls {
+                        headers.remove(header::TE);
+                    } else if upstream.scheme == http::uri::Scheme::HTTPS
+                        && !upstream.h2c
+                        && headers
+                            .get(HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|h| authorities_match(h, upstream.authority.as_str()))
+                    {
+                        headers.remove(HOST);
+                    }
+                    let mut builder = Request::get(uri).version(if upstream.h2c {
+                        http::Version::HTTP_2
+                    } else {
+                        http::Version::HTTP_11
+                    });
+                    if let Some(h) = builder.headers_mut() {
+                        *h = headers;
+                    }
+                    let Ok(req) = builder.body(empty_body()) else {
+                        continue;
+                    };
+                    let pc = proxy.clients.as_deref().unwrap_or(&clients);
+                    match pc
+                        .request_upstream(
+                            upstream,
+                            false,
+                            force_http1_tls,
+                            tls_sni.clone(),
+                            proxy.settings.proxy_protocol,
+                            proxy_addresses,
+                            req,
+                            h2_config,
+                        )
+                        .await
+                    {
+                        Ok((resp, permit)) => {
+                            let mut body = resp.into_body();
+                            let mut completed = false;
+                            loop {
+                                match body.frame().await {
+                                    Some(Ok(frame)) => {
+                                        if let Some(data) = frame.data_ref() {
+                                            if !mgr.wait_for_ring_space(&sid, data.len()).await {
+                                                break;
+                                            }
+                                            if !mgr.push_downlink_chunk(&sid, data.clone()) {
+                                                break;
+                                            }
                                         }
-                                        if !mgr.push_downlink_chunk(&sid, data.clone()) {
+                                    }
+                                    Some(Err(_)) => break,
+                                    None => {
+                                        completed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !completed && let Some(p) = &permit {
+                                p.mark_discard();
+                            }
+                            break 'outer;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                if !tried_any {
+                    // All upstreams passively unhealthy; try the primary once before giving up.
+                    if let Some(upstream) = proxy.upstreams.first()
+                        && let Ok(uri) = upstream.uri(pq.clone())
+                    {
+                        let mut headers = req_headers.clone();
+                        upstream.apply_host(&mut headers);
+                        let mut builder = Request::get(uri).version(if upstream.h2c {
+                            http::Version::HTTP_2
+                        } else {
+                            http::Version::HTTP_11
+                        });
+                        if let Some(h) = builder.headers_mut() {
+                            *h = headers;
+                        }
+                        if let Ok(req) = builder.body(empty_body()) {
+                            let pc = proxy.clients.as_deref().unwrap_or(&clients);
+                            if let Ok((resp, permit)) = pc
+                                .request_upstream(
+                                    upstream,
+                                    false,
+                                    false,
+                                    tls_sni.clone(),
+                                    proxy.settings.proxy_protocol,
+                                    proxy_addresses,
+                                    req,
+                                    h2_config,
+                                )
+                                .await
+                            {
+                                let mut body = resp.into_body();
+                                let mut completed = false;
+                                loop {
+                                    match body.frame().await {
+                                        Some(Ok(frame)) => {
+                                            if let Some(data) = frame.data_ref() {
+                                                if !mgr.wait_for_ring_space(&sid, data.len()).await
+                                                {
+                                                    break;
+                                                }
+                                                if !mgr.push_downlink_chunk(&sid, data.clone()) {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Some(Err(_)) => break,
+                                        None => {
+                                            completed = true;
                                             break;
                                         }
                                     }
                                 }
-                                Err(_) => break,
+                                if !completed && let Some(p) = &permit {
+                                    p.mark_discard();
+                                }
+                                break 'outer;
                             }
                         }
-                        break;
                     }
-                    Err(_)
-                        if proxy.settings.core_health.enabled
-                            && !proxy.core_healthy.load(Ordering::Acquire)
-                            && tokio::time::Instant::now() < deadline =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    Err(_) => break,
                 }
+                if proxy.settings.core_health.enabled
+                    && !proxy.core_healthy.load(Ordering::Acquire)
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                break;
             }
             sess.finish_downlink();
         });
@@ -4708,6 +5109,7 @@ impl Server {
         rx: tokio::sync::mpsc::Receiver<Bytes>,
         path: String,
         mut req_headers: HeaderMap,
+        client_host: Option<String>,
         peer: Option<&Peer>,
         ips: Option<ClientIpInfo>,
         secure: bool,
@@ -4730,10 +5132,28 @@ impl Server {
             &ip_headers,
             secure,
         );
+        // Strip framing headers from the initial client request so the long-lived
+        // streaming StreamBody POST is never truncated or rejected by hyper/upstream.
+        req_headers.remove(header::CONTENT_LENGTH);
+        req_headers.remove(header::TRANSFER_ENCODING);
         let proxy_addresses = rewrite_proxy_addresses(ips, addresses);
-        let tls_sni = resolve_tls_server_name(proxy.settings.tls_server_name.as_deref(), None);
+        let tls_sni = resolve_tls_server_name(
+            proxy.settings.tls_server_name.as_deref(),
+            client_host.as_deref(),
+        );
         tokio::spawn(async move {
-            let Some(upstream) = proxy.upstreams.first() else {
+            let now_ms = monotonic_ms();
+            let start = match proxy.settings.lb_policy {
+                ProxyPolicy::RoundRobin if proxy.upstreams.len() > 1 => {
+                    proxy.next_upstream.fetch_add(1, Ordering::Relaxed) % proxy.upstreams.len()
+                }
+                _ => 0,
+            };
+            let upstream = (0..proxy.upstreams.len())
+                .map(|offset| &proxy.upstreams[(start + offset) % proxy.upstreams.len()])
+                .find(|u| u.is_healthy() && !u.is_in_cooldown(now_ms))
+                .or_else(|| proxy.upstreams.first());
+            let Some(upstream) = upstream else {
                 sess.close_uplink_sender();
                 return;
             };
@@ -4754,6 +5174,37 @@ impl Server {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
+            let orig_headers = req_headers.clone();
+            upstream.apply_host(&mut req_headers);
+            let up_ctx = ProxyPlaceholderCtx {
+                method: &Method::POST,
+                uri: &req_uri,
+                headers: Some(&orig_headers),
+                ips,
+                secure,
+                upstream_hostport: upstream.authority.as_str(),
+            };
+            HeaderOperation::apply_all_with(&proxy.header_up, &mut req_headers, Some(&up_ctx));
+            req_headers.remove(header::CONTENT_LENGTH);
+            req_headers.remove(header::TRANSFER_ENCODING);
+            let force_http1_tls = upstream.scheme == http::uri::Scheme::HTTPS
+                && !upstream.h2c
+                && (tls_sni.is_none() || proxy.settings.proxy_protocol.is_none())
+                && req_headers
+                    .get(HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|h| !authorities_match(h, upstream.authority.as_str()));
+            if force_http1_tls {
+                req_headers.remove(header::TE);
+            } else if upstream.scheme == http::uri::Scheme::HTTPS
+                && !upstream.h2c
+                && req_headers
+                    .get(HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|h| authorities_match(h, upstream.authority.as_str()))
+            {
+                req_headers.remove(HOST);
+            }
             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
                 rx.recv()
                     .await
@@ -4767,7 +5218,6 @@ impl Server {
             });
             if let Some(h) = builder.headers_mut() {
                 *h = req_headers;
-                upstream.apply_host(h);
             }
             if let Ok(req) = builder.body(body) {
                 let pc = proxy.clients.as_deref().unwrap_or(&clients);
@@ -4775,7 +5225,7 @@ impl Server {
                     .request_upstream(
                         upstream,
                         false,
-                        false,
+                        force_http1_tls,
                         tls_sni,
                         proxy.settings.proxy_protocol,
                         proxy_addresses,
@@ -4954,7 +5404,11 @@ impl Server {
                 .or_else(|| {
                     self.config
                         .redirect_http
-                        .then(|| self.all_tls_redirect_routes.matched(host))
+                        .then(|| {
+                            self.https_routes
+                                .matched(host)
+                                .or_else(|| self.all_tls_redirect_routes.matched(host))
+                        })
                         .flatten()
                 })
                 .or(self.http_routes.fallback)
@@ -4968,10 +5422,13 @@ impl Server {
         host: &str,
         path: &str,
     ) -> Option<&Arc<crate::static_files::StaticFiles>> {
-        if path.starts_with(crate::acme::HTTP01_PREFIX) {
+        if path.starts_with(crate::acme::HTTP01_PREFIX) || self.config.blocking_telemetry.enabled {
             return None;
         }
         let site = self.site(host, false)?;
+        if site.config.has_b6_to_b15_active(&self.config) {
+            return None;
+        }
         let global_access_log = self.config.access_log != AccessLogMode::Off;
         if site.config.access_log.unwrap_or(global_access_log) {
             return None;
@@ -5113,6 +5570,7 @@ impl Server {
                 || name.as_str().eq_ignore_ascii_case("keep-alive")
                 || name.as_str().eq_ignore_ascii_case("proxy-connection")
         };
+        let mut consumed_custom: Vec<(HeaderName, HeaderValue)> = Vec::new();
         if let Some(custom) = ordered_custom {
             for (raw_name, raw_val) in custom {
                 if let (Ok(name), Ok(val)) = (
@@ -5120,16 +5578,23 @@ impl Server {
                     HeaderValue::from_str(&raw_val),
                 ) && !skip(&name)
                 {
-                    out.append(name, val);
+                    out.append(name.clone(), val.clone());
+                    consumed_custom.push((name, val));
                 }
             }
         }
-        for (name, _val) in &old {
-            if !skip(name) && !out.contains_key(name) {
-                for v in old.get_all(name) {
-                    out.append(name.clone(), v.clone());
-                }
+        for (name, val) in &old {
+            if skip(name) {
+                continue;
             }
+            if let Some(pos) = consumed_custom
+                .iter()
+                .position(|(cn, cv)| cn == name && cv == val)
+            {
+                consumed_custom.swap_remove(pos);
+                continue;
+            }
+            out.append(name.clone(), val.clone());
         }
         *response.headers_mut() = out;
     }
@@ -5216,7 +5681,26 @@ impl Server {
             None
         };
         let is_h2_req = request.version() == http::Version::HTTP_2;
+        let is_head_req = *request.method() == Method::HEAD;
         let precomputed_ips = log_meta.as_ref().map(|meta| meta.6);
+        let drr_client_ip = if self.drr_scheduler.is_some() {
+            precomputed_ips
+                .flatten()
+                .map(|info| info.client_ip)
+                .or_else(|| {
+                    peer.map(|p| {
+                        resolve_client_ip_info(
+                            p.address.ip().to_canonical(),
+                            self.trusted_proxies.as_deref(),
+                            request.headers(),
+                            &self.client_ip_headers,
+                        )
+                        .client_ip
+                    })
+                })
+        } else {
+            None
+        };
         let (mut response, should_log) = self
             .handle_inner(request, peer, secure, connections, precomputed_ips)
             .await;
@@ -5266,9 +5750,7 @@ impl Server {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| crate::drr::UserKey::Session(s.to_owned()))
                 .unwrap_or_else(|| {
-                    let ip = peer
-                        .map(|p| p.address.ip().to_canonical())
-                        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                    let ip = drr_client_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
                     crate::drr::UserKey::ClientIp(ip)
                 });
             let orig_body = std::mem::replace(response.body_mut(), Body::Empty);
@@ -5281,13 +5763,19 @@ impl Server {
             ) && matches!(response.body(), Body::Empty)
                 && !response.headers().contains_key(header::CONTENT_TYPE)
             {
-                let label = self.config.effective_server_header().unwrap_or("nginx");
+                let label = self.config.effective_server_header().unwrap_or("");
                 let (_, _, html) =
                     crate::nginx_parity::nginx_error_page(response.status().as_u16(), label);
                 response
                     .headers_mut()
                     .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
-                *response.body_mut() = Body::from_bytes(Bytes::from(html));
+                if is_head_req {
+                    if let Ok(cl) = HeaderValue::from_str(&html.len().to_string()) {
+                        response.headers_mut().insert(header::CONTENT_LENGTH, cl);
+                    }
+                } else {
+                    *response.body_mut() = Body::from_bytes(Bytes::from(html));
+                }
             }
             Self::reorder_nginx_h2_response_headers(&mut response);
         }
@@ -5341,7 +5829,7 @@ impl Server {
             if uri_len > limit || req_line_len > limit {
                 let close = request.version() != http::Version::HTTP_2;
                 if self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx {
-                    let label = self.config.effective_server_header().unwrap_or("nginx");
+                    let label = self.config.effective_server_header().unwrap_or("");
                     return (
                         crate::nginx_parity::nginx_error_http_response(414, label, close),
                         default_log,
@@ -5355,39 +5843,11 @@ impl Server {
                 return (resp, default_log);
             }
         }
-        if let Some(mesh) = &self.mesh_router {
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            if let crate::mesh::MeshRouteDecision::Forward { target_node_id } =
-                mesh.resolve_route(request.headers(), now_unix)
-            {
-                return Box::pin(self.handle_mesh_forward(
-                    mesh,
-                    &target_node_id,
-                    request,
-                    peer,
-                    connections,
-                    default_log,
-                ))
-                .await;
-            }
-        }
-        if crate::client_reports::is_enabled()
-            && *request.method() == Method::POST
-            && crate::client_reports::global().matches_path(request.uri().path())
-            && request
-                .headers()
-                .contains_key(crate::client_reports::HEADER_REPORT_TS)
-            && request
-                .headers()
-                .contains_key(crate::client_reports::HEADER_REPORT_SIG)
-            && let Some(resp) = Box::pin(self.try_handle_client_report(&mut request, peer)).await
-        {
-            return (resp, false);
-        }
+        // Validate Host / authority BEFORE mesh forwarding or client report handling
+        // so malformed HTTP/1.1 Host headers cannot smuggle HTTP/2 `:path` values or
+        // bypass host validation.
         let host = match validate_request_host(&request) {
-            Ok(host) => host,
+            Ok(host) => host.into_owned(),
             Err(message) => {
                 if let Some(site) = self.fallback_site(secure)
                     && !site.error_routes.is_empty()
@@ -5421,7 +5881,7 @@ impl Server {
                 let mut resp = if self.config.effective_http1_profile()
                     == crate::config::Http1Profile::Nginx
                 {
-                    let label = self.config.effective_server_header().unwrap_or("nginx");
+                    let label = self.config.effective_server_header().unwrap_or("");
                     crate::nginx_parity::nginx_error_http_response(400, label, close)
                 } else {
                     text_response(StatusCode::BAD_REQUEST, message)
@@ -5430,6 +5890,43 @@ impl Server {
                 return (resp, default_log);
             }
         };
+        if let Some(mesh) = &self.mesh_router {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if let crate::mesh::MeshRouteDecision::Forward { target_node_id } =
+                mesh.resolve_route(request.headers(), now_unix)
+            {
+                return Box::pin(self.handle_mesh_forward(
+                    mesh,
+                    &target_node_id,
+                    request,
+                    peer,
+                    connections,
+                    default_log,
+                ))
+                .await;
+            }
+        }
+        let mut initial_buffered_body: Option<BufferedRequestBody> = None;
+        if crate::client_reports::is_enabled()
+            && *request.method() == Method::POST
+            && crate::client_reports::global().matches_path(request.uri().path())
+            && request
+                .headers()
+                .contains_key(crate::client_reports::HEADER_REPORT_TS)
+            && request
+                .headers()
+                .contains_key(crate::client_reports::HEADER_REPORT_SIG)
+        {
+            match Box::pin(self.try_handle_client_report(&mut request, peer, precomputed_ips)).await
+            {
+                ClientReportOutcome::Handled(resp) => return (resp, false),
+                ClientReportOutcome::Fallthrough(buffered) => {
+                    initial_buffered_body = buffered;
+                }
+            }
+        }
         if !secure
             && request.method() == Method::GET
             && let Some(token) = request
@@ -5442,7 +5939,7 @@ impl Server {
         }
         let Some(site) = self.site(&host, secure) else {
             if self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx {
-                let label = self.config.effective_server_header().unwrap_or("nginx");
+                let label = self.config.effective_server_header().unwrap_or("");
                 return (
                     crate::nginx_parity::nginx_error_http_response(404, label, false),
                     default_log,
@@ -5463,7 +5960,7 @@ impl Server {
                 let mut resp = if self.config.effective_http1_profile()
                     == crate::config::Http1Profile::Nginx
                 {
-                    let label = self.config.effective_server_header().unwrap_or("nginx");
+                    let label = self.config.effective_server_header().unwrap_or("");
                     crate::nginx_parity::nginx_error_http_response(400, label, close)
                 } else {
                     text_response(StatusCode::BAD_REQUEST, "missing Host\n")
@@ -5471,10 +5968,11 @@ impl Server {
                 resp.extensions_mut().insert(MalformedHttpRequest);
                 return (resp, site_log);
             }
-            let mut target = if self.config.https_addr.port() == 443 {
+            let target_port = site.config.listen.unwrap_or(self.config.https_addr).port();
+            let mut target = if target_port == 443 {
                 format!("https://{host}")
             } else {
-                format!("https://{host}:{}", self.config.https_addr.port())
+                format!("https://{host}:{target_port}")
             };
             match request.uri().path_and_query().map(|pq| pq.as_str()) {
                 Some("*") | None => target.push('/'),
@@ -5534,25 +6032,10 @@ impl Server {
             };
             return (s3_decoy_http_response(&request, &decoy_cfg), site_log);
         }
-        if let Some(mgr) = self.effective_xhttp_manager(site) {
-            let norm_prefix = mgr.config().normalized_prefix();
-            if crate::xhttp_session::path_matches_prefix(norm_prefix, request.uri().path()) {
-                return Box::pin(self.handle_xhttp_request(
-                    site,
-                    mgr,
-                    request,
-                    peer,
-                    ips,
-                    secure,
-                    connections,
-                    site_log,
-                ))
-                .await;
-            }
-        }
         if !site.routes.is_empty() || !site.error_routes.is_empty() {
             return Box::pin(self.route_request(
                 request,
+                initial_buffered_body,
                 site,
                 peer,
                 ips,
@@ -5570,8 +6053,41 @@ impl Server {
             );
         }
         let response = if let Some(proxy) = &site.proxy {
-            Box::pin(self.proxy_response(request, site, proxy, peer, ips, secure, connections))
+            let mut buffered = initial_buffered_body;
+            if let Some(mgr) = self.effective_xhttp_manager(site)
+                && crate::xhttp_session::path_matches_prefix(
+                    mgr.config().normalized_prefix(),
+                    request.uri().path(),
+                )
+            {
+                match Box::pin(self.try_handle_xhttp_proxy(
+                    site,
+                    mgr,
+                    proxy,
+                    &mut request,
+                    buffered.take(),
+                    peer,
+                    ips,
+                    secure,
+                    connections,
+                ))
                 .await
+                {
+                    XhttpDispatch::Handled(resp) => return (resp, site_log),
+                    XhttpDispatch::PassThrough(rem) => buffered = rem,
+                }
+            }
+            Box::pin(self.proxy_response(
+                request,
+                buffered,
+                site,
+                proxy,
+                peer,
+                ips,
+                secure,
+                connections,
+            ))
+            .await
         } else if let Some(files) = &site.static_files {
             let mut resp = Box::pin(Self::static_response(request, files)).await;
             if !site.proxy_response_headers_ordered.is_empty() {
@@ -5639,6 +6155,7 @@ impl Server {
     async fn route_request(
         &self,
         mut request: Request<Option<Incoming>>,
+        initial_buffered_body: Option<BufferedRequestBody>,
         site: &Site,
         peer: Option<&Peer>,
         ips: Option<ClientIpInfo>,
@@ -5648,7 +6165,7 @@ impl Server {
     ) -> (Response<Body>, bool) {
         let mut context = RouteRequest {
             request: &mut request,
-            buffered_body: None,
+            buffered_body: initial_buffered_body,
             site,
             peer,
             ips,
@@ -5961,13 +6478,39 @@ impl Server {
                     );
                 }
                 Action::S3Decoy(cfg) => {
-                    break s3_decoy_http_response(request, cfg);
+                    if cfg.enabled {
+                        break s3_decoy_http_response(request, cfg);
+                    }
                 }
                 Action::Proxy(proxy) => {
+                    let mut buffered = context.buffered_body.take();
+                    if let Some(mgr) = self.effective_xhttp_manager(context.site)
+                        && crate::xhttp_session::path_matches_prefix(
+                            mgr.config().normalized_prefix(),
+                            request.uri().path(),
+                        )
+                    {
+                        match Box::pin(self.try_handle_xhttp_proxy(
+                            context.site,
+                            mgr,
+                            proxy,
+                            request,
+                            buffered.take(),
+                            context.peer,
+                            context.ips,
+                            context.secure,
+                            context.connections,
+                        ))
+                        .await
+                        {
+                            XhttpDispatch::Handled(resp) => break resp,
+                            XhttpDispatch::PassThrough(rem) => buffered = rem,
+                        }
+                    }
                     break self
                         .proxy_attempt(
                             request,
-                            context.buffered_body.take(),
+                            buffered,
                             context.site,
                             proxy,
                             context.peer,
@@ -6138,6 +6681,7 @@ impl Server {
                         )
                     {
                         let max_bytes = engine.max_body_bytes();
+                        let limit_action = engine.body_limit_action();
                         let declared_len = request
                             .headers()
                             .get(header::TRANSFER_ENCODING)
@@ -6151,6 +6695,7 @@ impl Server {
                             })
                             .flatten();
                         let fast_exceeded = context.buffered_body.is_none()
+                            && limit_action != crate::waf::WafBodyLimitAction::ProcessPartial
                             && declared_len.is_some_and(|len| len > max_bytes);
                         if fast_exceeded {
                             handle_waf_body_limit_exceeded(
@@ -6161,12 +6706,29 @@ impl Server {
                             )?;
                             // Skip or DetectionOnly: leave Incoming stream untouched!
                         } else {
+                            let stop_at_limit = limit_action
+                                == crate::waf::WafBodyLimitAction::ProcessPartial
+                                && declared_len.is_some_and(|len| len > max_bytes);
                             let body_result = match context.buffered_body.take() {
                                 Some(BufferedRequestBody::Complete(bytes)) => {
                                     if bytes.len() > max_bytes {
-                                        context.buffered_body =
-                                            Some(BufferedRequestBody::Complete(bytes));
-                                        WafBodyRead::AlreadyExceeded
+                                        if limit_action
+                                            == crate::waf::WafBodyLimitAction::ProcessPartial
+                                        {
+                                            decision = engine.inspect_body(
+                                                request.uri().path(),
+                                                client_ip,
+                                                &bytes[..max_bytes],
+                                                decision,
+                                            );
+                                            context.buffered_body =
+                                                Some(BufferedRequestBody::Complete(bytes));
+                                            WafBodyRead::Inspected
+                                        } else {
+                                            context.buffered_body =
+                                                Some(BufferedRequestBody::Complete(bytes));
+                                            WafBodyRead::AlreadyExceeded
+                                        }
                                     } else {
                                         decision = engine.inspect_body(
                                             request.uri().path(),
@@ -6179,6 +6741,38 @@ impl Server {
                                         WafBodyRead::Inspected
                                     }
                                 }
+                                Some(BufferedRequestBody::Prefix(prefix))
+                                    if prefix.len() >= max_bytes =>
+                                {
+                                    if limit_action
+                                        == crate::waf::WafBodyLimitAction::ProcessPartial
+                                    {
+                                        decision = engine.inspect_body(
+                                            request.uri().path(),
+                                            client_ip,
+                                            &prefix[..max_bytes],
+                                            decision,
+                                        );
+                                        context.buffered_body =
+                                            Some(BufferedRequestBody::Prefix(prefix));
+                                        WafBodyRead::Inspected
+                                    } else if prefix.len() > max_bytes {
+                                        context.buffered_body =
+                                            Some(BufferedRequestBody::Prefix(prefix));
+                                        WafBodyRead::AlreadyExceeded
+                                    } else {
+                                        let deadline = Instant::now()
+                                            .checked_add(self.config.request_timeout());
+                                        read_waf_body(
+                                            request.body_mut(),
+                                            Some(prefix),
+                                            max_bytes,
+                                            stop_at_limit,
+                                            deadline,
+                                        )
+                                        .await
+                                    }
+                                }
                                 existing => {
                                     let prefix = match existing {
                                         Some(BufferedRequestBody::Prefix(p)) => Some(p),
@@ -6186,8 +6780,14 @@ impl Server {
                                     };
                                     let deadline =
                                         Instant::now().checked_add(self.config.request_timeout());
-                                    read_waf_body(request.body_mut(), prefix, max_bytes, deadline)
-                                        .await
+                                    read_waf_body(
+                                        request.body_mut(),
+                                        prefix,
+                                        max_bytes,
+                                        stop_at_limit,
+                                        deadline,
+                                    )
+                                    .await
                                 }
                             };
                             match body_result {
@@ -6203,6 +6803,17 @@ impl Server {
                                         Some(BufferedRequestBody::Complete(bytes));
                                 }
                                 WafBodyRead::Exceeded(prefix) => {
+                                    if limit_action
+                                        == crate::waf::WafBodyLimitAction::ProcessPartial
+                                    {
+                                        let inspect_len = prefix.len().min(max_bytes);
+                                        decision = engine.inspect_body(
+                                            request.uri().path(),
+                                            client_ip,
+                                            &prefix[..inspect_len],
+                                            decision,
+                                        );
+                                    }
                                     context.buffered_body =
                                         Some(BufferedRequestBody::Prefix(prefix));
                                     handle_waf_body_limit_exceeded(
@@ -6358,6 +6969,7 @@ impl Server {
     async fn proxy_response(
         &self,
         mut request: Request<Option<Incoming>>,
+        buffered_body: Option<BufferedRequestBody>,
         site: &Site,
         proxy: &ProxyHandler,
         peer: Option<&Peer>,
@@ -6367,7 +6979,7 @@ impl Server {
     ) -> Response<Body> {
         self.proxy_attempt(
             &mut request,
-            None,
+            buffered_body,
             site,
             proxy,
             peer,
@@ -6694,7 +7306,7 @@ impl Server {
                 let force_http1_tls = upstream.scheme == http::uri::Scheme::HTTPS
                     && !upstream.h2c
                     && websocket.is_none()
-                    && tls_server_name.is_none()
+                    && (tls_server_name.is_none() || proxy.settings.proxy_protocol.is_none())
                     && attempt
                         .headers
                         .get(HOST)
@@ -6702,6 +7314,19 @@ impl Server {
                         .is_some_and(|h| !authorities_match(h, upstream.authority.as_str()));
                 if force_http1_tls {
                     attempt.headers.remove(header::TE);
+                } else if upstream.scheme == http::uri::Scheme::HTTPS
+                    && !upstream.h2c
+                    && websocket.is_none()
+                    && attempt
+                        .headers
+                        .get(HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|h| authorities_match(h, upstream.authority.as_str()))
+                {
+                    // Strip redundant Host header matching URI authority so ALPN HTTP/2
+                    // upstreams receive only `:authority` (avoiding Nginx 400 duplicate host),
+                    // while ALPN HTTP/1.1 automatically derives `Host` from `attempt.uri`.
+                    attempt.headers.remove(HOST);
                 }
                 if let Some((_, ws_key, _)) = &websocket {
                     set_websocket_upgrade(&mut attempt.headers);
@@ -7290,10 +7915,15 @@ impl Server {
         let server_label = self
             .config
             .effective_server_header()
-            .unwrap_or("nginx")
+            .unwrap_or("")
             .to_owned();
         let handshake_timeout = if nginx_http1 {
-            self.config.effective_client_header_timeout()
+            let d = self.config.effective_client_header_timeout();
+            if d.is_zero() {
+                Duration::from_secs(10)
+            } else {
+                d
+            }
         } else {
             Duration::from_secs(10)
         };
@@ -7739,32 +8369,6 @@ fn xhttp_error_http_response(err: &crate::xhttp_session::XhttpError) -> Response
         .unwrap_or_else(|_| text_response(status, "xhttp error\n"))
 }
 
-fn site_find_proxy<'a>(site: &'a Site, path: &str) -> Option<&'a Arc<ProxyHandler>> {
-    if let Some(proxy) = &site.proxy {
-        return Some(proxy);
-    }
-    fn search<'a>(routes: &'a [Route], path: &str) -> Option<&'a Arc<ProxyHandler>> {
-        for r in routes {
-            let path_ok =
-                r.matcher.paths.is_empty() || r.matcher.paths.iter().any(|p| p.matches(path, path));
-            if !path_ok {
-                continue;
-            }
-            match &r.action {
-                Action::Proxy(proxy) => return Some(proxy),
-                Action::Route(nested) | Action::Handle { routes: nested, .. } => {
-                    if let Some(p) = search(nested, path) {
-                        return Some(p);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-    search(&site.routes, path)
-}
-
 async fn can_connect_upstream(upstream: &Upstream, connect_timeout: Duration) -> bool {
     #[cfg(unix)]
     if let Some(path) = &upstream.unix_path {
@@ -8080,21 +8684,78 @@ where
     .await
 }
 
+#[derive(Default)]
+struct KeepaliveState {
+    in_flight: AtomicUsize,
+    upgraded: AtomicBool,
+}
+
+struct KeepaliveInFlightGuard(Arc<KeepaliveState>);
+
+impl KeepaliveInFlightGuard {
+    fn new(state: Arc<KeepaliveState>) -> Self {
+        state.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(state)
+    }
+
+    fn mark_upgraded(&self) {
+        self.0.upgraded.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for KeepaliveInFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct KeepaliveBody {
+    inner: Body,
+    _guard: KeepaliveInFlightGuard,
+}
+
+impl hyper::body::Body for KeepaliveBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 struct KeepaliveTimeoutStream<I> {
     inner: I,
     first_byte_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
+    state: Arc<KeepaliveState>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     seen_first_byte: bool,
     waiting_idle: bool,
 }
 
 impl<I> KeepaliveTimeoutStream<I> {
-    fn new(inner: I, first_byte_timeout: Option<Duration>, idle_timeout: Option<Duration>) -> Self {
+    fn new(
+        inner: I,
+        first_byte_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+        state: Arc<KeepaliveState>,
+    ) -> Self {
         Self {
             inner,
             first_byte_timeout,
             idle_timeout,
+            state,
             sleep: None,
             seen_first_byte: false,
             waiting_idle: false,
@@ -8108,6 +8769,10 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for KeepaliveTimeoutS
         cx: &mut TaskContext<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if self.state.upgraded.load(Ordering::Acquire) {
+            self.sleep = None;
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
         let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
@@ -8120,7 +8785,11 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for KeepaliveTimeoutS
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Pending => {
-                let dur = if self.waiting_idle {
+                let in_flight = self.state.in_flight.load(Ordering::Acquire) > 0;
+                let dur = if in_flight {
+                    self.sleep = None;
+                    None
+                } else if self.waiting_idle {
                     self.idle_timeout
                 } else if !self.seen_first_byte {
                     self.first_byte_timeout
@@ -8150,7 +8819,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for KeepaliveTimeou
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if !buf.is_empty() {
+        if !buf.is_empty() && !self.state.upgraded.load(Ordering::Acquire) {
             self.waiting_idle = true;
             self.sleep = None;
         }
@@ -8173,7 +8842,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for KeepaliveTimeou
         cx: &mut TaskContext<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        if bufs.iter().any(|b| !b.is_empty()) {
+        if bufs.iter().any(|b| !b.is_empty()) && !self.state.upgraded.load(Ordering::Acquire) {
             self.waiting_idle = true;
             self.sleep = None;
         }
@@ -8216,21 +8885,32 @@ where
         .await;
     }
 
+    let keepalive_state = Arc::new(KeepaliveState::default());
     let io = TokioIo::new(KeepaliveTimeoutStream::new(
         io,
         header_read_timeout,
         keepalive_timeout,
+        keepalive_state.clone(),
     ));
     let session = Arc::new((server, connections, Peer::new(peer)?));
     let service = service_fn(move |request: Request<Incoming>| {
         let session = session.clone();
-        // Box the request-handling future so hyper's long-lived `H2Stream` task does not retain
+        let ka_state = keepalive_state.clone();
+        // Box the request-handling future so hyper's long-lived connection task does not retain
         // the full `Server::handle` state machine inline after transitioning to `Body` streaming.
         Box::pin(async move {
-            session
+            let in_flight = KeepaliveInFlightGuard::new(ka_state);
+            let Ok(response) = session
                 .0
                 .handle(request.map(Some), Some(&session.2), secure, &session.1)
-                .await
+                .await;
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                in_flight.mark_upgraded();
+            }
+            Ok::<_, Infallible>(response.map(move |body| KeepaliveBody {
+                inner: body,
+                _guard: in_flight,
+            }))
         })
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -8280,7 +8960,7 @@ where
     let server_label = server
         .config
         .effective_server_header()
-        .unwrap_or("nginx")
+        .unwrap_or("")
         .to_owned();
     let max_request_line_size = server.config.effective_max_request_line_size();
     let pending_heads: crate::nginx_parity::PendingHeadQueue = Default::default();
@@ -8293,8 +8973,14 @@ where
     let resp_headers_for_service = pending_response_headers.clone();
     let http10_for_service = pending_http10.clone();
     let server_suppress_for_service = pending_server_suppress.clone();
+    let keepalive_state = Arc::new(KeepaliveState::default());
     let wrapped = crate::nginx_parity::NginxHttp1Stream::with_queues(
-        KeepaliveTimeoutStream::new(io, header_read_timeout, keepalive_timeout),
+        KeepaliveTimeoutStream::new(
+            io,
+            header_read_timeout,
+            keepalive_timeout,
+            keepalive_state.clone(),
+        ),
         server_header_value,
         pending_heads,
         pending_response_headers,
@@ -8310,7 +8996,9 @@ where
         let resp_headers = resp_headers_for_service.clone();
         let http10 = http10_for_service.clone();
         let server_suppress = server_suppress_for_service.clone();
+        let ka_state = keepalive_state.clone();
         Box::pin(async move {
+            let in_flight = KeepaliveInFlightGuard::new(ka_state);
             let is_head = request.method() == Method::HEAD;
             let is_http10 = request.version() == http::Version::HTTP_10;
             if let Ok(mut q) = heads.lock() {
@@ -8323,6 +9011,9 @@ where
                 .0
                 .handle(request.map(Some), Some(&session.2), secure, &session.1)
                 .await;
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                in_flight.mark_upgraded();
+            }
             if is_http10 {
                 response
                     .headers_mut()
@@ -8343,7 +9034,10 @@ where
             if let Ok(mut q) = server_suppress.lock() {
                 q.push_back(suppressed);
             }
-            Ok::<_, Infallible>(response)
+            Ok::<_, Infallible>(response.map(move |body| KeepaliveBody {
+                inner: body,
+                _guard: in_flight,
+            }))
         })
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -8981,11 +9675,12 @@ async fn read_waf_body(
     body_slot: &mut Option<Incoming>,
     existing_prefix: Option<Bytes>,
     max_bytes: usize,
+    stop_at_limit: bool,
     deadline: Option<Instant>,
 ) -> WafBodyRead {
     let mut buf = match existing_prefix {
         Some(prefix) => {
-            if prefix.len() > max_bytes {
+            if prefix.len() > max_bytes || (stop_at_limit && prefix.len() >= max_bytes) {
                 return WafBodyRead::Exceeded(prefix);
             }
             let mut v = Vec::with_capacity(prefix.len().min(max_bytes.saturating_add(1)));
@@ -9022,7 +9717,7 @@ async fn read_waf_body(
                         return WafBodyRead::Complete(data);
                     }
                     buf.extend_from_slice(&data);
-                    if buf.len() > max_bytes {
+                    if buf.len() > max_bytes || (stop_at_limit && buf.len() >= max_bytes) {
                         return WafBodyRead::Exceeded(Bytes::from(buf));
                     }
                 }
@@ -9448,9 +10143,14 @@ impl hyper::body::Body for UpstreamBody {
                         }
                     }
                     this.sleep = None;
-                    this.h2_permit = None;
+                    let upload_done = upload_finished(this.progress.as_ref());
+                    if let Some(p) = this.h2_permit.take()
+                        && !upload_done
+                    {
+                        p.mark_discard();
+                    }
                     if let Some(lease) = this.lease.take()
-                        && upload_finished(this.progress.as_ref())
+                        && upload_done
                     {
                         lease.recycle();
                     }
@@ -9482,9 +10182,14 @@ impl hyper::body::Body for UpstreamBody {
                     }
                 }
                 this.sleep = None;
-                this.h2_permit = None;
+                let upload_done = upload_finished(this.progress.as_ref());
+                if let Some(p) = this.h2_permit.take()
+                    && !upload_done
+                {
+                    p.mark_discard();
+                }
                 if let Some(lease) = this.lease.take()
-                    && upload_finished(this.progress.as_ref())
+                    && upload_done
                 {
                     lease.recycle();
                 }
@@ -9576,16 +10281,21 @@ fn upstream_body(
 ) -> Body {
     if body.is_end_stream() {
         drop(body);
-        drop(h2_permit);
+        let upload_done = upload_finished(progress.as_ref());
+        if let Some(p) = h2_permit
+            && !upload_done
+        {
+            p.mark_discard();
+        }
         if let Some(mut g) = telemetry_guard.take() {
-            if upload_finished(progress.as_ref()) {
+            if upload_done {
                 g.mark_clean();
             } else if let Some(p) = &progress {
                 g.add_upload_bytes(p.ul_bytes.load(Ordering::Relaxed));
             }
         }
         if let Some(lease) = lease.take()
-            && upload_finished(progress.as_ref())
+            && upload_done
         {
             lease.recycle();
         }
@@ -9880,10 +10590,8 @@ fn routes_have_fast_proxy(routes: &[Route]) -> bool {
                     return true;
                 }
             }
-            Action::RateLimit(_) | Action::Waf(_) => {
-                if is_unconditional_matcher(&route.matcher) {
-                    return false;
-                }
+            Action::RateLimit(_) | Action::Waf(_) if is_unconditional_matcher(&route.matcher) => {
+                return false;
             }
             _ => {}
         }
@@ -15630,7 +16338,7 @@ http://b11.test:8080 {{
 
         // Wait briefly for initial healthy h2c ping, then open an active B6 session.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let req1 = Request::get("http://b11.test/xhttp/sess-live")
+        let req1 = Request::get("http://b11.test/xhttp/sess-live-000001")
             .header(HOST, "b11.test")
             .body(None)
             .unwrap();
@@ -15644,7 +16352,7 @@ http://b11.test:8080 {{
                 .headers()
                 .get(crate::xhttp_session::HEADER_SESSION)
                 .and_then(|v| v.to_str().ok()),
-            Some("sess-live")
+            Some("sess-live-000001")
         );
         let mut body1 = resp1.into_body();
         let first_frame = tokio::time::timeout(Duration::from_secs(2), body1.frame())
@@ -15669,7 +16377,7 @@ http://b11.test:8080 {{
 
         // 1) New non-session request on secret_paths gets immediate S3 403 decoy (never 502).
         let started = std::time::Instant::now();
-        let req_new = Request::get("http://b11.test/xhttp/new-probe")
+        let req_new = Request::get("http://b11.test/xhttp/new-probe-000001")
             .header(HOST, "b11.test")
             .body(None)
             .unwrap();
@@ -15694,7 +16402,7 @@ http://b11.test:8080 {{
         );
 
         // 2) Active B6 session remains alive in session table and replays buffered bytes from offset 0!
-        let req_resume = Request::get("http://b11.test/xhttp/sess-live")
+        let req_resume = Request::get("http://b11.test/xhttp/sess-live-000001")
             .header(HOST, "b11.test")
             .header(crate::xhttp_session::HEADER_OFFSET, "0")
             .body(None)
@@ -15741,7 +16449,7 @@ http://b11.test:8080 {{
     access_log stdout
     client_reports {
         path /_raddy/report
-        hmac_secret b7-super-secret
+        hmac_secret b7-super-secret-key
     }
     probe_detector {
         sni_pair_window 50ms
@@ -15817,7 +16525,7 @@ http://decoy.test:8080 {
             .to_string();
         let body_str = r#"{"entry":"edge-1","sni":"decoy.test","transport":"xhttp","asn":12389,"outcome":"stall","stall_kb":16,"rtt_ms":42}"#;
         let msg = format!("{now_ts}.{body_str}");
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"b7-super-secret");
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"b7-super-secret-key");
         let tag = ring::hmac::sign(&key, msg.as_bytes());
         let sig_hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let ok_resp = client
@@ -15999,7 +16707,7 @@ http://edge.test:8080 {{
         let peer_client = Peer::new("203.0.113.77:41000".parse().unwrap()).unwrap();
 
         // Request 1 hits Entry A with signed X-Padding -> forwards to Exit -> creates B6 session!
-        let req1 = Request::get("http://edge.test/xhttp/mesh-sess-1")
+        let req1 = Request::get("http://edge.test/xhttp/mesh-sess-000001")
             .header(HOST, "edge.test")
             .header("x-padding", &marker)
             .body(None)
@@ -16013,7 +16721,7 @@ http://edge.test:8080 {{
         assert_eq!(&body1[..], b"mesh-xhttp-payload");
 
         // Request 2 switches to Entry B with the same session & X-Raddy-Offset: 5 -> resumes seamlessly on Exit!
-        let req2 = Request::get("http://edge.test/xhttp/mesh-sess-1")
+        let req2 = Request::get("http://edge.test/xhttp/mesh-sess-000001")
             .header(HOST, "edge.test")
             .header("x-padding", &marker)
             .header(crate::xhttp_session::HEADER_OFFSET, "5")
@@ -16124,7 +16832,7 @@ http://postfirst.test:8080 {{
 
         let client = reqwest::Client::new();
         let post_resp = client
-            .post(format!("http://{srv_addr}/xhttp/sess-post-first"))
+            .post(format!("http://{srv_addr}/xhttp/sess-post-first-01"))
             .header("host", "postfirst.test")
             .body("hello-up")
             .send()
@@ -16132,7 +16840,7 @@ http://postfirst.test:8080 {{
             .unwrap();
         assert_eq!(post_resp.status(), StatusCode::OK);
 
-        let get_req = Request::get("http://postfirst.test/xhttp/sess-post-first")
+        let get_req = Request::get("http://postfirst.test/xhttp/sess-post-first-01")
             .header(HOST, "postfirst.test")
             .body(None)
             .unwrap();
@@ -16480,7 +17188,7 @@ https://shape.test:8443 {{
         tls_client.write_all(&req_bytes).await.unwrap();
         tls_client.flush().await.unwrap();
 
-        let mut saw_padded_data = false;
+        let mut saw_data = false;
         for _ in 0..16 {
             let mut fh = [0u8; 9];
             tls_client.read_exact(&mut fh).await.unwrap();
@@ -16500,24 +17208,19 @@ https://shape.test:8443 {{
                 tls_client.flush().await.unwrap();
             }
             if ftype == 0x00 {
-                assert_ne!(
+                assert_eq!(
                     fflags & 0x08,
                     0,
-                    "DATA frame must carry PADDED flag (0x08) on wire"
+                    "ShapedH2FrameStream must not inject uncounted wire-level DATA PADDED flag (RFC 9113 §6.9.1)"
                 );
-                assert_eq!(
-                    payload[0], 32,
-                    "pad_len byte must match h2_padding_bytes=32"
-                );
-                let body_end = payload.len() - 32;
-                assert_eq!(&payload[1..body_end], b"hello-shaped-h2-payload");
-                saw_padded_data = true;
+                assert_eq!(&payload[..], b"hello-shaped-h2-payload");
+                saw_data = true;
                 if (fflags & 0x01) != 0 {
                     break;
                 }
             }
         }
-        assert!(saw_padded_data, "expected H2 DATA frame on wire");
+        assert!(saw_data, "expected H2 DATA frame on wire");
         let _ = tls_client.shutdown().await;
         drop(tls_client);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
@@ -16721,10 +17424,10 @@ http://site2.test:8080 {
         let server = Server::new(cfg).unwrap();
         let mgr1 = server.sites[0].xhttp_sessions.as_ref().unwrap();
         let mgr2 = server.sites[1].xhttp_sessions.as_ref().unwrap();
-        let (_s1, _rx1) = mgr1.create_session("sess-site-1").unwrap();
-        assert!(mgr1.push_downlink_chunk("sess-site-1", Bytes::from_static(b"12345")));
-        let (_s2, _rx2) = mgr2.create_session("sess-site-2").unwrap();
-        assert!(mgr2.push_downlink_chunk("sess-site-2", Bytes::from_static(b"abcdef")));
+        let (_s1, _rx1) = mgr1.create_session("sess-site-000001").unwrap();
+        assert!(mgr1.push_downlink_chunk("sess-site-000001", Bytes::from_static(b"12345")));
+        let (_s2, _rx2) = mgr2.create_session("sess-site-000002").unwrap();
+        assert!(mgr2.push_downlink_chunk("sess-site-000002", Bytes::from_static(b"abcdef")));
 
         server.register_runtime_metrics();
         let prom = crate::metrics::global().render_prometheus();
@@ -16745,6 +17448,606 @@ http://site2.test:8080 {
         assert!(
             prom.contains("raddy_xhttp_ring_bytes 11\n"),
             "expected summed ring_bytes=11:\n{prom}"
+        );
+    }
+
+    #[tokio::test]
+    async fn high01_keepalive_timeout_stream_disarms_on_in_flight_and_upgrade() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Idle between completed requests fires synthetic EOF after idle_timeout.
+        let (mut client, server_side) = tokio::io::duplex(1024);
+        let state = Arc::new(KeepaliveState::default());
+        let mut ks = KeepaliveTimeoutStream::new(
+            server_side,
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_millis(60)),
+            state.clone(),
+        );
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut buf = [0u8; 64];
+        assert!(ks.read(&mut buf).await.unwrap() > 0);
+        ks.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        // With in_flight == 0 and upgraded == false, idle read returns 0 (EOF) after ~60ms.
+        let n = timeout(Duration::from_millis(400), ks.read(&mut buf))
+            .await
+            .expect("idle timeout should fire")
+            .unwrap();
+        assert_eq!(n, 0, "idle keep-alive stream must close on timeout");
+
+        // 2) Active in_flight streaming response must NEVER be killed by idle_timeout.
+        let (mut client2, server_side2) = tokio::io::duplex(1024);
+        let state2 = Arc::new(KeepaliveState::default());
+        let mut ks2 = KeepaliveTimeoutStream::new(
+            server_side2,
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_millis(50)),
+            state2.clone(),
+        );
+        client2
+            .write_all(b"GET /sse HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(ks2.read(&mut buf).await.unwrap() > 0);
+        let guard = KeepaliveInFlightGuard::new(state2.clone());
+        ks2.write_all(b"HTTP/1.1 200 OK\r\n\r\ndata: ping\n\n")
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(120), ks2.read(&mut buf))
+                .await
+                .is_err(),
+            "in-flight streaming response must not receive synthetic EOF"
+        );
+        drop(guard);
+        let n2 = timeout(Duration::from_millis(400), ks2.read(&mut buf))
+            .await
+            .expect("idle timeout should arm once in-flight guard drops")
+            .unwrap();
+        assert_eq!(n2, 0);
+
+        // 3) Upgraded (101 Switching Protocols) stream is permanently disarmed.
+        let (mut client3, server_side3) = tokio::io::duplex(1024);
+        let state3 = Arc::new(KeepaliveState::default());
+        let mut ks3 = KeepaliveTimeoutStream::new(
+            server_side3,
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_millis(50)),
+            state3.clone(),
+        );
+        client3
+            .write_all(b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(ks3.read(&mut buf).await.unwrap() > 0);
+        let ws_guard = KeepaliveInFlightGuard::new(state3.clone());
+        ws_guard.mark_upgraded();
+        drop(ws_guard);
+        ks3.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(120), ks3.read(&mut buf))
+                .await
+                .is_err(),
+            "upgraded WebSocket stream must never receive synthetic EOF"
+        );
+        client3.write_all(b"ws-frame").await.unwrap();
+        let n3 = ks3.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n3], b"ws-frame");
+
+        // 4) keepalive_timeout_secs == Some(0) disables idle timeout (None).
+        let cfg = crate::config::Config {
+            keepalive_timeout_secs: Some(0),
+            ..Default::default()
+        };
+        let srv = Server::new(cfg).unwrap();
+        assert_eq!(srv.keepalive_timeout(), None);
+    }
+
+    #[tokio::test]
+    async fn bench_bug1_https_tls_server_name_omits_duplicate_host_on_h2_and_keeps_host_on_h1() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["bench.test".to_owned()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+
+        let make_acceptor = |alpn: Vec<Vec<u8>>| {
+            let mut cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der.clone_key())
+                .unwrap();
+            cfg.alpn_protocols = alpn;
+            tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+        };
+
+        // Upstream 1: HTTP/2 TLS origin rejecting duplicate `host` header alongside `:authority`.
+        let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_addr = h2_listener.local_addr().unwrap();
+        let h2_acceptor = make_acceptor(vec![b"h2".to_vec()]);
+        let h2_task = tokio::spawn(async move {
+            let (sock, _) = h2_listener.accept().await.unwrap();
+            let tls = h2_acceptor.accept(sock).await.unwrap();
+            let svc = service_fn(move |req: Request<Incoming>| async move {
+                let has_host_hdr = req.headers().contains_key(HOST);
+                let auth = req
+                    .uri()
+                    .authority()
+                    .map(|a| a.as_str().to_owned())
+                    .unwrap_or_default();
+                let status = if has_host_hdr {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::OK
+                };
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from_bytes(Bytes::from(format!(
+                            "h2|auth={auth}|dup_host={has_host_hdr}"
+                        ))))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        // Upstream 2: HTTP/1.1-only TLS origin requiring a `Host` header.
+        let h1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h1_addr = h1_listener.local_addr().unwrap();
+        let h1_acceptor = make_acceptor(vec![b"http/1.1".to_vec()]);
+        let h1_task = tokio::spawn(async move {
+            let (sock, _) = h1_listener.accept().await.unwrap();
+            let tls = h1_acceptor.accept(sock).await.unwrap();
+            let svc = service_fn(move |req: Request<Incoming>| async move {
+                let host_hdr = req
+                    .headers()
+                    .get(HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let status = if host_hdr.is_empty() {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::OK
+                };
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from_bytes(Bytes::from(format!("h1|host={host_hdr}"))))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let cfg = crate::caddyfile::parse(&format!(
+            r#"
+http://h2up.test {{
+    reverse_proxy https://{h2_addr} {{
+        tls_insecure_skip_verify
+        tls_server_name bench.test
+    }}
+}}
+http://h1up.test {{
+    reverse_proxy https://{h1_addr} {{
+        tls_insecure_skip_verify
+        tls_server_name bench.test
+    }}
+}}
+"#
+        ))
+        .unwrap();
+        let server = Server::new(cfg).unwrap();
+        let conns = crate::runtime::Connections::default();
+        let peer = Peer::new("127.0.0.1:54321".parse().unwrap()).unwrap();
+
+        let r_h2 = server
+            .handle(
+                Request::get("http://h2up.test/")
+                    .header(HOST, "h2up.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_h2.status(), StatusCode::OK);
+        let b_h2 = r_h2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(b_h2, format!("h2|auth={h2_addr}|dup_host=false"));
+
+        let r_h1 = server
+            .handle(
+                Request::get("http://h1up.test/")
+                    .header(HOST, "h1up.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_h1.status(), StatusCode::OK);
+        let b_h1 = r_h1.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(b_h1, format!("h1|host={h1_addr}"));
+
+        h2_task.abort();
+        h1_task.abort();
+    }
+
+    #[tokio::test]
+    async fn high02_xhttp_enforces_waf_rate_limit_and_strips_uplink_content_length() {
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let saw_cl = Arc::new(AtomicBool::new(false));
+        let saw_cl_srv = Arc::clone(&saw_cl);
+        let received_up = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let received_up_srv = Arc::clone(&received_up);
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                let saw_cl = Arc::clone(&saw_cl_srv);
+                let rec = Arc::clone(&received_up_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |mut req: Request<Incoming>| {
+                        let saw_cl = Arc::clone(&saw_cl);
+                        let rec = Arc::clone(&rec);
+                        async move {
+                            if *req.method() == Method::POST {
+                                if req.headers().contains_key(header::CONTENT_LENGTH) {
+                                    saw_cl.store(true, Ordering::Release);
+                                }
+                                while let Some(Ok(frame)) = req.body_mut().frame().await {
+                                    if let Some(data) = frame.data_ref() {
+                                        let mut g = rec.lock().unwrap();
+                                        g.extend_from_slice(data);
+                                        if g.len() >= 11 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok::<_, Infallible>(Response::new(Body::Empty))
+                            } else {
+                                Ok::<_, Infallible>(Response::new(Body::from_bytes(
+                                    Bytes::from_static(b"ok"),
+                                )))
+                            }
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(sock), svc)
+                        .await;
+                });
+            }
+        });
+
+        let cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+    xhttp_resumption {{
+        path_prefix /xhttp
+        session_idle_timeout 60s
+    }}
+}}
+http://xhttp-sec.test:8080 {{
+    waf {{
+        mode on
+        preset owasp
+    }}
+    rate_limit {{
+        zone xhttp_lim {{
+            key {{client_ip}}
+            events 3
+            window 60s
+        }}
+    }}
+    reverse_proxy h2c://{up_addr} {{
+        header_down X-Xhttp-Down "yes"
+    }}
+}}
+"#
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(cfg).unwrap());
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let server_clone = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, peer)) = srv_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&server_clone);
+                tokio::spawn(async move {
+                    let _ = serve_connection_with_drain(
+                        sock,
+                        s,
+                        peer,
+                        false,
+                        crate::runtime::Connections::default(),
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        // 1) SQLi on /xhttp/* must be blocked by WAF (403) before reaching XHTTP handler!
+        let sqli = client
+            .get(format!(
+                "http://{srv_addr}/xhttp/valid-session-id-01?id=1%20UNION%20SELECT%201,2,3"
+            ))
+            .header("host", "xhttp-sec.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sqli.status(), StatusCode::FORBIDDEN);
+
+        // 2) Two packet-up POSTs with Content-Length: 5 must NOT leak Content-Length onto
+        //    the streaming upstream POST and must both arrive cleanly + carry header_down!
+        let p0 = client
+            .post(format!("http://{srv_addr}/xhttp/valid-session-id-02/0"))
+            .header("host", "xhttp-sec.test")
+            .body("hello")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p0.status(), StatusCode::OK);
+        assert_eq!(
+            p0.headers()
+                .get("x-xhttp-down")
+                .and_then(|v| v.to_str().ok()),
+            Some("yes")
+        );
+        let p1 = client
+            .post(format!("http://{srv_addr}/xhttp/valid-session-id-02/1"))
+            .header("host", "xhttp-sec.test")
+            .body("world")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p1.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !saw_cl.load(Ordering::Acquire),
+            "streaming XHTTP uplink POST must strip Content-Length"
+        );
+        assert_eq!(&*received_up.lock().unwrap(), b"helloworld");
+
+        // 3) 4th request exceeds rate_limit (3/60s) -> 429 Too Many Requests!
+        let rl1 = client
+            .post(format!("http://{srv_addr}/xhttp/valid-session-id-02/2"))
+            .header("host", "xhttp-sec.test")
+            .body("!")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rl1.status(), StatusCode::OK);
+        let rl_block = client
+            .post(format!("http://{srv_addr}/xhttp/valid-session-id-02/3"))
+            .header("host", "xhttp-sec.test")
+            .body("!")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rl_block.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        srv_task.abort();
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn high12_waf_process_partial_blocks_malicious_prefix_and_replays_benign_oversized_body()
+    {
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        Ok::<_, Infallible>(Response::new(Body::from_bytes(Bytes::from(format!(
+                            "len={}",
+                            bytes.len()
+                        )))))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(sock), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut cfg = crate::caddyfile::parse(&format!(
+            r#"
+http://partial.test:8080 {{
+    waf {{
+        mode on
+        preset owasp
+        inspect_body on
+        max_body_bytes 128
+    }}
+    reverse_proxy http://{up_addr}
+}}
+"#
+        ))
+        .unwrap();
+        // Explicitly set ProcessPartial (also the new default) so this test is self-contained.
+        for route in &mut cfg.sites[0].routes {
+            if let crate::routes::HttpAction::Waf(waf) = &mut route.action {
+                waf.body_limit_action = crate::waf::WafBodyLimitAction::ProcessPartial;
+            }
+        }
+        let server = Arc::new(Server::new(cfg).unwrap());
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let server_clone = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, peer)) = srv_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&server_clone);
+                tokio::spawn(async move {
+                    let _ = serve_connection_with_drain(
+                        sock,
+                        s,
+                        peer,
+                        false,
+                        crate::runtime::Connections::default(),
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        // 1) Oversized (512-byte) body with SQLi payload inside first 128 bytes -> BLOCKED (403)!
+        let mut attack = b"q=1+UNION+SELECT+1&pad=".to_vec();
+        attack.resize(512, b'a');
+        let blocked = client
+            .post(format!("http://{srv_addr}/submit"))
+            .header("host", "partial.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(attack)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // 2) Oversized (512-byte) benign body -> inspected partially and replayed losslessly!
+        let benign = vec![b'b'; 512];
+        let allowed = client
+            .post(format!("http://{srv_addr}/submit"))
+            .header("host", "partial.test")
+            .header("content-type", "text/plain")
+            .body(benign)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(allowed.text().await.unwrap(), "len=512");
+
+        srv_task.abort();
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn high15_disabled_s3_decoy_and_med08_custom_listen_redirect_port() {
+        let cfg = crate::config::Config {
+            http_addr: "127.0.0.1:80".parse().unwrap(),
+            https_addr: "127.0.0.1:443".parse().unwrap(),
+            redirect_http: true,
+            sites: vec![
+                crate::config::SiteConfig {
+                    hosts: vec!["s3off.test".to_owned()],
+                    tls: false,
+                    routes: vec![
+                        crate::routes::HttpRoute {
+                            matcher: Default::default(),
+                            action: crate::routes::HttpAction::S3Decoy(
+                                crate::s3_decoy::S3DecoyConfig {
+                                    enabled: false,
+                                    ..Default::default()
+                                },
+                            ),
+                        },
+                        crate::routes::HttpRoute {
+                            matcher: Default::default(),
+                            action: crate::routes::HttpAction::Respond {
+                                response: crate::config::RespondConfig {
+                                    path: None,
+                                    status: 200,
+                                    implicit_status: false,
+                                    body: "passed-through".to_owned(),
+                                    close: false,
+                                    headers: Default::default(),
+                                    headers_ordered: Vec::new(),
+                                },
+                            },
+                        },
+                    ],
+                    ..Default::default()
+                },
+                crate::config::SiteConfig {
+                    hosts: vec!["customport.test".to_owned()],
+                    tls: true,
+                    listen: Some("127.0.0.1:8443".parse().unwrap()),
+                    routes: vec![crate::routes::HttpRoute {
+                        matcher: Default::default(),
+                        action: crate::routes::HttpAction::Respond {
+                            response: crate::config::RespondConfig {
+                                path: None,
+                                status: 200,
+                                implicit_status: false,
+                                body: "ok".to_owned(),
+                                close: false,
+                                headers: Default::default(),
+                                headers_ordered: Vec::new(),
+                            },
+                        },
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let server = Server::new(cfg).unwrap();
+        let conns = crate::runtime::Connections::default();
+        let peer = Peer::new("127.0.0.1:50000".parse().unwrap()).unwrap();
+
+        // Disabled Action::S3Decoy must NOT block with 403!
+        let r1 = server
+            .handle(
+                Request::get("http://s3off.test/")
+                    .header(HOST, "s3off.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.into_body().collect().await.unwrap().to_bytes(),
+            "passed-through"
+        );
+
+        // HTTP->HTTPS redirect for site with custom listen :8443 must target :8443!
+        let r2 = server
+            .handle(
+                Request::get("http://customport.test/hello?a=1")
+                    .header(HOST, "customport.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            r2.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some("https://customport.test:8443/hello?a=1")
         );
     }
 }

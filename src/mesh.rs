@@ -3,6 +3,7 @@ use std::{
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
+    str::FromStr,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -26,14 +27,17 @@ use ring::{
 
 #[inline]
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    static CT_KEY: OnceLock<hmac::Key> = OnceLock::new();
+    let key = CT_KEY.get_or_init(|| {
+        let mut seed = [0u8; 32];
+        let _ = SystemRandom::new().fill(&mut seed);
+        hmac::Key::new(hmac::HMAC_SHA256, &seed)
+    });
     if a.len() != b.len() {
         return false;
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    let tag_b = hmac::sign(key, b);
+    hmac::verify(key, a, tag_b.as_ref()).is_ok()
 }
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWrite, net::TcpStream};
@@ -281,14 +285,14 @@ pub fn decode_route_marker(
         return None;
     }
 
-    let ts_bucket = u32::from_be_bytes([decoded[9], decoded[10], decoded[11], decoded[12]]);
-    if now_unix.abs_diff(u64::from(ts_bucket)) > marker_ttl_secs {
-        return None;
-    }
-
     let key = hmac::Key::new(hmac::HMAC_SHA256, shared_secret.as_bytes());
     let expected = hmac::sign(&key, &decoded[..13]);
     if !ct_eq(&expected.as_ref()[..16], &decoded[13..29]) {
+        return None;
+    }
+
+    let ts_bucket = u32::from_be_bytes([decoded[9], decoded[10], decoded[11], decoded[12]]);
+    if now_unix.abs_diff(u64::from(ts_bucket)) > marker_ttl_secs {
         return None;
     }
 
@@ -321,14 +325,14 @@ fn decode_route_marker_compiled<'a>(
         return None;
     }
 
-    let ts_bucket = u32::from_be_bytes([decoded[9], decoded[10], decoded[11], decoded[12]]);
-    if now_unix.abs_diff(u64::from(ts_bucket)) > marker_ttl_secs {
-        return None;
-    }
-
     let key = hmac::Key::new(hmac::HMAC_SHA256, shared_secret.as_bytes());
     let expected = hmac::sign(&key, &decoded[..13]);
     if !ct_eq(&expected.as_ref()[..16], &decoded[13..29]) {
+        return None;
+    }
+
+    let ts_bucket = u32::from_be_bytes([decoded[9], decoded[10], decoded[11], decoded[12]]);
+    if now_unix.abs_diff(u64::from(ts_bucket)) > marker_ttl_secs {
         return None;
     }
 
@@ -368,13 +372,13 @@ pub fn verify_forwarded_client_ip(
     let ip: IpAddr = ip_header.trim().parse::<IpAddr>().ok()?.to_canonical();
     let (ts_str, hex_sig) = sig_header.trim().split_once('.')?;
     let ts: u64 = ts_str.parse().ok()?;
-    if now_unix.abs_diff(ts) > max_skew_secs {
-        return None;
-    }
     let sig_bytes = decode_hex_32(hex_sig)?;
     let msg = format!("{ts}.{ip}");
     let key = hmac::Key::new(hmac::HMAC_SHA256, shared_secret.as_bytes());
     hmac::verify(&key, msg.as_bytes(), &sig_bytes).ok()?;
+    if now_unix.abs_diff(ts) > max_skew_secs {
+        return None;
+    }
     Some(ip)
 }
 
@@ -735,12 +739,13 @@ impl TransitBandwidthLimiter {
         let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
         st.last_refill = now;
         st.tokens = (st.tokens + elapsed * self.rate_bytes_per_sec).min(self.burst_bytes);
-        st.tokens -= bytes as f64;
+        let floor = -(self.burst_bytes * 2.0);
+        st.tokens = (st.tokens - bytes as f64).max(floor);
         if st.tokens >= 0.0 || self.rate_bytes_per_sec <= 0.0 {
             Duration::ZERO
         } else {
             let deficit = -st.tokens;
-            Duration::from_secs_f64(deficit / self.rate_bytes_per_sec)
+            Duration::try_from_secs_f64(deficit / self.rate_bytes_per_sec).unwrap_or(Duration::ZERO)
         }
     }
 
@@ -782,6 +787,8 @@ pub enum MeshForwardError {
     UnknownPeer(String),
     #[error("mesh transit connection limit reached ({0})")]
     TransitConnLimitExceeded(usize),
+    #[error("invalid mesh request authority: {0}")]
+    InvalidAuthority(String),
     #[error("mesh upstream forwarding failed: {0}")]
     Upstream(String),
 }
@@ -791,6 +798,7 @@ impl MeshForwardError {
         match self {
             Self::Disabled | Self::UnknownPeer(_) => StatusCode::BAD_GATEWAY,
             Self::TransitConnLimitExceeded(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::InvalidAuthority(_) => StatusCode::BAD_REQUEST,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
         }
     }
@@ -1065,22 +1073,53 @@ impl MeshRouter {
 
         let guard = Arc::new(self.try_acquire_transit(&peer.node_id)?);
 
-        // Preserve request path/query while ensuring HTTP/2 authority is populated.
+        // Preserve request path/query while validating and populating HTTP/2 authority safely.
         *req.version_mut() = Version::HTTP_2;
         if req.uri().authority().is_none() {
             let path_and_query = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
-            let host_auth = req
-                .headers()
-                .get(http::header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .filter(|h| !h.is_empty())
-                .unwrap_or(&peer.dial_authority);
-            if let Ok(rebuilt) = format!("http://{host_auth}{path_and_query}").parse::<Uri>() {
-                *req.uri_mut() = rebuilt;
+            let host_auth = match req.headers().get(http::header::HOST) {
+                Some(hv) => {
+                    let raw = hv.to_str().map_err(|_| {
+                        MeshForwardError::InvalidAuthority("non-ASCII Host header".to_owned())
+                    })?;
+                    if raw.is_empty() {
+                        peer.dial_authority.as_str()
+                    } else {
+                        raw
+                    }
+                }
+                None => peer.dial_authority.as_str(),
+            };
+            if host_auth.contains(['/', '?', '#', '@', '\\'])
+                || host_auth.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err(MeshForwardError::InvalidAuthority(format!(
+                    "disallowed characters in authority {host_auth:?}"
+                )));
             }
+            let authority = http::uri::Authority::from_str(host_auth).map_err(|e| {
+                MeshForwardError::InvalidAuthority(format!("invalid authority {host_auth:?}: {e}"))
+            })?;
+            if authority.as_str().contains('@') || authority.host().is_empty() {
+                return Err(MeshForwardError::InvalidAuthority(format!(
+                    "invalid authority {host_auth:?}"
+                )));
+            }
+            let rebuilt = Uri::builder()
+                .scheme("http")
+                .authority(authority)
+                .path_and_query(path_and_query)
+                .build()
+                .map_err(|e| {
+                    MeshForwardError::InvalidAuthority(format!("failed to build URI: {e}"))
+                })?;
+            *req.uri_mut() = rebuilt;
         }
-        // Strip marker header and HTTP/1.1 hop-by-hop headers (RFC 9113 §8.2.2) before h2c forwarding.
+        // Strip marker header, untrusted mesh client-IP headers, and HTTP/1.1 hop-by-hop headers
+        // (RFC 9113 §8.2.2) before h2c forwarding.
         req.headers_mut().remove(&self.marker_header);
+        req.headers_mut().remove(MESH_CLIENT_IP_HEADER);
+        req.headers_mut().remove(MESH_CLIENT_SIG_HEADER);
         strip_hop_by_hop_headers(req.headers_mut());
 
         // Meter & pace outbound request body frames; retain TransitGuard while upload body streams.
@@ -1672,5 +1711,65 @@ mod tests {
             elapsed >= Duration::from_millis(400),
             "expected >= 400ms pacing at 800 kbps (100 KB/s), got {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_host_header_path_smuggling_and_bounds_bandwidth_debt() {
+        let mut peers = BTreeMap::new();
+        peers.insert("exit-a".to_owned(), "h2c://127.0.0.1:1".to_owned());
+        let router = MeshRouter::new(MeshConfig {
+            enabled: true,
+            node_id: "entry-1".to_owned(),
+            shared_secret: "smuggle-secret".to_owned(),
+            peers,
+            ..MeshConfig::default()
+        })
+        .unwrap();
+
+        for bad_host in [
+            "exit.example.com/admin?orig=",
+            "user@exit.example.com",
+            "exit.example.com?q=1",
+            "exit.example.com#frag",
+            "bad host",
+        ] {
+            let req = Request::get("/xhttp/session-valid-0001")
+                .version(Version::HTTP_11)
+                .header(http::header::HOST, bad_host)
+                .body(Body::from_bytes(Bytes::new()))
+                .unwrap();
+            let err = match router
+                .forward_request(
+                    "exit-a",
+                    req,
+                    "198.51.100.50:12345".parse().unwrap(),
+                    "203.0.113.10:443".parse().unwrap(),
+                    current_unix_secs(),
+                )
+                .await
+            {
+                Ok(resp) => panic!(
+                    "host {bad_host:?} must fail with InvalidAuthority, got status {}",
+                    resp.status()
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, MeshForwardError::InvalidAuthority(_)),
+                "host {bad_host:?} must fail with InvalidAuthority, got {err:?}"
+            );
+            assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        }
+
+        // MED-12: Negative token debt is bounded at -2 * burst_bytes so extreme bursts cannot stall
+        // subsequent requests for minutes.
+        let limiter = TransitBandwidthLimiter::new(800_000); // 100 KB/s, burst 25 KB -> max deficit 50 KB -> <= 0.5s
+        for _ in 0..500 {
+            let delay = limiter.reserve_delay(65_536);
+            assert!(
+                delay <= Duration::from_millis(550),
+                "bounded debt delay exceeded 550ms: {delay:?}"
+            );
+        }
     }
 }

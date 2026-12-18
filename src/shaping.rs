@@ -13,7 +13,6 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use bytes::{Buf, BytesMut};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -24,10 +23,6 @@ use tokio::{
 const MAX_SHAPING_VARIANTS: usize = 64;
 const MIN_TLS_RECORD_BYTES: usize = 256;
 const MAX_TLS_RECORD_BYTES: usize = 16_384;
-const H2_FRAME_DATA: u8 = 0x00;
-const H2_FLAG_PADDED: u8 = 0x08;
-const H2_DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
-const ZERO_PAD: [u8; 255] = [0u8; 255];
 
 static GLOBAL_SHAPING_TELEMETRY: OnceLock<ShapingTelemetry> = OnceLock::new();
 static SHAPING_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -527,24 +522,16 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ShapedStream<I> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum H2FrameParseState {
-    ReadHeader { buf: [u8; 9], len: usize },
-    CopyPayload { remaining: usize },
-    PadDataPayload { remaining: usize, pad_len: u8 },
-    Passthrough,
-}
-
-/// Wraps an HTTP/2 stream (`AsyncRead + AsyncWrite`) to add RFC 9113 `PADDED` zero-padding
-/// to outbound `DATA` frames within `initial_window_bytes` (or all initial `DATA` frames when
-/// `initial_window_bytes == 0`), then transitions cleanly to zero-overhead passthrough at the
-/// frame boundary.
+/// Pass-through HTTP/2 stream wrapper retained for API compatibility with `MatchedShapingRule`.
+///
+/// Per RFC 9113 §6.9.1, HTTP/2 `DATA` padding bytes (`Pad Length` + `Padding`) count against both
+/// stream and connection flow-control windows. Injecting `DATA` padding below `hyper`/`h2` without
+/// flow-control coordination desynchronizes send/receive windows and triggers `FLOW_CONTROL_ERROR`
+/// disconnects. This wrapper therefore forwards all HTTP/2 frames unmodified at zero overhead;
+/// packet shaping relies on TLS record sizing (`apply_tls_record_limit`) and TCP chunk pacing
+/// (`ShapedStream`).
 pub struct ShapedH2FrameStream<I> {
     inner: I,
-    pad_len: u8,
-    remaining_window: Option<usize>,
-    state: H2FrameParseState,
-    out_buf: BytesMut,
 }
 
 impl<I> ShapedH2FrameStream<I> {
@@ -552,29 +539,13 @@ impl<I> ShapedH2FrameStream<I> {
         Self::with_params(inner, rule.h2_padding_bytes, rule.initial_window_bytes)
     }
 
-    pub fn with_params(inner: I, h2_padding_bytes: u16, initial_window_bytes: usize) -> Self {
-        let pad_len = h2_padding_bytes.min(255) as u8;
-        let state = if pad_len == 0 {
-            H2FrameParseState::Passthrough
-        } else {
-            H2FrameParseState::ReadHeader {
-                buf: [0u8; 9],
-                len: 0,
-            }
-        };
-        let remaining_window = (initial_window_bytes > 0).then_some(initial_window_bytes);
-        Self {
-            inner,
-            pad_len,
-            remaining_window,
-            state,
-            out_buf: BytesMut::with_capacity(if pad_len > 0 { 1024 } else { 0 }),
-        }
+    pub fn with_params(inner: I, _h2_padding_bytes: u16, _initial_window_bytes: usize) -> Self {
+        Self { inner }
     }
 
     #[inline]
     pub fn is_passthrough(&self) -> bool {
-        self.state == H2FrameParseState::Passthrough && self.out_buf.is_empty()
+        true
     }
 
     pub fn inner(&self) -> &I {
@@ -587,147 +558,6 @@ impl<I> ShapedH2FrameStream<I> {
 
     pub fn into_inner(self) -> I {
         self.inner
-    }
-
-    fn process_outbound(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
-            match self.state {
-                H2FrameParseState::Passthrough => {
-                    self.out_buf.extend_from_slice(input);
-                    return;
-                }
-                H2FrameParseState::ReadHeader { mut buf, mut len } => {
-                    let need = 9 - len;
-                    let take = need.min(input.len());
-                    buf[len..len + take].copy_from_slice(&input[..take]);
-                    len += take;
-                    input = &input[take..];
-                    if len < 9 {
-                        self.state = H2FrameParseState::ReadHeader { buf, len };
-                        return;
-                    }
-                    let payload_len =
-                        ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | (buf[2] as usize);
-                    let frame_type = buf[3];
-                    let flags = buf[4];
-                    let is_padded = (flags & H2_FLAG_PADDED) != 0;
-                    let pad = self.pad_len;
-                    let window_allows = self.remaining_window.is_none_or(|w| w > 0);
-                    let can_pad = frame_type == H2_FRAME_DATA
-                        && !is_padded
-                        && pad > 0
-                        && window_allows
-                        && payload_len.saturating_add(1 + pad as usize)
-                            <= H2_DEFAULT_MAX_FRAME_SIZE;
-                    if can_pad {
-                        let new_len = payload_len + 1 + pad as usize;
-                        let mut new_hdr = buf;
-                        new_hdr[0] = ((new_len >> 16) & 0xff) as u8;
-                        new_hdr[1] = ((new_len >> 8) & 0xff) as u8;
-                        new_hdr[2] = (new_len & 0xff) as u8;
-                        new_hdr[4] |= H2_FLAG_PADDED;
-                        self.out_buf.extend_from_slice(&new_hdr);
-                        self.out_buf.extend_from_slice(&[pad]);
-                        if let Some(rem) = &mut self.remaining_window {
-                            *rem = rem.saturating_sub(payload_len);
-                        }
-                        if payload_len == 0 {
-                            self.out_buf.extend_from_slice(&ZERO_PAD[..pad as usize]);
-                            self.state = if self.remaining_window == Some(0) {
-                                H2FrameParseState::Passthrough
-                            } else {
-                                H2FrameParseState::ReadHeader {
-                                    buf: [0u8; 9],
-                                    len: 0,
-                                }
-                            };
-                        } else {
-                            self.state = H2FrameParseState::PadDataPayload {
-                                remaining: payload_len,
-                                pad_len: pad,
-                            };
-                        }
-                    } else {
-                        self.out_buf.extend_from_slice(&buf);
-                        if payload_len == 0 {
-                            self.state = if self.remaining_window == Some(0) {
-                                H2FrameParseState::Passthrough
-                            } else {
-                                H2FrameParseState::ReadHeader {
-                                    buf: [0u8; 9],
-                                    len: 0,
-                                }
-                            };
-                        } else {
-                            self.state = H2FrameParseState::CopyPayload {
-                                remaining: payload_len,
-                            };
-                        }
-                    }
-                }
-                H2FrameParseState::CopyPayload { mut remaining } => {
-                    let take = remaining.min(input.len());
-                    self.out_buf.extend_from_slice(&input[..take]);
-                    input = &input[take..];
-                    remaining -= take;
-                    if remaining == 0 {
-                        self.state = if self.remaining_window == Some(0) {
-                            H2FrameParseState::Passthrough
-                        } else {
-                            H2FrameParseState::ReadHeader {
-                                buf: [0u8; 9],
-                                len: 0,
-                            }
-                        };
-                    } else {
-                        self.state = H2FrameParseState::CopyPayload { remaining };
-                    }
-                }
-                H2FrameParseState::PadDataPayload {
-                    mut remaining,
-                    pad_len,
-                } => {
-                    let take = remaining.min(input.len());
-                    self.out_buf.extend_from_slice(&input[..take]);
-                    input = &input[take..];
-                    remaining -= take;
-                    if remaining == 0 {
-                        self.out_buf
-                            .extend_from_slice(&ZERO_PAD[..pad_len as usize]);
-                        self.state = if self.remaining_window == Some(0) {
-                            H2FrameParseState::Passthrough
-                        } else {
-                            H2FrameParseState::ReadHeader {
-                                buf: [0u8; 9],
-                                len: 0,
-                            }
-                        };
-                    } else {
-                        self.state = H2FrameParseState::PadDataPayload { remaining, pad_len };
-                    }
-                }
-            }
-        }
-    }
-
-    fn poll_flush_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
-    where
-        I: AsyncWrite + Unpin,
-    {
-        while !self.out_buf.is_empty() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.out_buf) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write zero flushing H2 shaping buffer",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => self.out_buf.advance(n),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -743,71 +573,37 @@ impl<I: AsyncRead + Unpin> AsyncRead for ShapedH2FrameStream<I> {
 }
 
 impl<I: AsyncWrite + Unpin> AsyncWrite for ShapedH2FrameStream<I> {
+    #[inline]
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.state == H2FrameParseState::Passthrough && self.out_buf.is_empty() {
-            return Pin::new(&mut self.inner).poll_write(cx, buf);
-        }
-        if !self.out_buf.is_empty() {
-            match self.poll_flush_out(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        self.process_outbound(buf);
-        let _ = self.poll_flush_out(cx)?;
-        Poll::Ready(Ok(buf.len()))
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
+    #[inline]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.poll_flush_out(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
-            other => other,
-        }
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
+    #[inline]
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.poll_flush_out(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
-            other => other,
-        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 
+    #[inline]
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if self.state == H2FrameParseState::Passthrough && self.out_buf.is_empty() {
-            return Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        }
-        if !self.out_buf.is_empty() {
-            match self.poll_flush_out(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        let mut total = 0usize;
-        for slice in bufs {
-            if !slice.is_empty() {
-                self.process_outbound(slice);
-                total += slice.len();
-            }
-        }
-        let _ = self.poll_flush_out(cx)?;
-        Poll::Ready(Ok(total))
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 
     #[inline]
     fn is_write_vectored(&self) -> bool {
-        self.state == H2FrameParseState::Passthrough
-            && self.out_buf.is_empty()
-            && self.inner.is_write_vectored()
+        self.inner.is_write_vectored()
     }
 }
 
@@ -1299,20 +1095,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shaped_h2_frame_stream_pads_data_frames_and_transitions_to_passthrough() {
+    async fn shaped_h2_frame_stream_preserves_rfc9113_flow_control_without_wire_inflation() {
         let rule = MatchedShapingRule {
             variant: "h2pad".to_owned(),
             tls_record_max_bytes: None,
-            initial_window_bytes: 10,
+            initial_window_bytes: 65_536,
             chunk_bytes: 0,
             chunk_delay_ms: 0,
-            h2_padding_bytes: 16,
+            h2_padding_bytes: 64,
         };
         let mut stream = ShapedH2FrameStream::new(RecordingWriter::new(), &rule);
-        assert!(!stream.is_passthrough());
+        assert!(stream.is_passthrough());
 
-        // SETTINGS + HEADERS must remain untouched; DATA #1 (6B) + DATA #2 (6B) get padded
-        // (window 10 -> 4 after #1, -> 0 after #2), then DATA #3 (8B) passes through unpadded.
+        // SETTINGS, HEADERS, and DATA frames must pass through unmodified so wire bytes
+        // never exceed h2's RFC 9113 §6.9.1 flow-control window accounting.
         let mut wire_in = Vec::new();
         wire_in.extend_from_slice(&make_h2_frame(0x04, 0x00, 0, &[0, 3, 0, 0, 0, 128]));
         wire_in.extend_from_slice(&make_h2_frame(0x01, 0x04, 1, b"hdrs"));
@@ -1320,7 +1116,6 @@ mod tests {
         wire_in.extend_from_slice(&make_h2_frame(0x00, 0x01, 1, b"123456"));
         wire_in.extend_from_slice(&make_h2_frame(0x00, 0x01, 3, b"unpadded"));
 
-        // Feed in uneven partial chunks (3 bytes, 7 bytes, 1 byte, ...) to test frame-boundary safety
         let mut pos = 0;
         let step_sizes = [3usize, 7, 1, 5, 2, 11];
         let mut step_idx = 0;
@@ -1333,53 +1128,41 @@ mod tests {
         stream.flush().await.unwrap();
 
         assert!(stream.is_passthrough());
+        assert_eq!(stream.inner().buf, wire_in);
         let frames = parse_h2_frames(&stream.inner().buf);
         assert_eq!(frames.len(), 5);
-
-        // 0: SETTINGS untouched
         assert_eq!(frames[0], (0x04, 0x00, 0, vec![0, 3, 0, 0, 0, 128]));
-        // 1: HEADERS untouched
         assert_eq!(frames[1], (0x01, 0x04, 1, b"hdrs".to_vec()));
-
-        // 2: DATA #1 padded with 16 zero bytes (flags |= 0x08, len = 1 + 6 + 16 = 23)
-        assert_eq!(frames[2].0, 0x00);
-        assert_eq!(frames[2].1, 0x08);
-        assert_eq!(frames[2].2, 1);
-        assert_eq!(frames[2].3.len(), 23);
-        assert_eq!(frames[2].3[0], 16);
-        assert_eq!(&frames[2].3[1..7], b"abcdef");
-        assert_eq!(&frames[2].3[7..], &[0u8; 16]);
-
-        // 3: DATA #2 padded with 16 zero bytes while preserving END_STREAM (0x01 | 0x08 = 0x09)
-        assert_eq!(frames[3].0, 0x00);
-        assert_eq!(frames[3].1, 0x09);
-        assert_eq!(frames[3].2, 1);
-        assert_eq!(frames[3].3.len(), 23);
-        assert_eq!(frames[3].3[0], 16);
-        assert_eq!(&frames[3].3[1..7], b"123456");
-        assert_eq!(&frames[3].3[7..], &[0u8; 16]);
-
-        // 4: DATA #3 after initial_window_bytes exhausted -> untouched passthrough
+        assert_eq!(frames[2], (0x00, 0x00, 1, b"abcdef".to_vec()));
+        assert_eq!(frames[3], (0x00, 0x01, 1, b"123456".to_vec()));
         assert_eq!(frames[4], (0x00, 0x01, 3, b"unpadded".to_vec()));
 
-        // Subsequent writes go directly to inner via zero-overhead passthrough
-        let prev_writes = stream.inner().writes.len();
-        let data4 = make_h2_frame(0x00, 0x01, 5, b"direct");
-        stream.write_all(&data4).await.unwrap();
-        assert_eq!(stream.inner().writes.len(), prev_writes + 1);
-        assert_eq!(stream.inner().writes[prev_writes], data4.len());
+        // Verify a full 65,535-byte RFC 9113 initial window of DATA frames suffers zero byte inflation.
+        let mut win_stream = ShapedH2FrameStream::with_params(RecordingWriter::new(), 64, 65_536);
+        let mut total_data_bytes = 0usize;
+        for chunk_len in [16_384usize, 16_384, 16_384, 16_383] {
+            let payload = vec![b'z'; chunk_len];
+            let frame = make_h2_frame(0x00, 0x00, 1, &payload);
+            win_stream.write_all(&frame).await.unwrap();
+            total_data_bytes += chunk_len;
+        }
+        win_stream.flush().await.unwrap();
+        let win_frames = parse_h2_frames(&win_stream.inner().buf);
+        let wire_data_bytes: usize = win_frames.iter().map(|f| f.3.len()).sum();
+        assert_eq!(total_data_bytes, 65_535);
+        assert_eq!(
+            wire_data_bytes, 65_535,
+            "wire DATA payload bytes must exactly match h2 flow-control accounting"
+        );
     }
 
     #[tokio::test]
-    async fn shaped_h2_frame_stream_respects_existing_padding_max_frame_and_vectored() {
+    async fn shaped_h2_frame_stream_passes_through_vectored_writes_unmodified() {
         let mut stream = ShapedH2FrameStream::with_params(RecordingWriter::new(), 20, 0);
 
-        // Already-padded DATA frame (flags=0x08) must NOT be double-padded
         let already_padded = make_h2_frame(0x00, 0x08, 1, &[2, b'a', b'b', 0, 0]);
-        // Large DATA frame where payload + 1 + 20 > 16384 must NOT exceed 16384
         let max_payload = vec![b'x'; 16_380];
         let oversized = make_h2_frame(0x00, 0x00, 1, &max_payload);
-        // Normal DATA frame gets padded with 20 zero bytes via vectored write
         let normal = make_h2_frame(0x00, 0x01, 1, b"ok");
 
         let slices = [
@@ -1387,24 +1170,34 @@ mod tests {
             IoSlice::new(&oversized),
             IoSlice::new(&normal),
         ];
-        let written =
-            std::future::poll_fn(|cx| Pin::new(&mut stream).poll_write_vectored(cx, &slices))
-                .await
-                .unwrap();
-        assert_eq!(
-            written,
-            already_padded.len() + oversized.len() + normal.len()
-        );
+        let mut written = 0usize;
+        let expected_total = already_padded.len() + oversized.len() + normal.len();
+        // RecordingWriter uses default poll_write_vectored (writes first non-empty slice per call).
+        let mut offset = 0usize;
+        let mut combined = Vec::with_capacity(expected_total);
+        combined.extend_from_slice(&already_padded);
+        combined.extend_from_slice(&oversized);
+        combined.extend_from_slice(&normal);
+        while offset < expected_total {
+            let rem = &combined[offset..];
+            let slice_arr = [IoSlice::new(rem)];
+            let n = std::future::poll_fn(|cx| {
+                Pin::new(&mut stream).poll_write_vectored(cx, &slice_arr)
+            })
+            .await
+            .unwrap();
+            assert!(n > 0);
+            offset += n;
+            written += n;
+        }
+        let _ = slices;
+        assert_eq!(written, expected_total);
         stream.flush().await.unwrap();
 
         let frames = parse_h2_frames(&stream.inner().buf);
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0], (0x00, 0x08, 1, vec![2, b'a', b'b', 0, 0]));
         assert_eq!(frames[1], (0x00, 0x00, 1, max_payload));
-        assert_eq!(frames[2].0, 0x00);
-        assert_eq!(frames[2].1, 0x09);
-        assert_eq!(frames[2].3[0], 20);
-        assert_eq!(&frames[2].3[1..3], b"ok");
-        assert_eq!(&frames[2].3[3..], &[0u8; 20]);
+        assert_eq!(frames[2], (0x00, 0x01, 1, b"ok".to_vec()));
     }
 }

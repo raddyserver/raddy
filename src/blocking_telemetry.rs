@@ -233,6 +233,7 @@ pub struct BlockingTelemetry {
     asn_db: RwLock<Option<Arc<MmdbAsnReader>>>,
     state: Mutex<TelemetryState>,
     monitors: Mutex<Vec<Weak<TcpConnMonitor>>>,
+    monitors_next_prune: AtomicUsize,
     ttfb_buckets: [AtomicU64; 9], // 8 finite + +Inf
     ttfb_sum_micros: AtomicU64,
     ttfb_count: AtomicU64,
@@ -253,6 +254,7 @@ impl BlockingTelemetry {
             asn_db: RwLock::new(None),
             state: Mutex::new(TelemetryState::default()),
             monitors: Mutex::new(Vec::new()),
+            monitors_next_prune: AtomicUsize::new(16_384),
             ttfb_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             ttfb_sum_micros: AtomicU64::new(0),
             ttfb_count: AtomicU64::new(0),
@@ -326,6 +328,23 @@ impl BlockingTelemetry {
                     .unwrap_or(false);
                 if (!is_enabled() || timeout_secs == 0) && !has_monitors {
                     tel.stall_watcher_running.store(false, Ordering::Release);
+                    // Re-check after clearing the flag to prevent a lost-watcher race with
+                    // concurrent apply_config() / ensure_stall_watcher_started().
+                    let reenabled =
+                        is_enabled() && tel.stall_timeout_secs_atomic.load(Ordering::Acquire) > 0;
+                    let newly_monitored = tel
+                        .monitors
+                        .lock()
+                        .map(|list| !list.is_empty())
+                        .unwrap_or(false);
+                    if (reenabled || newly_monitored)
+                        && tel
+                            .stall_watcher_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        continue;
+                    }
                     break;
                 }
                 tel.poll_stalls(Duration::from_secs(timeout_secs));
@@ -351,8 +370,11 @@ impl BlockingTelemetry {
         };
         let monitor = Arc::new(TcpConnMonitor::new(peer_ip, local_addr, raw_fd));
         if let Ok(mut list) = self.monitors.lock() {
-            if list.len() >= 16_384 {
+            let threshold = self.monitors_next_prune.load(Ordering::Relaxed);
+            if list.len() >= threshold {
                 list.retain(|w| w.strong_count() > 0);
+                let next = list.len().saturating_mul(2).max(16_384);
+                self.monitors_next_prune.store(next, Ordering::Relaxed);
             }
             list.push(Arc::downgrade(&monitor));
         }
@@ -1609,6 +1631,12 @@ fn query_linux_tcp_stats(fd: std::os::unix::io::RawFd) -> Option<(u64, u64, u32)
     if rc != 0 {
         return None;
     }
+    let min_len = (std::mem::offset_of!(libc::tcp_info, tcpi_bytes_acked)
+        + std::mem::size_of::<u64>())
+    .max(std::mem::offset_of!(libc::tcp_info, tcpi_bytes_received) + std::mem::size_of::<u64>());
+    if (len as usize) < min_len {
+        return None;
+    }
     let mut outq: libc::c_int = 0;
     let ioctl_rc = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &raw mut outq) };
     let outq_u32 = if ioctl_rc == 0 && outq > 0 {
@@ -1935,6 +1963,10 @@ pub struct MmdbAsnReader {
     data_section_start: usize,
 }
 
+const MMDB_MAX_DEPTH: u8 = 16;
+const MMDB_MAX_CONTAINER_LEN: usize = 4096;
+const MMDB_MAX_DECODE_STEPS: usize = 4096;
+
 impl MmdbAsnReader {
     pub fn from_file(path: &Path) -> anyhow::Result<Self> {
         let data = std::fs::read(path)?;
@@ -1947,33 +1979,46 @@ impl MmdbAsnReader {
             .windows(MMDB_METADATA_MARKER.len())
             .rposition(|w| w == MMDB_METADATA_MARKER)
             .ok_or_else(|| anyhow::anyhow!("missing MaxMind DB metadata marker"))?;
-        let meta_offset = search_start + marker_rel + MMDB_METADATA_MARKER.len();
-        let (meta_val, _) = decode_mmdb_value(&data, meta_offset, meta_offset, 0)?;
+        let meta_offset = search_start
+            .checked_add(marker_rel)
+            .and_then(|o| o.checked_add(MMDB_METADATA_MARKER.len()))
+            .ok_or_else(|| anyhow::anyhow!("MMDB metadata offset overflow"))?;
+        let mut steps = 0usize;
+        let (meta_val, _) = decode_mmdb_value(&data, meta_offset, meta_offset, 0, &mut steps)?;
         let MmdbValue::Map(map) = meta_val else {
             anyhow::bail!("MaxMind DB metadata is not a map");
         };
-        let node_count = map
+        let node_count_raw = map
             .get("node_count")
             .and_then(MmdbValue::as_u64)
-            .ok_or_else(|| anyhow::anyhow!("missing node_count in MMDB metadata"))?
-            as u32;
-        let record_size = map
+            .ok_or_else(|| anyhow::anyhow!("missing node_count in MMDB metadata"))?;
+        let node_count = u32::try_from(node_count_raw)
+            .map_err(|_| anyhow::anyhow!("MMDB node_count {node_count_raw} overflows u32"))?;
+        let record_size_raw = map
             .get("record_size")
             .and_then(MmdbValue::as_u64)
-            .ok_or_else(|| anyhow::anyhow!("missing record_size in MMDB metadata"))?
-            as u16;
+            .ok_or_else(|| anyhow::anyhow!("missing record_size in MMDB metadata"))?;
+        let record_size = u16::try_from(record_size_raw)
+            .map_err(|_| anyhow::anyhow!("MMDB record_size {record_size_raw} overflows u16"))?;
         if !matches!(record_size, 24 | 28 | 32) {
             anyhow::bail!("unsupported MMDB record_size {record_size}");
         }
-        let ip_version = map
+        let ip_version_raw = map
             .get("ip_version")
             .and_then(MmdbValue::as_u64)
-            .unwrap_or(6) as u16;
+            .unwrap_or(6);
+        let ip_version = u16::try_from(ip_version_raw)
+            .map_err(|_| anyhow::anyhow!("MMDB ip_version {ip_version_raw} overflows u16"))?;
+        if !matches!(ip_version, 4 | 6) {
+            anyhow::bail!("unsupported MMDB ip_version {ip_version}");
+        }
         let node_bytes = (record_size as usize * 2) / 8;
         let tree_size = (node_count as usize)
             .checked_mul(node_bytes)
             .ok_or_else(|| anyhow::anyhow!("MMDB search tree size overflow"))?;
-        let data_section_start = tree_size + MMDB_DATA_SEPARATOR_SIZE;
+        let data_section_start = tree_size
+            .checked_add(MMDB_DATA_SEPARATOR_SIZE)
+            .ok_or_else(|| anyhow::anyhow!("MMDB data section offset overflow"))?;
         if data_section_start > data.len() {
             anyhow::bail!("MMDB file truncated before data section");
         }
@@ -2008,8 +2053,9 @@ impl MmdbAsnReader {
                     break;
                 }
                 let bit = (byte >> shift) & 1;
-                let off = (node as usize) * node_bytes;
-                let slice = self.data.get(off..off + node_bytes)?;
+                let off = (node as usize).checked_mul(node_bytes)?;
+                let end = off.checked_add(node_bytes)?;
+                let slice = self.data.get(off..end)?;
                 node = match (self.record_size, bit) {
                     (24, 0) => u32::from_be_bytes([0, slice[0], slice[1], slice[2]]),
                     (24, _) => u32::from_be_bytes([0, slice[3], slice[4], slice[5]]),
@@ -2037,15 +2083,23 @@ impl MmdbAsnReader {
         if rel < MMDB_DATA_SEPARATOR_SIZE {
             return None;
         }
-        let data_offset = self.tree_size + rel;
-        let (val, _) =
-            decode_mmdb_value(&self.data, self.data_section_start, data_offset, 0).ok()?;
+        let data_offset = self.tree_size.checked_add(rel)?;
+        let mut steps = 0usize;
+        let (val, _) = decode_mmdb_value(
+            &self.data,
+            self.data_section_start,
+            data_offset,
+            0,
+            &mut steps,
+        )
+        .ok()?;
         let MmdbValue::Map(map) = val else {
             return None;
         };
-        let asn = map
+        let asn_raw = map
             .get("autonomous_system_number")
-            .and_then(MmdbValue::as_u64)? as u32;
+            .and_then(MmdbValue::as_u64)?;
+        let asn = u32::try_from(asn_raw).ok()?;
         let org = map
             .get("autonomous_system_organization")
             .and_then(MmdbValue::as_str)
@@ -2083,14 +2137,21 @@ fn decode_mmdb_value(
     base: usize,
     mut pos: usize,
     depth: u8,
+    steps: &mut usize,
 ) -> anyhow::Result<(MmdbValue, usize)> {
-    if depth > 16 {
+    *steps = steps.saturating_add(1);
+    if *steps > MMDB_MAX_DECODE_STEPS {
+        anyhow::bail!("MMDB decode step budget exceeded");
+    }
+    if depth > MMDB_MAX_DEPTH {
         anyhow::bail!("MMDB nesting too deep");
     }
     let ctrl = *data
         .get(pos)
         .ok_or_else(|| anyhow::anyhow!("MMDB EOF reading control byte"))?;
-    pos += 1;
+    pos = pos
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
     let mut typ = ctrl >> 5;
     if typ == 1 {
         // Pointer
@@ -2099,43 +2160,75 @@ fn decode_mmdb_value(
         let ptr_rel = match size {
             0 => {
                 let b1 = *data.get(pos).ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-                pos += 1;
+                pos = pos
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
                 (val_low << 8) | b1
             }
             1 => {
-                let b1 = *data.get(pos).ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-                let b2 = *data
-                    .get(pos + 1)
-                    .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-                pos += 2;
-                ((val_low << 16) | (b1 << 8) | b2) + 2048
+                let s = data
+                    .get(
+                        pos..pos
+                            .checked_add(2)
+                            .ok_or_else(|| anyhow::anyhow!("MMDB overflow"))?,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))?;
+                pos = pos
+                    .checked_add(2)
+                    .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
+                ((val_low << 16) | ((s[0] as usize) << 8) | (s[1] as usize))
+                    .checked_add(2048)
+                    .ok_or_else(|| anyhow::anyhow!("MMDB pointer overflow"))?
             }
             2 => {
-                let b1 = *data.get(pos).ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-                let b2 = *data
-                    .get(pos + 1)
-                    .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-                let b3 = *data
-                    .get(pos + 2)
-                    .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-                pos += 3;
-                ((val_low << 24) | (b1 << 16) | (b2 << 8) | b3) + 526_336
+                let s = data
+                    .get(
+                        pos..pos
+                            .checked_add(3)
+                            .ok_or_else(|| anyhow::anyhow!("MMDB overflow"))?,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))?;
+                pos = pos
+                    .checked_add(3)
+                    .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
+                ((val_low << 24)
+                    | ((s[0] as usize) << 16)
+                    | ((s[1] as usize) << 8)
+                    | (s[2] as usize))
+                    .checked_add(526_336)
+                    .ok_or_else(|| anyhow::anyhow!("MMDB pointer overflow"))?
             }
             _ => {
                 let s = data
-                    .get(pos..pos + 4)
+                    .get(
+                        pos..pos
+                            .checked_add(4)
+                            .ok_or_else(|| anyhow::anyhow!("MMDB overflow"))?,
+                    )
                     .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))?;
-                pos += 4;
+                pos = pos
+                    .checked_add(4)
+                    .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
                 u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize
             }
         };
-        let (val, _) = decode_mmdb_value(data, base, base + ptr_rel, depth + 1)?;
+        let target = base
+            .checked_add(ptr_rel)
+            .ok_or_else(|| anyhow::anyhow!("MMDB pointer target overflow"))?;
+        let (val, _) = decode_mmdb_value(data, base, target, depth + 1, steps)?;
         return Ok((val, pos));
     }
     if typ == 0 {
         let ext = *data.get(pos).ok_or_else(|| anyhow::anyhow!("MMDB EOF"))?;
-        pos += 1;
-        typ = ext + 7;
+        pos = pos
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
+        if ext > 8 {
+            anyhow::bail!("unsupported MMDB extended type {ext}");
+        }
+        typ = ext
+            .checked_add(7)
+            .ok_or_else(|| anyhow::anyhow!("MMDB extended type overflow"))?;
     }
     let size_bits = (ctrl & 0x1f) as usize;
     let size = if typ == 14 {
@@ -2145,43 +2238,67 @@ fn decode_mmdb_value(
         size_bits
     } else if size_bits == 29 {
         let b1 = *data.get(pos).ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-        pos += 1;
-        29 + b1
+        pos = pos
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
+        29usize
+            .checked_add(b1)
+            .ok_or_else(|| anyhow::anyhow!("MMDB size overflow"))?
     } else if size_bits == 30 {
-        let b1 = *data.get(pos).ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-        let b2 = *data
-            .get(pos + 1)
-            .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-        pos += 2;
-        285 + ((b1 << 8) | b2)
+        let s = data
+            .get(
+                pos..pos
+                    .checked_add(2)
+                    .ok_or_else(|| anyhow::anyhow!("MMDB overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))?;
+        pos = pos
+            .checked_add(2)
+            .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
+        285usize
+            .checked_add(((s[0] as usize) << 8) | (s[1] as usize))
+            .ok_or_else(|| anyhow::anyhow!("MMDB size overflow"))?
     } else {
-        let b1 = *data.get(pos).ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-        let b2 = *data
-            .get(pos + 1)
-            .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-        let b3 = *data
-            .get(pos + 2)
-            .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))? as usize;
-        pos += 3;
-        65_821 + ((b1 << 16) | (b2 << 8) | b3)
+        let s = data
+            .get(
+                pos..pos
+                    .checked_add(3)
+                    .ok_or_else(|| anyhow::anyhow!("MMDB overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("MMDB EOF"))?;
+        pos = pos
+            .checked_add(3)
+            .ok_or_else(|| anyhow::anyhow!("MMDB offset overflow"))?;
+        65_821usize
+            .checked_add(((s[0] as usize) << 16) | ((s[1] as usize) << 8) | (s[2] as usize))
+            .ok_or_else(|| anyhow::anyhow!("MMDB size overflow"))?
     };
 
     match typ {
         2 => {
             // UTF-8 string
+            let end = pos
+                .checked_add(size)
+                .ok_or_else(|| anyhow::anyhow!("MMDB string offset overflow"))?;
             let bytes = data
-                .get(pos..pos + size)
+                .get(pos..end)
                 .ok_or_else(|| anyhow::anyhow!("MMDB string EOF"))?;
-            pos += size;
+            pos = end;
             let s = String::from_utf8_lossy(bytes).into_owned();
             Ok((MmdbValue::String(s), pos))
         }
         5 | 6 | 9 => {
             // uint16 / uint32 / uint64
+            if size > 8 {
+                anyhow::bail!("MMDB uint size {size} exceeds 8 bytes");
+            }
+            let end = pos
+                .checked_add(size)
+                .ok_or_else(|| anyhow::anyhow!("MMDB uint offset overflow"))?;
             let bytes = data
-                .get(pos..pos + size)
+                .get(pos..end)
                 .ok_or_else(|| anyhow::anyhow!("MMDB uint EOF"))?;
-            pos += size;
+            pos = end;
             let mut val: u64 = 0;
             for &b in bytes {
                 val = (val << 8) | u64::from(b);
@@ -2190,10 +2307,13 @@ fn decode_mmdb_value(
         }
         7 => {
             // Map
+            if size > MMDB_MAX_CONTAINER_LEN {
+                anyhow::bail!("MMDB map size {size} exceeds max {MMDB_MAX_CONTAINER_LEN}");
+            }
             let mut map = HashMap::with_capacity(size.min(64));
             for _ in 0..size {
-                let (k, next_pos) = decode_mmdb_value(data, base, pos, depth + 1)?;
-                let (v, after_pos) = decode_mmdb_value(data, base, next_pos, depth + 1)?;
+                let (k, next_pos) = decode_mmdb_value(data, base, pos, depth + 1, steps)?;
+                let (v, after_pos) = decode_mmdb_value(data, base, next_pos, depth + 1, steps)?;
                 pos = after_pos;
                 if let MmdbValue::String(ks) = k {
                     map.insert(ks, v);
@@ -2203,18 +2323,24 @@ fn decode_mmdb_value(
         }
         11 => {
             // Array
+            if size > MMDB_MAX_CONTAINER_LEN {
+                anyhow::bail!("MMDB array size {size} exceeds max {MMDB_MAX_CONTAINER_LEN}");
+            }
             for _ in 0..size {
-                let (_, next_pos) = decode_mmdb_value(data, base, pos, depth + 1)?;
+                let (_, next_pos) = decode_mmdb_value(data, base, pos, depth + 1, steps)?;
                 pos = next_pos;
             }
             Ok((MmdbValue::Other, pos))
         }
         _ => {
             // double, bytes, int32, uint128, float, bool, etc.
-            if pos + size > data.len() {
+            let end = pos
+                .checked_add(size)
+                .ok_or_else(|| anyhow::anyhow!("MMDB scalar offset overflow"))?;
+            if end > data.len() {
                 anyhow::bail!("MMDB scalar EOF");
             }
-            pos += size;
+            pos = end;
             Ok((MmdbValue::Other, pos))
         }
     }
@@ -2470,5 +2596,46 @@ mod tests {
         let mut guard = mon.begin_stream();
         guard.mark_clean();
         assert_eq!(mon.active_streams.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn mmdb_rejects_extended_type_overflow_and_exponential_pointer_dag() {
+        // 1. Extended type 0xFF (ext + 7 would overflow u8) must return Err, never panic.
+        let mut bad_ext = Vec::new();
+        bad_ext.extend_from_slice(MMDB_METADATA_MARKER);
+        bad_ext.push(0x00); // typ = 0 (extended)
+        bad_ext.push(0xFF); // ext = 255 -> must be rejected cleanly
+        assert!(MmdbAsnReader::from_bytes(bad_ext).is_err());
+
+        // 2. Exponential pointer-DAG (14-level chain of 16-element pointer arrays) must abort
+        // quickly via step budget instead of performing 16^14 visits.
+        let mut dag = Vec::new();
+        dag.extend_from_slice(MMDB_METADATA_MARKER);
+        // Layout relative to meta_offset:
+        //   level 0..13: each is an Array (ext=4 -> typ=11) of 16 pointers to the next level.
+        //   level 14: leaf boolean (ext=7 -> typ=14, size=0).
+        // Entry size per level = 2 (array hdr) + 16 * 2 (2-byte pointers) = 34 bytes.
+        let levels = 14usize;
+        let entry_size = 2 + 16 * 2;
+        for lvl in 0..levels {
+            let next_rel = (lvl + 1) * entry_size;
+            dag.push(16u8); // typ=0 (extended), size=16
+            dag.push(4u8); // ext=4 -> typ=11 (Array)
+            for _ in 0..16 {
+                // Pointer size=0: ctrl = (1 << 5) | ((next_rel >> 8) & 0x07), b1 = next_rel & 0xff
+                dag.push((1 << 5) | (((next_rel >> 8) & 0x07) as u8));
+                dag.push((next_rel & 0xff) as u8);
+            }
+        }
+        // Leaf boolean
+        dag.push(0x00);
+        dag.push(7u8);
+        let start = Instant::now();
+        let res = MmdbAsnReader::from_bytes(dag);
+        assert!(res.is_err(), "exponential pointer DAG must fail decoding");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "MMDB step budget must terminate DAG rapidly"
+        );
     }
 }

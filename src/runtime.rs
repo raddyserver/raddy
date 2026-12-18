@@ -73,11 +73,21 @@ pub(crate) struct Admission {
 
 impl ConnectionLimit {
     fn admit(self: &Arc<Self>, max: usize) -> Option<Admission> {
-        self.active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                (active < max).then(|| active + 1)
-            })
-            .ok()?;
+        let mut active = self.active.load(Ordering::Relaxed);
+        loop {
+            if active >= max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => active = actual,
+            }
+        }
         Some(Admission {
             _guard: Arc::new(AdmissionGuard(self.clone())),
         })
@@ -191,17 +201,33 @@ impl TlsEndpoint {
         } {
             Ok(Ok(Inspection::Closed)) => return Ok(TlsDispatch::Closed),
             Ok(Ok(Inspection::Tcp)) => {
-                let fallback = Self::tcp_fallback_dispatch(tcp, prefix, client_ip);
-                if matches!(fallback, TlsDispatch::Closed)
-                    && let Some(https) = &self.https
-                    && https.server.http1_profile() == crate::config::Http1Profile::Nginx
+                if let Some(proxy) = tcp
+                    && let Some(route_index) = proxy.route_index(None, Some(client_ip))
                 {
-                    return Ok(TlsDispatch::HttpsDirect {
-                        server: https.server.clone(),
-                        acceptor: https.acceptor.clone(),
+                    return Ok(TlsDispatch::Stream {
+                        proxy: proxy.clone(),
+                        route_index,
+                        prefix,
+                        sni: None,
                     });
                 }
-                return Ok(fallback);
+                if let Some(https) = &self.https
+                    && https.server.http1_profile() == crate::config::Http1Profile::Nginx
+                {
+                    return Ok(if prefix.is_empty() {
+                        TlsDispatch::HttpsDirect {
+                            server: https.server.clone(),
+                            acceptor: https.acceptor.clone(),
+                        }
+                    } else {
+                        TlsDispatch::HttpsBuffered {
+                            server: https.server.clone(),
+                            acceptor: https.acceptor.clone(),
+                            prefix: prefix.freeze(),
+                        }
+                    });
+                }
+                return Ok(TlsDispatch::Closed);
             }
             Ok(Ok(Inspection::Tls(sni))) => sni,
             Err(_) if !started_tls => {
@@ -298,8 +324,8 @@ pub struct Runtime {
     endpoints: watch::Sender<Endpoints>,
     listeners: HashMap<SocketAddr, ListenerGroup>,
     metrics_listener: Option<MetricsListenerGroup>,
-    inherited_listeners: HashMap<SocketAddr, Vec<TcpListener>>,
-    inherited_metrics: Option<(SocketAddr, TcpListener)>,
+    inherited_listeners: HashMap<SocketAddr, Vec<std::net::TcpListener>>,
+    inherited_metrics: Option<(SocketAddr, std::net::TcpListener)>,
     workers: JoinSet<Result<()>>,
     generation: CancellationToken,
     renewals: CancellationToken,
@@ -399,7 +425,15 @@ fn resolve_upgrade_executable(configured: Option<&Path>) -> Result<PathBuf> {
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join(&arg0);
-                if candidate.is_file() {
+                #[cfg(unix)]
+                let is_exec = {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::metadata(&candidate)
+                        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                };
+                #[cfg(not(unix))]
+                let is_exec = candidate.is_file();
+                if is_exec {
                     return Ok(candidate);
                 }
             }
@@ -461,139 +495,99 @@ impl Runtime {
     }
 
     /// Spawns a replacement Raddy binary inheriting all active listening sockets and waits
-    /// up to `ready_timeout` for it to signal readiness. If the child fails or times out,
-    /// kills the child and returns an error while keeping this process serving uninterrupted.
+    /// up to `ready_timeout` for it to signal readiness. If the child fails, times out, or
+    /// this future is cancelled (e.g. `SIGINT`/`SIGTERM` mid-upgrade), kills the child and
+    /// cleans up all FDs while keeping this process serving uninterrupted.
     #[cfg(unix)]
     pub async fn spawn_upgrade(&self, ready_timeout: Duration) -> Result<()> {
-        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::io::{AsRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
 
         let exe = resolve_upgrade_executable(self.upgrade_binary.as_deref())?;
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
-        // Duplicate all active listener FDs with FD_CLOEXEC cleared so the child inherits them.
-        let mut dup_fds: Vec<libc::c_int> = Vec::new();
+        // Duplicate all active listener FDs atomically with FD_CLOEXEC set in the parent;
+        // FD_CLOEXEC is cleared only inside `pre_exec` in the child so concurrent subprocesses
+        // (e.g. bridge_probe) can never inherit listener or upgrade pipe FDs.
+        let mut dup_fds: Vec<OwnedFd> = Vec::new();
         let mut fd_specs: Vec<String> = Vec::new();
         for (&addr, group) in &self.listeners {
             for listener in &group.listeners {
-                let dup_fd = unsafe { libc::dup(listener.as_raw_fd()) };
-                if dup_fd < 0 {
-                    close_raw_fds(&dup_fds);
-                    anyhow::bail!(
-                        "dup failed for listener {addr}: {}",
-                        std::io::Error::last_os_error()
-                    );
-                }
-                if unsafe { libc::fcntl(dup_fd, libc::F_SETFD, 0) } < 0 {
-                    unsafe { libc::close(dup_fd) };
-                    close_raw_fds(&dup_fds);
-                    anyhow::bail!(
-                        "failed to clear FD_CLOEXEC for listener {addr}: {}",
-                        std::io::Error::last_os_error()
-                    );
-                }
+                let dup_fd = dup_cloexec(listener.as_raw_fd())
+                    .with_context(|| format!("dup failed for listener {addr}"))?;
+                fd_specs.push(format!("{addr}={}", dup_fd.as_raw_fd()));
                 dup_fds.push(dup_fd);
-                fd_specs.push(format!("{addr}={dup_fd}"));
             }
         }
         if let Some(metrics_group) = &self.metrics_listener {
-            let dup_fd = unsafe { libc::dup(metrics_group.listener.as_raw_fd()) };
-            if dup_fd < 0 {
-                close_raw_fds(&dup_fds);
-                anyhow::bail!(
-                    "dup failed for metrics listener {}: {}",
-                    metrics_group.address,
-                    std::io::Error::last_os_error()
-                );
-            }
-            if unsafe { libc::fcntl(dup_fd, libc::F_SETFD, 0) } < 0 {
-                unsafe { libc::close(dup_fd) };
-                close_raw_fds(&dup_fds);
-                anyhow::bail!(
-                    "failed to clear FD_CLOEXEC for metrics listener: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
+            let dup_fd = dup_cloexec(metrics_group.listener.as_raw_fd()).with_context(|| {
+                format!("dup failed for metrics listener {}", metrics_group.address)
+            })?;
+            fd_specs.push(format!(
+                "metrics:{}={}",
+                metrics_group.address,
+                dup_fd.as_raw_fd()
+            ));
             dup_fds.push(dup_fd);
-            fd_specs.push(format!("metrics:{}={dup_fd}", metrics_group.address));
         }
 
-        // Create readiness pipe: parent reads (CLOEXEC), child writes (no CLOEXEC).
-        let mut pipe_fds = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-            close_raw_fds(&dup_fds);
-            anyhow::bail!(
-                "failed to create upgrade readiness pipe: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let read_fd = pipe_fds[0];
-        let write_fd = pipe_fds[1];
-        unsafe {
-            let _ = libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let _ = libc::fcntl(write_fd, libc::F_SETFD, 0);
-        }
+        // Create readiness pipe (parent reads, child writes) and drain status pipe
+        // (child reads, draining parent writes), both with atomic FD_CLOEXEC.
+        let (read_owned, write_owned) =
+            create_cloexec_pipe().context("failed to create upgrade readiness pipe")?;
+        let (drain_read_owned, drain_write_owned) =
+            create_cloexec_pipe().context("failed to create upgrade drain status pipe")?;
 
-        // Create drain status pipe: child reads (no CLOEXEC), draining parent writes (CLOEXEC).
-        let mut drain_pipe_fds = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe(drain_pipe_fds.as_mut_ptr()) } != 0 {
-            close_raw_fds(&dup_fds);
-            unsafe {
-                libc::close(read_fd);
-                libc::close(write_fd);
-            }
-            anyhow::bail!(
-                "failed to create upgrade drain status pipe: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let drain_read_fd = drain_pipe_fds[0];
-        let drain_write_fd = drain_pipe_fds[1];
-        unsafe {
-            let _ = libc::fcntl(drain_read_fd, libc::F_SETFD, 0);
-            let _ = libc::fcntl(drain_write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
+        let write_fd = write_owned.as_raw_fd();
+        let drain_read_fd = drain_read_owned.as_raw_fd();
+        let mut inherit_fds: Vec<libc::c_int> = Vec::with_capacity(dup_fds.len() + 2);
+        inherit_fds.extend(dup_fds.iter().map(AsRawFd::as_raw_fd));
+        inherit_fds.push(write_fd);
+        inherit_fds.push(drain_read_fd);
 
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args(&args)
+        let mut std_cmd = std::process::Command::new(&exe);
+        std_cmd
+            .args(&args)
             .env("RADDY_INHERITED_FDS", fd_specs.join(","))
             .env("RADDY_UPGRADE_READY_FD", write_fd.to_string())
             .env("RADDY_DRAIN_STATUS_FD", drain_read_fd.to_string());
-
-        let child_res = cmd.spawn();
-        // Parent must close its copies of inherited FDs and pipe ends immediately
-        // so EOF on read_fd is observed if the child crashes before signaling ready.
-        close_raw_fds(&dup_fds);
+        // SAFETY: runs between fork and exec in the child process and invokes only
+        // async-signal-safe `libc::fcntl` on pre-allocated `inherit_fds`.
         unsafe {
-            libc::close(write_fd);
-            libc::close(drain_read_fd);
+            std_cmd.pre_exec(move || {
+                for &fd in &inherit_fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
         }
 
-        let mut child = match child_res {
-            Ok(c) => c,
-            Err(error) => {
-                unsafe {
-                    libc::close(read_fd);
-                    libc::close(drain_write_fd);
-                }
-                return Err(error).with_context(|| {
-                    format!("failed to spawn replacement binary {}", exe.display())
-                });
-            }
-        };
-        let drain_write_owned = unsafe { OwnedFd::from_raw_fd(drain_write_fd) };
-        let child_pid = child.id();
+        let child_res = tokio::process::Command::from(std_cmd).spawn();
+        // Close parent copies of inherited FDs and child pipe ends immediately so EOF on
+        // `read_owned` is observed promptly if the child exits before signaling readiness.
+        drop(dup_fds);
+        drop(write_owned);
+        drop(drain_read_owned);
+
+        let child = child_res
+            .with_context(|| format!("failed to spawn replacement binary {}", exe.display()))?;
+        let child_pid = child.id().unwrap_or(0);
+        let mut child_guard = UpgradeChildGuard::new(child);
         tracing::info!(pid = child_pid, exe = %exe.display(), "spawned replacement process for SIGUSR2 upgrade");
 
-        let read_task = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-            use std::io::Read as _;
-            let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
+        let ready_rx = tokio::net::unix::pipe::Receiver::from_owned_fd(read_owned)
+            .context("failed to register upgrade readiness pipe with tokio")?;
+        let read_fut = async {
             let mut buf = Vec::with_capacity(16);
-            let _ = file.read_to_end(&mut buf)?;
-            Ok(buf)
-        });
+            ready_rx.take(64).read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
 
-        match timeout(ready_timeout, read_task).await {
-            Ok(Ok(Ok(bytes))) if bytes.starts_with(b"OK") => {
+        match timeout(ready_timeout, read_fut).await {
+            Ok(Ok(bytes)) if bytes.starts_with(b"OK") => {
+                child_guard.disarm();
                 tracing::info!(pid = child_pid, "replacement process signaled readiness");
                 if let Ok(mut guard) = self.pending_drain_status_fd.lock() {
                     *guard = Some(drain_write_owned);
@@ -601,31 +595,22 @@ impl Runtime {
                 sd_notify(&format!("MAINPID={child_pid}\nREADY=1"));
                 Ok(())
             }
-            Ok(Ok(Ok(_))) => {
+            Ok(Ok(_)) => {
                 drop(drain_write_owned);
-                let status = child.try_wait().ok().flatten();
-                let _ = child.kill();
-                let _ = child.wait();
+                let status = child_guard.try_wait();
+                child_guard.kill_and_wait().await;
                 anyhow::bail!(
                     "replacement process (pid {child_pid}) exited without readiness signal (status={status:?}); keeping current process active"
                 );
             }
-            Ok(Ok(Err(error))) => {
+            Ok(Err(error)) => {
                 drop(drain_write_owned);
-                let _ = child.kill();
-                let _ = child.wait();
+                child_guard.kill_and_wait().await;
                 Err(error).context("error reading upgrade readiness pipe; rolled back")
-            }
-            Ok(Err(join_err)) => {
-                drop(drain_write_owned);
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(join_err).context("upgrade readiness reader panicked; rolled back")
             }
             Err(_) => {
                 drop(drain_write_owned);
-                let _ = child.kill();
-                let _ = child.wait();
+                child_guard.kill_and_wait().await;
                 anyhow::bail!(
                     "replacement process (pid {child_pid}) did not become ready within {}s; killed and rolled back",
                     ready_timeout.as_secs()
@@ -941,7 +926,19 @@ impl Runtime {
                     || removed_metrics_addr.is_some_and(|old| addrs_conflict(old, address)))
             {
                 conflicting_to_bind.push((address, stream));
-            } else if let Some(inherited) = self.inherited_listeners.remove(&address) {
+            } else if let Some(inherited_std) = self.inherited_listeners.remove(&address) {
+                let mut inherited = Vec::with_capacity(inherited_std.len());
+                for std_listener in inherited_std {
+                    match TcpListener::from_std(std_listener)
+                        .with_context(|| format!("failed to adopt inherited listener on {address}"))
+                    {
+                        Ok(listener) => inherited.push(listener),
+                        Err(error) => {
+                            self.restart_renewals_if_needed(renewals_paused);
+                            return Err(error);
+                        }
+                    }
+                }
                 tracing::info!(%address, sockets = inherited.len(), "adopted inherited listener socket(s) from parent process");
                 bound_non_conflicting.push((address, stream, inherited));
             } else {
@@ -967,12 +964,22 @@ impl Runtime {
             && !metrics_is_conflicting
             && let Some(new_metrics_addr) = metrics_addr
         {
-            if let Some((_, inherited)) = self
+            if let Some((_, inherited_std)) = self
                 .inherited_metrics
                 .take_if(|(addr, _)| *addr == new_metrics_addr)
             {
-                tracing::info!(address = %new_metrics_addr, "adopted inherited metrics listener from parent process");
-                Some((new_metrics_addr, inherited))
+                match TcpListener::from_std(inherited_std).with_context(|| {
+                    format!("failed to adopt inherited metrics listener on {new_metrics_addr}")
+                }) {
+                    Ok(listener) => {
+                        tracing::info!(address = %new_metrics_addr, "adopted inherited metrics listener from parent process");
+                        Some((new_metrics_addr, listener))
+                    }
+                    Err(error) => {
+                        self.restart_renewals_if_needed(renewals_paused);
+                        return Err(error);
+                    }
+                }
             } else {
                 match crate::stream::bind_listener_with_freebind(new_metrics_addr, false, freebind)
                     .await
@@ -1150,9 +1157,7 @@ impl Runtime {
                 .collect(),
         );
 
-        for (address, stream, sockets) in bound_non_conflicting
-            .into_iter()
-            .chain(bound_conflicting.into_iter())
+        for (address, stream, sockets) in bound_non_conflicting.into_iter().chain(bound_conflicting)
         {
             self.spawn_listener(address, stream, sockets);
         }
@@ -1359,18 +1364,150 @@ impl Default for Runtime {
 }
 
 #[cfg(unix)]
-fn close_raw_fds(fds: &[libc::c_int]) {
-    for &fd in fds {
-        unsafe {
-            libc::close(fd);
+struct UpgradeChildGuard {
+    child: Option<tokio::process::Child>,
+}
+
+#[cfg(unix)]
+impl UpgradeChildGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.as_mut()?.try_wait().ok().flatten()
+    }
+
+    async fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_secs(2), child.wait()).await;
         }
     }
 }
 
+#[cfg(unix)]
+impl Drop for UpgradeChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn dup_cloexec(fd: libc::c_int) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    use std::os::unix::io::FromRawFd;
+    let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup_fd) })
+}
+
+#[cfg(unix)]
+fn create_cloexec_pipe() -> std::io::Result<(std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd)>
+{
+    use std::os::unix::io::FromRawFd;
+    let mut fds = [0 as libc::c_int; 2];
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            if libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) < 0
+                || libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            {
+                let err = std::io::Error::last_os_error();
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+                return Err(err);
+            }
+        }
+    }
+    Ok(unsafe {
+        (
+            std::os::unix::io::OwnedFd::from_raw_fd(fds[0]),
+            std::os::unix::io::OwnedFd::from_raw_fd(fds[1]),
+        )
+    })
+}
+
 type InheritedFds = (
-    HashMap<SocketAddr, Vec<TcpListener>>,
-    Option<(SocketAddr, TcpListener)>,
+    HashMap<SocketAddr, Vec<std::net::TcpListener>>,
+    Option<(SocketAddr, std::net::TcpListener)>,
 );
+
+#[cfg(unix)]
+fn adopt_inherited_fds_spec(
+    raw: &str,
+    reserved: &std::collections::HashSet<libc::c_int>,
+) -> InheritedFds {
+    use std::os::unix::io::FromRawFd;
+    let mut listeners: HashMap<SocketAddr, Vec<std::net::TcpListener>> = HashMap::new();
+    let mut metrics_listener: Option<(SocketAddr, std::net::TcpListener)> = None;
+    let mut seen_fds = std::collections::HashSet::new();
+    for item in raw.split(',').filter(|s| !s.trim().is_empty()) {
+        let Some((key, fd_str)) = item.trim().rsplit_once('=') else {
+            continue;
+        };
+        let Ok(fd) = fd_str.parse::<libc::c_int>() else {
+            continue;
+        };
+        if fd <= 2 {
+            continue;
+        }
+        if reserved.contains(&fd) {
+            tracing::warn!(
+                fd,
+                "ignoring inherited listener FD colliding with upgrade control pipe"
+            );
+            continue;
+        }
+        if !seen_fds.insert(fd) {
+            tracing::warn!(fd, "ignoring duplicate FD in RADDY_INHERITED_FDS");
+            continue;
+        }
+        // Restore FD_CLOEXEC and take ownership immediately so invalid addresses still close the FD.
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+        let (is_metrics, addr_str) = match key.strip_prefix("metrics:") {
+            Some(rest) => (true, rest),
+            None => (false, key),
+        };
+        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+            tracing::warn!(
+                addr = addr_str,
+                fd,
+                "invalid address in RADDY_INHERITED_FDS; closing FD"
+            );
+            continue;
+        };
+        if let Err(error) = std_listener.set_nonblocking(true) {
+            tracing::warn!(%addr, fd, %error, "failed to set nonblocking on inherited listener");
+            continue;
+        }
+        if is_metrics {
+            metrics_listener = Some((addr, std_listener));
+        } else {
+            listeners.entry(addr).or_default().push(std_listener);
+        }
+    }
+    (listeners, metrics_listener)
+}
 
 fn adopt_inherited_fds_from_env() -> InheritedFds {
     #[cfg(not(unix))]
@@ -1379,55 +1516,22 @@ fn adopt_inherited_fds_from_env() -> InheritedFds {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::io::FromRawFd;
-        let mut listeners: HashMap<SocketAddr, Vec<TcpListener>> = HashMap::new();
-        let mut metrics_listener: Option<(SocketAddr, TcpListener)> = None;
         if INHERITED_FDS_CONSUMED.swap(true, Ordering::AcqRel) {
-            return (listeners, metrics_listener);
+            return (HashMap::new(), None);
         }
         let Ok(raw) = std::env::var("RADDY_INHERITED_FDS") else {
-            return (listeners, metrics_listener);
+            return (HashMap::new(), None);
         };
-        for item in raw.split(',').filter(|s| !s.trim().is_empty()) {
-            let Some((key, fd_str)) = item.trim().rsplit_once('=') else {
-                continue;
-            };
-            let Ok(fd) = fd_str.parse::<libc::c_int>() else {
-                continue;
-            };
-            if fd <= 2 {
-                continue;
-            }
-            let (is_metrics, addr_str) = match key.strip_prefix("metrics:") {
-                Some(rest) => (true, rest),
-                None => (false, key),
-            };
-            let Ok(addr) = addr_str.parse::<SocketAddr>() else {
-                continue;
-            };
-            // Restore FD_CLOEXEC immediately so adopted sockets are never accidentally leaked.
-            unsafe {
-                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
-            if let Err(error) = std_listener.set_nonblocking(true) {
-                tracing::warn!(%addr, fd, %error, "failed to set nonblocking on inherited listener");
-                continue;
-            }
-            match TcpListener::from_std(std_listener) {
-                Ok(listener) => {
-                    if is_metrics {
-                        metrics_listener = Some((addr, listener));
-                    } else {
-                        listeners.entry(addr).or_default().push(listener);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%addr, fd, %error, "failed to adopt inherited listener into tokio");
-                }
+        let mut reserved = std::collections::HashSet::new();
+        for env_key in ["RADDY_UPGRADE_READY_FD", "RADDY_DRAIN_STATUS_FD"] {
+            if let Ok(val) = std::env::var(env_key)
+                && let Ok(fd) = val.trim().parse::<libc::c_int>()
+                && fd > 2
+            {
+                reserved.insert(fd);
             }
         }
-        (listeners, metrics_listener)
+        adopt_inherited_fds_spec(&raw, &reserved)
     }
 }
 
@@ -1557,6 +1661,7 @@ async fn accept(
                 return Err(error).with_context(|| format!("failed to accept on {address}"));
             }
         };
+        let _ = socket.set_nodelay(true);
         if let Some(endpoint) = &cached_endpoint {
             let admission = if endpoint.max_connections == 0 {
                 None
@@ -3383,5 +3488,115 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         let t2 = monotonic_usec();
         assert!(t2 > t1, "monotonic_usec must advance monotonically");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_upgrade_is_cancel_safe_and_kills_child_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-upgrade-cancel-{}-{}",
+            std::process::id(),
+            monotonic_usec()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child.pid");
+        let script = dir.join("slow_upgrade.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut runtime = Runtime::new();
+        runtime.upgrade_binary = Some(script);
+
+        {
+            let mut upgrade_fut = Box::pin(runtime.spawn_upgrade(Duration::from_secs(30)));
+            let wait_pid = async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if let Ok(text) = std::fs::read_to_string(&pid_file)
+                        && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                        && pid > 0
+                    {
+                        return pid;
+                    }
+                    sleep(Duration::from_millis(15)).await;
+                }
+                panic!("upgrade child did not write pid file in time");
+            };
+            let child_pid = tokio::select! {
+                res = &mut upgrade_fut => panic!("spawn_upgrade unexpectedly finished early: {res:?}"),
+                pid = wait_pid => pid,
+            };
+            // Drop upgrade_fut to simulate SIGINT/SIGTERM cancelling spawn_upgrade mid-flight.
+            drop(upgrade_fut);
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut gone = false;
+            while Instant::now() < deadline {
+                // Reap any zombie or probe liveness via kill(pid, 0).
+                let _ = unsafe { libc::waitpid(child_pid, std::ptr::null_mut(), libc::WNOHANG) };
+                let rc = unsafe { libc::kill(child_pid, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    gone = true;
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                gone,
+                "cancelled spawn_upgrade left orphaned child pid {child_pid} alive"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_inherited_fds_deduplicates_skips_reserved_and_closes_invalid_addr_fds() {
+        use std::os::unix::io::{AsRawFd, IntoRawFd};
+
+        let base = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = base.local_addr().unwrap();
+        let dup_good = dup_cloexec(base.as_raw_fd()).unwrap().into_raw_fd();
+        let dup_bad_addr = dup_cloexec(base.as_raw_fd()).unwrap().into_raw_fd();
+        let dup_reserved = dup_cloexec(base.as_raw_fd()).unwrap();
+        let reserved_raw = dup_reserved.as_raw_fd();
+
+        let mut reserved = std::collections::HashSet::new();
+        reserved.insert(reserved_raw);
+        let spec = format!(
+            "{addr}={dup_good},{addr}={dup_good},{addr}={reserved_raw},not-an-addr={dup_bad_addr}"
+        );
+
+        let (listeners, metrics) = adopt_inherited_fds_spec(&spec, &reserved);
+        assert!(metrics.is_none());
+        assert_eq!(listeners.get(&addr).map(Vec::len), Some(1));
+        // Invalid-address FD must have been closed instead of leaked.
+        assert_eq!(
+            unsafe { libc::fcntl(dup_bad_addr, libc::F_GETFD) },
+            -1,
+            "invalid-address FD should have been closed"
+        );
+        // Reserved FD must remain open and owned by `dup_reserved`.
+        assert!(
+            unsafe { libc::fcntl(reserved_raw, libc::F_GETFD) } >= 0,
+            "reserved FD must not be closed or adopted"
+        );
+        drop(listeners);
+        drop(dup_reserved);
+        drop(base);
+
+        // MED-24: Runtime::new() must work synchronously outside a Tokio runtime.
+        let _runtime = Runtime::new();
     }
 }

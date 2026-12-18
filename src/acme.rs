@@ -250,6 +250,7 @@ struct SiteCertificates {
     fallback: Arc<CertifiedKey>,
     by_host: HashMap<String, Arc<CertifiedKey>>,
     by_exact_san: HashMap<String, Arc<CertifiedKey>>,
+    by_wildcard_san: HashMap<String, Arc<CertifiedKey>>,
     certs: Vec<Arc<CertifiedKey>>,
 }
 
@@ -263,6 +264,7 @@ impl SiteCertificates {
             fallback: cert.clone(),
             by_host,
             by_exact_san: HashMap::new(),
+            by_wildcard_san: HashMap::new(),
             certs: vec![cert],
         }
     }
@@ -276,7 +278,15 @@ impl SiteCertificates {
             Some(sni) => self
                 .by_exact_san
                 .get(sni)
+                .or_else(|| {
+                    let (label, suffix) = sni.split_once('.')?;
+                    if label.is_empty() {
+                        return None;
+                    }
+                    self.by_wildcard_san.get(suffix)
+                })
                 .or_else(|| matched_pattern.and_then(|p| self.by_host.get(p)))
+                .or(Some(&self.fallback))
                 .cloned(),
             None => Some(self.fallback.clone()),
         }
@@ -706,6 +716,27 @@ impl CertificateStore {
                 if let Some(not_after) = earliest {
                     expiries
                         .entry(normalized)
+                        .and_modify(|existing| *existing = (*existing).min(not_after))
+                        .or_insert(not_after);
+                }
+            }
+            for (san, cert) in &site_certs.by_exact_san {
+                if let Some(&(_, not_after)) =
+                    cert_validities.iter().find(|&&(c, _)| Arc::ptr_eq(c, cert))
+                {
+                    expiries
+                        .entry(san.clone())
+                        .and_modify(|existing| *existing = (*existing).min(not_after))
+                        .or_insert(not_after);
+                }
+            }
+            for (suffix, cert) in &site_certs.by_wildcard_san {
+                if let Some(&(_, not_after)) =
+                    cert_validities.iter().find(|&&(c, _)| Arc::ptr_eq(c, cert))
+                {
+                    let pattern = format!("*.{suffix}");
+                    expiries
+                        .entry(pattern)
                         .and_modify(|existing| *existing = (*existing).min(not_after))
                         .or_insert(not_after);
                 }
@@ -1840,6 +1871,7 @@ fn build_site_certificates(
     }
 
     let mut by_exact_san = HashMap::new();
+    let mut by_wildcard_san = HashMap::new();
     for cert in loaded {
         let (_, parsed) = x509_parser::parse_x509_certificate(cert.end_entity_cert()?.as_ref())
             .map_err(|error| anyhow!("invalid X.509 certificate: {error}"))?;
@@ -1847,10 +1879,19 @@ fn build_site_certificates(
             if let ParsedExtension::SubjectAlternativeName(san) = extension.parsed_extension() {
                 for name in &san.general_names {
                     match name {
-                        GeneralName::DNSName(dns) if !dns.starts_with("*.") => {
-                            by_exact_san
-                                .entry(normalize_host(dns))
-                                .or_insert_with(|| cert.clone());
+                        GeneralName::DNSName(dns) => {
+                            let normalized_dns = normalize_host(dns);
+                            if let Some(suffix) = normalized_dns.strip_prefix("*.") {
+                                if !suffix.is_empty() {
+                                    by_wildcard_san
+                                        .entry(suffix.to_owned())
+                                        .or_insert_with(|| cert.clone());
+                                }
+                            } else if !normalized_dns.is_empty() {
+                                by_exact_san
+                                    .entry(normalized_dns)
+                                    .or_insert_with(|| cert.clone());
+                            }
                         }
                         GeneralName::IPAddress(bytes) => {
                             let ip_str = match bytes.len() {
@@ -1881,6 +1922,7 @@ fn build_site_certificates(
         fallback: loaded[0].clone(),
         by_host,
         by_exact_san,
+        by_wildcard_san,
         certs: loaded.to_vec(),
     })
 }
@@ -1917,15 +1959,13 @@ fn certificate_host_match_score(certificate: &CertifiedKey, normalized_host: &st
                             0
                         }
                     }
-                    GeneralName::IPAddress(address) => {
+                    GeneralName::IPAddress(address)
                         if ip_candidate.is_some_and(|ip| match ip {
                             std::net::IpAddr::V4(ip) => ip.octets().as_slice() == *address,
                             std::net::IpAddr::V6(ip) => ip.octets().as_slice() == *address,
-                        }) {
-                            2
-                        } else {
-                            0
-                        }
+                        }) =>
+                    {
+                        2
                     }
                     _ => 0,
                 };
@@ -3413,6 +3453,133 @@ mod tests {
             err.contains("missing.test") || err.contains("invalid configured certificate"),
             "{err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn catchall_multi_tls_selects_non_first_wildcard_and_exports_exact_san_expiries() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-multi-tls-catchall-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_cert =
+            |name: &str, sans: &[&str], days: i64| -> (PathBuf, PathBuf, Vec<u8>, i64) {
+                let (cert_pem, key_pem, exp) = self_signed_with_days(sans, days);
+                let cert_path = dir.join(format!("{name}.crt"));
+                let key_path = dir.join(format!("{name}.key"));
+                std::fs::write(&cert_path, &cert_pem).unwrap();
+                std::fs::write(&key_path, &key_pem).unwrap();
+                let parsed = parse_certified_key(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+                (
+                    cert_path,
+                    key_path,
+                    parsed.end_entity_cert().unwrap().as_ref().to_vec(),
+                    exp,
+                )
+            };
+
+        let (a_wild_crt, a_wild_key, a_wild_der, a_wild_exp) =
+            write_cert("a-wild", &["*.a.example.test"], 90);
+        let (b_wild_crt, b_wild_key, b_wild_der, b_wild_exp) =
+            write_cert("b-wild", &["*.b.example.test"], 30);
+        let (api_crt, api_key, api_der, api_exp) = write_cert("api-b", &["api.b.example.test"], 5);
+
+        let cfg = crate::caddyfile::parse(&format!(
+            "https://* {{\n\
+             tls {} {}\n\
+             tls {} {}\n\
+             tls {} {}\n\
+             respond ok\n\
+             }}",
+            a_wild_crt.display(),
+            a_wild_key.display(),
+            b_wild_crt.display(),
+            b_wild_key.display(),
+            api_crt.display(),
+            api_key.display(),
+        ))
+        .unwrap();
+
+        validate_configured_certificates(&cfg).await.unwrap();
+        let store = CertificateStore::new(Arc::new(cfg.clone()), None);
+        store.provision(None).await.unwrap();
+
+        let site_certs = read_lock(&store.certificates[0]).clone().unwrap();
+        // HIGH-14: Second wildcard SAN cert is selected for single-label match.
+        assert_eq!(
+            site_certs
+                .resolve(Some("app.b.example.test"), Some("*"))
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            b_wild_der.as_slice()
+        );
+        // Exact SAN takes priority over wildcard SAN.
+        assert_eq!(
+            site_certs
+                .resolve(Some("api.b.example.test"), Some("*"))
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            api_der.as_slice()
+        );
+        // Multi-label subdomain does NOT match single-label wildcard SAN; falls back to loaded[0].
+        assert_eq!(
+            site_certs
+                .resolve(Some("deep.app.b.example.test"), Some("*"))
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            a_wild_der.as_slice()
+        );
+        // Apex does NOT match wildcard SAN; falls back to loaded[0].
+        assert_eq!(
+            site_certs
+                .resolve(Some("b.example.test"), Some("*"))
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            a_wild_der.as_slice()
+        );
+
+        // MED-18: Wildcard site with exact-SAN cert must export exact-SAN expiry in snapshot.
+        let wild_site_cfg = crate::caddyfile::parse(&format!(
+            "*.b.example.test {{\n\
+             tls {} {}\n\
+             tls {} {}\n\
+             respond ok\n\
+             }}",
+            b_wild_crt.display(),
+            b_wild_key.display(),
+            api_crt.display(),
+            api_key.display(),
+        ))
+        .unwrap();
+        let wild_store = CertificateStore::new(Arc::new(wild_site_cfg), None);
+        wild_store.provision(None).await.unwrap();
+        let snap = wild_store.cert_expiry_snapshot();
+        assert_eq!(
+            snap,
+            vec![
+                ("*.b.example.test".to_owned(), b_wild_exp),
+                ("api.b.example.test".to_owned(), api_exp),
+            ]
+        );
+        assert!(api_exp < b_wild_exp && b_wild_exp < a_wild_exp);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

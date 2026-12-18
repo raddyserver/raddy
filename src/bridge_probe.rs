@@ -1,10 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
-    io::{Read as _, Write as _},
+    io::Write as _,
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Child, Command as StdCommand, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -18,6 +18,7 @@ use http::{Request, header::HOST};
 use http_body_util::{BodyExt, Empty};
 use hyper_rustls::ConfigBuilderExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use ring::rand::{SecureRandom, SystemRandom};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -28,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    task::JoinSet,
+    process::Command as TokioCommand,
+    sync::Semaphore,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
@@ -160,6 +163,12 @@ impl BridgeProbeConfig {
             };
             if bin.as_os_str().is_empty() {
                 bail!("bridge_probe.ferrum_binary must not be empty");
+            }
+            if !bin.is_absolute() {
+                bail!(
+                    "bridge_probe.ferrum_binary {:?} must be an absolute path",
+                    bin.display()
+                );
             }
         }
         Ok(())
@@ -686,15 +695,21 @@ impl BridgeProbeRunner {
         outcome.map(|()| elapsed)
     }
 
-    /// Probes all configured targets concurrently once.
+    /// Probes all configured targets with bounded concurrency once.
     pub async fn run_once(self: &Arc<Self>) {
         if !self.config.enabled || self.targets.is_empty() {
             return;
         }
+        const MAX_CONCURRENT_PROBES: usize = 16;
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
         let mut set = JoinSet::new();
         for idx in 0..self.targets.len() {
             let runner = self.clone();
+            let sem_clone = Arc::clone(&sem);
             set.spawn(async move {
+                let Ok(_permit) = sem_clone.acquire_owned().await else {
+                    return;
+                };
                 let _ = runner.probe_target(idx).await;
             });
         }
@@ -817,9 +832,9 @@ where
                 format!("H2 handshake failed: {e}"),
             )
         })?;
-        let conn_task = tokio::spawn(async move {
+        let _conn_guard = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
-        });
+        }));
 
         let req = Request::get(format!("https://{sni}{target_path}"))
             .version(http::Version::HTTP_2)
@@ -839,9 +854,7 @@ where
                 )
             })?;
 
-        let res = read_probe_response(resp, transfer_bytes, deadline).await;
-        conn_task.abort();
-        res
+        read_probe_response(resp, transfer_bytes, deadline).await
     } else {
         let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)?;
         let (mut tx, conn) = timeout(
@@ -857,9 +870,9 @@ where
                 format!("HTTP/1.1 handshake failed: {e}"),
             )
         })?;
-        let conn_task = tokio::spawn(async move {
+        let _conn_guard = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
-        });
+        }));
 
         let req = Request::get(target_path)
             .version(http::Version::HTTP_11)
@@ -886,9 +899,7 @@ where
                 )
             })?;
 
-        let res = read_probe_response(resp, transfer_bytes, deadline).await;
-        conn_task.abort();
-        res
+        read_probe_response(resp, transfer_bytes, deadline).await
     }
 }
 
@@ -976,23 +987,89 @@ fn remaining_budget(
     }
 }
 
-struct KillChildOnDrop(Option<Child>);
+struct AbortOnDrop(JoinHandle<()>);
 
-impl Drop for KillChildOnDrop {
+impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.0.abort();
     }
 }
 
-struct TempConfigGuard(PathBuf);
+struct TempConfigGuard {
+    dir: PathBuf,
+}
 
 impl Drop for TempConfigGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn generate_random_hex(num_bytes: usize) -> Result<String, ProbeError> {
+    let mut raw = vec![0u8; num_bytes];
+    SystemRandom::new().fill(&mut raw).map_err(|_| {
+        ProbeError::new(
+            ProbeFailureStage::Tcp,
+            "failed to generate cryptographic random bytes for probe credentials",
+        )
+    })?;
+    let mut hex = String::with_capacity(num_bytes * 2);
+    for b in raw {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn create_private_probe_config(contents: &[u8]) -> Result<(TempConfigGuard, PathBuf), ProbeError> {
+    static CONFIG_SEQ: AtomicU32 = AtomicU32::new(0);
+    let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand_suffix = generate_random_hex(8)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir_path = std::env::temp_dir().join(format!(
+        "raddy-ferrum-probe-{}-{seq}-{nanos}-{rand_suffix}",
+        std::process::id()
+    ));
+
+    let mut dir_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    dir_builder.create(&dir_path).map_err(|e| {
+        ProbeError::new(
+            ProbeFailureStage::Tcp,
+            format!("failed to create private probe temp dir: {e}"),
+        )
+    })?;
+    // Bind TempConfigGuard immediately after dir creation so any write error cleans up.
+    let guard = TempConfigGuard {
+        dir: dir_path.clone(),
+    };
+
+    let cfg_path = dir_path.join("config.json");
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(&cfg_path).map_err(|e| {
+        ProbeError::new(
+            ProbeFailureStage::Tcp,
+            format!("failed to create private probe config file: {e}"),
+        )
+    })?;
+    file.write_all(contents).map_err(|e| {
+        ProbeError::new(
+            ProbeFailureStage::Tcp,
+            format!("failed to write ephemeral ferrum config: {e}"),
+        )
+    })?;
+    Ok((guard, cfg_path))
 }
 
 fn is_xray_ferrum_cli(bin: &Path) -> bool {
@@ -1040,17 +1117,48 @@ async fn socks5_connect(
     stream: &mut TcpStream,
     host: &str,
     port: u16,
+    user: &str,
+    pass: &str,
     deadline: tokio::time::Instant,
 ) -> Result<(), ProbeError> {
     let rem = remaining_budget(deadline, ProbeFailureStage::Tcp)?;
     timeout(rem, async {
-        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+        // RFC 1928: offer only Username/Password authentication (0x02).
+        stream.write_all(&[0x05, 0x01, 0x02]).await?;
         let mut method_reply = [0u8; 2];
         stream.read_exact(&mut method_reply).await?;
-        if method_reply != [0x05, 0x00] {
+        if method_reply != [0x05, 0x02] {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "SOCKS5 auth negotiation rejected",
+                "SOCKS5 username/password auth negotiation rejected",
+            ));
+        }
+        // RFC 1929: Username/Password sub-negotiation.
+        let user_bytes = user.as_bytes();
+        let pass_bytes = pass.as_bytes();
+        if user_bytes.is_empty()
+            || user_bytes.len() > 255
+            || pass_bytes.is_empty()
+            || pass_bytes.len() > 255
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid SOCKS5 credentials length",
+            ));
+        }
+        let mut auth_req = Vec::with_capacity(3 + user_bytes.len() + pass_bytes.len());
+        auth_req.push(0x01);
+        auth_req.push(user_bytes.len() as u8);
+        auth_req.extend_from_slice(user_bytes);
+        auth_req.push(pass_bytes.len() as u8);
+        auth_req.extend_from_slice(pass_bytes);
+        stream.write_all(&auth_req).await?;
+        let mut auth_reply = [0u8; 2];
+        stream.read_exact(&mut auth_reply).await?;
+        if auth_reply != [0x01, 0x00] {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "SOCKS5 authentication failed",
             ));
         }
         let mut req = Vec::with_capacity(8 + host.len());
@@ -1149,7 +1257,14 @@ async fn execute_external_ferrum_probe(
         .await;
     }
 
-    let mut cmd = StdCommand::new(bin);
+    if upstream.starts_with('-') {
+        return Err(ProbeError::new(
+            ProbeFailureStage::Tcp,
+            format!("invalid probe upstream {upstream:?}"),
+        ));
+    }
+
+    let mut cmd = TokioCommand::new(bin);
     cmd.arg("--sni")
         .arg(sni)
         .arg("--upstream")
@@ -1162,7 +1277,8 @@ async fn execute_external_ferrum_probe(
         .arg(budget.as_secs().max(1).to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if insecure_skip_verify {
         cmd.arg("--insecure");
     }
@@ -1174,43 +1290,35 @@ async fn execute_external_ferrum_probe(
         )
     })?;
     let stderr_pipe = child.stderr.take();
-    let stderr_task = tokio::task::spawn_blocking(move || {
+    let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf).await;
         }
         buf
     });
-    let mut guard = KillChildOnDrop(Some(child));
 
-    let status = loop {
-        let child_ref = guard.0.as_mut().expect("child guard populated");
-        match child_ref.try_wait() {
-            Ok(Some(status)) => {
-                let _ = guard.0.take();
-                break status;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                drop(guard);
-                stderr_task.abort();
-                return Err(ProbeError::new(
-                    ProbeFailureStage::Tcp,
-                    format!("failed waiting for ferrum probe: {e}"),
-                ));
-            }
+    let rem = remaining_budget(deadline, ProbeFailureStage::Stall)?;
+    let status = match timeout(rem, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_millis(200), child.wait()).await;
+            stderr_task.abort();
+            return Err(ProbeError::new(
+                ProbeFailureStage::Tcp,
+                format!("failed waiting for ferrum probe: {e}"),
+            ));
         }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            // Drop guard first so SIGKILL closes child's stderr pipe immediately.
-            drop(guard);
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_millis(200), child.wait()).await;
             let _ = timeout(Duration::from_millis(200), stderr_task).await;
             return Err(ProbeError::new(
                 ProbeFailureStage::Stall,
                 "external ferrum probe timed out",
             ));
         }
-        tokio::time::sleep(rem.min(Duration::from_millis(15))).await;
     };
 
     let stderr_bytes = timeout(Duration::from_millis(200), stderr_task)
@@ -1257,15 +1365,8 @@ async fn execute_ferrum_run_config_probe(
     })?;
     drop(reserve);
 
-    static CONFIG_SEQ: AtomicU32 = AtomicU32::new(0);
-    let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let cfg_path = std::env::temp_dir().join(format!(
-        "raddy-ferrum-probe-{}-{seq}-{nanos}.json",
-        std::process::id()
-    ));
+    let socks_user = generate_random_hex(16)?;
+    let socks_pass = generate_random_hex(16)?;
     let cfg_json = serde_json::json!({
         "log": { "loglevel": "warning" },
         "inbounds": [{
@@ -1273,7 +1374,14 @@ async fn execute_ferrum_run_config_probe(
             "listen": "127.0.0.1",
             "port": socks_addr.port(),
             "protocol": "socks",
-            "settings": { "auth": "noauth", "udp": false }
+            "settings": {
+                "auth": "password",
+                "accounts": [{
+                    "user": socks_user,
+                    "pass": socks_pass,
+                }],
+                "udp": false
+            }
         }],
         "outbounds": [{
             "tag": "probe-out",
@@ -1291,29 +1399,16 @@ async fn execute_ferrum_run_config_probe(
             }
         }]
     });
-    {
-        let mut f = std::fs::File::create(&cfg_path).map_err(|e| {
-            ProbeError::new(
-                ProbeFailureStage::Tcp,
-                format!("failed to write ephemeral ferrum config: {e}"),
-            )
-        })?;
-        f.write_all(cfg_json.to_string().as_bytes()).map_err(|e| {
-            ProbeError::new(
-                ProbeFailureStage::Tcp,
-                format!("failed to write ephemeral ferrum config: {e}"),
-            )
-        })?;
-    }
-    let _cfg_guard = TempConfigGuard(cfg_path.clone());
+    let (_cfg_guard, cfg_path) = create_private_probe_config(cfg_json.to_string().as_bytes())?;
 
-    let mut cmd = StdCommand::new(bin);
+    let mut cmd = TokioCommand::new(bin);
     cmd.arg("run")
         .arg("-c")
         .arg(&cfg_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| {
         ProbeError::new(
             ProbeFailureStage::Tcp,
@@ -1321,20 +1416,16 @@ async fn execute_ferrum_run_config_probe(
         )
     })?;
     let stderr_pipe = child.stderr.take();
-    let stderr_task = tokio::task::spawn_blocking(move || {
+    let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf).await;
         }
         buf
     });
-    let mut child_guard = KillChildOnDrop(Some(child));
 
     let mut stream = loop {
-        if let Some(child_ref) = child_guard.0.as_mut()
-            && let Ok(Some(status)) = child_ref.try_wait()
-        {
-            let _ = child_guard.0.take();
+        if let Ok(Some(status)) = child.try_wait() {
             let stderr_bytes = timeout(Duration::from_millis(200), stderr_task)
                 .await
                 .ok()
@@ -1362,17 +1453,31 @@ async fn execute_ferrum_run_config_probe(
     };
 
     let _ = stream.set_nodelay(true);
-    socks5_connect(&mut stream, &up_host, up_port, deadline).await?;
-    let res = run_tls_xhttp_over_stream(
-        stream,
-        sni,
-        xhttp_path,
-        transfer_bytes,
-        tls_config,
+    let res = match socks5_connect(
+        &mut stream,
+        &up_host,
+        up_port,
+        &socks_user,
+        &socks_pass,
         deadline,
     )
-    .await;
-    drop(child_guard);
+    .await
+    {
+        Ok(()) => {
+            run_tls_xhttp_over_stream(
+                stream,
+                sni,
+                xhttp_path,
+                transfer_bytes,
+                tls_config,
+                deadline,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    let _ = child.start_kill();
+    let _ = timeout(Duration::from_millis(200), child.wait()).await;
     let _ = timeout(Duration::from_millis(100), stderr_task).await;
     res
 }
@@ -1744,6 +1849,10 @@ mod tests {
             &std::fs::read_to_string(format!("{}.json", args_log.display())).unwrap(),
         )
         .unwrap();
+        assert_eq!(logged_json["inbounds"][0]["settings"]["auth"], "password");
+        let acct = &logged_json["inbounds"][0]["settings"]["accounts"][0];
+        assert_eq!(acct["user"].as_str().unwrap().len(), 32);
+        assert_eq!(acct["pass"].as_str().unwrap().len(), 32);
         assert_eq!(
             logged_json["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"],
             "sni.example.test"
@@ -1754,5 +1863,30 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_probe_config_uses_0700_dir_0600_file_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (guard, cfg_path) = create_private_probe_config(br#"{"ok":true}"#).unwrap();
+        let dir_path = cfg_path.parent().unwrap().to_path_buf();
+        let dir_mode = std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        drop(guard);
+        assert!(!dir_path.exists());
+
+        // Relative ferrum_binary must be rejected by validate().
+        let rel_cfg = BridgeProbeConfig {
+            enabled: true,
+            sni: "bridge.example.test".to_owned(),
+            tls_fingerprint: FerrumTlsFingerprint::ExternalFerrum,
+            ferrum_binary: Some(PathBuf::from("ferrum")),
+            ..Default::default()
+        };
+        assert!(rel_cfg.validate().is_err());
     }
 }

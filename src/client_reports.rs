@@ -22,9 +22,12 @@ pub const HEADER_REPORT_TS: &str = "x-raddy-report-ts";
 pub const HEADER_REPORT_SIG: &str = "x-raddy-report-sig";
 
 const DEFAULT_MAX_SNI_LABELS: usize = 64;
+const MAX_LABEL_BYTES: usize = 253;
+const MIN_HMAC_SECRET_BYTES: usize = 16;
 const MAX_RAW_ASNS_TRACKED: usize = 4096;
 const MAX_REPORT_SERIES_TRACKED: usize = 16_384;
 const MAX_FAILING_ASNS_PER_ENTRY: usize = 4096;
+const MAX_REPLAY_CACHE_ENTRIES: usize = 16_384;
 
 static GLOBAL_CLIENT_REPORTS: OnceLock<ClientReportStore> = OnceLock::new();
 static CLIENT_REPORTS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -86,8 +89,10 @@ impl ClientReportsConfig {
             bail!("client_reports.path contains invalid characters");
         }
         let secret = decode_hmac_secret(&self.hmac_secret)?;
-        if secret.is_empty() {
-            bail!("client_reports.hmac_secret must not be empty when enabled");
+        if secret.len() < MIN_HMAC_SECRET_BYTES {
+            bail!(
+                "client_reports.hmac_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes when enabled"
+            );
         }
         if self.top_asns == 0 || self.top_asns > 1024 {
             bail!("client_reports.top_asns must be between 1 and 1024");
@@ -258,6 +263,8 @@ struct ReportStoreState {
     asn_totals: HashMap<String, u64>,
     counts: HashMap<ReportSeriesKey, u64>,
     failing_asns_by_entry: HashMap<String, HashMap<String, u64>>,
+    /// Bounded replay-dedup cache mapping `(ts_secs, hmac_tag)` -> accepted `now_unix`.
+    seen_replays: HashMap<(u64, [u8; 32]), u64>,
 }
 
 pub struct ClientReportStore {
@@ -274,9 +281,7 @@ impl ClientReportStore {
     }
 
     pub fn new(config: &ClientReportsConfig) -> Result<Self> {
-        let store = Self::disabled();
-        store.configure(config)?;
-        Ok(store)
+        Self::from_config(config)
     }
 
     pub fn configure(&self, config: &ClientReportsConfig) -> Result<()> {
@@ -456,6 +461,33 @@ impl ClientReportStore {
         };
         if now_unix.abs_diff(ts_secs) > cfg.max_skew_secs {
             return ReportVerifyResult::Unauthorized;
+        }
+
+        // Bounded replay deduplication within the timestamp skew window (MED-01).
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let replay_ttl = cfg.max_skew_secs.saturating_mul(2).max(1);
+            let replay_key = (ts_secs, sig_bytes);
+            if let Some(&seen_at) = st.seen_replays.get(&replay_key)
+                && now_unix.saturating_sub(seen_at) <= replay_ttl
+            {
+                return ReportVerifyResult::Unauthorized;
+            }
+            if st.seen_replays.len() >= MAX_REPLAY_CACHE_ENTRIES {
+                st.seen_replays
+                    .retain(|_, &mut seen_at| now_unix.saturating_sub(seen_at) <= replay_ttl);
+                if st.seen_replays.len() >= MAX_REPLAY_CACHE_ENTRIES {
+                    // Evict oldest quarter to stay O(1) amortized under flood.
+                    let mut entries: Vec<((u64, [u8; 32]), u64)> =
+                        st.seen_replays.iter().map(|(&k, &v)| (k, v)).collect();
+                    entries.sort_by_key(|(_, seen_at)| *seen_at);
+                    let drop_n = (MAX_REPLAY_CACHE_ENTRIES / 4).max(1);
+                    for (k, _) in entries.into_iter().take(drop_n) {
+                        st.seen_replays.remove(&k);
+                    }
+                }
+            }
+            st.seen_replays.insert(replay_key, now_unix);
         }
 
         if raw_body.len() > MAX_REPORT_BODY_BYTES {
@@ -738,7 +770,7 @@ fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
     }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         out.push((hi << 4) | lo);
@@ -753,7 +785,7 @@ fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
     }
     let bytes = s.as_bytes();
     let mut out = [0u8; 32];
-    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         out[i] = (hi << 4) | lo;
@@ -771,8 +803,19 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn truncate_label(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
 fn normalize_entry_label(st: &mut ReportStoreState, raw: &str, max_entries: usize) -> String {
-    let trimmed = raw.trim();
+    let trimmed = truncate_label(raw.trim(), MAX_LABEL_BYTES);
     if trimmed.is_empty() {
         st.known_entry_labels.insert("unknown".to_owned());
         return "unknown".to_owned();
@@ -795,7 +838,7 @@ fn normalize_entry_label(st: &mut ReportStoreState, raw: &str, max_entries: usiz
 }
 
 fn normalize_sni_label(st: &mut ReportStoreState, raw: &str, max_sni_labels: usize) -> String {
-    let trimmed = raw.trim();
+    let trimmed = truncate_label(raw.trim(), MAX_LABEL_BYTES);
     if trimmed.is_empty() {
         return "none".to_owned();
     }
@@ -1046,7 +1089,7 @@ mod tests {
     fn bounds_entry_and_asn_cardinality_to_other() {
         let cfg = ClientReportsConfig {
             enabled: true,
-            hmac_secret: "secret".to_owned(),
+            hmac_secret: "secret-signing-key-16b".to_owned(),
             max_entries: 2,
             top_asns: 2,
             ..ClientReportsConfig::default()
@@ -1058,10 +1101,11 @@ mod tests {
             let body = format!(
                 "{{\"entry\":\"{entry}\",\"sni\":\"cdn.example.com\",\"asn\":{asn},\"outcome\":\"stall\"}}"
             );
-            let sig = sign_report(b"secret", now, body.as_bytes());
-            for _ in 0..count {
+            for i in 0..count {
+                let ts = now + i as u64;
+                let sig = sign_report(b"secret-signing-key-16b", ts, body.as_bytes());
                 let res = store.submit_at(
-                    Some(&now.to_string()),
+                    Some(&ts.to_string()),
                     Some(&sig),
                     body.as_bytes(),
                     None,
@@ -1141,7 +1185,7 @@ mod tests {
     fn tracks_distinct_failing_asns_in_sliding_window_and_fires_threshold() {
         let cfg = ClientReportsConfig {
             enabled: true,
-            hmac_secret: "secret".to_owned(),
+            hmac_secret: "secret-signing-key-16b".to_owned(),
             ru_asn_alert_threshold: 3,
             failure_window_secs: 600,
             ..ClientReportsConfig::default()
@@ -1153,7 +1197,7 @@ mod tests {
             let body = format!(
                 "{{\"entry\":\"nl-1.example.com\",\"sni\":\"app.example.com\",\"asn\":{asn},\"outcome\":\"{outcome}\"}}"
             );
-            let sig = sign_report(b"secret", ts, body.as_bytes());
+            let sig = sign_report(b"secret-signing-key-16b", ts, body.as_bytes());
             assert!(matches!(
                 store.submit_at(Some(&ts.to_string()), Some(&sig), body.as_bytes(), None, ts,),
                 ReportVerifyResult::Accepted(_)
@@ -1192,6 +1236,33 @@ mod tests {
             store
                 .entries_exceeding_failure_threshold(t0 + 621)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_replayed_report_and_short_hmac_secret() {
+        let short_cfg = ClientReportsConfig {
+            enabled: true,
+            hmac_secret: "too-short".to_owned(),
+            ..ClientReportsConfig::default()
+        };
+        assert!(short_cfg.validate().is_err());
+
+        let store = ClientReportStore::new(&test_config()).unwrap();
+        let now = 1_760_000_000u64;
+        let body =
+            br#"{"entry":"de-1.example.com","sni":"cdn.example.com","asn":12389,"outcome":"rst"}"#;
+        let sig = sign_report(b"super-secret-signing-key", now, body);
+        let ts = now.to_string();
+
+        assert!(matches!(
+            store.submit_at(Some(&ts), Some(&sig), body, None, now),
+            ReportVerifyResult::Accepted(_)
+        ));
+        // Replaying the exact same (ts, sig) within the skew window must be rejected.
+        assert_eq!(
+            store.submit_at(Some(&ts), Some(&sig), body, None, now + 1),
+            ReportVerifyResult::Unauthorized
         );
     }
 }

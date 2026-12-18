@@ -908,7 +908,22 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
             .await;
         }
         "/debug/failed-hellos" => {
-            let body = crate::blocking_telemetry::global().failed_hellos_json();
+            let rendered = tokio::task::spawn_blocking(|| {
+                crate::blocking_telemetry::global().failed_hellos_json()
+            })
+            .await;
+            let Ok(body) = rendered else {
+                let _ = write_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    "",
+                    b"debug render error\n",
+                    head_only,
+                )
+                .await;
+                return;
+            };
             let _ = write_http_response(
                 &mut stream,
                 "200 OK",
@@ -920,7 +935,22 @@ async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
             .await;
         }
         "/debug/blocking" => {
-            let body = crate::blocking_telemetry::global().subnet_summary_json();
+            let rendered = tokio::task::spawn_blocking(|| {
+                crate::blocking_telemetry::global().subnet_summary_json()
+            })
+            .await;
+            let Ok(body) = rendered else {
+                let _ = write_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    "",
+                    b"debug render error\n",
+                    head_only,
+                )
+                .await;
+                return;
+            };
             let _ = write_http_response(
                 &mut stream,
                 "200 OK",

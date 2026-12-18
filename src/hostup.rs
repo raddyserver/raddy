@@ -306,7 +306,7 @@ impl HostupClient {
     }
 
     pub async fn list_records(&self, zone_id: &str) -> Result<Vec<HostupRecord>> {
-        let encoded_id = encode_path_segment(zone_id);
+        let encoded_id = encode_path_segment(zone_id)?;
         let path = format!("/dns-zones/{encoded_id}/records");
         let bytes = self
             .send_request(Method::GET, &path, None, None::<&()>)
@@ -342,7 +342,7 @@ impl HostupClient {
             value,
             ttl: clamp_ttl(ttl),
         };
-        let encoded_id = encode_path_segment(&zone.id);
+        let encoded_id = encode_path_segment(&zone.id)?;
         let path = format!("/dns-zones/{encoded_id}/records");
         match self
             .send_request(Method::POST, &path, None, Some(&payload))
@@ -380,12 +380,12 @@ impl HostupClient {
 
         let target_fqdn = normalize_name(fqdn);
         let records = self.list_records(&zone.id).await?;
-        let encoded_zone = encode_path_segment(&zone.id);
+        let encoded_zone = encode_path_segment(&zone.id)?;
 
         for rec in records.into_iter().filter(|rec| {
             !rec.id.is_empty() && txt_record_matches(rec, &target_fqdn, &zone.name, value)
         }) {
-            let encoded_rec = encode_path_segment(&rec.id);
+            let encoded_rec = encode_path_segment(&rec.id)?;
             let path = format!("/dns-zones/{encoded_zone}/records/{encoded_rec}");
             match self
                 .send_request(Method::DELETE, &path, None, None::<&()>)
@@ -521,6 +521,11 @@ impl HostupClient {
             for zone in page.data {
                 if normalize_name(&zone.name) != candidate {
                     continue;
+                }
+                if zone.id.trim().is_empty() {
+                    return Err(HostupError::InvalidResponse(
+                        "HostUp zone has an empty id".to_owned(),
+                    ));
                 }
                 if zone.status.is_empty() || zone.status.eq_ignore_ascii_case("active") {
                     return Ok(Some(zone));
@@ -729,8 +734,14 @@ fn format_problem_details(status: StatusCode, body: &[u8]) -> String {
         .to_owned()
 }
 
-fn encode_path_segment(segment: &str) -> String {
-    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
+fn encode_path_segment(segment: &str) -> Result<String> {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(HostupError::InvalidResponse(format!(
+            "invalid HostUp identifier segment {segment:?}"
+        )));
+    }
+    Ok(utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string())
 }
 
 fn normalize_name(name: &str) -> String {
@@ -1341,5 +1352,15 @@ mod tests {
         // Idle locks are now evicted on the next insertion.
         let _ = client.zone_lock("zone-after-idle").await;
         assert!(client.zone_locks.lock().await.len() <= 2);
+    }
+
+    #[test]
+    fn encode_path_segment_rejects_dot_segments() {
+        assert!(encode_path_segment(".").is_err());
+        assert!(encode_path_segment("..").is_err());
+        assert!(encode_path_segment(" .. ").is_err());
+        assert!(encode_path_segment("").is_err());
+        assert!(encode_path_segment("   ").is_err());
+        assert_eq!(encode_path_segment("zone-42").unwrap(), "zone-42");
     }
 }

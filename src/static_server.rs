@@ -1607,7 +1607,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("raddy-static-edit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let initial = vec![b'X'; 32 * 1024];
+        let initial = vec![b'X'; 160 * 1024];
         std::fs::write(root.join("big.bin"), &initial).unwrap();
 
         let config: crate::config::Config = serde_json::from_value(serde_json::json!({
@@ -1644,8 +1644,8 @@ mod tests {
                 }
             }
 
-            // Truncate / overwrite file in-place to 20 KiB while still inside TTL!
-            let updated = vec![b'Y'; 20 * 1024];
+            // Truncate / overwrite file in-place to 140 KiB (still > MAX_CACHED_BODY) while inside TTL!
+            let updated = vec![b'Y'; 140 * 1024];
             std::fs::write(root.join("big.bin"), &updated).unwrap();
 
             client
@@ -1658,7 +1658,7 @@ mod tests {
             client.read_to_end(&mut resp2).await.unwrap();
             let pos = resp2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
             let header = std::str::from_utf8(&resp2[..pos]).unwrap();
-            assert!(header.contains("Content-Length: 20480\r\n"));
+            assert!(header.contains("Content-Length: 143360\r\n"));
             assert_eq!(&resp2[pos + 4..], updated.as_slice());
 
             srv.await.unwrap();
@@ -1851,8 +1851,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("raddy-static-h403-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("big.bin"), vec![b'A'; 32 * 1024]).unwrap();
-        std::fs::write(root.join("secret.bin"), vec![b'S'; 32 * 1024]).unwrap();
+        std::fs::write(root.join("big.bin"), vec![b'A'; 160 * 1024]).unwrap();
+        std::fs::write(root.join("secret.bin"), vec![b'S'; 160 * 1024]).unwrap();
 
         let config: crate::config::Config = serde_json::from_value(serde_json::json!({
             "http_addr": "127.0.0.1:0",
@@ -1872,24 +1872,24 @@ mod tests {
             let mut client = TcpStream::connect(addr).await.unwrap();
             let mut buf = vec![0u8; 4096];
 
-            // Prime cache with HEAD /big.bin (32768 bytes)
+            // Prime cache with HEAD /big.bin (163840 bytes)
             client
                 .write_all(b"HEAD /big.bin HTTP/1.1\r\nHost: static.local\r\n\r\n")
                 .await
                 .unwrap();
             let n = client.read(&mut buf).await.unwrap();
             let r1 = std::str::from_utf8(&buf[..n]).unwrap();
-            assert!(r1.contains("Content-Length: 32768\r\n"), "{r1}");
+            assert!(r1.contains("Content-Length: 163840\r\n"), "{r1}");
 
-            // Edit in-place to 24576 bytes -> HEAD must see updated Content-Length!
-            std::fs::write(root.join("big.bin"), vec![b'B'; 24 * 1024]).unwrap();
+            // Edit in-place to 147456 bytes (> MAX_CACHED_BODY) -> HEAD must see updated Content-Length!
+            std::fs::write(root.join("big.bin"), vec![b'B'; 144 * 1024]).unwrap();
             client
                 .write_all(b"HEAD /big.bin HTTP/1.1\r\nHost: static.local\r\n\r\n")
                 .await
                 .unwrap();
             let n = client.read(&mut buf).await.unwrap();
             let r2 = std::str::from_utf8(&buf[..n]).unwrap();
-            assert!(r2.contains("Content-Length: 24576\r\n"), "{r2}");
+            assert!(r2.contains("Content-Length: 147456\r\n"), "{r2}");
 
             // Replace with symlink -> HEAD must return 403 Forbidden (not 404)!
             std::fs::remove_file(root.join("big.bin")).unwrap();
@@ -2251,8 +2251,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let file_path = root.join("large.bin");
-        // >16 KiB so body is not cached in RAM (body.is_none()).
-        let initial = vec![b'A'; 32 * 1024];
+        // >128 KiB so body is not cached in RAM (body.is_none()).
+        let initial = vec![b'A'; 160 * 1024];
         std::fs::write(&file_path, &initial).unwrap();
 
         let cfg = crate::config::Config {
@@ -2298,11 +2298,11 @@ mod tests {
         .unwrap();
 
         // 2. Grow file in-place within TTL (changes length & ETag).
-        let grown = vec![b'B'; 40 * 1024];
+        let grown = vec![b'B'; 176 * 1024];
         std::fs::write(&file_path, &grown).unwrap();
 
         // 3. Conditional GET with stale ETag MUST revalidate and return 200 (not stale 304!),
-        //    and a Range past the old 32 KiB length MUST return 206 (not stale 416!).
+        //    and a Range past the old 160 KiB length MUST return 206 (not stale 416!).
         let resp_text = timeout(Duration::from_secs(5), async {
             let s = server.clone();
             let l = listener.clone();
@@ -2312,7 +2312,7 @@ mod tests {
             });
             let mut client = TcpStream::connect(addr).await.unwrap();
             let req = format!(
-                "GET /large.bin HTTP/1.1\r\nHost: cond.local\r\nIf-None-Match: {etag}\r\nRange: bytes=35000-35009\r\nConnection: close\r\n\r\n"
+                "GET /large.bin HTTP/1.1\r\nHost: cond.local\r\nIf-None-Match: {etag}\r\nRange: bytes=165000-165009\r\nConnection: close\r\n\r\n"
             );
             client.write_all(req.as_bytes()).await.unwrap();
             let mut resp = Vec::new();
@@ -2327,6 +2327,61 @@ mod tests {
             "expected refreshed 206 Partial Content after in-place growth, got: {resp_text}"
         );
         assert!(resp_text.ends_with("BBBBBBBBBB"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serves_64k_cached_body_inline_without_holding_fd() {
+        let root = std::env::temp_dir().join(format!("raddy-static-64k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let payload = vec![b'Z'; 64 * 1024];
+        std::fs::write(root.join("asset64k.bin"), &payload).unwrap();
+
+        let cfg = crate::config::Config {
+            static_cache_ttl_secs: 60,
+            sites: vec![crate::config::SiteConfig {
+                hosts: vec!["fast64k.local".to_owned()],
+                tls: false,
+                root: Some(root.clone()),
+                ..crate::config::SiteConfig::default()
+            }],
+            ..crate::config::Config::default()
+        };
+        let server = Arc::new(Server::new(cfg).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_bg = server.clone();
+        let srv = tokio::spawn(async move {
+            let (conn, peer) = listener.accept().await.unwrap();
+            serve_connection(conn, server_bg, peer).await.unwrap();
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /asset64k.bin HTTP/1.1\r\nHost: fast64k.local\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        srv.await.unwrap();
+        let pos = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let header = std::str::from_utf8(&resp[..pos]).unwrap();
+        assert!(header.starts_with("HTTP/1.1 200 OK\r\n"), "{header}");
+        assert!(header.contains("Content-Length: 65536\r\n"), "{header}");
+        assert_eq!(&resp[pos + 4..], payload.as_slice());
+
+        let cached = server
+            .static_site("fast64k.local", "/asset64k.bin")
+            .unwrap()
+            .resolve_cached("/asset64k.bin")
+            .unwrap();
+        assert_eq!(cached.body.as_ref().map(bytes::Bytes::len), Some(64 * 1024));
+        assert!(cached.file.is_none());
 
         std::fs::remove_dir_all(&root).unwrap();
     }

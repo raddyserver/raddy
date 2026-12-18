@@ -273,6 +273,9 @@ struct SchedulerState {
     interactive_node_bucket: Option<TokenBucket>,
     closed: bool,
     in_throttle_episode: bool,
+    next_gc_threshold: usize,
+    consecutive_interactive_queue_grants: u8,
+    consecutive_interactive_paced_grants: u8,
 }
 
 impl SchedulerState {
@@ -412,7 +415,7 @@ impl SchedulerState {
         const HARD_USER_CAP: usize = 65_536;
         const IDLE_BUCKET_TTL: Duration = Duration::from_secs(60);
 
-        if self.users.len() < SOFT_SWEEP_THRESHOLD {
+        if self.users.len() < self.next_gc_threshold {
             return;
         }
         self.users.retain(|_, u| {
@@ -441,6 +444,12 @@ impl SchedulerState {
                 self.users.remove(&k);
             }
         }
+        // Amortize sweeps when many users are actively tracked so steady-state inserts stay O(1).
+        self.next_gc_threshold = self
+            .users
+            .len()
+            .saturating_mul(2)
+            .clamp(SOFT_SWEEP_THRESHOLD, HARD_USER_CAP);
     }
 
     fn wake_all_consumers(&mut self) {
@@ -490,6 +499,9 @@ impl DrrScheduler {
                 interactive_node_bucket,
                 closed: false,
                 in_throttle_episode: false,
+                next_gc_threshold: 4096,
+                consecutive_interactive_queue_grants: 0,
+                consecutive_interactive_paced_grants: 0,
             }),
             next_stream_id: AtomicU64::new(1),
             bytes_scheduled_interactive: AtomicU64::new(0),
@@ -751,190 +763,215 @@ impl DrrScheduler {
             .as_ref()
             .map(TokenBucket::max_single_grant);
 
+        let tier_order =
+            if st.consecutive_interactive_queue_grants >= 7 && !st.queue_bulk_ring.is_empty() {
+                [DrrTier::Bulk, DrrTier::Interactive]
+            } else {
+                [DrrTier::Interactive, DrrTier::Bulk]
+            };
+
         let mut earliest_wait: Option<Duration> = None;
-        for tier in [DrrTier::Interactive, DrrTier::Bulk] {
-            let tier_node_cap = match tier {
-                DrrTier::Interactive => int_node_cap,
-                DrrTier::Bulk => bulk_node_cap,
-            };
-            let ring_len = match tier {
-                DrrTier::Interactive => st.queue_interactive_ring.len(),
-                DrrTier::Bulk => st.queue_bulk_ring.len(),
-            };
-            for _ in 0..ring_len {
-                let Some(user_key) = (match tier {
-                    DrrTier::Interactive => st.queue_interactive_ring.pop_front(),
-                    DrrTier::Bulk => st.queue_bulk_ring.pop_front(),
-                }) else {
-                    break;
+        for _pass in 0..2 {
+            let mut rotated_for_deficit = false;
+            for tier in tier_order {
+                let tier_node_cap = match tier {
+                    DrrTier::Interactive => int_node_cap,
+                    DrrTier::Bulk => bulk_node_cap,
                 };
-
-                let quantum = self.config.quantum_bytes.max(1);
-                let result = {
-                    let SchedulerState {
-                        users,
-                        node_bucket,
-                        interactive_node_bucket,
-                        ..
-                    } = &mut *st;
-                    let Some(u) = users.get_mut(&user_key) else {
-                        continue;
+                let ring_len = match tier {
+                    DrrTier::Interactive => st.queue_interactive_ring.len(),
+                    DrrTier::Bulk => st.queue_bulk_ring.len(),
+                };
+                for _ in 0..ring_len {
+                    let Some(user_key) = (match tier {
+                        DrrTier::Interactive => st.queue_interactive_ring.pop_front(),
+                        DrrTier::Bulk => st.queue_bulk_ring.pop_front(),
+                    }) else {
+                        break;
                     };
-                    if u.chunks.is_empty() {
-                        u.in_queue_ring = false;
-                        u.queue_deficit = 0;
-                        u.queue_turn_active = false;
-                        continue;
-                    }
 
-                    if !u.queue_turn_active {
-                        u.queue_deficit = u.queue_deficit.saturating_add(quantum);
-                        u.queue_turn_active = true;
-                    }
-
-                    let front_len = u.chunks.front().map_or(0, Bytes::len);
-                    // Must rotate if small chunk exceeds remaining deficit and fits in a single quantum.
-                    if front_len > u.queue_deficit && front_len <= quantum {
-                        u.queue_turn_active = false;
-                        Err(None)
-                    } else {
-                        let desired_grant = if front_len <= u.queue_deficit {
-                            front_len
-                        } else {
-                            u.queue_deficit.max(1)
+                    let quantum = self.config.quantum_bytes.max(1);
+                    let result = {
+                        let SchedulerState {
+                            users,
+                            node_bucket,
+                            interactive_node_bucket,
+                            ..
+                        } = &mut *st;
+                        let Some(u) = users.get_mut(&user_key) else {
+                            continue;
                         };
-                        let desired_grant = match tier_node_cap {
-                            Some(nc) => desired_grant.min(nc),
-                            None => desired_grant,
-                        };
-                        let user_res = if let Some(user_bucket) = u.bucket.as_mut() {
-                            user_bucket
-                                .check(desired_grant, now)
-                                .map(|allowed| desired_grant.min(allowed))
-                        } else {
-                            Ok(desired_grant)
-                        };
-                        match user_res {
-                            Ok(user_grant) => {
-                                let active_node_bucket = match tier {
-                                    DrrTier::Interactive => interactive_node_bucket.as_mut(),
-                                    DrrTier::Bulk => node_bucket.as_mut(),
-                                };
-                                if let Some(nb) = active_node_bucket {
-                                    match nb.check(user_grant, now) {
-                                        Ok(node_allowed) => Ok(user_grant.min(node_allowed)),
-                                        Err(wait) => Err(Some(wait)),
-                                    }
-                                } else {
-                                    Ok(user_grant)
-                                }
-                            }
-                            Err(wait) => Err(Some(wait)),
+                        if u.chunks.is_empty() {
+                            u.in_queue_ring = false;
+                            u.queue_deficit = 0;
+                            u.queue_turn_active = false;
+                            continue;
                         }
-                    }
-                };
 
-                match result {
-                    Ok(grant) => {
-                        let mut producer_waiters = VecDeque::new();
-                        let chunk = {
-                            let u = st.users.get_mut(&user_key).expect("checked above");
-                            let front = u.chunks.front_mut().expect("non-empty checked");
-                            let taken = if front.len() <= grant {
-                                u.chunks.pop_front().expect("checked")
+                        if !u.queue_turn_active {
+                            u.queue_deficit = u.queue_deficit.saturating_add(quantum);
+                            u.queue_turn_active = true;
+                        }
+
+                        let front_len = u.chunks.front().map_or(0, Bytes::len);
+                        // Must rotate if small chunk exceeds remaining deficit and fits in a single quantum.
+                        if front_len > u.queue_deficit && front_len <= quantum {
+                            u.queue_turn_active = false;
+                            Err(None)
+                        } else {
+                            let desired_grant = if front_len <= u.queue_deficit {
+                                front_len
                             } else {
-                                front.split_to(grant)
+                                u.queue_deficit.max(1)
                             };
-                            let taken_len = taken.len();
-                            u.queued_bytes = u.queued_bytes.saturating_sub(taken_len);
-                            u.queue_deficit = u.queue_deficit.saturating_sub(taken_len);
-                            u.last_active = now;
-
-                            if let Some(user_bucket) = u.bucket.as_mut() {
-                                user_bucket.consume(taken_len);
+                            let desired_grant = match tier_node_cap {
+                                Some(nc) => desired_grant.min(nc),
+                                None => desired_grant,
+                            };
+                            let user_res = if let Some(user_bucket) = u.bucket.as_mut() {
+                                user_bucket
+                                    .check(desired_grant, now)
+                                    .map(|allowed| desired_grant.min(allowed))
+                            } else {
+                                Ok(desired_grant)
+                            };
+                            match user_res {
+                                Ok(user_grant) => {
+                                    let active_node_bucket = match tier {
+                                        DrrTier::Interactive => interactive_node_bucket.as_mut(),
+                                        DrrTier::Bulk => node_bucket.as_mut(),
+                                    };
+                                    if let Some(nb) = active_node_bucket {
+                                        match nb.check(user_grant, now) {
+                                            Ok(node_allowed) => Ok(user_grant.min(node_allowed)),
+                                            Err(wait) => Err(Some(wait)),
+                                        }
+                                    } else {
+                                        Ok(user_grant)
+                                    }
+                                }
+                                Err(wait) => Err(Some(wait)),
                             }
+                        }
+                    };
+
+                    match result {
+                        Ok(grant) => {
+                            let mut producer_waiters = VecDeque::new();
+                            let chunk = {
+                                let u = st.users.get_mut(&user_key).expect("checked above");
+                                let front = u.chunks.front_mut().expect("non-empty checked");
+                                let taken = if front.len() <= grant {
+                                    u.chunks.pop_front().expect("checked")
+                                } else {
+                                    front.split_to(grant)
+                                };
+                                let taken_len = taken.len();
+                                u.queued_bytes = u.queued_bytes.saturating_sub(taken_len);
+                                u.queue_deficit = u.queue_deficit.saturating_sub(taken_len);
+                                u.last_active = now;
+
+                                if let Some(user_bucket) = u.bucket.as_mut() {
+                                    user_bucket.consume(taken_len);
+                                }
+                                match tier {
+                                    DrrTier::Interactive => {
+                                        if let Some(ib) = st.interactive_node_bucket.as_mut() {
+                                            ib.consume(taken_len);
+                                        }
+                                        if let Some(nb) = st.node_bucket.as_mut() {
+                                            nb.debit_with_floor(taken_len);
+                                        }
+                                    }
+                                    DrrTier::Bulk => {
+                                        if let Some(nb) = st.node_bucket.as_mut() {
+                                            nb.consume(taken_len);
+                                        }
+                                    }
+                                }
+
+                                if u.chunks.is_empty() {
+                                    u.in_queue_ring = false;
+                                    u.queue_deficit = 0;
+                                    u.queue_turn_active = false;
+                                } else {
+                                    let next_len = u.chunks.front().map_or(0, Bytes::len);
+                                    let stay_front = u.queue_deficit > 0
+                                        && (next_len <= u.queue_deficit || next_len > quantum);
+                                    if stay_front {
+                                        match tier {
+                                            DrrTier::Interactive => {
+                                                st.queue_interactive_ring
+                                                    .push_front(user_key.clone());
+                                            }
+                                            DrrTier::Bulk => {
+                                                st.queue_bulk_ring.push_front(user_key.clone());
+                                            }
+                                        }
+                                    } else {
+                                        u.queue_turn_active = false;
+                                        match tier {
+                                            DrrTier::Interactive => {
+                                                st.queue_interactive_ring
+                                                    .push_back(user_key.clone());
+                                            }
+                                            DrrTier::Bulk => {
+                                                st.queue_bulk_ring.push_back(user_key.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                std::mem::swap(&mut producer_waiters, &mut u.producer_waiters);
+                                taken
+                            };
+
+                            st.in_throttle_episode = false;
+                            st.sync_queue_ring(&user_key, self.config.interactive_threshold_bytes);
+                            st.maybe_gc_user(&user_key, now);
                             match tier {
                                 DrrTier::Interactive => {
-                                    if let Some(ib) = st.interactive_node_bucket.as_mut() {
-                                        ib.consume(taken_len);
-                                    }
-                                    if let Some(nb) = st.node_bucket.as_mut() {
-                                        nb.debit_with_floor(taken_len);
-                                    }
+                                    st.consecutive_interactive_queue_grants =
+                                        st.consecutive_interactive_queue_grants.saturating_add(1);
+                                    self.bytes_scheduled_interactive
+                                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                                 }
                                 DrrTier::Bulk => {
-                                    if let Some(nb) = st.node_bucket.as_mut() {
-                                        nb.consume(taken_len);
-                                    }
+                                    st.consecutive_interactive_queue_grants = 0;
+                                    self.bytes_scheduled_bulk
+                                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                                 }
                             }
-
-                            if u.chunks.is_empty() {
-                                u.in_queue_ring = false;
-                                u.queue_deficit = 0;
-                                u.queue_turn_active = false;
-                            } else {
-                                let next_len = u.chunks.front().map_or(0, Bytes::len);
-                                let stay_front = u.queue_deficit > 0
-                                    && (next_len <= u.queue_deficit || next_len > quantum);
-                                if stay_front {
-                                    match tier {
-                                        DrrTier::Interactive => {
-                                            st.queue_interactive_ring.push_front(user_key.clone());
-                                        }
-                                        DrrTier::Bulk => {
-                                            st.queue_bulk_ring.push_front(user_key.clone());
-                                        }
-                                    }
-                                } else {
-                                    u.queue_turn_active = false;
-                                    match tier {
-                                        DrrTier::Interactive => {
-                                            st.queue_interactive_ring.push_back(user_key.clone());
-                                        }
-                                        DrrTier::Bulk => {
-                                            st.queue_bulk_ring.push_back(user_key.clone());
-                                        }
-                                    }
+                            while let Some(w) = producer_waiters.pop_front() {
+                                w.wake();
+                            }
+                            return DrrDequeuePoll::Chunk(user_key, chunk);
+                        }
+                        Err(Some(wait)) => {
+                            earliest_wait = Some(match earliest_wait {
+                                Some(cur) => cur.min(wait),
+                                None => wait,
+                            });
+                            match tier {
+                                DrrTier::Interactive => {
+                                    st.queue_interactive_ring.push_back(user_key)
                                 }
-                            }
-                            std::mem::swap(&mut producer_waiters, &mut u.producer_waiters);
-                            taken
-                        };
-
-                        st.in_throttle_episode = false;
-                        st.sync_queue_ring(&user_key, self.config.interactive_threshold_bytes);
-                        st.maybe_gc_user(&user_key, now);
-                        match tier {
-                            DrrTier::Interactive => {
-                                self.bytes_scheduled_interactive
-                                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                            }
-                            DrrTier::Bulk => {
-                                self.bytes_scheduled_bulk
-                                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                                DrrTier::Bulk => st.queue_bulk_ring.push_back(user_key),
                             }
                         }
-                        while let Some(w) = producer_waiters.pop_front() {
-                            w.wake();
-                        }
-                        return DrrDequeuePoll::Chunk(user_key, chunk);
-                    }
-                    Err(Some(wait)) => {
-                        earliest_wait = Some(match earliest_wait {
-                            Some(cur) => cur.min(wait),
-                            None => wait,
-                        });
-                        match tier {
-                            DrrTier::Interactive => st.queue_interactive_ring.push_back(user_key),
-                            DrrTier::Bulk => st.queue_bulk_ring.push_back(user_key),
+                        Err(None) => {
+                            rotated_for_deficit = true;
+                            match tier {
+                                DrrTier::Interactive => {
+                                    st.queue_interactive_ring.push_back(user_key)
+                                }
+                                DrrTier::Bulk => st.queue_bulk_ring.push_back(user_key),
+                            }
                         }
                     }
-                    Err(None) => match tier {
-                        DrrTier::Interactive => st.queue_interactive_ring.push_back(user_key),
-                        DrrTier::Bulk => st.queue_bulk_ring.push_back(user_key),
-                    },
                 }
+            }
+            if earliest_wait.is_some() || !rotated_for_deficit {
+                break;
             }
         }
 
@@ -1018,221 +1055,246 @@ impl DrrScheduler {
                 .as_ref()
                 .map(TokenBucket::max_single_grant);
 
+            let tier_order =
+                if st.consecutive_interactive_paced_grants >= 7 && !st.paced_bulk_ring.is_empty() {
+                    [DrrTier::Bulk, DrrTier::Interactive]
+                } else {
+                    [DrrTier::Interactive, DrrTier::Bulk]
+                };
+
             let mut earliest_wait: Option<Duration> = None;
             let mut result = None;
 
-            'tier_loop: for tier in [DrrTier::Interactive, DrrTier::Bulk] {
-                let tier_node_cap = match tier {
-                    DrrTier::Interactive => int_node_cap,
-                    DrrTier::Bulk => bulk_node_cap,
-                };
-                let ring_len = match tier {
-                    DrrTier::Interactive => st.paced_interactive_ring.len(),
-                    DrrTier::Bulk => st.paced_bulk_ring.len(),
-                };
-                for _ in 0..ring_len {
-                    let Some(candidate_key) = (match tier {
-                        DrrTier::Interactive => st.paced_interactive_ring.pop_front(),
-                        DrrTier::Bulk => st.paced_bulk_ring.pop_front(),
-                    }) else {
-                        break;
+            'pass_loop: for _pass in 0..2 {
+                let mut rotated_for_deficit = false;
+                for tier in tier_order {
+                    let tier_node_cap = match tier {
+                        DrrTier::Interactive => int_node_cap,
+                        DrrTier::Bulk => bulk_node_cap,
                     };
-
-                    let check = {
-                        let SchedulerState {
-                            users,
-                            node_bucket,
-                            interactive_node_bucket,
-                            ..
-                        } = &mut *st;
-                        let Some(cu) = users.get_mut(&candidate_key) else {
-                            continue;
+                    let ring_len = match tier {
+                        DrrTier::Interactive => st.paced_interactive_ring.len(),
+                        DrrTier::Bulk => st.paced_bulk_ring.len(),
+                    };
+                    for _ in 0..ring_len {
+                        let Some(candidate_key) = (match tier {
+                            DrrTier::Interactive => st.paced_interactive_ring.pop_front(),
+                            DrrTier::Bulk => st.paced_bulk_ring.pop_front(),
+                        }) else {
+                            break;
                         };
-                        if cu.paced_demands.is_empty() {
-                            cu.in_paced_ring = false;
-                            cu.paced_deficit = 0;
-                            cu.paced_turn_active = false;
-                            continue;
-                        }
-                        if !cu.paced_turn_active {
-                            cu.paced_deficit = cu.paced_deficit.saturating_add(quantum);
-                            cu.paced_turn_active = true;
-                        }
-                        let front_demand = cu.paced_demands.front().expect("checked");
-                        let chunk_len = front_demand.next_chunk_len;
-                        let target_stream = front_demand.stream_id;
 
-                        if chunk_len > cu.paced_deficit && chunk_len <= quantum {
-                            cu.paced_turn_active = false;
-                            Err(None)
-                        } else {
-                            let desired = if chunk_len <= cu.paced_deficit {
-                                chunk_len
-                            } else {
-                                cu.paced_deficit.max(1)
+                        let check = {
+                            let SchedulerState {
+                                users,
+                                node_bucket,
+                                interactive_node_bucket,
+                                ..
+                            } = &mut *st;
+                            let Some(cu) = users.get_mut(&candidate_key) else {
+                                continue;
                             };
-                            let desired = match tier_node_cap {
-                                Some(nc) => desired.min(nc),
-                                None => desired,
-                            };
-                            let user_res = if let Some(ub) = cu.bucket.as_mut() {
-                                ub.check(desired, now).map(|allowed| desired.min(allowed))
-                            } else {
-                                Ok(desired)
-                            };
-                            match user_res {
-                                Ok(user_grant) => {
-                                    let active_node_bucket = match tier {
-                                        DrrTier::Interactive => interactive_node_bucket.as_mut(),
-                                        DrrTier::Bulk => node_bucket.as_mut(),
-                                    };
-                                    if let Some(nb) = active_node_bucket {
-                                        match nb.check(user_grant, now) {
-                                            Ok(node_allowed) => {
-                                                Ok((target_stream, user_grant.min(node_allowed)))
-                                            }
-                                            Err(wait) => Err(Some(wait)),
-                                        }
-                                    } else {
-                                        Ok((target_stream, user_grant))
-                                    }
-                                }
-                                Err(wait) => Err(Some(wait)),
+                            if cu.paced_demands.is_empty() {
+                                cu.in_paced_ring = false;
+                                cu.paced_deficit = 0;
+                                cu.paced_turn_active = false;
+                                continue;
                             }
-                        }
-                    };
+                            if !cu.paced_turn_active {
+                                cu.paced_deficit = cu.paced_deficit.saturating_add(quantum);
+                                cu.paced_turn_active = true;
+                            }
+                            let front_demand = cu.paced_demands.front().expect("checked");
+                            let chunk_len = front_demand.next_chunk_len;
+                            let target_stream = front_demand.stream_id;
 
-                    match check {
-                        Ok((winner_stream, grant)) => {
-                            if candidate_key == *user && winner_stream == stream_id {
-                                match tier {
-                                    DrrTier::Interactive => {
-                                        if let Some(ib) = st.interactive_node_bucket.as_mut() {
-                                            ib.consume(grant);
-                                        }
-                                        if let Some(nb) = st.node_bucket.as_mut() {
-                                            nb.debit_with_floor(grant);
-                                        }
-                                    }
-                                    DrrTier::Bulk => {
-                                        if let Some(nb) = st.node_bucket.as_mut() {
-                                            nb.consume(grant);
-                                        }
-                                    }
-                                }
-                                {
-                                    let cu = st.users.get_mut(&candidate_key).expect("checked");
-                                    cu.paced_deficit = cu.paced_deficit.saturating_sub(grant);
-                                    cu.last_active = now;
-                                    if let Some(ub) = cu.bucket.as_mut() {
-                                        ub.consume(grant);
-                                    }
-
-                                    // Remove the caller's active poll entry on grant so an unpolled
-                                    // downstream-stalled stream can never cause cross-user HoL deadlock.
-                                    let _ = cu.paced_demands.pop_front();
-
-                                    let stay_front = cu.paced_deficit > 0
-                                        && cu.paced_demands.front().is_some_and(|f| {
-                                            f.next_chunk_len <= cu.paced_deficit
-                                                || f.next_chunk_len > quantum
-                                        });
-                                    if cu.paced_demands.is_empty() {
-                                        cu.in_paced_ring = false;
-                                        cu.paced_deficit = 0;
-                                        cu.paced_turn_active = false;
-                                    } else if stay_front {
-                                        match tier {
+                            if chunk_len > cu.paced_deficit && chunk_len <= quantum {
+                                cu.paced_turn_active = false;
+                                Err(None)
+                            } else {
+                                let desired = if chunk_len <= cu.paced_deficit {
+                                    chunk_len
+                                } else {
+                                    cu.paced_deficit.max(1)
+                                };
+                                let desired = match tier_node_cap {
+                                    Some(nc) => desired.min(nc),
+                                    None => desired,
+                                };
+                                let user_res = if let Some(ub) = cu.bucket.as_mut() {
+                                    ub.check(desired, now).map(|allowed| desired.min(allowed))
+                                } else {
+                                    Ok(desired)
+                                };
+                                match user_res {
+                                    Ok(user_grant) => {
+                                        let active_node_bucket = match tier {
                                             DrrTier::Interactive => {
-                                                st.paced_interactive_ring
-                                                    .push_front(candidate_key.clone());
+                                                interactive_node_bucket.as_mut()
                                             }
-                                            DrrTier::Bulk => {
-                                                st.paced_bulk_ring
-                                                    .push_front(candidate_key.clone());
+                                            DrrTier::Bulk => node_bucket.as_mut(),
+                                        };
+                                        if let Some(nb) = active_node_bucket {
+                                            match nb.check(user_grant, now) {
+                                                Ok(node_allowed) => Ok((
+                                                    target_stream,
+                                                    user_grant.min(node_allowed),
+                                                )),
+                                                Err(wait) => Err(Some(wait)),
                                             }
-                                        }
-                                    } else {
-                                        cu.paced_turn_active = false;
-                                        match tier {
-                                            DrrTier::Interactive => {
-                                                st.paced_interactive_ring
-                                                    .push_back(candidate_key.clone());
-                                            }
-                                            DrrTier::Bulk => {
-                                                st.paced_bulk_ring.push_back(candidate_key.clone());
-                                            }
+                                        } else {
+                                            Ok((target_stream, user_grant))
                                         }
                                     }
+                                    Err(wait) => Err(Some(wait)),
                                 }
-                                st.maybe_gc_user(&candidate_key, now);
+                            }
+                        };
 
-                                st.in_throttle_episode = false;
+                        match check {
+                            Ok((winner_stream, grant)) => {
+                                if candidate_key == *user && winner_stream == stream_id {
+                                    match tier {
+                                        DrrTier::Interactive => {
+                                            if let Some(ib) = st.interactive_node_bucket.as_mut() {
+                                                ib.consume(grant);
+                                            }
+                                            if let Some(nb) = st.node_bucket.as_mut() {
+                                                nb.debit_with_floor(grant);
+                                            }
+                                        }
+                                        DrrTier::Bulk => {
+                                            if let Some(nb) = st.node_bucket.as_mut() {
+                                                nb.consume(grant);
+                                            }
+                                        }
+                                    }
+                                    {
+                                        let cu = st.users.get_mut(&candidate_key).expect("checked");
+                                        cu.paced_deficit = cu.paced_deficit.saturating_sub(grant);
+                                        cu.last_active = now;
+                                        if let Some(ub) = cu.bucket.as_mut() {
+                                            ub.consume(grant);
+                                        }
+
+                                        // Remove the caller's active poll entry on grant so an unpolled
+                                        // downstream-stalled stream can never cause cross-user HoL deadlock.
+                                        let _ = cu.paced_demands.pop_front();
+
+                                        let stay_front = cu.paced_deficit > 0
+                                            && cu.paced_demands.front().is_some_and(|f| {
+                                                f.next_chunk_len <= cu.paced_deficit
+                                                    || f.next_chunk_len > quantum
+                                            });
+                                        if cu.paced_demands.is_empty() {
+                                            cu.in_paced_ring = false;
+                                            cu.paced_deficit = 0;
+                                            cu.paced_turn_active = false;
+                                        } else if stay_front {
+                                            match tier {
+                                                DrrTier::Interactive => {
+                                                    st.paced_interactive_ring
+                                                        .push_front(candidate_key.clone());
+                                                }
+                                                DrrTier::Bulk => {
+                                                    st.paced_bulk_ring
+                                                        .push_front(candidate_key.clone());
+                                                }
+                                            }
+                                        } else {
+                                            cu.paced_turn_active = false;
+                                            match tier {
+                                                DrrTier::Interactive => {
+                                                    st.paced_interactive_ring
+                                                        .push_back(candidate_key.clone());
+                                                }
+                                                DrrTier::Bulk => {
+                                                    st.paced_bulk_ring
+                                                        .push_back(candidate_key.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    st.maybe_gc_user(&candidate_key, now);
+
+                                    st.in_throttle_episode = false;
+                                    match tier {
+                                        DrrTier::Interactive => {
+                                            st.consecutive_interactive_paced_grants = st
+                                                .consecutive_interactive_paced_grants
+                                                .saturating_add(1);
+                                            self.bytes_scheduled_interactive
+                                                .fetch_add(grant as u64, Ordering::Relaxed);
+                                        }
+                                        DrrTier::Bulk => {
+                                            st.consecutive_interactive_paced_grants = 0;
+                                            self.bytes_scheduled_bulk
+                                                .fetch_add(grant as u64, Ordering::Relaxed);
+                                        }
+                                    }
+
+                                    // Wake the next parked stream so concurrent streams keep flowing.
+                                    if let Some(next_user) = st
+                                        .paced_interactive_ring
+                                        .front()
+                                        .or_else(|| st.paced_bulk_ring.front())
+                                        .cloned()
+                                        && let Some(nu) = st.users.get_mut(&next_user)
+                                        && let Some(nd) = nu.paced_demands.front_mut()
+                                        && let Some(w) = nd.waker.take()
+                                    {
+                                        to_wake.push(w);
+                                    }
+
+                                    result = Some(PacedGrantPoll::Granted(grant));
+                                    break 'pass_loop;
+                                } else {
+                                    // Another user/stream won this round: put it back at front and wake it.
+                                    match tier {
+                                        DrrTier::Interactive => {
+                                            st.paced_interactive_ring
+                                                .push_front(candidate_key.clone());
+                                        }
+                                        DrrTier::Bulk => {
+                                            st.paced_bulk_ring.push_front(candidate_key.clone());
+                                        }
+                                    }
+                                    if let Some(cu) = st.users.get_mut(&candidate_key)
+                                        && let Some(fd) = cu.paced_demands.front_mut()
+                                        && let Some(w) = fd.waker.take()
+                                    {
+                                        to_wake.push(w);
+                                    }
+                                    result = Some(PacedGrantPoll::Pending);
+                                    break 'pass_loop;
+                                }
+                            }
+                            Err(Some(wait)) => {
+                                earliest_wait = Some(match earliest_wait {
+                                    Some(cur) => cur.min(wait),
+                                    None => wait,
+                                });
                                 match tier {
                                     DrrTier::Interactive => {
-                                        self.bytes_scheduled_interactive
-                                            .fetch_add(grant as u64, Ordering::Relaxed);
+                                        st.paced_interactive_ring.push_back(candidate_key);
                                     }
-                                    DrrTier::Bulk => {
-                                        self.bytes_scheduled_bulk
-                                            .fetch_add(grant as u64, Ordering::Relaxed);
-                                    }
+                                    DrrTier::Bulk => st.paced_bulk_ring.push_back(candidate_key),
                                 }
-
-                                // Wake the next parked stream so concurrent streams keep flowing.
-                                if let Some(next_user) = st
-                                    .paced_interactive_ring
-                                    .front()
-                                    .or_else(|| st.paced_bulk_ring.front())
-                                    .cloned()
-                                    && let Some(nu) = st.users.get_mut(&next_user)
-                                    && let Some(nd) = nu.paced_demands.front_mut()
-                                    && let Some(w) = nd.waker.take()
-                                {
-                                    to_wake.push(w);
-                                }
-
-                                result = Some(PacedGrantPoll::Granted(grant));
-                                break 'tier_loop;
-                            } else {
-                                // Another user/stream won this round: put it back at front and wake it.
+                            }
+                            Err(None) => {
+                                rotated_for_deficit = true;
                                 match tier {
                                     DrrTier::Interactive => {
-                                        st.paced_interactive_ring.push_front(candidate_key.clone());
+                                        st.paced_interactive_ring.push_back(candidate_key);
                                     }
-                                    DrrTier::Bulk => {
-                                        st.paced_bulk_ring.push_front(candidate_key.clone());
-                                    }
+                                    DrrTier::Bulk => st.paced_bulk_ring.push_back(candidate_key),
                                 }
-                                if let Some(cu) = st.users.get_mut(&candidate_key)
-                                    && let Some(fd) = cu.paced_demands.front_mut()
-                                    && let Some(w) = fd.waker.take()
-                                {
-                                    to_wake.push(w);
-                                }
-                                result = Some(PacedGrantPoll::Pending);
-                                break 'tier_loop;
                             }
                         }
-                        Err(Some(wait)) => {
-                            earliest_wait = Some(match earliest_wait {
-                                Some(cur) => cur.min(wait),
-                                None => wait,
-                            });
-                            match tier {
-                                DrrTier::Interactive => {
-                                    st.paced_interactive_ring.push_back(candidate_key);
-                                }
-                                DrrTier::Bulk => st.paced_bulk_ring.push_back(candidate_key),
-                            }
-                        }
-                        Err(None) => match tier {
-                            DrrTier::Interactive => {
-                                st.paced_interactive_ring.push_back(candidate_key);
-                            }
-                            DrrTier::Bulk => st.paced_bulk_ring.push_back(candidate_key),
-                        },
                     }
+                }
+                if result.is_some() || earliest_wait.is_some() || !rotated_for_deficit {
+                    break;
                 }
             }
 
@@ -1265,9 +1327,20 @@ impl DrrScheduler {
         let mut to_wake: Option<Waker> = None;
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let quantum = self.config.quantum_bytes.max(1);
             if let Some(u) = st.users.get_mut(user) {
                 u.paced_demands.retain(|d| d.stream_id != stream_id);
                 u.last_active = now;
+                if u.paced_demands.is_empty() {
+                    u.paced_deficit = 0;
+                    u.paced_turn_active = false;
+                } else if u.paced_turn_active
+                    && u.paced_demands.front().is_some_and(|f| {
+                        f.next_chunk_len > u.paced_deficit && f.next_chunk_len <= quantum
+                    })
+                {
+                    u.paced_turn_active = false;
+                }
             }
             st.sync_paced_ring(user, self.config.interactive_threshold_bytes);
             st.maybe_gc_user(user, now);
@@ -2035,5 +2108,66 @@ mod tests {
             st.maybe_gc_user(&UserKey::Session(format!("u-{i}")), Instant::now());
         }
         assert_eq!(sched.tracked_user_entries(), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_paced_grant_does_not_deadlock_when_middle_stream_unregisters() {
+        // HIGH-07 regression: quantum=16384; Stream 1 (10000B) granted leaving deficit=6384 while
+        // Stream 2 (100B) keeps paced_turn_active=true; Stream 2 drops exposing Stream 3 (10000B).
+        // Stream 3 must receive a grant cleanly instead of returning Pending with no waker.
+        let sched = Arc::new(DrrScheduler::new(DrrConfig {
+            enabled: true,
+            quantum_bytes: 16_384,
+            interactive_threshold_bytes: 64,
+            per_user_rate_bps: 0,
+            node_rate_bps: 0,
+            max_queued_bytes_per_user: 64 * 1024,
+        }));
+        let user = ip_user(77);
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(noop_waker);
+
+        // Register Stream 1 (10000B), Stream 2 (100B), Stream 3 (10000B) on the same user.
+        {
+            let mut st = sched.state.lock().unwrap();
+            let now = Instant::now();
+            let u = st
+                .users
+                .entry(user.clone())
+                .or_insert_with(|| UserQueueState::new(0, 16_384, now));
+            u.paced_demands.push_back(PacedDemand {
+                stream_id: 1,
+                next_chunk_len: 10_000,
+                pending_hint: 10_000,
+                waker: Some(noop_waker.clone()),
+            });
+            u.paced_demands.push_back(PacedDemand {
+                stream_id: 2,
+                next_chunk_len: 100,
+                pending_hint: 100,
+                waker: Some(noop_waker.clone()),
+            });
+            u.paced_demands.push_back(PacedDemand {
+                stream_id: 3,
+                next_chunk_len: 10_000,
+                pending_hint: 10_000,
+                waker: Some(noop_waker.clone()),
+            });
+            st.sync_paced_ring(&user, sched.config.interactive_threshold_bytes);
+        }
+
+        // Grant Stream 1 (deficit becomes 16384 - 10000 = 6384; Stream 2 (100B) keeps turn active).
+        let g1 = sched.poll_paced_grant(&user, 1, 10_000, 10_000, &mut cx);
+        assert!(matches!(g1, PacedGrantPoll::Granted(10_000)));
+
+        // Unregister Stream 2, exposing Stream 3 (10000B > 6384 remaining deficit).
+        sched.unregister_paced_stream(&user, 2);
+
+        // Stream 3 MUST be granted immediately without lost-waker deadlock.
+        let g3 = sched.poll_paced_grant(&user, 3, 10_000, 10_000, &mut cx);
+        assert!(
+            matches!(g3, PacedGrantPoll::Granted(10_000)),
+            "Stream 3 must be granted without lost-waker deadlock"
+        );
     }
 }

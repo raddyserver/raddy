@@ -79,23 +79,17 @@ pub(crate) fn format_nginx_error_http1(
     close: bool,
 ) -> Vec<u8> {
     let (status, reason, body) = nginx_error_page(code, server_label);
-    let server = if server_label.is_empty() {
-        "nginx"
-    } else {
-        server_label
-    };
     let date = httpdate::fmt_http_date(SystemTime::now());
     let conn = if close { "close" } else { "keep-alive" };
     let mut out = Vec::with_capacity(256 + body.len());
+    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason).as_bytes());
+    if !server_label.is_empty() {
+        out.extend_from_slice(format!("Server: {server_label}\r\n").as_bytes());
+    }
     out.extend_from_slice(
         format!(
-            "HTTP/1.1 {} {}\r\nServer: {}\r\nDate: {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
-            status.as_u16(),
-            reason,
-            server,
-            date,
+            "Date: {date}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
             body.len(),
-            conn,
         )
         .as_bytes(),
     );
@@ -622,9 +616,16 @@ impl<I> NginxHttp1Stream<I> {
             parsed_headers.push((name_raw.to_vec(), val_raw.to_vec()));
         }
 
-        // Hyper's built-in parser/timeout error responses (400, 408, 414, 431) have empty body
-        // (`Content-Length: 0`) and no `Content-Type`. Replace with byte-identical nginx HTML pages!
-        let is_hyper_synthetic_error = matches!(status_code, 400 | 408 | 414 | 431)
+        // Hyper's built-in parser/timeout error responses (400, 408, 414, 431) never invoke
+        // `service_fn` (so `pending_heads` is empty), have an empty body (`Content-Length: 0`),
+        // and lack `Content-Type`. Replace only those with byte-identical nginx HTML pages.
+        let has_pending_service_response = self
+            .pending_heads
+            .lock()
+            .ok()
+            .is_some_and(|q| !q.is_empty());
+        let is_hyper_synthetic_error = !has_pending_service_response
+            && matches!(status_code, 400 | 408 | 414 | 431)
             && !has_content_type
             && content_length.unwrap_or(0) == 0
             && !is_chunked;
@@ -1379,7 +1380,7 @@ impl<I> NginxH2PrefaceStream<I> {
                     }
                     let frame = self.scan_buf.split_to(9 + frame_len);
                     let mut filtered_payload = Vec::with_capacity(frame_len);
-                    for entry in frame[9..].chunks_exact(6) {
+                    for entry in frame[9..].as_chunks::<6>().0 {
                         let id = u16::from_be_bytes([entry[0], entry[1]]);
                         if id == H2_SETTING_MAX_HEADER_LIST_SIZE {
                             continue;
@@ -1721,7 +1722,9 @@ mod tests {
         assert_eq!(frames[0].1, 0);
         let settings: Vec<(u16, u32)> = frames[0]
             .3
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|c| {
                 (
                     u16::from_be_bytes([c[0], c[1]]),
@@ -1775,7 +1778,9 @@ mod tests {
         let mut payload = vec![0u8; len];
         client.read_exact(&mut payload).await.unwrap();
         let settings: Vec<(u16, u32)> = payload
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|c| {
                 (
                     u16::from_be_bytes([c[0], c[1]]),
@@ -1862,6 +1867,26 @@ mod tests {
         assert!(text.contains("Content-Type: text/html\r\n"));
         assert!(text.contains("Connection: close\r\n"));
         assert!(text.contains("<title>400 Bad Request</title>"));
+
+        // MED-02: Application empty 400 (pending_heads non-empty) must NOT be replaced with HTML
+        // and must pop the queue cleanly (including for HEAD).
+        let queue = Arc::new(Mutex::new(VecDeque::from([true])));
+        let mut wrapper =
+            NginxHttp1Stream::new(Vec::<u8>::new(), String::new(), Arc::clone(&queue));
+        wrapper
+            .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        wrapper.flush().await.unwrap();
+        let text = String::from_utf8(wrapper.into_inner()).unwrap();
+        assert!(queue.lock().unwrap().is_empty());
+        assert!(!text.contains("<title>"));
+        assert!(!text.contains("Server:"));
+
+        // MED-02: format_nginx_error_http1 omits Server header when server_label is empty.
+        let err_no_server =
+            String::from_utf8(format_nginx_error_http1(400, "", false, true)).unwrap();
+        assert!(!err_no_server.contains("Server:"));
     }
 
     #[tokio::test]

@@ -27,7 +27,7 @@ pub(crate) enum Http1Target<'a> {
     Unix(&'a Path, Duration),
 }
 
-const MAX_IDLE: usize = 128;
+const MAX_IDLE: usize = 512;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 type Sender = SendRequest<Body>;
 

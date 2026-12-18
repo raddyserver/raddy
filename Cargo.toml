@@ -1,12 +1,11 @@
 [package]
 name = "raddy"
-version = "0.6.0-rc.9"
+version = "0.6.0-rc.10"
 edition = "2024"
 rust-version = "1.94"
 description = "High-performance HTTPS reverse proxy, static file server, Layer 4 TLS/TCP proxy, native WAF, and rate limiter with automatic ACME HTTP-01, Cloudflare, and HostUp DNS-01"
 license = "Apache-2.0"
 repository = "https://github.com/raddyserver/raddy"
-homepage = "https://github.com/raddyserver/raddy"
 readme = "README.md"
 keywords = ["reverse-proxy", "http", "https", "tls", "acme"]
 categories = ["network-programming", "web-programming::http-server"]
@@ -40,7 +39,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower-service = "0.3"
