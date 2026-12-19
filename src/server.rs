@@ -10445,7 +10445,10 @@ fn site_has_access_log_override(site: &Site) -> bool {
             .any(|(_, routes)| routes_have_access_log_override(routes))
 }
 
-fn configure_tls_cipher_suites(provider: &mut rustls::crypto::CryptoProvider, config: &Config) {
+pub(crate) fn configure_tls_cipher_suites(
+    provider: &mut rustls::crypto::CryptoProvider,
+    config: &Config,
+) {
     let all_suites = std::mem::take(&mut provider.cipher_suites);
     let find_suite =
         |target: rustls::CipherSuite| all_suites.iter().find(|s| s.suite() == target).copied();

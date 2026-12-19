@@ -697,6 +697,7 @@ pub enum StreamMode {
     #[default]
     Tcp,
     TlsPassthrough,
+    TlsTerminate,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -706,6 +707,10 @@ pub struct StreamConfig {
     #[serde(rename = "type", default)]
     pub mode: StreamMode,
     pub routes: Vec<StreamRouteConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificates: Vec<CertificateFilePair>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls_alpn: Vec<String>,
     #[serde(default = "default_stream_connect_timeout")]
     pub connect_timeout_secs: u64,
     #[serde(default = "default_stream_idle_timeout")]
@@ -719,6 +724,14 @@ pub struct StreamConfig {
 impl StreamConfig {
     pub fn effective_idle_timeout(&self) -> Option<Duration> {
         (self.idle_timeout_secs > 0).then(|| Duration::from_secs(self.idle_timeout_secs))
+    }
+
+    pub fn effective_route_alpn<'a>(&'a self, route: &'a StreamRouteConfig) -> &'a [String] {
+        if !route.tls_alpn.is_empty() {
+            &route.tls_alpn
+        } else {
+            &self.tls_alpn
+        }
     }
 }
 
@@ -778,6 +791,8 @@ pub struct StreamRouteConfig {
     pub health_fall: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub health_expected_statuses: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls_alpn: Vec<String>,
     #[serde(
         default,
         skip_serializing_if = "crate::bridge_probe::BridgeProbeConfig::is_disabled"
@@ -804,6 +819,7 @@ impl Default for StreamRouteConfig {
             health_rise: default_stream_health_threshold(),
             health_fall: default_stream_health_threshold(),
             health_expected_statuses: Vec::new(),
+            tls_alpn: Vec::new(),
             bridge_probe: crate::bridge_probe::BridgeProbeConfig::default(),
         }
     }
@@ -1684,6 +1700,10 @@ impl Config {
             resolve_one(upgrade_binary, base_dir);
         }
         for stream in &mut self.streams {
+            for pair in &mut stream.certificates {
+                resolve_one(&mut pair.certificate_file, base_dir);
+                resolve_one(&mut pair.private_key_file, base_dir);
+            }
             for route in &mut stream.routes {
                 resolve_list(&mut route.remote_ip_file, base_dir);
                 if let Some(ferrum_binary) = &mut route.bridge_probe.ferrum_binary {
@@ -1929,6 +1949,10 @@ impl Config {
             push_unique(&mut extra, upgrade_binary);
         }
         for stream in &self.streams {
+            for pair in &stream.certificates {
+                push_unique(&mut extra, &pair.certificate_file);
+                push_unique(&mut extra, &pair.private_key_file);
+            }
             for route in &stream.routes {
                 for path in &route.remote_ip_file {
                     push_unique(&mut extra, path);
@@ -2232,11 +2256,48 @@ impl Config {
             if stream.routes.is_empty() {
                 bail!("streams[{index}].routes must not be empty");
             }
+            match stream.mode {
+                StreamMode::TlsTerminate => {
+                    if stream.certificates.is_empty() {
+                        bail!(
+                            "streams[{index}] with type \"tls_terminate\" requires at least one certificate/key pair"
+                        );
+                    }
+                    for (cert_index, pair) in stream.certificates.iter().enumerate() {
+                        if pair.certificate_file.as_os_str().is_empty()
+                            || pair.private_key_file.as_os_str().is_empty()
+                        {
+                            bail!(
+                                "streams[{index}].certificates[{cert_index}] must set both certificate_file and private_key_file"
+                            );
+                        }
+                    }
+                    validate_tls_alpn(&stream.tls_alpn, &format!("streams[{index}].tls_alpn"))?;
+                }
+                StreamMode::Tcp | StreamMode::TlsPassthrough => {
+                    if !stream.certificates.is_empty() || !stream.tls_alpn.is_empty() {
+                        bail!(
+                            "streams[{index}] certificates and tls_alpn are only valid for tls_terminate streams"
+                        );
+                    }
+                }
+            }
             let mut tcp_unconditional = false;
             let mut unconditional_sni = std::collections::BTreeSet::new();
-            for route in &stream.routes {
+            for (route_index, route) in stream.routes.iter().enumerate() {
                 if route.upstreams.is_empty() {
                     bail!("streams[{index}] route requires at least one upstream");
+                }
+                if !route.tls_alpn.is_empty() {
+                    if stream.mode != StreamMode::TlsTerminate {
+                        bail!(
+                            "streams[{index}].routes[{route_index}].tls_alpn is only valid for tls_terminate streams"
+                        );
+                    }
+                    validate_tls_alpn(
+                        &route.tls_alpn,
+                        &format!("streams[{index}].routes[{route_index}].tls_alpn"),
+                    )?;
                 }
                 if route.max_fails == 0 {
                     bail!("streams[{index}] route max_fails must be at least 1");
@@ -2293,6 +2354,18 @@ impl Config {
                         bail!("TLS passthrough route requires sni; use \"*\" for fallback")
                     }
                     (StreamMode::TlsPassthrough, Some(name)) => {
+                        validate_sni_pattern(name)?;
+                        let normalized = name.trim_end_matches('.').to_ascii_lowercase();
+                        if !route.has_ip_filter() && !unconditional_sni.insert(normalized.clone()) {
+                            bail!("duplicate SNI route {normalized}");
+                        }
+                    }
+                    (StreamMode::TlsTerminate, None) => {
+                        if !route.has_ip_filter() && !unconditional_sni.insert("*".to_owned()) {
+                            bail!("duplicate SNI route *");
+                        }
+                    }
+                    (StreamMode::TlsTerminate, Some(name)) => {
                         validate_sni_pattern(name)?;
                         let normalized = name.trim_end_matches('.').to_ascii_lowercase();
                         if !route.has_ip_filter() && !unconditional_sni.insert(normalized.clone()) {
@@ -2362,7 +2435,8 @@ impl Config {
                 https_names.insert((addr, host.trim_end_matches('.').to_ascii_lowercase()));
             }
         }
-        let mut streams: BTreeMap<u16, Vec<(SocketAddr, bool, bool)>> = BTreeMap::new();
+        let mut streams: BTreeMap<u16, Vec<(SocketAddr, bool, bool, bool)>> = BTreeMap::new();
+        let mut tls_stream_snis: BTreeMap<(SocketAddr, String), StreamMode> = BTreeMap::new();
         for (index, stream) in self.streams.iter().enumerate() {
             let port = stream.listen.port();
             if !self.sites.is_empty()
@@ -2373,6 +2447,10 @@ impl Config {
                     "streams[{index}] conflicts with the HTTP listener on TCP port {port}; use a separate stream port"
                 );
             }
+            let is_tls_stream = matches!(
+                stream.mode,
+                StreamMode::TlsPassthrough | StreamMode::TlsTerminate
+            );
             if let Some(https_addrs) = by_port.get(&port) {
                 for &addr in https_addrs {
                     if stream.listen != addr && ips_overlap(stream.listen.ip(), addr.ip()) {
@@ -2382,27 +2460,45 @@ impl Config {
                             addr.ip()
                         );
                     }
-                    if stream.mode == StreamMode::TlsPassthrough
-                        && ips_overlap(stream.listen.ip(), addr.ip())
-                    {
+                    if is_tls_stream && ips_overlap(stream.listen.ip(), addr.ip()) {
                         for route in &stream.routes {
-                            if !route.has_ip_filter()
-                                && let Some(name) = &route.sni
-                                && https_names.contains(&(
+                            if !route.has_ip_filter() {
+                                let name = route.sni.as_deref().unwrap_or("*");
+                                if https_names.contains(&(
                                     addr,
                                     name.trim_end_matches('.').to_ascii_lowercase(),
-                                ))
-                            {
-                                bail!(
-                                    "duplicate SNI pattern {name:?} between TLS passthrough and HTTPS on TCP port {port}"
-                                );
+                                )) {
+                                    bail!(
+                                        "duplicate SNI pattern {name:?} between TLS stream and HTTPS on TCP port {port}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
+            if is_tls_stream {
+                for route in &stream.routes {
+                    if !route.has_ip_filter() {
+                        let normalized = route
+                            .sni
+                            .as_deref()
+                            .unwrap_or("*")
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
+                        if let Some(prev_mode) = tls_stream_snis
+                            .insert((stream.listen, normalized.clone()), stream.mode.clone())
+                            && prev_mode != stream.mode
+                        {
+                            bail!(
+                                "duplicate SNI pattern {normalized:?} between TLS passthrough and TLS termination on TCP port {port}"
+                            );
+                        }
+                    }
+                }
+            }
             let port_streams = streams.entry(port).or_default();
-            for &(prev_addr, prev_tcp, prev_tls) in port_streams.iter() {
+            for &(prev_addr, prev_tcp, prev_passthrough, prev_terminate) in port_streams.iter() {
                 if !ips_overlap(stream.listen.ip(), prev_addr.ip()) {
                     continue;
                 }
@@ -2415,7 +2511,8 @@ impl Config {
                 }
                 let same_mode = match stream.mode {
                     StreamMode::Tcp => prev_tcp,
-                    StreamMode::TlsPassthrough => prev_tls,
+                    StreamMode::TlsPassthrough => prev_passthrough,
+                    StreamMode::TlsTerminate => prev_terminate,
                 };
                 if same_mode {
                     bail!(
@@ -2427,6 +2524,7 @@ impl Config {
                 stream.listen,
                 stream.mode == StreamMode::Tcp,
                 stream.mode == StreamMode::TlsPassthrough,
+                stream.mode == StreamMode::TlsTerminate,
             ));
         }
         if let Some(metrics_addr) = self.metrics_addr {
@@ -2443,7 +2541,7 @@ impl Config {
                 || streams.get(&port).is_some_and(|entries| {
                     entries
                         .iter()
-                        .any(|(a, _, _)| ips_overlap(metrics_addr.ip(), a.ip()))
+                        .any(|(a, _, _, _)| ips_overlap(metrics_addr.ip(), a.ip()))
                 })
             {
                 bail!("metrics_addr conflicts with another listener on TCP port {port}");
@@ -2460,9 +2558,22 @@ impl Config {
                     ProxyAccept::Required(sources) => (sources, false),
                     ProxyAccept::FromTrusted { from_trusted } => (from_trusted, true),
                 };
-                if direct_tls && !self.sites.iter().any(|site| site.tls && site.listen.unwrap_or(self.https_addr).port() == port)
-                    && !self.streams.iter().any(|stream| stream.listen.port() == port && stream.mode == StreamMode::TlsPassthrough) {
-                    bail!("proxy_protocol_accept from_trusted requires an HTTPS or TLS passthrough listener on port {port}");
+                if direct_tls
+                    && !self
+                        .sites
+                        .iter()
+                        .any(|site| site.tls && site.listen.unwrap_or(self.https_addr).port() == port)
+                    && !self.streams.iter().any(|stream| {
+                        stream.listen.port() == port
+                            && matches!(
+                                stream.mode,
+                                StreamMode::TlsPassthrough | StreamMode::TlsTerminate
+                            )
+                    })
+                {
+                    bail!(
+                        "proxy_protocol_accept from_trusted requires an HTTPS or TLS stream listener on port {port}"
+                    );
                 }
                 if port == 0 || sources.is_empty() {
                     bail!(
@@ -2702,6 +2813,18 @@ impl SiteConfig {
     }
 }
 
+fn validate_tls_alpn(alpn: &[String], context: &str) -> Result<()> {
+    for proto in alpn {
+        if proto.is_empty() {
+            bail!("{context} must not contain empty protocol names");
+        }
+        if proto.len() > 255 {
+            bail!("{context} protocol name exceeds RFC 7301 limit of 255 bytes");
+        }
+    }
+    Ok(())
+}
+
 fn validate_sni_pattern(pattern: &str) -> Result<()> {
     let name = pattern
         .strip_suffix('.')
@@ -2925,6 +3048,8 @@ mod tests {
         StreamConfig {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![StreamRouteConfig {
                 sni: None,
                 upstreams: vec!["127.0.0.1:9000".to_owned()],
@@ -3042,6 +3167,8 @@ mod tests {
             sites: vec![site(8443, false)],
             streams: vec![StreamConfig {
                 mode: StreamMode::TlsPassthrough,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
                 routes: vec![StreamRouteConfig {
                     sni: Some("example.com".to_owned()),
                     upstreams: vec!["127.0.0.1:9000".to_owned()],
@@ -3470,6 +3597,8 @@ mod tests {
             streams: vec![StreamConfig {
                 listen: "127.0.0.1:8443".parse().unwrap(),
                 mode: StreamMode::TlsPassthrough,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
                 routes: vec![
                     StreamRouteConfig {
                         sni: Some("example.com".to_owned()),
@@ -4163,5 +4292,166 @@ mod tests {
         assert!(ch.matches_secret_path("/XHTTP/abc"));
         assert!(!ch.matches_secret_path("/xhttp-other"));
         assert!(!ch.matches_secret_path("/public"));
+    }
+
+    #[test]
+    fn tls_terminate_route_alpn_rfc7301_and_omitted_sni_validation() {
+        let base_stream = |routes: Vec<StreamRouteConfig>, tls_alpn: Vec<String>| StreamConfig {
+            listen: "127.0.0.1:9443".parse().unwrap(),
+            mode: StreamMode::TlsTerminate,
+            routes,
+            certificates: vec![CertificateFilePair {
+                certificate_file: PathBuf::from("/etc/certs/a.crt"),
+                private_key_file: PathBuf::from("/etc/certs/a.key"),
+            }],
+            tls_alpn,
+            connect_timeout_secs: default_stream_connect_timeout(),
+            idle_timeout_secs: default_stream_idle_timeout(),
+            handshake_timeout_secs: default_stream_handshake_timeout(),
+            max_handshake_bytes: default_stream_handshake_limit(),
+        };
+
+        // H-01 & M-01: JSON tls_terminate with omitted sni (None) and per-route tls_alpn validates
+        // and round-trips; effective_route_alpn prefers route-level over listener-level default.
+        let stream = base_stream(
+            vec![
+                StreamRouteConfig {
+                    sni: Some("a.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:8081".to_owned()],
+                    tls_alpn: vec!["custom/1".to_owned()],
+                    ..StreamRouteConfig::default()
+                },
+                StreamRouteConfig {
+                    sni: None,
+                    upstreams: vec!["127.0.0.1:8082".to_owned()],
+                    ..StreamRouteConfig::default()
+                },
+            ],
+            vec!["http/1.1".to_owned()],
+        );
+        assert_eq!(
+            stream.effective_route_alpn(&stream.routes[0]),
+            &["custom/1".to_owned()]
+        );
+        assert_eq!(
+            stream.effective_route_alpn(&stream.routes[1]),
+            &["http/1.1".to_owned()]
+        );
+        let cfg = Config {
+            streams: vec![stream],
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let round_trip: Config = serde_json::from_str(&json).unwrap();
+        round_trip.validate().unwrap();
+        assert_eq!(round_trip.streams[0].routes[0].tls_alpn, vec!["custom/1"]);
+        assert!(round_trip.streams[0].routes[1].tls_alpn.is_empty());
+        assert_eq!(round_trip.streams[0].routes[1].sni, None);
+
+        // H-01 consistency: duplicate unconditional None and Some("*") catch-all routes are rejected.
+        let dup_catchall = Config {
+            streams: vec![base_stream(
+                vec![
+                    StreamRouteConfig {
+                        sni: None,
+                        upstreams: vec!["127.0.0.1:8081".to_owned()],
+                        ..StreamRouteConfig::default()
+                    },
+                    StreamRouteConfig {
+                        sni: Some("*".to_owned()),
+                        upstreams: vec!["127.0.0.1:8082".to_owned()],
+                        ..StreamRouteConfig::default()
+                    },
+                ],
+                Vec::new(),
+            )],
+            ..Default::default()
+        };
+        assert!(dup_catchall.validate().is_err());
+
+        // L-02: RFC 7301 max 255-byte ALPN protocol name limit (listener-level and route-level).
+        let ok_255 = "a".repeat(255);
+        let too_long_256 = "a".repeat(256);
+
+        let cfg_255 = Config {
+            streams: vec![base_stream(
+                vec![StreamRouteConfig {
+                    sni: Some("ok.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:8081".to_owned()],
+                    tls_alpn: vec![ok_255.clone()],
+                    ..StreamRouteConfig::default()
+                }],
+                vec![ok_255],
+            )],
+            ..Default::default()
+        };
+        cfg_255.validate().unwrap();
+
+        let cfg_listener_too_long = Config {
+            streams: vec![base_stream(
+                vec![StreamRouteConfig {
+                    sni: Some("*".to_owned()),
+                    upstreams: vec!["127.0.0.1:8081".to_owned()],
+                    ..StreamRouteConfig::default()
+                }],
+                vec![too_long_256.clone()],
+            )],
+            ..Default::default()
+        };
+        assert!(cfg_listener_too_long.validate().is_err());
+
+        let cfg_route_too_long = Config {
+            streams: vec![base_stream(
+                vec![StreamRouteConfig {
+                    sni: Some("*".to_owned()),
+                    upstreams: vec!["127.0.0.1:8081".to_owned()],
+                    tls_alpn: vec![too_long_256],
+                    ..StreamRouteConfig::default()
+                }],
+                Vec::new(),
+            )],
+            ..Default::default()
+        };
+        assert!(cfg_route_too_long.validate().is_err());
+
+        let cfg_route_empty = Config {
+            streams: vec![base_stream(
+                vec![StreamRouteConfig {
+                    sni: Some("*".to_owned()),
+                    upstreams: vec!["127.0.0.1:8081".to_owned()],
+                    tls_alpn: vec![String::new()],
+                    ..StreamRouteConfig::default()
+                }],
+                Vec::new(),
+            )],
+            ..Default::default()
+        };
+        assert!(cfg_route_empty.validate().is_err());
+
+        // M-01: route-level tls_alpn rejected on TlsPassthrough and Tcp streams.
+        for mode in [StreamMode::Tcp, StreamMode::TlsPassthrough] {
+            let cfg_bad_mode = Config {
+                streams: vec![StreamConfig {
+                    listen: "127.0.0.1:9444".parse().unwrap(),
+                    mode: mode.clone(),
+                    routes: vec![StreamRouteConfig {
+                        sni: (mode == StreamMode::TlsPassthrough)
+                            .then(|| "p.example.test".to_owned()),
+                        upstreams: vec!["127.0.0.1:8081".to_owned()],
+                        tls_alpn: vec!["http/1.1".to_owned()],
+                        ..StreamRouteConfig::default()
+                    }],
+                    certificates: Vec::new(),
+                    tls_alpn: Vec::new(),
+                    connect_timeout_secs: default_stream_connect_timeout(),
+                    idle_timeout_secs: default_stream_idle_timeout(),
+                    handshake_timeout_secs: default_stream_handshake_timeout(),
+                    max_handshake_bytes: default_stream_handshake_limit(),
+                }],
+                ..Default::default()
+            };
+            assert!(cfg_bad_mode.validate().is_err());
+        }
     }
 }

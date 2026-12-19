@@ -4,6 +4,23 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.11] - 2026-12-19
+
+### Added
+
+- **Layer 4 TLS termination (`StreamMode::TlsTerminate`, `src/stream.rs`, `src/runtime.rs`, `src/acme.rs`, `src/config.rs`, `src/caddyfile/builder.rs`, `src/static_files.rs`)**:
+  - Added full L4 TLS-termination streams (analogous to Nginx `stream { listen 443 ssl; proxy_pass ...; }`) supporting `tcp://:port { tls <cert> <key>; proxy ... }`, SNI-routed `tls://host:port { tls <cert> <key>; proxy ... }`, `layer4 { :port { tls <cert> <key>; ... } }`, and JSON `"type": "tls_terminate"`.
+  - Supports multi-certificate SAN/wildcard SNI selection (with explicit catch-all `*` fallback cert precedence), per-route `tls_alpn` isolation (RFC 7301 length validation), PROXY protocol v1/v2 upstream headers, TCP & Unix socket upstreams, active health checks, `remote_ip` allowlists, shared-port SNI multiplexing alongside `https://` and `tls_passthrough`, `HandshakeLog` / `packet_shaping` / `probe_detector` / `blocking_telemetry` integration, `/metrics` certificate expiry export (`raddy_cert_expiry_seconds`), and static-file webroot protection of stream certificates/keys.
+- **Time-since-reload metric (`src/metrics.rs`, `src/main.rs`)**:
+  - Added `since_reload_seconds` (JSON) and `raddy_uptime_since_reload_seconds` (Prometheus gauge) tracking seconds since process start or the most recent successful `SIGUSR1` reload.
+
+### Fixed
+
+- **L4 TLS bidirectional relay flush & backpressure (`src/stream.rs`)**:
+  - Added `need_flush` tracking and `poll_flush` propagation in `BiCopy` / `Direction`, eliminating keep-alive TLS backpressure deadlocks and raising bulk L4 TLS-termination throughput to `1 563–1 608 MiB/s` (+112%–153%) with zero errors across 60s mixed VLESS+TCP+TLS soak tests.
+- **L4 TLS termination hardening (`src/runtime.rs`, `src/stream.rs`, `src/caddyfile/builder.rs`, `src/config.rs`)**:
+  - Normalized omitted `sni` to `*` on JSON `tls_terminate` routes, preserved HTTPS ACME renewal tasks when a `SIGUSR1` reload fails on an invalid L4 certificate, prevented `TlsTerminate` active `xhttp` probes from inheriting client SNI, resolved relative `tls` paths against the defining source file, prioritized IP-filtered routes over unconditional routes across `TlsTerminate`/`TlsPassthrough`, propagated shutdown drain tokens into shared-port handshakes, enforced a single shared `handshake_timeout` budget across `read_sni` + TLS accept, took the max handshake buffer/timeout across co-located stream handlers, and kept `serve()` futures compact via `Box::pin`.
+
 ## [0.6.0-rc.10] - 2026-12-19
 
 ### Added

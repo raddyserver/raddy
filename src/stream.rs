@@ -287,6 +287,10 @@ pub struct StreamProxy {
     needs_addresses: bool,
     dns_cache: DnsCache,
     tcp_keepalive: TcpKeepaliveConfig,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    route_tls_acceptors: Vec<Option<tokio_rustls::TlsAcceptor>>,
+    handshake_log: Option<Arc<crate::tls_log::HandshakeLog>>,
+    shaping_policy: Option<Arc<crate::shaping::ShapingPolicy>>,
     created_at: std::time::Instant,
 }
 
@@ -819,10 +823,11 @@ impl StreamProxy {
         for route in &config.routes {
             let remote_ip = route.compile_remote_ip()?;
             routes.push(StreamRoute {
-                sni: route
-                    .sni
-                    .as_deref()
-                    .map(|name| name.trim_end_matches('.').to_ascii_lowercase()),
+                sni: match (&config.mode, route.sni.as_deref()) {
+                    (StreamMode::TlsTerminate, None) => Some("*".to_owned()),
+                    (_, Some(name)) => Some(name.trim_end_matches('.').to_ascii_lowercase()),
+                    (_, None) => None,
+                },
                 remote_ip,
                 upstreams: route
                     .upstreams
@@ -849,14 +854,46 @@ impl StreamProxy {
             });
         }
         let needs_addresses = routes.iter().any(|route| route.proxy_protocol.is_some());
+        let handshake_log = (config.mode == StreamMode::TlsTerminate).then(Arc::default);
         Ok(Self {
             listener: config,
             routes: routes.into(),
             needs_addresses,
             dns_cache: DnsCache::default(),
             tcp_keepalive,
+            tls_acceptor: None,
+            route_tls_acceptors: Vec::new(),
+            handshake_log,
+            shaping_policy: None,
             created_at: std::time::Instant::now(),
         })
+    }
+
+    pub fn with_tls_acceptor(mut self, acceptor: tokio_rustls::TlsAcceptor) -> Self {
+        self.tls_acceptor = Some(acceptor);
+        self
+    }
+
+    pub(crate) fn with_route_tls_acceptors(
+        mut self,
+        acceptors: Vec<Option<tokio_rustls::TlsAcceptor>>,
+    ) -> Self {
+        self.route_tls_acceptors = acceptors;
+        self
+    }
+
+    pub(crate) fn with_shaping_policy(
+        mut self,
+        policy: Option<Arc<crate::shaping::ShapingPolicy>>,
+    ) -> Self {
+        self.shaping_policy = policy;
+        self
+    }
+
+    pub(crate) fn start_handshake_log(&self, stop: &CancellationToken) {
+        if let Some(log) = &self.handshake_log {
+            log.start(self.listener.listen, stop.clone());
+        }
     }
 
     #[inline]
@@ -948,10 +985,14 @@ impl StreamProxy {
             let rise = route.health_rise;
             let fall = route.health_fall;
             let sni_hint = route.health_tls_sni.clone().or_else(|| {
-                route
-                    .sni
-                    .clone()
-                    .filter(|s| !s.is_empty() && !s.contains('*'))
+                (self.listener.mode == StreamMode::TlsPassthrough)
+                    .then(|| {
+                        route
+                            .sni
+                            .clone()
+                            .filter(|s| !s.is_empty() && !s.contains('*'))
+                    })
+                    .flatten()
             });
             let http_path = route
                 .health_http_path
@@ -1234,6 +1275,96 @@ impl StreamProxy {
                 self.listener.mode
             );
         }
+        if self.listener.mode == StreamMode::TlsTerminate {
+            let peer_addr = addresses
+                .map(|addr| addr.source)
+                .or_else(|| client.peer_addr().ok());
+            let need_hello_peek = self.shaping_policy.is_some()
+                || crate::probe_detector::ProbeDetector::global().is_enabled()
+                || (crate::blocking_telemetry::is_enabled()
+                    && crate::blocking_telemetry::global().should_capture_hellos());
+            // Fast path: single catch-all route (`*`) without IP filter does not need SNI
+            // peeking before TLS termination unless shaping, probe detection, or hello capture
+            // needs the raw ClientHello.
+            if !need_hello_peek
+                && self.routes.len() == 1
+                && matches!(self.routes[0].sni.as_deref(), None | Some("*"))
+                && self.routes[0].remote_ip.is_none()
+            {
+                configure_tcp_socket_with(&client, self.tcp_keepalive);
+                return Box::pin(self.relay_tls(
+                    client,
+                    0,
+                    resolved_ip,
+                    peer_addr,
+                    None,
+                    None,
+                    addresses,
+                    drain,
+                    None,
+                ))
+                .await;
+            }
+            let handshake_timeout = Duration::from_secs(self.listener.handshake_timeout_secs);
+            let handshake_deadline = Instant::now() + handshake_timeout;
+            let mut prefix =
+                BytesMut::with_capacity(self.listener.max_handshake_bytes.min(INITIAL_PREFIX_CAP));
+            let read_future = timeout(
+                handshake_timeout,
+                read_sni(&mut client, &mut prefix, self.listener.max_handshake_bytes),
+            );
+            let read_result = match drain {
+                Some(drain) => {
+                    tokio::select! {
+                        biased;
+                        _ = drain.cancelled() => return Ok(()),
+                        result = read_future => result,
+                    }
+                }
+                None => read_future.await,
+            };
+            let sni = match read_result {
+                Ok(Ok(sni)) => sni,
+                Ok(Err(error)) => {
+                    self.record_peek_failure(peer_addr, resolved_ip, addresses, &prefix, &error);
+                    return Err(error);
+                }
+                Err(elapsed) => {
+                    self.record_peek_timeout(peer_addr, resolved_ip, addresses, &prefix);
+                    return Err(elapsed).context("timed out reading TLS ClientHello");
+                }
+            };
+            let route_index = self
+                .route_index(sni.as_deref(), resolved_ip)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "no stream route matched (mode={:?}, sni={}, client_ip={})",
+                        self.listener.mode,
+                        sni.as_deref().unwrap_or("<absent>"),
+                        resolved_ip
+                            .map(|ip| ip.to_string())
+                            .as_deref()
+                            .unwrap_or("<unknown>")
+                    )
+                })?;
+            configure_tcp_socket_with(&client, self.tcp_keepalive);
+            let remaining = handshake_deadline.saturating_duration_since(Instant::now());
+            let prefix_bytes = prefix.freeze();
+            let raw_hello =
+                (need_hello_peek && !prefix_bytes.is_empty()).then(|| prefix_bytes.clone());
+            return Box::pin(self.relay_tls(
+                BufferedStream::new(prefix_bytes, client),
+                route_index,
+                resolved_ip,
+                peer_addr,
+                sni,
+                raw_hello,
+                addresses,
+                drain,
+                Some(remaining),
+            ))
+            .await;
+        }
         let (sni, prefix) = match self.listener.mode {
             StreamMode::Tcp => (None, BytesMut::new()),
             StreamMode::TlsPassthrough => {
@@ -1257,6 +1388,7 @@ impl StreamProxy {
                 .context("timed out reading TLS ClientHello")??;
                 (sni, prefix)
             }
+            StreamMode::TlsTerminate => unreachable!("handled above"),
         };
         let route = self.route(sni.as_deref(), resolved_ip).ok_or_else(|| {
             anyhow!(
@@ -1279,6 +1411,7 @@ impl StreamProxy {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn relay_by_index(
         &self,
         client: TcpStream,
@@ -1286,12 +1419,398 @@ impl StreamProxy {
         prefix: BytesMut,
         sni: Option<String>,
         addresses: Option<Addresses>,
+        drain: Option<&CancellationToken>,
+        handshake_budget: Option<Duration>,
     ) -> Result<()> {
         let route = self
             .routes
             .get(route_index)
             .ok_or_else(|| anyhow!("stream route index {route_index} out of bounds"))?;
+        if self.listener.mode == StreamMode::TlsTerminate {
+            configure_tcp_socket_with(&client, self.tcp_keepalive);
+            let peer_addr = addresses
+                .map(|a| a.source)
+                .or_else(|| client.peer_addr().ok());
+            let client_ip = peer_addr.map(|a| a.ip().to_canonical());
+            let need_raw_hello = !prefix.is_empty()
+                && (crate::probe_detector::ProbeDetector::global().is_enabled()
+                    || (crate::blocking_telemetry::is_enabled()
+                        && crate::blocking_telemetry::global().should_capture_hellos()));
+            return if prefix.is_empty() {
+                Box::pin(self.relay_tls(
+                    client,
+                    route_index,
+                    client_ip,
+                    peer_addr,
+                    sni,
+                    None,
+                    addresses,
+                    drain,
+                    handshake_budget,
+                ))
+                .await
+            } else {
+                let prefix_bytes = prefix.freeze();
+                let raw_hello = need_raw_hello.then(|| prefix_bytes.clone());
+                Box::pin(self.relay_tls(
+                    BufferedStream::new(prefix_bytes, client),
+                    route_index,
+                    client_ip,
+                    peer_addr,
+                    sni,
+                    raw_hello,
+                    addresses,
+                    drain,
+                    handshake_budget,
+                ))
+                .await
+            };
+        }
         self.relay(client, route, prefix, sni, addresses).await
+    }
+
+    pub(crate) fn record_peek_failure(
+        &self,
+        peer_addr: Option<SocketAddr>,
+        client_ip: Option<IpAddr>,
+        addresses: Option<Addresses>,
+        prefix: &[u8],
+        error: &anyhow::Error,
+    ) {
+        let peer_sock = peer_addr.unwrap_or_else(|| {
+            SocketAddr::new(
+                client_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+                0,
+            )
+        });
+        let local_sock = addresses
+            .map(|a| a.destination)
+            .unwrap_or(self.listener.listen);
+        let io_err = if let Some(inner) = error.downcast_ref::<io::Error>() {
+            io::Error::new(inner.kind(), inner.to_string())
+        } else if !prefix.is_empty() && prefix[0] != 22 {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+            )
+        } else {
+            io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+        };
+        if crate::probe_detector::ProbeDetector::global().is_enabled()
+            && let Some(ip) = client_ip
+        {
+            let parsed_sni = (!prefix.is_empty())
+                .then(|| crate::blocking_telemetry::extract_sni_from_client_hello(prefix))
+                .flatten();
+            let alpns = if !prefix.is_empty() {
+                crate::blocking_telemetry::extract_alpn_from_client_hello(prefix)
+            } else {
+                Vec::new()
+            };
+            let alpn_slices: Vec<&[u8]> = alpns.iter().map(String::as_bytes).collect();
+            crate::probe_detector::ProbeDetector::global().record_tls_hello(
+                ip,
+                local_sock,
+                parsed_sni.as_deref(),
+                &alpn_slices,
+                true,
+            );
+        }
+        if crate::blocking_telemetry::is_enabled()
+            && let Some(ip) = client_ip
+        {
+            let tel = crate::blocking_telemetry::global();
+            let local_label = local_sock.to_string();
+            let reason = crate::blocking_telemetry::HandshakeFailReason::from_io_error(&io_err);
+            let raw = (tel.should_capture_hellos() && !prefix.is_empty()).then(|| {
+                &prefix[..prefix
+                    .len()
+                    .min(crate::blocking_telemetry::MAX_CAPTURED_HELLO_BYTES)]
+            });
+            tel.record_handshake_start(ip);
+            tel.record_entry_handshake_start(ip, &local_label, None);
+            tel.record_handshake_failed_ctx(ip, reason, raw, &local_label, None);
+        }
+        if let Some(log) = &self.handshake_log {
+            log.failed(peer_sock, io_err);
+        }
+    }
+
+    pub(crate) fn record_peek_timeout(
+        &self,
+        peer_addr: Option<SocketAddr>,
+        client_ip: Option<IpAddr>,
+        addresses: Option<Addresses>,
+        prefix: &[u8],
+    ) {
+        let peer_sock = peer_addr.unwrap_or_else(|| {
+            SocketAddr::new(
+                client_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+                0,
+            )
+        });
+        let local_sock = addresses
+            .map(|a| a.destination)
+            .unwrap_or(self.listener.listen);
+        if crate::blocking_telemetry::is_enabled()
+            && let Some(ip) = client_ip
+        {
+            let tel = crate::blocking_telemetry::global();
+            let local_label = local_sock.to_string();
+            let raw = (tel.should_capture_hellos() && !prefix.is_empty()).then(|| {
+                &prefix[..prefix
+                    .len()
+                    .min(crate::blocking_telemetry::MAX_CAPTURED_HELLO_BYTES)]
+            });
+            tel.record_handshake_start(ip);
+            tel.record_entry_handshake_start(ip, &local_label, None);
+            tel.record_handshake_failed_ctx(
+                ip,
+                crate::blocking_telemetry::HandshakeFailReason::Timeout,
+                raw,
+                &local_label,
+                None,
+            );
+        }
+        if let Some(log) = &self.handshake_log {
+            log.timeout(peer_sock);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_tls<S>(
+        &self,
+        client: S,
+        route_index: usize,
+        client_ip: Option<IpAddr>,
+        peer_addr: Option<SocketAddr>,
+        sni: Option<String>,
+        raw_hello: Option<Bytes>,
+        addresses: Option<Addresses>,
+        drain: Option<&CancellationToken>,
+        handshake_budget: Option<Duration>,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let route = &self.routes[route_index];
+        let acceptor = self
+            .route_tls_acceptors
+            .get(route_index)
+            .and_then(Option::as_ref)
+            .or(self.tls_acceptor.as_ref())
+            .ok_or_else(|| {
+                anyhow!("TLS termination stream is missing a configured TLS acceptor")
+            })?;
+        let peer_sock = peer_addr.unwrap_or_else(|| {
+            SocketAddr::new(
+                client_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+                0,
+            )
+        });
+        let local_sock = addresses
+            .map(|a| a.destination)
+            .unwrap_or(self.listener.listen);
+        let tel_enabled = crate::blocking_telemetry::is_enabled();
+        if tel_enabled && let Some(ip) = client_ip {
+            crate::blocking_telemetry::global().record_handshake_start(ip);
+        }
+        if crate::probe_detector::ProbeDetector::global().is_enabled()
+            && let Some(ip) = client_ip
+            && let Some(hello) = raw_hello.as_deref()
+            && !hello.is_empty()
+        {
+            let alpns = crate::blocking_telemetry::extract_alpn_from_client_hello(hello);
+            let alpn_slices: Vec<&[u8]> = alpns.iter().map(String::as_bytes).collect();
+            let malformed = hello.first() == Some(&0x16) && hello.len() < 43;
+            crate::probe_detector::ProbeDetector::global().record_tls_hello(
+                ip,
+                local_sock,
+                sni.as_deref(),
+                &alpn_slices,
+                malformed,
+            );
+        }
+        static L4_SHAPING_CONN_SEQ: AtomicU64 = AtomicU64::new(1);
+        let matched_shaping = if let (Some(policy), Some(ip)) = (&self.shaping_policy, client_ip) {
+            let seq = L4_SHAPING_CONN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let rule = policy.match_connection(ip, sni.as_deref(), seq);
+            if let Some(r) = &rule {
+                crate::shaping::global_telemetry().record_connection(&r.variant);
+            }
+            rule
+        } else {
+            None
+        };
+
+        let accept_budget = handshake_budget
+            .unwrap_or_else(|| Duration::from_secs(self.listener.handshake_timeout_secs));
+        let mut tls_stream = if accept_budget.is_zero() {
+            if let Some(rule) = &matched_shaping {
+                crate::shaping::global_telemetry()
+                    .record_outcome(&rule.variant, crate::shaping::ShapingOutcome::HandshakeFail);
+            }
+            if tel_enabled && let Some(ip) = client_ip {
+                let tel = crate::blocking_telemetry::global();
+                let local_label = local_sock.to_string();
+                let raw = raw_hello
+                    .as_deref()
+                    .filter(|b| !b.is_empty() && tel.should_capture_hellos())
+                    .map(|b| {
+                        &b[..b
+                            .len()
+                            .min(crate::blocking_telemetry::MAX_CAPTURED_HELLO_BYTES)]
+                    });
+                tel.record_entry_handshake_start(ip, &local_label, sni.as_deref());
+                tel.record_handshake_failed_ctx(
+                    ip,
+                    crate::blocking_telemetry::HandshakeFailReason::Timeout,
+                    raw,
+                    &local_label,
+                    sni.as_deref(),
+                );
+            }
+            if let Some(log) = &self.handshake_log {
+                log.timeout(peer_sock);
+            }
+            bail!("timed out during TLS termination handshake");
+        } else {
+            let accept_future = timeout(accept_budget, acceptor.accept(client));
+            let accept_res = match drain {
+                Some(drain) => {
+                    tokio::select! {
+                        biased;
+                        _ = drain.cancelled() => return Ok(()),
+                        result = accept_future => result,
+                    }
+                }
+                None => accept_future.await,
+            };
+            match accept_res {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    if let Some(rule) = &matched_shaping {
+                        crate::shaping::global_telemetry().record_outcome(
+                            &rule.variant,
+                            crate::shaping::ShapingOutcome::HandshakeFail,
+                        );
+                    }
+                    if tel_enabled && let Some(ip) = client_ip {
+                        let tel = crate::blocking_telemetry::global();
+                        let local_label = local_sock.to_string();
+                        let reason =
+                            crate::blocking_telemetry::HandshakeFailReason::from_io_error(&error);
+                        let raw = raw_hello
+                            .as_deref()
+                            .filter(|b| !b.is_empty() && tel.should_capture_hellos())
+                            .map(|b| {
+                                &b[..b
+                                    .len()
+                                    .min(crate::blocking_telemetry::MAX_CAPTURED_HELLO_BYTES)]
+                            });
+                        tel.record_entry_handshake_start(ip, &local_label, sni.as_deref());
+                        tel.record_handshake_failed_ctx(
+                            ip,
+                            reason,
+                            raw,
+                            &local_label,
+                            sni.as_deref(),
+                        );
+                    }
+                    if let Some(log) = &self.handshake_log {
+                        let msg = error.to_string();
+                        log.failed(peer_sock, error);
+                        bail!("TLS termination handshake failed: {msg}");
+                    }
+                    return Err(error).context("TLS termination handshake failed");
+                }
+                Err(elapsed) => {
+                    if let Some(rule) = &matched_shaping {
+                        crate::shaping::global_telemetry().record_outcome(
+                            &rule.variant,
+                            crate::shaping::ShapingOutcome::HandshakeFail,
+                        );
+                    }
+                    if tel_enabled && let Some(ip) = client_ip {
+                        let tel = crate::blocking_telemetry::global();
+                        let local_label = local_sock.to_string();
+                        let raw = raw_hello
+                            .as_deref()
+                            .filter(|b| !b.is_empty() && tel.should_capture_hellos())
+                            .map(|b| {
+                                &b[..b
+                                    .len()
+                                    .min(crate::blocking_telemetry::MAX_CAPTURED_HELLO_BYTES)]
+                            });
+                        tel.record_entry_handshake_start(ip, &local_label, sni.as_deref());
+                        tel.record_handshake_failed_ctx(
+                            ip,
+                            crate::blocking_telemetry::HandshakeFailReason::Timeout,
+                            raw,
+                            &local_label,
+                            sni.as_deref(),
+                        );
+                    }
+                    if let Some(log) = &self.handshake_log {
+                        log.timeout(peer_sock);
+                    }
+                    return Err(elapsed).context("timed out during TLS termination handshake");
+                }
+            }
+        };
+        drop(raw_hello);
+
+        if tel_enabled && let Some(ip) = client_ip {
+            let tel = crate::blocking_telemetry::global();
+            let local_label = local_sock.to_string();
+            let negotiated_sni = tls_stream.get_ref().1.server_name().or(sni.as_deref());
+            tel.record_entry_handshake_start(ip, &local_label, negotiated_sni);
+            tel.record_handshake_complete_ctx(ip, &local_label, negotiated_sni);
+        }
+        if let Some(rule) = &matched_shaping {
+            crate::shaping::apply_tls_record_limit(tls_stream.get_mut().1, rule);
+        }
+
+        let metrics = crate::metrics::global();
+        metrics.total_stream_conns.fetch_add(1, Ordering::Relaxed);
+        let _active_stream = metrics.track_stream_conn();
+
+        let (mut upstream, upstream_state) =
+            Box::pin(self.connect_upstream(route, client_ip)).await?;
+        let _backend_guard = UpstreamConnGuard::acquire(upstream_state);
+        let upstream_address = &upstream_state.target;
+        upstream.configure_socket(self.tcp_keepalive);
+        let idle = self.listener.effective_idle_timeout();
+        let preface_timeout =
+            idle.unwrap_or_else(|| Duration::from_secs(self.listener.connect_timeout_secs.max(10)));
+        if let Some(version) = route.proxy_protocol {
+            timeout(
+                preface_timeout,
+                proxy_protocol::write(&mut upstream, version, addresses),
+            )
+            .await
+            .context("timed out writing PROXY protocol header to upstream")??;
+        }
+        debug!(
+            sni = tls_stream
+                .get_ref()
+                .1
+                .server_name()
+                .or(sni.as_deref())
+                .unwrap_or("-"),
+            upstream = %upstream_address,
+            "tls-terminated stream connected"
+        );
+        drop(sni);
+        if let Some(rule) = matched_shaping
+            && rule.needs_stream_shaping()
+        {
+            let mut shaped = crate::shaping::ShapedStream::new(tls_stream, &rule);
+            copy_bidirectional_tls_relay(&mut shaped, &mut upstream, idle).await?;
+            return Ok(());
+        }
+        copy_bidirectional_tls_relay(&mut tls_stream, &mut upstream, idle).await?;
+        Ok(())
     }
 
     pub(crate) async fn relay(
@@ -1509,9 +2028,12 @@ impl StreamProxy {
         let client_ip = client_ip.map(|ip| ip.to_canonical());
         match self.listener.mode {
             StreamMode::Tcp => self.find_route_index(client_ip, |_| true),
-            StreamMode::TlsPassthrough => {
-                let fallback =
-                    || self.find_route_index(client_ip, |route| route.sni.as_deref() == Some("*"));
+            StreamMode::TlsPassthrough | StreamMode::TlsTerminate => {
+                let fallback = || {
+                    self.find_route_index(client_ip, |route| {
+                        matches!(route.sni.as_deref(), None | Some("*"))
+                    })
+                };
                 let Some(sni) = sni.map(|sni| sni.trim_end_matches('.').to_ascii_lowercase())
                 else {
                     return fallback();
@@ -1583,11 +2105,12 @@ async fn write_all_vectored_pair(
 
 impl StreamRoute {
     pub(crate) fn specificity(&self) -> u8 {
-        match self.sni.as_deref() {
+        let sni_spec = match self.sni.as_deref() {
             None | Some("*") => 0,
             Some(name) if name.starts_with("*.") => 1,
             Some(_) => 2,
-        }
+        };
+        (sni_spec << 1) | u8::from(self.remote_ip.is_some())
     }
 }
 
@@ -1823,6 +2346,7 @@ struct Direction {
     written: usize,
     read_done: bool,
     write_shutdown: bool,
+    need_flush: bool,
     #[cfg(any(target_os = "linux", test))]
     full_reads: u8,
 }
@@ -1835,6 +2359,7 @@ impl Direction {
             written: 0,
             read_done: false,
             write_shutdown: false,
+            need_flush: false,
             #[cfg(any(target_os = "linux", test))]
             full_reads: 0,
         }
@@ -1890,12 +2415,21 @@ where
         return Ok(DirOutcome::Done);
     }
 
+    if !dir.has_pending() && dir.need_flush {
+        match Pin::new(&mut *writer).poll_flush(cx) {
+            Poll::Ready(Ok(())) => dir.need_flush = false,
+            Poll::Ready(Err(err)) => return Err(err),
+            Poll::Pending => return Ok(DirOutcome::Pending),
+        }
+    }
+
     for _ in 0..MAX_ITERS_PER_POLL {
         while dir.has_pending() {
             match Pin::new(&mut *writer).poll_write(cx, &dir.pending[dir.written..]) {
                 Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(n)) => {
                     dir.written += n;
+                    dir.need_flush = true;
                     *bytes_written += n as u64;
                 }
                 Poll::Ready(Err(err)) => return Err(err),
@@ -1909,6 +2443,7 @@ where
         if dir.read_done {
             return match Pin::new(&mut *writer).poll_shutdown(cx) {
                 Poll::Ready(Ok(())) => {
+                    dir.need_flush = false;
                     dir.write_shutdown = true;
                     Ok(DirOutcome::Done)
                 }
@@ -1920,6 +2455,7 @@ where
                             | io::ErrorKind::ConnectionReset
                     ) =>
                 {
+                    dir.need_flush = false;
                     dir.write_shutdown = true;
                     Ok(DirOutcome::Done)
                 }
@@ -1930,7 +2466,16 @@ where
 
         let mut read_buf = ReadBuf::uninit(scratch);
         match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-            Poll::Pending => return Ok(DirOutcome::Pending),
+            Poll::Pending => {
+                if dir.need_flush {
+                    match Pin::new(&mut *writer).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => dir.need_flush = false,
+                        Poll::Ready(Err(err)) => return Err(err),
+                        Poll::Pending => return Ok(DirOutcome::Pending),
+                    }
+                }
+                return Ok(DirOutcome::Pending);
+            }
             Poll::Ready(Err(err)) => return Err(err),
             Poll::Ready(Ok(())) => {
                 let filled = read_buf.filled();
@@ -1950,6 +2495,7 @@ where
                         Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                         Poll::Ready(Ok(n)) => {
                             offset += n;
+                            dir.need_flush = true;
                             *bytes_written += n as u64;
                         }
                         Poll::Ready(Err(err)) => return Err(err),
@@ -2413,6 +2959,7 @@ where
         let mut scratch = [MaybeUninit::<u8>::uninit(); SCRATCH_BUF_SIZE];
         let before = this.bytes_in.wrapping_add(this.bytes_out);
 
+        let c2u_was_active = !this.c2u.write_shutdown;
         let c2u = poll_direction(
             &mut this.c2u,
             this.client,
@@ -2421,6 +2968,12 @@ where
             &mut scratch,
             &mut this.bytes_in,
         )?;
+        // Reading from a TLS `client` stream can queue post-handshake TLS 1.3 control
+        // messages (e.g. KeyUpdate responses or session tickets) even when upstream is idle
+        // and no plaintext application bytes were produced; ensure `u2c` flushes them.
+        if c2u_was_active && !this.u2c.write_shutdown {
+            this.u2c.need_flush = true;
+        }
         let u2c = poll_direction(
             &mut this.u2c,
             this.upstream,
@@ -2671,6 +3224,54 @@ fn idle_tick_schedule(idle: Option<Duration>) -> (Duration, u32) {
     }
 }
 
+async fn copy_bidirectional_tls_relay<C>(
+    client: &mut C,
+    upstream: &mut RelayStream,
+    idle: Option<Duration>,
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let (tick, max_quiet_ticks) = idle_tick_schedule(idle);
+    let sleep = tokio::time::sleep(tick);
+    tokio::pin!(sleep);
+    match upstream {
+        RelayStream::Tcp(upstream) => {
+            BiCopy {
+                client,
+                upstream,
+                c2u: Direction::new(),
+                u2c: Direction::new(),
+                bytes_in: 0,
+                bytes_out: 0,
+                tick,
+                max_quiet_ticks,
+                quiet_ticks: 0,
+                activity: false,
+                sleep,
+            }
+            .await
+        }
+        #[cfg(unix)]
+        RelayStream::Unix(upstream) => {
+            BiCopy {
+                client,
+                upstream,
+                c2u: Direction::new(),
+                u2c: Direction::new(),
+                bytes_in: 0,
+                bytes_out: 0,
+                tick,
+                max_quiet_ticks,
+                quiet_ticks: 0,
+                activity: false,
+                sleep,
+            }
+            .await
+        }
+    }
+}
+
 async fn copy_bidirectional_relay(
     client: &mut TcpStream,
     upstream: &mut RelayStream,
@@ -2816,6 +3417,7 @@ async fn run_proxies(proxies: impl IntoIterator<Item = StreamProxy>) -> Result<(
     let _health_guard = health_cancel.clone().drop_guard();
     for proxy in &active_proxies {
         proxy.spawn_health_checks(&health_cancel);
+        proxy.start_handshake_log(&health_cancel);
     }
     let mut tasks = JoinSet::new();
     for (proxy, listener) in listeners {
@@ -2845,6 +3447,8 @@ mod tests {
         let config = StreamConfig {
             listen: "127.0.0.1:9443".parse().unwrap(),
             mode: StreamMode::TlsPassthrough,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: ["*.example.com", "*", "app.example.com"]
                 .into_iter()
                 .map(|name| crate::config::StreamRouteConfig {
@@ -3010,6 +3614,8 @@ mod tests {
         let proxy = StreamProxy::new(StreamConfig {
             listen: "127.0.0.1:9443".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 sni: None,
                 upstreams: vec![dead_addr.to_string(), live_addr.to_string()],
@@ -3070,6 +3676,8 @@ mod tests {
         let config = StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: Vec::new(),
             connect_timeout_secs: 1,
             idle_timeout_secs: 1,
@@ -3399,6 +4007,8 @@ mod tests {
         let ip_filtered = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:9443".parse().unwrap(),
             mode: StreamMode::TlsPassthrough,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 sni: Some("app.example.com".to_owned()),
                 remote_ip: vec!["198.51.100.0/24".to_owned()],
@@ -3418,6 +4028,8 @@ mod tests {
         let with_catchall = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:9443".parse().unwrap(),
             mode: StreamMode::TlsPassthrough,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![
                 crate::config::StreamRouteConfig {
                     sni: Some("app.example.com".to_owned()),
@@ -3625,6 +4237,8 @@ mod tests {
         let proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 upstreams: vec![dead_addr.to_string(), live_addr.to_string()],
                 fail_duration_secs: Some(1),
@@ -3699,6 +4313,8 @@ mod tests {
             StreamProxy::try_new(StreamConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 mode: StreamMode::Tcp,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
                 routes: vec![crate::config::StreamRouteConfig {
                     upstreams: vec![dead_addr.to_string(), live_addr.to_string()],
                     health_interval_secs: Some(1),
@@ -3765,6 +4381,8 @@ mod tests {
             StreamProxy::try_new(StreamConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 mode: StreamMode::Tcp,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
                 routes: vec![crate::config::StreamRouteConfig {
                     upstreams: vec![dead_addr.to_string(), live_addr.to_string()],
                     health_interval_secs: Some(1),
@@ -3847,6 +4465,8 @@ mod tests {
         let proxy = StreamProxy::new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::TlsPassthrough,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 sni: Some("*".to_owned()),
                 upstreams: vec!["127.0.0.1:9".to_owned()],
@@ -3904,6 +4524,8 @@ mod tests {
         let tls_proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:9443".parse().unwrap(),
             mode: StreamMode::TlsPassthrough,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![
                 crate::config::StreamRouteConfig {
                     sni: Some("app.example.com".to_owned()),
@@ -3995,6 +4617,8 @@ mod tests {
         let tcp_proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:9444".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![
                 crate::config::StreamRouteConfig {
                     upstreams: vec!["127.0.0.1:2001".to_owned()],
@@ -4024,6 +4648,8 @@ mod tests {
         let tcp_ip_only = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:9445".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 remote_ip: vec!["198.51.100.0/24".to_owned()],
                 upstreams: vec!["127.0.0.1:2003".to_owned()],
@@ -4101,6 +4727,8 @@ mod tests {
         let proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::TlsPassthrough,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 sni: Some("unix.example.com".to_owned()),
                 remote_ip: vec!["198.51.100.0/24".to_owned()],
@@ -4181,6 +4809,8 @@ mod tests {
         let proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 upstreams: vec![format!("unix:{}", sock_path.display())],
                 ..Default::default()
@@ -4312,6 +4942,8 @@ mod tests {
         let proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::TlsPassthrough,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 sni: Some("longlived.example.com".to_owned()),
                 upstreams: vec![tls_back_addr.to_string()],
@@ -4348,6 +4980,8 @@ mod tests {
         let proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::TlsPassthrough,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 sni: Some("*".to_owned()),
                 remote_ip: vec!["198.51.100.0/24".to_owned()],
@@ -4431,6 +5065,8 @@ mod tests {
             StreamProxy::try_new(StreamConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 mode: StreamMode::Tcp,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
                 routes: vec![crate::config::StreamRouteConfig {
                     upstreams: vec![
                         dead1_addr.to_string(),
@@ -4552,6 +5188,8 @@ mod tests {
         let proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 upstreams: vec![a1.to_string(), a2.to_string()],
                 lb_policy: StreamLbPolicy::LowestLatency,
@@ -4594,6 +5232,8 @@ mod tests {
         let proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 upstreams: vec![a1.to_string(), a2.to_string()],
                 bridge_probe: crate::bridge_probe::BridgeProbeConfig {
@@ -4636,6 +5276,8 @@ mod tests {
         let xhttp_proxy = StreamProxy::try_new(StreamConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![crate::config::StreamRouteConfig {
                 upstreams: vec![a1.to_string(), a2.to_string()],
                 health_interval_secs: Some(30),
@@ -4693,5 +5335,371 @@ mod tests {
         assert!(ok, "split HTTP status line must pass xhttp health probe");
         assert!(!xhttp_status_acceptable(b"HTTP/1.9 200 OK\r\n", &[200]));
         srv.abort();
+    }
+
+    fn test_self_signed_tls_pair(
+        host: &str,
+    ) -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        (
+            tokio_rustls::TlsAcceptor::from(server_cfg),
+            tokio_rustls::TlsConnector::from(client_cfg),
+        )
+    }
+
+    #[tokio::test]
+    async fn tls_relay_flushes_buffered_ciphertext_under_backpressure_without_deadlock() {
+        const PAYLOAD_LEN: usize = 2 * 1024 * 1024;
+        let (acceptor, connector) = test_self_signed_tls_pair("localhost");
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let mut req = [0u8; 8];
+            sock.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"GET /big");
+
+            // Write 2 MiB keep-alive response WITHOUT closing or shutting down the socket.
+            let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect();
+            sock.write_all(&payload).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Wait for the client's follow-up keep-alive ping before replying and closing.
+            let mut ping = [0u8; 4];
+            sock.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"PING");
+            sock.write_all(b"PONG").await.unwrap();
+            sock.flush().await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let (client_tcp, _) = relay_listener.accept().await.unwrap();
+            let _ = client_tcp.set_nodelay(true);
+            let _ = socket2::SockRef::from(&client_tcp).set_send_buffer_size(32 * 1024);
+            let mut tls_srv = acceptor.accept(client_tcp).await.unwrap();
+            let up_tcp = TcpStream::connect(upstream_addr).await.unwrap();
+            let _ = up_tcp.set_nodelay(true);
+            let mut up = RelayStream::Tcp(up_tcp);
+            copy_bidirectional_tls_relay(&mut tls_srv, &mut up, Some(Duration::from_secs(10)))
+                .await
+                .unwrap();
+        });
+
+        let client_fut = async {
+            let client_tcp = TcpStream::connect(relay_addr).await.unwrap();
+            let _ = client_tcp.set_nodelay(true);
+            let _ = socket2::SockRef::from(&client_tcp).set_recv_buffer_size(32 * 1024);
+            let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, client_tcp).await.unwrap();
+            tls.write_all(b"GET /big").await.unwrap();
+            tls.flush().await.unwrap();
+
+            // Delay reading briefly so the relay hits TCP send-buffer backpressure while
+            // upstream finishes writing and goes idle waiting for our keep-alive PING.
+            sleep(Duration::from_millis(100)).await;
+
+            let mut received = vec![0u8; PAYLOAD_LEN];
+            tls.read_exact(&mut received).await.unwrap();
+            assert_eq!(received[0], 0);
+            assert_eq!(received[PAYLOAD_LEN - 1], ((PAYLOAD_LEN - 1) % 251) as u8);
+
+            tls.write_all(b"PING").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut pong = [0u8; 4];
+            tls.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"PONG");
+            tls.shutdown().await.unwrap();
+        };
+
+        timeout(Duration::from_secs(2), client_fut).await.expect(
+            "C-01 regression: TLS relay deadlocked under backpressure on keep-alive stream",
+        );
+        upstream_task.await.unwrap();
+        relay_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_terminate_omitted_sni_normalizes_to_catch_all_and_serves_traffic() {
+        let (acceptor, connector) = test_self_signed_tls_pair("any.example.test");
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            let (mut s, _) = backend.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            s.write_all(b"pong").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let proxy = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                mode: StreamMode::TlsTerminate,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
+                routes: vec![crate::config::StreamRouteConfig {
+                    sni: None,
+                    upstreams: vec![backend_addr.to_string()],
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 5,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap()
+            .with_tls_acceptor(acceptor),
+        );
+
+        assert_eq!(proxy.routes[0].sni.as_deref(), Some("*"));
+        assert_eq!(proxy.route_index(Some("any.example.test"), None), Some(0));
+        assert_eq!(proxy.route_index(None, None), Some(0));
+
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let proxy_task = {
+            let proxy = proxy.clone();
+            tokio::spawn(async move {
+                let (sock, _) = front.accept().await.unwrap();
+                proxy.serve_socket(sock).await.unwrap();
+            })
+        };
+
+        {
+            let tcp = TcpStream::connect(front_addr).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("any.example.test").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            tls.write_all(b"ping").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut reply = Vec::new();
+            tls.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"pong");
+            tls.shutdown().await.unwrap();
+        }
+
+        backend_task.await.unwrap();
+        proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_terminate_xhttp_health_check_probes_plaintext_upstream_on_sni_route() {
+        let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = srv.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n > 0 && buf[..n].starts_with(b"GET /healthz HTTP/1.1\r\n") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let proxy = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                mode: StreamMode::TlsTerminate,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
+                routes: vec![crate::config::StreamRouteConfig {
+                    sni: Some("app.l4tls.test".to_owned()),
+                    upstreams: vec![addr.to_string()],
+                    health_interval_secs: Some(1),
+                    health_timeout_secs: Some(2),
+                    health_check_type: StreamHealthCheckType::Xhttp,
+                    health_http_path: Some("/healthz".to_owned()),
+                    health_rise: 1,
+                    health_fall: 1,
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 5,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap(),
+        );
+
+        let upstream = &proxy.routes[0].upstreams[0];
+        upstream.active_healthy.store(false, Ordering::Release);
+
+        let cancel = CancellationToken::new();
+        proxy.spawn_health_checks(&cancel);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !upstream.active_healthy.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "H-03 regression: xhttp probe on SNI-routed TlsTerminate failed to mark plaintext upstream healthy"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(upstream.dial_errors.load(Ordering::Relaxed), 0);
+
+        cancel.cancel();
+        srv_task.abort();
+    }
+
+    #[test]
+    fn route_specificity_ranks_ip_filtered_above_unconditional_same_sni() {
+        let proxy = StreamProxy::try_new(StreamConfig {
+            listen: "127.0.0.1:9443".parse().unwrap(),
+            mode: StreamMode::TlsTerminate,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
+            routes: vec![
+                crate::config::StreamRouteConfig {
+                    sni: Some("*".to_owned()),
+                    upstreams: vec!["127.0.0.1:8080".to_owned()],
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: Some("*".to_owned()),
+                    remote_ip: vec!["10.0.0.0/8".to_owned()],
+                    upstreams: vec!["127.0.0.1:8080".to_owned()],
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: Some("*.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:8080".to_owned()],
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: Some("*.example.test".to_owned()),
+                    remote_ip: vec!["10.0.0.0/8".to_owned()],
+                    upstreams: vec!["127.0.0.1:8080".to_owned()],
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: Some("app.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:8080".to_owned()],
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: Some("app.example.test".to_owned()),
+                    remote_ip: vec!["10.0.0.0/8".to_owned()],
+                    upstreams: vec!["127.0.0.1:8080".to_owned()],
+                    ..Default::default()
+                },
+            ],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 5,
+            max_handshake_bytes: 16384,
+        })
+        .unwrap();
+
+        let specs: Vec<u8> = (0..6).map(|i| proxy.route_specificity(i)).collect();
+        assert_eq!(specs, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn tls_terminate_peeked_route_uses_single_handshake_timeout_budget() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["slow.example.test".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let sni = rustls::pki_types::ServerName::try_from("slow.example.test").unwrap();
+        let mut client_conn = rustls::ClientConnection::new(client_cfg, sni).unwrap();
+        let mut hello_bytes = Vec::new();
+        client_conn.write_tls(&mut hello_bytes).unwrap();
+
+        let proxy = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                mode: StreamMode::TlsTerminate,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
+                routes: vec![
+                    crate::config::StreamRouteConfig {
+                        sni: Some("slow.example.test".to_owned()),
+                        upstreams: vec!["127.0.0.1:1".to_owned()],
+                        ..Default::default()
+                    },
+                    crate::config::StreamRouteConfig {
+                        sni: Some("other.example.test".to_owned()),
+                        upstreams: vec!["127.0.0.1:1".to_owned()],
+                        ..Default::default()
+                    },
+                ],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 1,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap()
+            .with_tls_acceptor(acceptor),
+        );
+
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let (client_res, accept_res) = tokio::join!(TcpStream::connect(front_addr), front.accept());
+        let (mut client, (server_sock, _)) = (client_res.unwrap(), accept_res.unwrap());
+
+        let started = Instant::now();
+        let serve_task = tokio::spawn(async move { proxy.serve_socket(server_sock).await });
+
+        // Wait 600ms, then send a valid TLS 1.3 ClientHello and stall without completing
+        // the handshake; total timeout must be 1x handshake_timeout_secs (1s), not 2x (2s).
+        sleep(Duration::from_millis(600)).await;
+        client.write_all(&hello_bytes).await.unwrap();
+        client.flush().await.unwrap();
+
+        let err = serve_task
+            .await
+            .unwrap()
+            .expect_err("stalled TLS handshake should time out");
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1450),
+            "L-01 regression: expected single 1s handshake budget, elapsed {elapsed:?}"
+        );
+        drop(client);
     }
 }

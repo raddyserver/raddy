@@ -3132,3 +3132,362 @@ http://waf.example.test:8080 {
         crate::waf::WafBodyLimitAction::ProcessPartial
     );
 }
+
+#[test]
+fn parses_tls_terminate_stream_blocks_and_layer4_syntax() {
+    let config = parse(
+        r#"
+tcp://:443 {
+    tls /etc/certs/default.crt /etc/certs/default.key
+    proxy 127.0.0.1:8080 {
+        proxy_protocol v2
+    }
+}
+
+tls://a.example.test:8443 {
+    tls /etc/certs/a.crt /etc/certs/a.key
+    tls_alpn custom/1
+    proxy 127.0.0.1:8081
+}
+
+tls://b.example.test:8443 {
+    tls /etc/certs/b.crt /etc/certs/b.key
+    proxy 127.0.0.1:8082
+}
+
+tls://c.example.test:8443 {
+    tls /etc/certs/c.crt /etc/certs/c.key
+    tls_alpn http/1.1
+    proxy 127.0.0.1:8083
+}
+"#,
+    )
+    .expect("tls_terminate stream config should parse");
+    config
+        .validate()
+        .expect("tls_terminate config should validate");
+
+    assert_eq!(config.streams.len(), 2);
+
+    let s443 = &config.streams[0];
+    assert_eq!(s443.listen.port(), 443);
+    assert_eq!(s443.mode, StreamMode::TlsTerminate);
+    assert_eq!(s443.certificates.len(), 1);
+    assert_eq!(s443.routes.len(), 1);
+    assert_eq!(s443.routes[0].sni.as_deref(), Some("*"));
+    assert_eq!(
+        s443.routes[0].proxy_protocol,
+        Some(crate::proxy_protocol::Version::V2)
+    );
+
+    let s8443 = &config.streams[1];
+    assert_eq!(s8443.listen.port(), 8443);
+    assert_eq!(s8443.mode, StreamMode::TlsTerminate);
+    assert_eq!(s8443.certificates.len(), 3);
+    // M-01: stream_site tls_alpn stays per-route, never leaking onto sibling SNIs.
+    assert!(s8443.tls_alpn.is_empty());
+    assert_eq!(s8443.routes.len(), 3);
+    assert_eq!(s8443.routes[0].sni.as_deref(), Some("a.example.test"));
+    assert_eq!(s8443.routes[0].tls_alpn, vec!["custom/1"]);
+    assert_eq!(
+        s8443.effective_route_alpn(&s8443.routes[0]),
+        &["custom/1".to_owned()]
+    );
+    assert_eq!(s8443.routes[1].sni.as_deref(), Some("b.example.test"));
+    assert!(s8443.routes[1].tls_alpn.is_empty());
+    assert!(s8443.effective_route_alpn(&s8443.routes[1]).is_empty());
+    assert_eq!(s8443.routes[2].sni.as_deref(), Some("c.example.test"));
+    assert_eq!(s8443.routes[2].tls_alpn, vec!["http/1.1"]);
+    assert_eq!(
+        s8443.effective_route_alpn(&s8443.routes[2]),
+        &["http/1.1".to_owned()]
+    );
+
+    let l4 = parse(
+        r#"
+{
+    layer4 {
+        :9443 {
+            tls /etc/certs/a.crt /etc/certs/a.key
+            tls /etc/certs/b.crt /etc/certs/b.key
+            tls_alpn http/1.1
+            @app {
+                tls sni app.example.test
+            }
+            route @app {
+                proxy 127.0.0.1:9001
+            }
+            route {
+                proxy 127.0.0.1:9002
+            }
+        }
+    }
+}
+"#,
+    )
+    .expect("layer4 tls_terminate should parse");
+    l4.validate().expect("layer4 tls_terminate should validate");
+    assert_eq!(l4.streams.len(), 1);
+    assert_eq!(l4.streams[0].mode, StreamMode::TlsTerminate);
+    assert_eq!(l4.streams[0].certificates.len(), 2);
+    assert_eq!(l4.streams[0].tls_alpn, vec!["http/1.1"]);
+    assert_eq!(
+        l4.streams[0].routes[0].sni.as_deref(),
+        Some("app.example.test")
+    );
+    assert_eq!(l4.streams[0].routes[1].sni.as_deref(), Some("*"));
+
+    // M-01: merging layer4 (with tls_alpn) and a stream_site (without tls_alpn) on the same port
+    // pushes layer4's tls_alpn onto layer4's routes so it does not leak onto the sibling stream_site.
+    let merged_l4 = parse(
+        r#"
+{
+    layer4 {
+        :9443 {
+            tls /etc/certs/a.crt /etc/certs/a.key
+            tls_alpn http/1.1
+            @app {
+                tls sni app.example.test
+            }
+            route @app {
+                proxy 127.0.0.1:9001
+            }
+        }
+    }
+}
+tls://sibling.example.test:9443 {
+    tls /etc/certs/b.crt /etc/certs/b.key
+    proxy 127.0.0.1:9002
+}
+"#,
+    )
+    .expect("merged layer4 + stream_site should parse");
+    merged_l4.validate().unwrap();
+    let merged = &merged_l4.streams[0];
+    assert!(merged.tls_alpn.is_empty());
+    assert_eq!(merged.routes.len(), 2);
+    assert_eq!(merged.routes[0].sni.as_deref(), Some("app.example.test"));
+    assert_eq!(merged.routes[0].tls_alpn, vec!["http/1.1"]);
+    assert_eq!(
+        merged.routes[1].sni.as_deref(),
+        Some("sibling.example.test")
+    );
+    assert!(merged.routes[1].tls_alpn.is_empty());
+
+    // Reject duplicate SNI between TLS passthrough and TLS termination on the same port.
+    let err = parse(
+        r#"
+tls://dup.example.test:443 {
+    proxy 127.0.0.1:8080
+}
+tls://dup.example.test:443 {
+    tls /etc/certs/a.crt /etc/certs/a.key
+    proxy 127.0.0.1:8081
+}
+"#,
+    )
+    .expect_err("duplicate SNI between passthrough and termination must be rejected");
+    assert!(
+        err.to_string()
+            .contains("duplicate SNI pattern \"dup.example.test\"")
+    );
+
+    // Reject tls_alpn on plain TCP stream.
+    assert!(
+        parse(
+            r#"
+tcp://:5000 {
+    tls_alpn h2
+    proxy 127.0.0.1:8080
+}
+"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn h04_stream_and_layer4_tls_paths_resolve_relative_to_caddyfile() {
+    let dir = std::env::temp_dir().join(format!(
+        "raddy-h04-rel-tls-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("certs")).unwrap();
+    let caddyfile = dir.join("Raddyfile");
+    std::fs::write(
+        &caddyfile,
+        r#"
+{
+    layer4 {
+        :9444 {
+            tls certs/l4.crt certs/l4.key
+            route {
+                proxy 127.0.0.1:9001
+            }
+        }
+    }
+}
+tcp://:9443 {
+    tls certs/site.crt certs/site.key
+    proxy 127.0.0.1:9002
+}
+"#,
+    )
+    .unwrap();
+
+    let cfg = super::parse_file(&caddyfile).expect("relative stream/layer4 tls paths should parse");
+    cfg.validate().unwrap();
+    assert_eq!(cfg.streams.len(), 2);
+
+    let l4 = cfg
+        .streams
+        .iter()
+        .find(|s| s.listen.port() == 9444)
+        .expect("layer4 stream");
+    assert_eq!(
+        l4.certificates[0].certificate_file,
+        dir.join("certs/l4.crt")
+    );
+    assert_eq!(
+        l4.certificates[0].private_key_file,
+        dir.join("certs/l4.key")
+    );
+
+    let site = cfg
+        .streams
+        .iter()
+        .find(|s| s.listen.port() == 9443)
+        .expect("stream_site");
+    assert_eq!(
+        site.certificates[0].certificate_file,
+        dir.join("certs/site.crt")
+    );
+    assert_eq!(
+        site.certificates[0].private_key_file,
+        dir.join("certs/site.key")
+    );
+
+    assert!(cfg.source_files.contains(&dir.join("certs/l4.key")));
+    assert!(cfg.source_files.contains(&dir.join("certs/site.key")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m07_catchall_block_cert_is_always_first_regardless_of_declaration_order() {
+    let sni_before_catchall = parse(
+        r#"
+tls://a.example.test:443 {
+    tls /etc/certs/a.crt /etc/certs/a.key
+    proxy 127.0.0.1:8081
+}
+tcp://:443 {
+    tls /etc/certs/default.crt /etc/certs/default.key
+    proxy 127.0.0.1:8080
+}
+tls://b.example.test:443 {
+    tls /etc/certs/b.crt /etc/certs/b.key
+    proxy 127.0.0.1:8082
+}
+"#,
+    )
+    .expect("sni before catchall should parse");
+    sni_before_catchall.validate().unwrap();
+    assert_eq!(sni_before_catchall.streams.len(), 1);
+    let certs = &sni_before_catchall.streams[0].certificates;
+    assert_eq!(certs.len(), 3);
+    assert_eq!(
+        certs[0].certificate_file,
+        PathBuf::from("/etc/certs/default.crt"),
+        "catch-all block cert must be placed at index 0 for fallback"
+    );
+
+    let catchall_before_sni = parse(
+        r#"
+tcp://:443 {
+    tls /etc/certs/default.crt /etc/certs/default.key
+    proxy 127.0.0.1:8080
+}
+tls://a.example.test:443 {
+    tls /etc/certs/a.crt /etc/certs/a.key
+    proxy 127.0.0.1:8081
+}
+"#,
+    )
+    .expect("catchall before sni should parse");
+    catchall_before_sni.validate().unwrap();
+    assert_eq!(
+        catchall_before_sni.streams[0].certificates[0].certificate_file,
+        PathBuf::from("/etc/certs/default.crt")
+    );
+}
+
+#[test]
+fn l02_parse_time_stream_and_layer4_validation_diagnostics() {
+    // tls_alpn on tls:// passthrough (without tls <cert> <key>) gives line:col parse error.
+    let err = parse("tls://p.example.test:443 {\n    tls_alpn h2\n    proxy 127.0.0.1:8080\n}")
+        .expect_err("tls_alpn on tls:// passthrough must fail at parse time");
+    let msg = err.to_string();
+    assert!(
+        msg.starts_with("2:"),
+        "expected line:col diagnostic, got {msg}"
+    );
+    assert!(msg.contains("tls_alpn requires tls"));
+
+    // tls_alpn on layer4 passthrough (without tls <cert> <key>) gives line:col parse error.
+    let err = parse(
+        "{\n    layer4 {\n        :443 {\n            tls_alpn http/1.1\n            @a { tls sni a.example.test }\n            route @a { proxy 127.0.0.1:8080 }\n        }\n    }\n}",
+    )
+    .expect_err("tls_alpn on layer4 passthrough must fail at parse time");
+    let msg = err.to_string();
+    assert!(
+        msg.starts_with("4:"),
+        "expected line:col diagnostic, got {msg}"
+    );
+    assert!(msg.contains("tls_alpn requires tls"));
+
+    // handshake_timeout and max_handshake_bytes on plain TCP layer4 listener fail with line:col.
+    let err = parse(
+        "{\n    layer4 {\n        :5000 {\n            handshake_timeout 5s\n            route { proxy 127.0.0.1:8080 }\n        }\n    }\n}",
+    )
+    .expect_err("handshake_timeout on plain TCP layer4 must fail");
+    assert!(err.to_string().starts_with("4:"));
+
+    let err = parse(
+        "{\n    layer4 {\n        :5000 {\n            max_handshake_bytes 4096\n            route { proxy 127.0.0.1:8080 }\n        }\n    }\n}",
+    )
+    .expect_err("max_handshake_bytes on plain TCP layer4 must fail");
+    assert!(err.to_string().starts_with("4:"));
+
+    // Duplicate unconditional SNI inside layer4 fails at parse time with line:col.
+    let err = parse(
+        "{\n    layer4 {\n        :443 {\n            @a1 { tls sni a.example.test }\n            @a2 { tls sni A.EXAMPLE.TEST. }\n            route @a1 { proxy 127.0.0.1:8081 }\n            route @a2 { proxy 127.0.0.1:8082 }\n        }\n    }\n}",
+    )
+    .expect_err("duplicate unconditional SNI in layer4 must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.starts_with("7:"),
+        "expected line:col diagnostic, got {msg}"
+    );
+    assert!(msg.contains("duplicate TLS SNI route a.example.test"));
+
+    // RFC 7301 >255-byte ALPN protocol name and empty ALPN name rejected with line:col.
+    let long_alpn = "x".repeat(256);
+    let err = parse(&format!(
+        "tcp://:443 {{\n    tls /etc/certs/a.crt /etc/certs/a.key\n    tls_alpn {long_alpn}\n    proxy 127.0.0.1:8080\n}}"
+    ))
+    .expect_err("256-byte ALPN must fail");
+    assert!(err.to_string().starts_with("3:"));
+    assert!(err.to_string().contains("255"));
+
+    let err = parse(
+        "tcp://:443 {\n    tls /etc/certs/a.crt /etc/certs/a.key\n    tls_alpn \"\"\n    proxy 127.0.0.1:8080\n}",
+    )
+    .expect_err("empty ALPN must fail");
+    assert!(err.to_string().starts_with("3:"));
+}

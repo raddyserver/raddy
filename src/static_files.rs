@@ -1459,6 +1459,12 @@ impl ProtectedPaths {
                             .chain(std::iter::once(&pair.private_key_file))
                     }))
             }))
+            .chain(config.streams.iter().flat_map(|stream| {
+                stream.certificates.iter().flat_map(|pair| {
+                    std::iter::once(&pair.certificate_file)
+                        .chain(std::iter::once(&pair.private_key_file))
+                })
+            }))
         {
             if let Ok(canonical) = canonicalize_best_effort(path) {
                 #[cfg(unix)]
@@ -2987,5 +2993,54 @@ mod tests {
         assert_eq!(shared_budget.load(Ordering::Acquire), 32 * 1024);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn programmatic_config_protects_stream_certificates_without_source_files() {
+        let base =
+            std::env::temp_dir().join(format!("raddy-static-stream-certs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("certs")).unwrap();
+        let cert_path = root.join("certs/l4.crt");
+        let key_path = root.join("certs/l4.key");
+        std::fs::write(&cert_path, "PUBLIC_CERT").unwrap();
+        std::fs::write(&key_path, "SECRET_L4_PRIVATE_KEY").unwrap();
+        std::fs::write(root.join("index.html"), "OK").unwrap();
+
+        let mut cfg = config(root.clone(), 30);
+        cfg.source_files.clear();
+        cfg.streams.push(crate::config::StreamConfig {
+            listen: "127.0.0.1:9443".parse().unwrap(),
+            mode: crate::config::StreamMode::TlsTerminate,
+            routes: vec![crate::config::StreamRouteConfig {
+                sni: Some("*".to_owned()),
+                upstreams: vec!["127.0.0.1:8080".to_owned()],
+                ..crate::config::StreamRouteConfig::default()
+            }],
+            certificates: vec![crate::config::CertificateFilePair {
+                certificate_file: cert_path,
+                private_key_file: key_path,
+            }],
+            tls_alpn: Vec::new(),
+            connect_timeout_secs: 5,
+            idle_timeout_secs: 60,
+            handshake_timeout_secs: 10,
+            max_handshake_bytes: 16384,
+        });
+
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+        assert!(files.resolve("/index.html").await.is_ok());
+        assert!(
+            files.resolve("/certs/l4.key").await.is_err(),
+            "stream private key must be protected even without source_files"
+        );
+        assert!(
+            files.resolve("/certs/l4.crt").await.is_err(),
+            "stream certificate must be protected even without source_files"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

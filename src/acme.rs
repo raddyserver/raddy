@@ -29,7 +29,9 @@ use tracing::{info, warn};
 
 use crate::{
     cloudflare::{Cloudflare, DnsRecord},
-    config::{Config, DnsChallengeProvider, SiteConfig},
+    config::{
+        CertificateFilePair, Config, DnsChallengeProvider, SiteConfig, StreamMode, TlsMinVersion,
+    },
     hostup::HostupClient,
 };
 
@@ -291,10 +293,64 @@ impl SiteCertificates {
             None => Some(self.fallback.clone()),
         }
     }
+
+    fn cert_expiry_entries(&self) -> Vec<(String, i64)> {
+        let mut expiries: BTreeMap<String, i64> = BTreeMap::new();
+        let cert_validities: Vec<(&Arc<CertifiedKey>, i64)> = self
+            .certs
+            .iter()
+            .filter_map(|cert| {
+                inspect_certificate_validity(cert)
+                    .ok()
+                    .map(|v| (cert, v.not_after_unix))
+            })
+            .collect();
+        if cert_validities.is_empty() {
+            return Vec::new();
+        }
+        for (host, cert) in &self.by_host {
+            if let Some(&(_, not_after)) =
+                cert_validities.iter().find(|&&(c, _)| Arc::ptr_eq(c, cert))
+            {
+                expiries
+                    .entry(host.clone())
+                    .and_modify(|existing| *existing = (*existing).min(not_after))
+                    .or_insert(not_after);
+            }
+        }
+        for (san, cert) in &self.by_exact_san {
+            if let Some(&(_, not_after)) =
+                cert_validities.iter().find(|&&(c, _)| Arc::ptr_eq(c, cert))
+            {
+                expiries
+                    .entry(san.clone())
+                    .and_modify(|existing| *existing = (*existing).min(not_after))
+                    .or_insert(not_after);
+            }
+        }
+        for (suffix, cert) in &self.by_wildcard_san {
+            if let Some(&(_, not_after)) =
+                cert_validities.iter().find(|&&(c, _)| Arc::ptr_eq(c, cert))
+            {
+                let pattern = format!("*.{suffix}");
+                expiries
+                    .entry(pattern)
+                    .and_modify(|existing| *existing = (*existing).min(not_after))
+                    .or_insert(not_after);
+            }
+        }
+        if expiries.is_empty()
+            && let Some(earliest) = cert_validities.iter().map(|&(_, t)| t).min()
+        {
+            expiries.insert("*".to_owned(), earliest);
+        }
+        expiries.into_iter().collect()
+    }
 }
 
 pub struct CertificateStore {
     certificates: Vec<RwLock<Option<SiteCertificates>>>,
+    extra_cert_expiries: RwLock<Vec<(String, i64)>>,
     config: Arc<Config>,
     cloudflare: OnceCell<Option<Arc<Cloudflare>>>,
     hostup: OnceCell<Option<Arc<HostupClient>>>,
@@ -338,6 +394,7 @@ impl CertificateStore {
         Arc::new(Self {
             http_challenges,
             certificates,
+            extra_cert_expiries: RwLock::new(Vec::new()),
             config,
             cloudflare: cloudflare_cell,
             hostup: hostup_cell,
@@ -742,7 +799,17 @@ impl CertificateStore {
                 }
             }
         }
+        for (host, not_after) in read_lock(&self.extra_cert_expiries).iter() {
+            expiries
+                .entry(host.clone())
+                .and_modify(|existing| *existing = (*existing).min(*not_after))
+                .or_insert(*not_after);
+        }
         expiries.into_iter().collect()
+    }
+
+    pub fn set_extra_cert_expiries(&self, entries: Vec<(String, i64)>) {
+        *write_lock(&self.extra_cert_expiries) = entries;
     }
 
     pub(crate) fn publish_cert_expiries(&self) {
@@ -1803,6 +1870,83 @@ fn parse_certified_key(
     Ok(Arc::new(certificate))
 }
 
+#[derive(Debug)]
+pub struct StaticCertResolver(SiteCertificates);
+
+impl StaticCertResolver {
+    pub fn cert_expiry_entries(&self) -> Vec<(String, i64)> {
+        self.0.cert_expiry_entries()
+    }
+}
+
+impl ResolvesServerCert for StaticCertResolver {
+    fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let sni = client_hello.server_name().map(normalize_host);
+        self.0.resolve(sni.as_deref(), None)
+    }
+}
+
+pub async fn load_static_cert_resolver(
+    pairs: &[CertificateFilePair],
+    hosts: &[String],
+) -> Result<Arc<StaticCertResolver>> {
+    load_static_cert_resolver_with_fallback(pairs, hosts, 0).await
+}
+
+pub async fn load_static_cert_resolver_with_fallback(
+    pairs: &[CertificateFilePair],
+    hosts: &[String],
+    fallback_index: usize,
+) -> Result<Arc<StaticCertResolver>> {
+    let pair_refs: Vec<(&Path, &Path)> = pairs
+        .iter()
+        .map(|p| (p.certificate_file.as_path(), p.private_key_file.as_path()))
+        .collect();
+    let mut cache = HashMap::new();
+    let certs =
+        load_site_pem_pairs_with_fallback(&pair_refs, hosts, fallback_index, &mut cache).await?;
+    Ok(Arc::new(StaticCertResolver(certs)))
+}
+
+pub fn build_stream_tls_acceptor_with_alpn(
+    resolver: Arc<dyn ResolvesServerCert>,
+    config: &Config,
+    alpn_protocols: &[String],
+) -> Result<tokio_rustls::TlsAcceptor> {
+    let mut provider = CryptoProvider::get_default()
+        .context("TLS provider is not installed")?
+        .as_ref()
+        .clone();
+    crate::server::configure_tls_cipher_suites(&mut provider, config);
+    let builder = match config.tls_min_version {
+        TlsMinVersion::Tls13 => rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?,
+        TlsMinVersion::Tls12 => rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?,
+    };
+    let mut tls = builder.with_no_client_auth().with_cert_resolver(resolver);
+    tls.ignore_client_order = config.effective_tls_prefer_server_ciphers();
+    tls.alpn_protocols = alpn_protocols
+        .iter()
+        .map(|p| p.as_bytes().to_vec())
+        .collect();
+    if config.tls_session_tickets {
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
+    } else {
+        tls.send_tls13_tickets = 0;
+        tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    }
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+}
+
+pub fn build_stream_tls_acceptor(
+    config: &Config,
+    resolver: Arc<dyn ResolvesServerCert>,
+    alpn: &[String],
+) -> Result<tokio_rustls::TlsAcceptor> {
+    build_stream_tls_acceptor_with_alpn(resolver, config, alpn)
+}
+
 pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
     let mut cache: HashMap<(PathBuf, PathBuf), Arc<CertifiedKey>> = HashMap::new();
     for site in config.sites.iter().filter(|site| site.tls) {
@@ -1813,12 +1957,46 @@ pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
                 .with_context(|| format!("invalid configured certificate for {:?}", site.hosts))?;
         }
     }
+    for stream in config
+        .streams
+        .iter()
+        .filter(|stream| stream.mode == StreamMode::TlsTerminate)
+    {
+        let pairs: Vec<(&Path, &Path)> = stream
+            .certificates
+            .iter()
+            .map(|p| (p.certificate_file.as_path(), p.private_key_file.as_path()))
+            .collect();
+        let hosts: Vec<String> = stream
+            .routes
+            .iter()
+            .filter_map(|r| r.sni.clone())
+            .filter(|s| s != "*")
+            .collect();
+        load_site_pem_pairs(&pairs, &hosts, &mut cache)
+            .await
+            .with_context(|| {
+                format!(
+                    "invalid configured TLS certificate for stream listener {}",
+                    stream.listen
+                )
+            })?;
+    }
     Ok(())
 }
 
 async fn load_site_pem_pairs(
     pairs: &[(&Path, &Path)],
     hosts: &[String],
+    cache: &mut HashMap<(PathBuf, PathBuf), Arc<CertifiedKey>>,
+) -> Result<SiteCertificates> {
+    load_site_pem_pairs_with_fallback(pairs, hosts, 0, cache).await
+}
+
+async fn load_site_pem_pairs_with_fallback(
+    pairs: &[(&Path, &Path)],
+    hosts: &[String],
+    fallback_index: usize,
     cache: &mut HashMap<(PathBuf, PathBuf), Arc<CertifiedKey>>,
 ) -> Result<SiteCertificates> {
     let mut loaded = Vec::with_capacity(pairs.len());
@@ -1837,24 +2015,26 @@ async fn load_site_pem_pairs(
         loaded.push(cert);
     }
 
-    build_site_certificates(&loaded, hosts)
+    build_site_certificates(&loaded, hosts, fallback_index)
 }
 
 fn build_site_certificates(
     loaded: &[Arc<CertifiedKey>],
     hosts: &[String],
+    fallback_index: usize,
 ) -> Result<SiteCertificates> {
     use x509_parser::extensions::{GeneralName, ParsedExtension};
 
     if loaded.is_empty() {
         bail!("site has no configured certificates");
     }
+    let fallback = loaded.get(fallback_index).unwrap_or(&loaded[0]).clone();
 
     let mut by_host = HashMap::with_capacity(hosts.len());
     for host in hosts {
         let normalized = normalize_host(host);
         if normalized == "*" {
-            by_host.insert(normalized, loaded[0].clone());
+            by_host.insert(normalized, fallback.clone());
             continue;
         }
         let mut best: Option<(u8, &Arc<CertifiedKey>)> = None;
@@ -1919,7 +2099,7 @@ fn build_site_certificates(
     }
 
     Ok(SiteCertificates {
-        fallback: loaded[0].clone(),
+        fallback,
         by_host,
         by_exact_san,
         by_wildcard_san,
@@ -3580,6 +3760,179 @@ mod tests {
             ]
         );
         assert!(api_exp < b_wild_exp && b_wild_exp < a_wild_exp);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn l4_tls_resolver_fallback_alpn_and_cert_expiry_merging() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-l4-tls-m01-m06-m07-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_cert =
+            |name: &str, sans: &[&str], days: i64| -> (PathBuf, PathBuf, Vec<u8>, i64) {
+                let (cert_pem, key_pem, exp) = self_signed_with_days(sans, days);
+                let cert_path = dir.join(format!("{name}.crt"));
+                let key_path = dir.join(format!("{name}.key"));
+                std::fs::write(&cert_path, &cert_pem).unwrap();
+                std::fs::write(&key_path, &key_pem).unwrap();
+                let parsed = parse_certified_key(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+                (
+                    cert_path,
+                    key_path,
+                    parsed.end_entity_cert().unwrap().as_ref().to_vec(),
+                    exp,
+                )
+            };
+
+        let (a_crt, a_key, a_der, a_exp) = write_cert("a", &["a.example.test"], 90);
+        let (def_crt, def_key, def_der, def_exp) =
+            write_cert("default", &["default.example.test"], 20);
+        let (web_crt, web_key, _web_der, web_exp) = write_cert("web", &["web.example.test"], 45);
+
+        // M-07: Declaring SNI block before catch-all tcp://:443 must still select tcp://:443's cert as fallback.
+        let cfg = crate::caddyfile::parse(&format!(
+            "tls://a.example.test:443 {{\n\
+             tls {} {}\n\
+             tls_alpn custom/1\n\
+             proxy 127.0.0.1:8081\n\
+             }}\n\
+             tcp://:443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:8080\n\
+             }}\n\
+             https://web.example.test:8443 {{\n\
+             tls {} {}\n\
+             respond ok\n\
+             }}",
+            a_crt.display(),
+            a_key.display(),
+            def_crt.display(),
+            def_key.display(),
+            web_crt.display(),
+            web_key.display(),
+        ))
+        .unwrap();
+
+        let stream = &cfg.streams[0];
+        let hosts: Vec<String> = stream
+            .routes
+            .iter()
+            .filter_map(|r| r.sni.clone())
+            .filter(|s| s != "*")
+            .collect();
+        let resolver = load_static_cert_resolver(&stream.certificates, &hosts)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resolver
+                .0
+                .resolve(None, None)
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            def_der.as_slice(),
+            "missing SNI must resolve to catch-all default cert"
+        );
+        assert_eq!(
+            resolver
+                .0
+                .resolve(Some("unknown.example.test"), None)
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            def_der.as_slice(),
+            "unknown SNI must resolve to catch-all default cert"
+        );
+        assert_eq!(
+            resolver
+                .0
+                .resolve(Some("a.example.test"), None)
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            a_der.as_slice(),
+            "matching SNI must resolve to its SAN cert"
+        );
+
+        // M-07 explicit fallback_index API also selects the requested fallback cert.
+        let pairs = vec![
+            CertificateFilePair {
+                certificate_file: a_crt,
+                private_key_file: a_key,
+            },
+            CertificateFilePair {
+                certificate_file: def_crt,
+                private_key_file: def_key,
+            },
+        ];
+        let explicit_fallback = load_static_cert_resolver_with_fallback(&pairs, &hosts, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            explicit_fallback
+                .0
+                .resolve(Some("unknown.example.test"), None)
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            def_der.as_slice()
+        );
+        assert_eq!(
+            explicit_fallback
+                .0
+                .resolve(Some("a.example.test"), None)
+                .unwrap()
+                .end_entity_cert()
+                .unwrap()
+                .as_ref(),
+            a_der.as_slice()
+        );
+
+        // M-01: Multiple acceptors with distinct ALPN lists share one Arc<StaticCertResolver>.
+        let _acc_custom =
+            build_stream_tls_acceptor_with_alpn(resolver.clone(), &cfg, &["custom/1".to_owned()])
+                .unwrap();
+        let _acc_empty = build_stream_tls_acceptor_with_alpn(resolver.clone(), &cfg, &[]).unwrap();
+
+        // M-06: StaticCertResolver exports expiry entries and CertificateStore merges & preserves them.
+        let l4_expiries = resolver.cert_expiry_entries();
+        assert_eq!(
+            l4_expiries,
+            vec![
+                ("a.example.test".to_owned(), a_exp),
+                ("default.example.test".to_owned(), def_exp),
+            ]
+        );
+
+        let store = CertificateStore::new(Arc::new(cfg), None);
+        store.provision(None).await.unwrap();
+        store.set_extra_cert_expiries(l4_expiries);
+        store.publish_cert_expiries();
+        let merged_snap = store.cert_expiry_snapshot();
+        assert_eq!(
+            merged_snap,
+            vec![
+                ("a.example.test".to_owned(), a_exp),
+                ("default.example.test".to_owned(), def_exp),
+                ("web.example.test".to_owned(), web_exp),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9,11 +9,11 @@ use anyhow::{Result, anyhow};
 use http::{HeaderName, HeaderValue};
 
 use crate::config::{
-    BlockingTelemetryConfig, CloudflareSettings, Config, CoreDownDecoy, CoreHealthConfig,
-    DnsChallengeProvider, H2Profile, HostupSettings, Http1Profile, ProxyHeader, ProxyPolicy,
-    RespondConfig, ServerProfile, SiteConfig, StreamConfig, StreamHealthCheckType, StreamLbPolicy,
-    StreamMode, StreamRouteConfig, TcpKeepaliveConfig, TlsAlpnMode, TlsCipherPreference,
-    TlsMinVersion,
+    BlockingTelemetryConfig, CertificateFilePair, CloudflareSettings, Config, CoreDownDecoy,
+    CoreHealthConfig, DnsChallengeProvider, H2Profile, HostupSettings, Http1Profile, ProxyHeader,
+    ProxyPolicy, RespondConfig, ServerProfile, SiteConfig, StreamConfig, StreamHealthCheckType,
+    StreamLbPolicy, StreamMode, StreamRouteConfig, TcpKeepaliveConfig, TlsAlpnMode,
+    TlsCipherPreference, TlsMinVersion,
 };
 
 use crate::routes::{
@@ -30,7 +30,7 @@ struct Builder {
     config: Config,
     cloudflare_explicit: CloudflareExplicit,
     hostup_explicit: HostupExplicit,
-    stream_settings: BTreeMap<SocketAddr, StreamSettings>,
+    stream_settings: BTreeMap<(SocketAddr, bool), StreamSettings>,
     automatic_https: bool,
     default_bind: IpAddr,
     http_bind: Option<IpAddr>,
@@ -1115,12 +1115,17 @@ impl Builder {
             listen: SocketAddr::new(listen_ip, address.port),
             mode: address.mode.clone(),
             routes: Vec::new(),
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             connect_timeout_secs: self.connect_timeout_secs,
             idle_timeout_secs: self.idle_timeout_secs,
             handshake_timeout_secs: self.handshake_timeout_secs,
             max_handshake_bytes: self.max_handshake_bytes,
         };
         let mut specified = StreamSettings::default();
+        let mut handshake_token: Option<&Token> = None;
+        let mut tls_alpn_token: Option<&Token> = None;
+        let mut block_tls_alpn: Vec<String> = Vec::new();
         for child in &directive.children {
             let args = strings(&child.args);
             match child.name.text.as_str() {
@@ -1176,22 +1181,36 @@ impl Builder {
                     settings.idle_timeout_secs = duration_or_off_arg(child)?;
                     specified.idle_timeout = true;
                 }
-                "handshake_timeout" if address.mode == StreamMode::TlsPassthrough => {
+                "handshake_timeout" => {
                     no_children(child)?;
                     settings.handshake_timeout_secs = duration_arg(child)?;
                     specified.handshake_timeout = true;
+                    handshake_token = Some(&child.name);
                 }
-                "max_handshake_bytes" if address.mode == StreamMode::TlsPassthrough => {
+                "max_handshake_bytes" => {
                     no_children(child)?;
                     one_arg(child)?;
                     settings.max_handshake_bytes = parse_number(args[0], &child.args[0])?;
                     specified.max_handshake_bytes = true;
+                    handshake_token = Some(&child.name);
                 }
                 "tls" => {
-                    return Err(at(
-                        &child.name,
-                        "tls:// means TLS passthrough; use an https:// site for TLS termination",
-                    ));
+                    no_children(child)?;
+                    if args.len() != 2 {
+                        return Err(at(
+                            &child.name,
+                            "stream tls expects <cert_file> <key_file> for TLS termination",
+                        ));
+                    }
+                    settings.mode = StreamMode::TlsTerminate;
+                    settings.certificates.push(CertificateFilePair {
+                        certificate_file: resolve_source_path(&child.args[0]),
+                        private_key_file: resolve_source_path(&child.args[1]),
+                    });
+                }
+                "tls_alpn" => {
+                    parse_tls_alpn_args(child, &mut block_tls_alpn)?;
+                    tls_alpn_token = Some(&child.name);
                 }
                 option => {
                     return Err(at(
@@ -1201,6 +1220,25 @@ impl Builder {
                 }
             }
         }
+        if settings.mode == StreamMode::Tcp
+            && let Some(tok) = handshake_token
+        {
+            return Err(at(
+                tok,
+                format!(
+                    "unsupported stream directive {:?} on plain TCP stream",
+                    tok.text
+                ),
+            ));
+        }
+        if settings.mode != StreamMode::TlsTerminate
+            && let Some(tok) = tls_alpn_token
+        {
+            return Err(at(
+                tok,
+                "tls_alpn requires tls <cert_file> <key_file> on a stream block",
+            ));
+        }
         let mut routes = handled_routes;
         if let Some(fallback) = default_route {
             routes.push(fallback);
@@ -1208,14 +1246,24 @@ impl Builder {
         if routes.is_empty() {
             return Err(at(&directive.name, "stream block requires proxy"));
         }
+        if settings.mode == StreamMode::TlsTerminate {
+            for route in &mut routes {
+                if route.sni.is_none() {
+                    route.sni = Some("*".to_owned());
+                }
+                if !block_tls_alpn.is_empty() {
+                    route.tls_alpn = block_tls_alpn.clone();
+                }
+            }
+        }
         if let Some(index) = self
             .config
             .streams
             .iter()
-            .position(|stream| stream.listen == settings.listen && stream.mode == address.mode)
+            .position(|stream| stream.listen == settings.listen && stream.mode == settings.mode)
         {
             let stream = &mut self.config.streams[index];
-            if address.mode == StreamMode::Tcp {
+            if settings.mode == StreamMode::Tcp {
                 return Err(at(
                     &directive.name,
                     format!(
@@ -1224,8 +1272,10 @@ impl Builder {
                     ),
                 ));
             }
-            let previous = self.stream_settings.entry(settings.listen).or_default();
+            let key = (settings.listen, settings.mode == StreamMode::TlsTerminate);
+            let previous = self.stream_settings.entry(key).or_default();
             merge_stream_settings(stream, &settings, previous, &specified, &directive.name)?;
+            merge_stream_tls_options(stream, &settings, &mut routes);
             for route in &routes {
                 if !route.has_ip_filter()
                     && let Some(sni) = &route.sni
@@ -1252,8 +1302,12 @@ impl Builder {
             stream.routes.extend(routes);
         } else {
             settings.routes = routes;
-            if settings.mode == StreamMode::TlsPassthrough {
-                self.stream_settings.insert(settings.listen, specified);
+            if matches!(
+                settings.mode,
+                StreamMode::TlsPassthrough | StreamMode::TlsTerminate
+            ) {
+                let key = (settings.listen, settings.mode == StreamMode::TlsTerminate);
+                self.stream_settings.insert(key, specified);
             }
             self.config.streams.push(settings);
         }
@@ -2147,6 +2201,8 @@ impl Builder {
             listen: parse_listen(&directive.name.text, &directive.name)?,
             mode: StreamMode::Tcp,
             routes: Vec::new(),
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             connect_timeout_secs: self.connect_timeout_secs,
             idle_timeout_secs: self.idle_timeout_secs,
             handshake_timeout_secs: self.handshake_timeout_secs,
@@ -2154,6 +2210,9 @@ impl Builder {
         };
         let mut matchers: BTreeMap<String, Layer4Matcher> = BTreeMap::new();
         let mut specified = StreamSettings::default();
+        let mut handshake_token: Option<&Token> = None;
+        let mut tls_alpn_token: Option<&Token> = None;
+        let mut route_tokens: Vec<&Token> = Vec::new();
         for child in &directive.children {
             let args = strings(&child.args);
             if child.name.text.starts_with('@') {
@@ -2188,7 +2247,9 @@ impl Builder {
                             )
                         })?;
                         if !parsed.sni.is_empty() {
-                            stream.mode = StreamMode::TlsPassthrough;
+                            if stream.mode != StreamMode::TlsTerminate {
+                                stream.mode = StreamMode::TlsPassthrough;
+                            }
                             for pattern in &parsed.sni {
                                 stream.routes.push(StreamRouteConfig {
                                     sni: Some(pattern.clone()),
@@ -2209,8 +2270,10 @@ impl Builder {
                                     health_expected_statuses: proxy_cfg
                                         .health_expected_statuses
                                         .clone(),
+                                    tls_alpn: Vec::new(),
                                     bridge_probe: proxy_cfg.bridge_probe.clone(),
                                 });
+                                route_tokens.push(&child.name);
                             }
                         } else {
                             stream.routes.push(StreamRouteConfig {
@@ -2230,8 +2293,10 @@ impl Builder {
                                 health_rise: proxy_cfg.health_rise,
                                 health_fall: proxy_cfg.health_fall,
                                 health_expected_statuses: proxy_cfg.health_expected_statuses,
+                                tls_alpn: Vec::new(),
                                 bridge_probe: proxy_cfg.bridge_probe,
                             });
+                            route_tokens.push(&child.name);
                         }
                     } else {
                         stream.routes.push(StreamRouteConfig {
@@ -2252,6 +2317,7 @@ impl Builder {
                             bridge_probe: proxy_cfg.bridge_probe,
                             ..StreamRouteConfig::default()
                         });
+                        route_tokens.push(&child.name);
                     }
                 }
                 "connect_timeout" => {
@@ -2268,12 +2334,32 @@ impl Builder {
                     no_children(child)?;
                     stream.handshake_timeout_secs = duration_arg(child)?;
                     specified.handshake_timeout = true;
+                    handshake_token = Some(&child.name);
                 }
                 "max_handshake_bytes" => {
                     no_children(child)?;
                     one_arg(child)?;
                     stream.max_handshake_bytes = parse_number(args[0], &child.args[0])?;
                     specified.max_handshake_bytes = true;
+                    handshake_token = Some(&child.name);
+                }
+                "tls" => {
+                    no_children(child)?;
+                    if args.len() != 2 {
+                        return Err(at(
+                            &child.name,
+                            "layer4 tls expects <cert_file> <key_file> for TLS termination",
+                        ));
+                    }
+                    stream.mode = StreamMode::TlsTerminate;
+                    stream.certificates.push(CertificateFilePair {
+                        certificate_file: resolve_source_path(&child.args[0]),
+                        private_key_file: resolve_source_path(&child.args[1]),
+                    });
+                }
+                "tls_alpn" => {
+                    parse_tls_alpn_args(child, &mut stream.tls_alpn)?;
+                    tls_alpn_token = Some(&child.name);
                 }
                 option => {
                     return Err(at(
@@ -2283,10 +2369,44 @@ impl Builder {
                 }
             }
         }
-        if stream.mode == StreamMode::TlsPassthrough {
-            for route in &mut stream.routes {
+        if stream.mode == StreamMode::Tcp
+            && let Some(tok) = handshake_token
+        {
+            return Err(at(
+                tok,
+                format!(
+                    "unsupported layer4 directive {:?} on plain TCP listener",
+                    tok.text
+                ),
+            ));
+        }
+        if stream.mode != StreamMode::TlsTerminate
+            && let Some(tok) = tls_alpn_token
+        {
+            return Err(at(
+                tok,
+                "tls_alpn requires tls <cert_file> <key_file> on a layer4 listener",
+            ));
+        }
+        if matches!(
+            stream.mode,
+            StreamMode::TlsPassthrough | StreamMode::TlsTerminate
+        ) {
+            let mut seen_unconditional_sni = std::collections::BTreeSet::new();
+            for (route, tok) in stream.routes.iter_mut().zip(route_tokens.iter().copied()) {
                 if route.sni.is_none() {
                     route.sni = Some("*".to_owned());
+                }
+                if !route.has_ip_filter()
+                    && let Some(sni) = &route.sni
+                {
+                    let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
+                    if !seen_unconditional_sni.insert(normalized.clone()) {
+                        return Err(at(
+                            tok,
+                            format!("duplicate TLS SNI route {normalized} in layer4 listener"),
+                        ));
+                    }
                 }
             }
         }
@@ -2303,12 +2423,39 @@ impl Builder {
                     "TCP listener is already configured on this port",
                 ));
             }
-            let previous = self.stream_settings.entry(stream.listen).or_default();
+            let key = (stream.listen, stream.mode == StreamMode::TlsTerminate);
+            let previous = self.stream_settings.entry(key).or_default();
             merge_stream_settings(current, &stream, previous, &specified, &directive.name)?;
-            current.routes.extend(stream.routes);
+            for (route, tok) in stream.routes.iter().zip(route_tokens.iter().copied()) {
+                if !route.has_ip_filter()
+                    && let Some(sni) = &route.sni
+                {
+                    let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
+                    if current.routes.iter().any(|existing| {
+                        !existing.has_ip_filter()
+                            && existing.sni.as_deref().is_some_and(|existing_sni| {
+                                existing_sni
+                                    .trim_end_matches('.')
+                                    .eq_ignore_ascii_case(&normalized)
+                            })
+                    }) {
+                        return Err(at(
+                            tok,
+                            format!("duplicate TLS SNI route {normalized} in layer4 listener"),
+                        ));
+                    }
+                }
+            }
+            let mut routes = std::mem::take(&mut stream.routes);
+            merge_stream_tls_options(current, &stream, &mut routes);
+            current.routes.extend(routes);
         } else {
-            if stream.mode == StreamMode::TlsPassthrough {
-                self.stream_settings.insert(stream.listen, specified);
+            if matches!(
+                stream.mode,
+                StreamMode::TlsPassthrough | StreamMode::TlsTerminate
+            ) {
+                let key = (stream.listen, stream.mode == StreamMode::TlsTerminate);
+                self.stream_settings.insert(key, specified);
             }
             self.config.streams.push(stream);
         }
@@ -2410,6 +2557,7 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
         health_rise: proxy_cfg.health_rise,
         health_fall: proxy_cfg.health_fall,
         health_expected_statuses: proxy_cfg.health_expected_statuses,
+        tls_alpn: Vec::new(),
         bridge_probe: proxy_cfg.bridge_probe,
     })
 }
@@ -4285,6 +4433,85 @@ fn merge_stream_settings(
     previous.handshake_timeout |= specified.handshake_timeout;
     previous.max_handshake_bytes |= specified.max_handshake_bytes;
     Ok(())
+}
+
+fn parse_tls_alpn_args(child: &Directive, dest: &mut Vec<String>) -> Result<()> {
+    no_children(child)?;
+    if child.args.is_empty() {
+        return Err(at(
+            &child.name,
+            "tls_alpn requires at least one protocol name",
+        ));
+    }
+    for arg in &child.args {
+        if arg.text.is_empty() {
+            return Err(at(arg, "tls_alpn must not contain empty protocol names"));
+        }
+        if arg.text.len() > 255 {
+            return Err(at(
+                arg,
+                "tls_alpn protocol name exceeds RFC 7301 limit of 255 bytes",
+            ));
+        }
+        if !dest.iter().any(|p| p == &arg.text) {
+            dest.push(arg.text.clone());
+        }
+    }
+    Ok(())
+}
+
+fn merge_stream_tls_options(
+    target: &mut StreamConfig,
+    source: &StreamConfig,
+    source_routes: &mut [StreamRouteConfig],
+) {
+    let has_unconditional_catchall = |routes: &[StreamRouteConfig]| {
+        routes
+            .iter()
+            .any(|r| !r.has_ip_filter() && matches!(r.sni.as_deref(), None | Some("*")))
+    };
+    let has_any_catchall = |routes: &[StreamRouteConfig]| {
+        routes
+            .iter()
+            .any(|r| matches!(r.sni.as_deref(), None | Some("*")))
+    };
+    let prepend_source_certs = has_unconditional_catchall(source_routes)
+        || (has_any_catchall(source_routes) && !has_any_catchall(&target.routes));
+    if prepend_source_certs {
+        let mut merged = Vec::with_capacity(source.certificates.len() + target.certificates.len());
+        for pair in &source.certificates {
+            if !merged.contains(pair) {
+                merged.push(pair.clone());
+            }
+        }
+        for pair in &target.certificates {
+            if !merged.contains(pair) {
+                merged.push(pair.clone());
+            }
+        }
+        target.certificates = merged;
+    } else {
+        for pair in &source.certificates {
+            if !target.certificates.contains(pair) {
+                target.certificates.push(pair.clone());
+            }
+        }
+    }
+    if !target.tls_alpn.is_empty() {
+        let listener_alpn = std::mem::take(&mut target.tls_alpn);
+        for route in &mut target.routes {
+            if route.tls_alpn.is_empty() {
+                route.tls_alpn = listener_alpn.clone();
+            }
+        }
+    }
+    if !source.tls_alpn.is_empty() {
+        for route in source_routes.iter_mut() {
+            if route.tls_alpn.is_empty() {
+                route.tls_alpn = source.tls_alpn.clone();
+            }
+        }
+    }
 }
 
 struct StreamAddress {

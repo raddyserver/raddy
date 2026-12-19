@@ -105,6 +105,7 @@ enum Endpoint {
 struct TlsEndpoint {
     https: Option<HttpsEndpoint>,
     passthrough: Option<Arc<StreamProxy>>,
+    terminate: Option<Arc<StreamProxy>>,
     tcp: Option<Arc<StreamProxy>>,
 }
 
@@ -135,6 +136,7 @@ enum TlsDispatch {
         route_index: usize,
         prefix: BytesMut,
         sni: Option<String>,
+        handshake_budget: Option<Duration>,
     },
 }
 
@@ -151,11 +153,15 @@ impl TlsEndpoint {
             .passthrough
             .as_ref()
             .filter(|proxy| proxy.may_match_ip(client_ip));
+        let terminate = self
+            .terminate
+            .as_ref()
+            .filter(|proxy| proxy.may_match_ip(client_ip));
         let tcp = self
             .tcp
             .as_ref()
             .filter(|proxy| allow_tcp_fallback && proxy.may_match_ip(client_ip));
-        if passthrough.is_none() && tcp.is_none() {
+        if passthrough.is_none() && terminate.is_none() && tcp.is_none() {
             return Ok(match &self.https {
                 Some(https) => TlsDispatch::HttpsDirect {
                     server: https.server.clone(),
@@ -164,11 +170,15 @@ impl TlsEndpoint {
                 None => TlsDispatch::Closed,
             });
         }
-        let (handshake_timeout, limit) = passthrough
-            .or(tcp)
-            .map_or((Duration::from_secs(10), 16384), |proxy| {
-                proxy.handshake_settings()
-            });
+        let (handshake_timeout, limit) = [passthrough, terminate, tcp]
+            .into_iter()
+            .flatten()
+            .map(|proxy| proxy.handshake_settings())
+            .reduce(|(max_timeout, max_limit), (timeout, limit)| {
+                (max_timeout.max(timeout), max_limit.max(limit))
+            })
+            .unwrap_or((Duration::from_secs(10), 16384));
+        let handshake_started = Instant::now();
         let mut prefix = BytesMut::new();
         let mut started_tls = false;
         let inspect = async {
@@ -209,6 +219,7 @@ impl TlsEndpoint {
                         route_index,
                         prefix,
                         sni: None,
+                        handshake_budget: None,
                     });
                 }
                 if let Some(https) = &self.https
@@ -233,8 +244,26 @@ impl TlsEndpoint {
             Err(_) if !started_tls => {
                 return Ok(Self::tcp_fallback_dispatch(tcp, prefix, client_ip));
             }
-            Err(error) => return Err(error).context("timed out reading TLS ClientHello"),
-            Ok(Err(error)) => return Err(error),
+            Err(error) => {
+                if let Some(proxy) = terminate {
+                    let peer_addr = socket
+                        .peer_addr()
+                        .ok()
+                        .map(|a| SocketAddr::new(client_ip, a.port()));
+                    proxy.record_peek_timeout(peer_addr, Some(client_ip), None, &prefix);
+                }
+                return Err(error).context("timed out reading TLS ClientHello");
+            }
+            Ok(Err(error)) => {
+                if let Some(proxy) = terminate {
+                    let peer_addr = socket
+                        .peer_addr()
+                        .ok()
+                        .map(|a| SocketAddr::new(client_ip, a.port()));
+                    proxy.record_peek_failure(peer_addr, Some(client_ip), None, &prefix, &error);
+                }
+                return Err(error);
+            }
         };
         let name = sni.as_deref();
         let passthrough = passthrough.and_then(|proxy| {
@@ -242,16 +271,33 @@ impl TlsEndpoint {
                 .route_index(name, Some(client_ip))
                 .map(|route_index| (proxy, route_index, proxy.route_specificity(route_index)))
         });
+        let terminate = terminate.and_then(|proxy| {
+            proxy
+                .route_index(name, Some(client_ip))
+                .map(|route_index| (proxy, route_index, proxy.route_specificity(route_index)))
+        });
+        let best_stream = match (passthrough, terminate) {
+            (Some(p), Some(t)) => {
+                if t.2 > p.2 {
+                    Some(t)
+                } else {
+                    Some(p)
+                }
+            }
+            (Some(p), None) => Some(p),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
         let https = self.https.as_ref().and_then(|https| match name {
             Some(sni) => https
                 .server
                 .tls_sni_specificity(sni)
-                .map(|priority| (https, priority)),
+                .map(|priority| (https, priority << 1)),
             // Allow SNI-less TLS clients (e.g., IP-literal certificates) to reach HTTPS
-            // unless an explicit TLS passthrough `*` fallback takes precedence.
+            // unless an explicit TLS stream `*` fallback takes precedence.
             None => Some((https, 0)),
         });
-        match (https, passthrough) {
+        match (https, best_stream) {
             (Some((https, priority)), route)
                 if route.is_none_or(|(_, _, specificity)| priority > specificity) =>
             {
@@ -261,12 +307,19 @@ impl TlsEndpoint {
                     prefix: prefix.freeze(),
                 })
             }
-            (_, Some((proxy, route_index, _))) => Ok(TlsDispatch::Stream {
-                proxy: proxy.clone(),
-                route_index,
-                prefix,
-                sni,
-            }),
+            (_, Some((proxy, route_index, _))) => {
+                let remaining = proxy
+                    .handshake_settings()
+                    .0
+                    .saturating_sub(handshake_started.elapsed());
+                Ok(TlsDispatch::Stream {
+                    proxy: proxy.clone(),
+                    route_index,
+                    prefix,
+                    sni,
+                    handshake_budget: Some(remaining),
+                })
+            }
             _ => Ok(Self::tcp_fallback_dispatch(tcp, prefix, client_ip)),
         }
     }
@@ -284,6 +337,7 @@ impl TlsEndpoint {
                 route_index,
                 prefix,
                 sni: None,
+                handshake_budget: None,
             };
         }
         TlsDispatch::Closed
@@ -330,6 +384,7 @@ pub struct Runtime {
     generation: CancellationToken,
     renewals: CancellationToken,
     cert_store: Option<Arc<CertificateStore>>,
+    had_l4_certs: bool,
     connections: Connections,
     limit: Arc<ConnectionLimit>,
     per_ip_limit: Arc<PerIpLimit>,
@@ -456,6 +511,7 @@ impl Runtime {
             generation: CancellationToken::new(),
             renewals: CancellationToken::new(),
             cert_store: None,
+            had_l4_certs: false,
             connections: Connections::default(),
             limit: Arc::default(),
             per_ip_limit: Arc::new(PerIpLimit::new()),
@@ -741,6 +797,12 @@ impl Runtime {
         let probe_detector_cfg = config.probe_detector.clone();
         let upgrade_binary = config.upgrade_binary.clone();
         let freebind = config.freebind;
+        let terminate_tls_config = config
+            .streams
+            .iter()
+            .any(|stream| stream.mode == StreamMode::TlsTerminate)
+            .then(|| config.clone());
+        let tcp_keepalive = config.tcp_keepalive;
         let (
             max_connections,
             max_connections_per_ip,
@@ -751,9 +813,16 @@ impl Runtime {
             trusted,
             global_trusted_proxies,
             mut stream_ports,
+            terminate_streams,
+            shaping_policy,
             http_build,
         ) = tokio::task::spawn_blocking(move || -> Result<_> {
             config.validate()?;
+            let shaping_policy = config
+                .packet_shaping
+                .enabled
+                .then(|| config.packet_shaping.compile().map(Arc::new))
+                .transpose()?;
             let max_connections = config.max_connections;
             let max_connections_per_ip = config.max_connections_per_ip;
             let metrics_addr = config.metrics_addr;
@@ -773,15 +842,26 @@ impl Runtime {
                 .map(|(port, policy)| (port, Arc::new(policy)))
                 .collect();
             let mut stream_ports: HashMap<SocketAddr, TlsEndpoint> = HashMap::new();
+            let mut terminate_streams = Vec::new();
             for stream in &config.streams {
-                let endpoint = stream_ports.entry(stream.listen).or_default();
-                let proxy = Arc::new(StreamProxy::try_new_with_keepalive(
-                    stream.clone(),
-                    config.tcp_keepalive,
-                )?);
                 match stream.mode {
-                    StreamMode::Tcp => endpoint.tcp = Some(proxy),
-                    StreamMode::TlsPassthrough => endpoint.passthrough = Some(proxy),
+                    StreamMode::Tcp => {
+                        let proxy = Arc::new(StreamProxy::try_new_with_keepalive(
+                            stream.clone(),
+                            config.tcp_keepalive,
+                        )?);
+                        stream_ports.entry(stream.listen).or_default().tcp = Some(proxy);
+                    }
+                    StreamMode::TlsPassthrough => {
+                        let proxy = Arc::new(StreamProxy::try_new_with_keepalive(
+                            stream.clone(),
+                            config.tcp_keepalive,
+                        )?);
+                        stream_ports.entry(stream.listen).or_default().passthrough = Some(proxy);
+                    }
+                    StreamMode::TlsTerminate => {
+                        terminate_streams.push(stream.clone());
+                    }
                 }
             }
 
@@ -819,6 +899,8 @@ impl Runtime {
                 trusted,
                 global_trusted_proxies,
                 stream_ports,
+                terminate_streams,
+                shaping_policy,
                 http_build,
             ))
         })
@@ -833,6 +915,74 @@ impl Runtime {
         let mut health = None;
         let mut new_cert_store = None;
         let mut renewals_paused = false;
+
+        // Initialize L4 TlsTerminate certificates, acceptors, and proxies BEFORE pausing
+        // previous generation's ACME renewals so any L4 config/cert failure cannot leave
+        // HTTPS ACME renewals halted (H-02).
+        let mut l4_cert_expiries: BTreeMap<String, i64> = BTreeMap::new();
+        if let Some(tls_cfg) = &terminate_tls_config {
+            for stream in terminate_streams {
+                let hosts: Vec<String> = stream
+                    .routes
+                    .iter()
+                    .filter_map(|r| r.sni.clone())
+                    .filter(|s| s != "*")
+                    .collect();
+                let resolver = crate::acme::load_static_cert_resolver(&stream.certificates, &hosts)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to load TLS certificates for stream listener {}",
+                            stream.listen
+                        )
+                    })?;
+                for (host, not_after) in resolver.cert_expiry_entries() {
+                    l4_cert_expiries
+                        .entry(host)
+                        .and_modify(|existing| *existing = (*existing).min(not_after))
+                        .or_insert(not_after);
+                }
+                let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> = resolver;
+                let default_acceptor = crate::acme::build_stream_tls_acceptor(
+                    tls_cfg,
+                    dyn_resolver.clone(),
+                    &stream.tls_alpn,
+                )?;
+                let mut alpn_cache: HashMap<Vec<String>, tokio_rustls::TlsAcceptor> =
+                    HashMap::new();
+                let mut route_acceptors = Vec::with_capacity(stream.routes.len());
+                let mut has_custom_route_alpn = false;
+                for route in &stream.routes {
+                    let alpn = stream.effective_route_alpn(route);
+                    if alpn == stream.tls_alpn.as_slice() {
+                        route_acceptors.push(None);
+                    } else {
+                        has_custom_route_alpn = true;
+                        let acceptor = if let Some(existing) = alpn_cache.get(alpn) {
+                            existing.clone()
+                        } else {
+                            let built = crate::acme::build_stream_tls_acceptor_with_alpn(
+                                dyn_resolver.clone(),
+                                tls_cfg,
+                                alpn,
+                            )?;
+                            alpn_cache.insert(alpn.to_vec(), built.clone());
+                            built
+                        };
+                        route_acceptors.push(Some(acceptor));
+                    }
+                }
+                let listen = stream.listen;
+                let mut proxy = StreamProxy::try_new_with_keepalive(stream, tcp_keepalive)?
+                    .with_tls_acceptor(default_acceptor)
+                    .with_shaping_policy(shaping_policy.clone());
+                if has_custom_route_alpn {
+                    proxy = proxy.with_route_tls_acceptors(route_acceptors);
+                }
+                stream_ports.entry(listen).or_default().terminate = Some(Arc::new(proxy));
+            }
+        }
+        let l4_cert_expiries: Vec<(String, i64)> = l4_cert_expiries.into_iter().collect();
 
         if let (Some(http), Some((server, cloudflare))) = (http, http_build) {
             if !https_listeners.is_empty() && self.cert_store.is_some() {
@@ -868,14 +1018,19 @@ impl Runtime {
             if let Some(proxy) = &endpoint.passthrough {
                 stream_health.push(proxy.clone());
             }
-            let endpoint = if endpoint.https.is_none()
-                && (endpoint.tcp.is_none() || endpoint.passthrough.is_none())
-            {
+            if let Some(proxy) = &endpoint.terminate {
+                stream_health.push(proxy.clone());
+            }
+            let stream_mode_count = usize::from(endpoint.tcp.is_some())
+                + usize::from(endpoint.passthrough.is_some())
+                + usize::from(endpoint.terminate.is_some());
+            let endpoint = if endpoint.https.is_none() && stream_mode_count == 1 {
                 Endpoint::Stream(
                     endpoint
                         .tcp
                         .take()
-                        .or(endpoint.passthrough.take())
+                        .or_else(|| endpoint.passthrough.take())
+                        .or_else(|| endpoint.terminate.take())
                         .expect("stream listener has a proxy"),
                 )
             } else {
@@ -1181,6 +1336,7 @@ impl Runtime {
         for proxy in stream_health {
             active_bridge_probe_keys.extend(proxy.active_bridge_probe_keys());
             proxy.spawn_health_checks(&generation);
+            proxy.start_handshake_log(&generation);
             l4_collectors.push(Arc::new(move || proxy.metrics_snapshots()));
         }
         crate::bridge_probe::BridgeProbeMetrics::global().prune_inactive(&active_bridge_probe_keys);
@@ -1207,13 +1363,15 @@ impl Runtime {
         // Start ACME renewals ONLY AFTER the new HTTP/HTTPS endpoints and listeners are live.
         let next_renewals = CancellationToken::new();
         std::mem::replace(&mut self.renewals, next_renewals.clone()).cancel();
-        let had_certs = self.cert_store.is_some();
+        let had_certs = self.cert_store.is_some() || self.had_l4_certs;
         self.cert_store = new_cert_store;
+        self.had_l4_certs = !l4_cert_expiries.is_empty();
         if let Some(store) = &self.cert_store {
+            store.set_extra_cert_expiries(l4_cert_expiries);
             store.publish_cert_expiries();
             store.spawn_renewals(next_renewals);
-        } else if had_certs {
-            metrics::global().set_cert_expiries(Vec::new());
+        } else if !l4_cert_expiries.is_empty() || had_certs {
+            metrics::global().set_cert_expiries(l4_cert_expiries);
         }
 
         Ok(())
@@ -1950,16 +2108,25 @@ async fn serve(
                     route_index,
                     prefix,
                     sni,
+                    handshake_budget,
                 } => {
                     let Connections {
+                        drain,
                         addresses,
                         admission: _admission,
                         per_ip: _per_ip,
                         ..
                     } = connections;
-                    if let Err(error) = proxy
-                        .relay_by_index(socket, route_index, prefix, sni, addresses)
-                        .await
+                    if let Err(error) = Box::pin(proxy.relay_by_index(
+                        socket,
+                        route_index,
+                        prefix,
+                        sni,
+                        addresses,
+                        Some(&drain),
+                        handshake_budget,
+                    ))
+                    .await
                     {
                         tracing::debug!(%peer, %error, "TLS listener connection closed");
                     }
@@ -1967,14 +2134,13 @@ async fn serve(
             }
         }
         Endpoint::Stream(proxy) => {
-            if let Err(error) = proxy
-                .serve_socket_with_drain(
-                    socket,
-                    Some(peer.ip()),
-                    connections.addresses,
-                    &connections.drain,
-                )
-                .await
+            if let Err(error) = Box::pin(proxy.serve_socket_with_drain(
+                socket,
+                Some(peer.ip()),
+                connections.addresses,
+                &connections.drain,
+            ))
+            .await
             {
                 tracing::debug!(%peer, %error, "stream connection closed");
             }
@@ -1999,6 +2165,8 @@ mod tests {
         StreamConfig {
             listen,
             mode: StreamMode::Tcp,
+            certificates: Vec::new(),
+            tls_alpn: Vec::new(),
             routes: vec![StreamRouteConfig {
                 sni: None,
                 upstreams: vec![upstream.to_string()],
@@ -2159,6 +2327,7 @@ mod tests {
         let endpoint = Arc::new(TlsEndpoint {
             https: None,
             passthrough: None,
+            terminate: None,
             tcp: Some(Arc::new(StreamProxy::new(tcp_stream_config(
                 "127.0.0.1:9443".parse().unwrap(),
                 backend_addr,
@@ -2182,9 +2351,18 @@ mod tests {
                     route_index,
                     prefix,
                     sni,
+                    handshake_budget,
                 } => {
                     proxy
-                        .relay_by_index(downstream, route_index, prefix, sni, None)
+                        .relay_by_index(
+                            downstream,
+                            route_index,
+                            prefix,
+                            sni,
+                            None,
+                            None,
+                            handshake_budget,
+                        )
                         .await
                 }
                 _ => panic!("expected TCP fallback stream dispatch"),
@@ -2211,9 +2389,18 @@ mod tests {
                     route_index,
                     prefix,
                     sni,
+                    handshake_budget,
                 } => {
                     proxy
-                        .relay_by_index(downstream, route_index, prefix, sni, None)
+                        .relay_by_index(
+                            downstream,
+                            route_index,
+                            prefix,
+                            sni,
+                            None,
+                            None,
+                            handshake_budget,
+                        )
                         .await
                 }
                 _ => panic!("expected TCP fallback stream dispatch"),
@@ -2331,6 +2518,8 @@ mod tests {
             streams: vec![StreamConfig {
                 listen: shared_addr,
                 mode: StreamMode::TlsPassthrough,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
                 routes: vec![StreamRouteConfig {
                     sni: Some("reality.example.com".to_owned()),
                     upstreams: vec![backend_addr.to_string()],
@@ -2485,6 +2674,8 @@ mod tests {
                 streams: vec![StreamConfig {
                     listen: shared_addr,
                     mode: StreamMode::TlsPassthrough,
+                    certificates: Vec::new(),
+                    tls_alpn: Vec::new(),
                     routes: vec![StreamRouteConfig {
                         sni: Some("web.example.com".to_owned()),
                         remote_ip: vec!["198.51.100.0/24".to_owned()],
@@ -2541,10 +2732,13 @@ mod tests {
                 server: h.server.clone(),
                 acceptor: h.acceptor.clone(),
             }),
+            terminate: None,
             passthrough: Some(Arc::new(
                 StreamProxy::try_new(StreamConfig {
                     listen: shared_addr,
                     mode: StreamMode::TlsPassthrough,
+                    certificates: Vec::new(),
+                    tls_alpn: Vec::new(),
                     routes: vec![
                         StreamRouteConfig {
                             sni: Some("web.example.com".to_owned()),
@@ -2652,6 +2846,8 @@ mod tests {
                 streams: vec![StreamConfig {
                     listen,
                     mode: StreamMode::Tcp,
+                    certificates: Vec::new(),
+                    tls_alpn: Vec::new(),
                     routes: vec![
                         StreamRouteConfig {
                             remote_ip: vec!["100.64.0.0/10".to_owned()],
@@ -3226,6 +3422,8 @@ mod tests {
                     StreamConfig {
                         listen,
                         mode: StreamMode::TlsPassthrough,
+                        certificates: Vec::new(),
+                        tls_alpn: Vec::new(),
                         routes: vec![StreamRouteConfig {
                             sni: Some("*".to_owned()),
                             remote_ip: vec!["198.51.100.0/24".to_owned()],
@@ -3240,6 +3438,8 @@ mod tests {
                     StreamConfig {
                         listen,
                         mode: StreamMode::Tcp,
+                        certificates: Vec::new(),
+                        tls_alpn: Vec::new(),
                         routes: vec![StreamRouteConfig {
                             sni: None,
                             remote_ip: vec!["198.51.100.0/24".to_owned()],
@@ -3340,6 +3540,8 @@ mod tests {
                     StreamConfig {
                         listen: shared_addr,
                         mode: StreamMode::TlsPassthrough,
+                        certificates: Vec::new(),
+                        tls_alpn: Vec::new(),
                         routes: vec![StreamRouteConfig {
                             sni: Some("app.example.com".to_owned()),
                             upstreams: vec![backend_addr.to_string()],
@@ -3598,5 +3800,663 @@ mod tests {
 
         // MED-24: Runtime::new() must work synchronously outside a Tokio runtime.
         let _runtime = Runtime::new();
+    }
+
+    #[tokio::test]
+    async fn tls_terminate_stream_decrypts_and_proxies_tcp_and_shares_port_with_passthrough() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-tls-term-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let alpha = rcgen::generate_simple_self_signed(vec!["alpha.example.test".into()]).unwrap();
+        let beta = rcgen::generate_simple_self_signed(vec!["beta.example.test".into()]).unwrap();
+        let alpha_crt = dir.join("alpha.crt");
+        let alpha_key = dir.join("alpha.key");
+        let beta_crt = dir.join("beta.crt");
+        let beta_key = dir.join("beta.key");
+        std::fs::write(&alpha_crt, alpha.cert.pem()).unwrap();
+        std::fs::write(&alpha_key, alpha.signing_key.serialize_pem()).unwrap();
+        std::fs::write(&beta_crt, beta.cert.pem()).unwrap();
+        std::fs::write(&beta_key, beta.signing_key.serialize_pem()).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(alpha.cert.der().clone()).unwrap();
+        roots.add(beta.cert.der().clone()).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+
+        // Plaintext TCP backend 1 (for standalone catch-all + alpha with PROXY v2)
+        let b1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b1_addr = b1.local_addr().unwrap();
+        let b1_task = tokio::spawn(async move {
+            // Conn 1: standalone plaintext echo
+            let (mut s, _) = b1.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"hello-over-tls");
+            s.write_all(b"reply-from-tcp").await.unwrap();
+            s.shutdown().await.unwrap();
+
+            // Conn 2: shared port alpha with PROXY protocol v2 + decrypted plaintext
+            let (mut s2, _) = b1.accept().await.unwrap();
+            let pp = crate::proxy_protocol::read(&mut s2).await.unwrap();
+            assert!(pp.is_some(), "expected PROXY protocol v2 header");
+            let n2 = s2.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n2], b"alpha-secret");
+            s2.write_all(b"alpha-ok").await.unwrap();
+            s2.shutdown().await.unwrap();
+        });
+
+        // Plaintext TCP backend 2 (beta SNI)
+        let b2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b2_addr = b2.local_addr().unwrap();
+        let b2_task = tokio::spawn(async move {
+            let (mut s, _) = b2.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"beta-secret");
+            s.write_all(b"beta-ok").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        // Raw TLS passthrough backend (expects encrypted TLS record 0x16 0x03 ...)
+        let b_raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_raw_addr = b_raw.local_addr().unwrap();
+        let b_raw_task = tokio::spawn(async move {
+            let (mut s, _) = b_raw.accept().await.unwrap();
+            let mut buf = [0u8; 5];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf[0], 22, "passthrough must receive raw TLS record");
+            assert_eq!(buf[1], 3);
+            s.shutdown().await.unwrap();
+        });
+
+        // Reserve two free ephemeral ports.
+        let p_standalone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let p_shared = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let caddyfile = format!(
+            r#"
+tcp://127.0.0.1:{p_standalone} {{
+    tls {alpha_crt} {alpha_key}
+    proxy {b1_addr}
+}}
+
+tls://alpha.example.test:{p_shared} {{
+    bind 127.0.0.1
+    tls {alpha_crt} {alpha_key}
+    proxy {b1_addr} {{
+        proxy_protocol v2
+    }}
+}}
+
+tls://beta.example.test:{p_shared} {{
+    bind 127.0.0.1
+    tls {beta_crt} {beta_key}
+    proxy {b2_addr}
+}}
+
+tls://raw.example.test:{p_shared} {{
+    bind 127.0.0.1
+    proxy {b_raw_addr}
+}}
+"#,
+            alpha_crt = alpha_crt.display(),
+            alpha_key = alpha_key.display(),
+            beta_crt = beta_crt.display(),
+            beta_key = beta_key.display(),
+        );
+        let config = crate::caddyfile::parse(&caddyfile).unwrap();
+        config.validate().unwrap();
+        crate::acme::validate_configured_certificates(&config)
+            .await
+            .unwrap();
+
+        let mut runtime = Runtime::new();
+        runtime.apply(config).await.unwrap();
+
+        // 1. Standalone catch-all TLS termination -> plaintext TCP
+        {
+            let tcp = TcpStream::connect(("127.0.0.1", p_standalone))
+                .await
+                .unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("alpha.example.test").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            tls.write_all(b"hello-over-tls").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut reply = Vec::new();
+            tls.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"reply-from-tcp");
+        }
+
+        // 2. Shared port alpha SNI -> TLS termination + PROXY v2 -> plaintext TCP
+        {
+            let tcp = TcpStream::connect(("127.0.0.1", p_shared)).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("alpha.example.test").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            tls.write_all(b"alpha-secret").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut reply = Vec::new();
+            tls.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"alpha-ok");
+        }
+
+        // 3. Shared port beta SNI -> multi-cert SAN selection -> beta plaintext TCP
+        {
+            let tcp = TcpStream::connect(("127.0.0.1", p_shared)).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("beta.example.test").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            tls.write_all(b"beta-secret").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut reply = Vec::new();
+            tls.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"beta-ok");
+        }
+
+        // 4. Shared port raw.example.test -> TLS passthrough untouched
+        {
+            let mut tcp = TcpStream::connect(("127.0.0.1", p_shared)).await.unwrap();
+            let hello = build_tls_client_hello_record("raw.example.test");
+            tcp.write_all(&hello).await.unwrap();
+            let mut drain = [0u8; 16];
+            let _ = tcp.read(&mut drain).await;
+        }
+
+        b1_task.await.unwrap();
+        b2_task.await.unwrap();
+        b_raw_task.await.unwrap();
+        runtime.shutdown(Duration::from_secs(2)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_l4_tls_terminate_reload_preserves_https_acme_renewals() {
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-h02-renewals-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cert = rcgen::generate_simple_self_signed(vec!["site.example.test".into()]).unwrap();
+        let cert_path = dir.join("site.crt");
+        let key_path = dir.join("site.key");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let http_port = free_port().await;
+        let https_port = free_port().await;
+        let stream_port = free_port().await;
+
+        let base_cfg = Config {
+            http_addr: SocketAddr::from(([127, 0, 0, 1], http_port)),
+            https_addr: SocketAddr::from(([127, 0, 0, 1], https_port)),
+            data_dir: dir.clone(),
+            sites: vec![crate::config::SiteConfig {
+                hosts: vec!["site.example.test".to_owned()],
+                tls: true,
+                certificate_file: Some(cert_path),
+                private_key_file: Some(key_path),
+                upstreams: vec!["http://127.0.0.1:9".to_owned()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut runtime = Runtime::new();
+        runtime.apply(base_cfg.clone()).await.unwrap();
+        assert!(runtime.cert_store.is_some());
+        assert!(!runtime.renewals.is_cancelled());
+
+        // Reload adds a broken L4 TlsTerminate stream (missing PEM files).
+        let mut broken_cfg = base_cfg;
+        broken_cfg.streams.push(StreamConfig {
+            listen: SocketAddr::from(([127, 0, 0, 1], stream_port)),
+            mode: StreamMode::TlsTerminate,
+            certificates: vec![crate::config::CertificateFilePair {
+                certificate_file: dir.join("missing.crt"),
+                private_key_file: dir.join("missing.key"),
+            }],
+            tls_alpn: Vec::new(),
+            routes: vec![StreamRouteConfig {
+                sni: Some("*".to_owned()),
+                upstreams: vec!["127.0.0.1:8080".to_owned()],
+                ..Default::default()
+            }],
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 5,
+            handshake_timeout_secs: 5,
+            max_handshake_bytes: 16384,
+        });
+
+        assert!(runtime.apply(broken_cfg).await.is_err());
+        assert!(
+            !runtime.renewals.is_cancelled(),
+            "H-02 regression: failed L4 TlsTerminate reload must not leave HTTPS ACME renewals cancelled"
+        );
+
+        runtime.shutdown(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_port_ip_filtered_tls_terminate_beats_unconditional_passthrough() {
+        let listen: SocketAddr = "127.0.0.1:9443".parse().unwrap();
+        let passthrough = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen,
+                mode: StreamMode::TlsPassthrough,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
+                routes: vec![StreamRouteConfig {
+                    sni: Some("app.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:10001".to_owned()],
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 5,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap(),
+        );
+        let terminate = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen,
+                mode: StreamMode::TlsTerminate,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
+                routes: vec![StreamRouteConfig {
+                    sni: Some("app.example.test".to_owned()),
+                    remote_ip: vec!["10.10.0.0/16".to_owned()],
+                    upstreams: vec!["127.0.0.1:10002".to_owned()],
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 5,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap(),
+        );
+        let ep = Arc::new(TlsEndpoint {
+            https: None,
+            passthrough: Some(passthrough.clone()),
+            terminate: Some(terminate.clone()),
+            tcp: None,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hello = build_tls_client_hello_record("app.example.test");
+
+        // Matching client IP -> IP-filtered TlsTerminate must win over unconditional TlsPassthrough.
+        let (c1, a1) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut c1, (mut s1, _)) = (c1.unwrap(), a1.unwrap());
+        c1.write_all(&hello).await.unwrap();
+        match ep
+            .clone()
+            .inspect(
+                &mut s1,
+                "10.10.1.5".parse().unwrap(),
+                &CancellationToken::new(),
+                true,
+            )
+            .await
+            .unwrap()
+        {
+            TlsDispatch::Stream { proxy, .. } => {
+                assert!(
+                    Arc::ptr_eq(&proxy, &terminate),
+                    "M-02 regression: IP-filtered TlsTerminate must beat unconditional TlsPassthrough"
+                );
+            }
+            _ => panic!("expected TlsDispatch::Stream"),
+        }
+
+        // Non-matching client IP -> unconditional TlsPassthrough handles it.
+        let (c2, a2) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut c2, (mut s2, _)) = (c2.unwrap(), a2.unwrap());
+        c2.write_all(&hello).await.unwrap();
+        match ep
+            .inspect(
+                &mut s2,
+                "198.51.100.7".parse().unwrap(),
+                &CancellationToken::new(),
+                true,
+            )
+            .await
+            .unwrap()
+        {
+            TlsDispatch::Stream { proxy, .. } => {
+                assert!(Arc::ptr_eq(&proxy, &passthrough));
+            }
+            _ => panic!("expected TlsDispatch::Stream"),
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_port_inspect_uses_max_handshake_limits_across_stream_proxies() {
+        let listen: SocketAddr = "127.0.0.1:9443".parse().unwrap();
+        let passthrough = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen,
+                mode: StreamMode::TlsPassthrough,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
+                routes: vec![StreamRouteConfig {
+                    sni: Some("raw.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:10001".to_owned()],
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 2,
+                max_handshake_bytes: 512,
+            })
+            .unwrap(),
+        );
+        let terminate = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen,
+                mode: StreamMode::TlsTerminate,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
+                routes: vec![StreamRouteConfig {
+                    sni: Some("pq.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:10002".to_owned()],
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 10,
+                max_handshake_bytes: 16384,
+            })
+            .unwrap(),
+        );
+        let ep = Arc::new(TlsEndpoint {
+            https: None,
+            passthrough: Some(passthrough),
+            terminate: Some(terminate.clone()),
+            tcp: None,
+        });
+
+        // Construct a ~2.2 KiB ClientHello (simulating a PQ X25519MLKEM768 ClientHello) using
+        // a TLS padding extension (0x0015) so it exceeds passthrough's 512-byte limit.
+        let host = b"pq.example.test";
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&((host.len() + 5) as u16).to_be_bytes());
+        exts.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+        exts.push(0);
+        exts.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        exts.extend_from_slice(host);
+        exts.extend_from_slice(&21u16.to_be_bytes());
+        exts.extend_from_slice(&2048u16.to_be_bytes());
+        exts.extend_from_slice(&[0u8; 2048]);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[3, 3]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut handshake = vec![1];
+        handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+        let mut record = vec![22, 3, 1];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        assert!(record.len() > 2048);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut c, (mut s, peer)) = (c.unwrap(), a.unwrap());
+        c.write_all(&record).await.unwrap();
+
+        match ep
+            .inspect(&mut s, peer.ip(), &CancellationToken::new(), true)
+            .await
+            .expect("M-04 regression: large ClientHello must use max(max_handshake_bytes)")
+        {
+            TlsDispatch::Stream { proxy, sni, .. } => {
+                assert!(Arc::ptr_eq(&proxy, &terminate));
+                assert_eq!(sni.as_deref(), Some("pq.example.test"));
+            }
+            _ => panic!("expected TlsDispatch::Stream"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_terminate_per_route_alpn_cert_expiries_and_shared_port_drain() {
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-m01-m03-m06-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "a.alpn.test".into(),
+            "b.alpn.test".into(),
+            "c.alpn.test".into(),
+        ])
+        .unwrap();
+        let crt_path = dir.join("multi.crt");
+        let key_path = dir.join("multi.key");
+        std::fs::write(&crt_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let listen_port = free_port().await;
+        let listen_addr = SocketAddr::from(([127, 0, 0, 1], listen_port));
+        let cfg = Config {
+            streams: vec![
+                StreamConfig {
+                    listen: listen_addr,
+                    mode: StreamMode::TlsTerminate,
+                    certificates: vec![crate::config::CertificateFilePair {
+                        certificate_file: crt_path,
+                        private_key_file: key_path,
+                    }],
+                    tls_alpn: Vec::new(),
+                    routes: vec![
+                        StreamRouteConfig {
+                            sni: Some("a.alpn.test".to_owned()),
+                            tls_alpn: vec!["custom/1".to_owned()],
+                            upstreams: vec![backend_addr.to_string()],
+                            ..Default::default()
+                        },
+                        StreamRouteConfig {
+                            sni: Some("b.alpn.test".to_owned()),
+                            tls_alpn: Vec::new(),
+                            upstreams: vec![backend_addr.to_string()],
+                            ..Default::default()
+                        },
+                        StreamRouteConfig {
+                            sni: Some("c.alpn.test".to_owned()),
+                            tls_alpn: vec!["http/1.1".to_owned()],
+                            upstreams: vec![backend_addr.to_string()],
+                            ..Default::default()
+                        },
+                    ],
+                    connect_timeout_secs: 2,
+                    idle_timeout_secs: 5,
+                    handshake_timeout_secs: 10,
+                    max_handshake_bytes: 16384,
+                },
+                // Share the port with a passthrough stream so we also exercise Endpoint::Tls
+                // shared-port drain cancellation (M-03).
+                StreamConfig {
+                    listen: listen_addr,
+                    mode: StreamMode::TlsPassthrough,
+                    certificates: Vec::new(),
+                    tls_alpn: Vec::new(),
+                    routes: vec![StreamRouteConfig {
+                        sni: Some("raw.alpn.test".to_owned()),
+                        upstreams: vec![backend_addr.to_string()],
+                        ..Default::default()
+                    }],
+                    connect_timeout_secs: 2,
+                    idle_timeout_secs: 5,
+                    handshake_timeout_secs: 10,
+                    max_handshake_bytes: 16384,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut runtime = Runtime::new();
+        runtime.apply(cfg).await.unwrap();
+
+        // M-06: Stream-only node exports L4 TlsTerminate cert expiries in metrics.
+        let expiries = metrics::global().cert_expiries();
+        for host in ["a.alpn.test", "b.alpn.test", "c.alpn.test"] {
+            assert!(
+                expiries.iter().any(|(h, ts)| h == host && *ts > 0),
+                "M-06 regression: missing cert expiry metric for L4 host {host}; got {expiries:?}"
+            );
+        }
+
+        let make_connector = |alpns: &[&[u8]]| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.cert.der().clone()).unwrap();
+            let mut cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = alpns.iter().map(|a| a.to_vec()).collect();
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        };
+
+        // M-01: Client offering ["h2", "http/1.1"] succeeds on b.alpn.test (no ALPN leak!).
+        let h2_h1 = make_connector(&[b"h2", b"http/1.1"]);
+        {
+            let tcp = TcpStream::connect(listen_addr).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("b.alpn.test").unwrap();
+            let mut tls = h2_h1.connect(sni, tcp).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+            tls.write_all(b"hi-b").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            tls.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"hi-b");
+        }
+
+        // M-01: Same client negotiates "http/1.1" on c.alpn.test.
+        {
+            let tcp = TcpStream::connect(listen_addr).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("c.alpn.test").unwrap();
+            let mut tls = h2_h1.connect(sni, tcp).await.unwrap();
+            assert_eq!(
+                tls.get_ref().1.alpn_protocol(),
+                Some(b"http/1.1".as_slice())
+            );
+            tls.write_all(b"hi-c").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            tls.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"hi-c");
+        }
+
+        // M-01: Same client is rejected on a.alpn.test (custom/1), while custom/1 client succeeds.
+        {
+            let tcp = TcpStream::connect(listen_addr).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("a.alpn.test").unwrap();
+            assert!(
+                h2_h1.connect(sni, tcp).await.is_err(),
+                "a.alpn.test must enforce custom/1 ALPN"
+            );
+        }
+        {
+            let custom = make_connector(&[b"custom/1"]);
+            let tcp = TcpStream::connect(listen_addr).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("a.alpn.test").unwrap();
+            let mut tls = custom.connect(sni, tcp).await.unwrap();
+            assert_eq!(
+                tls.get_ref().1.alpn_protocol(),
+                Some(b"custom/1".as_slice())
+            );
+            tls.write_all(b"hi-a").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            tls.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"hi-a");
+        }
+
+        // M-03: Stalled handshake on shared-port TlsTerminate must exit promptly on shutdown drain.
+        let mut stalled = TcpStream::connect(listen_addr).await.unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let sni = rustls::pki_types::ServerName::try_from("b.alpn.test").unwrap();
+        let mut client_conn = rustls::ClientConnection::new(client_cfg, sni).unwrap();
+        let mut hello = Vec::new();
+        client_conn.write_tls(&mut hello).unwrap();
+        stalled.write_all(&hello).await.unwrap();
+        stalled.flush().await.unwrap();
+        // Give the server a moment to complete inspect() and enter acceptor.accept().
+        sleep(Duration::from_millis(100)).await;
+
+        let shutdown_started = Instant::now();
+        runtime.shutdown(Duration::from_secs(5)).await;
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(2),
+            "M-03 regression: shared-port TlsTerminate stalled handshake ignored drain cancellation"
+        );
+        drop(stalled);
+        backend_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
