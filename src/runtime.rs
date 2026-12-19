@@ -23,7 +23,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     acme::CertificateStore,
     cloudflare::Cloudflare,
-    config::{Config, StreamMode},
+    config::{Config, MetricsAddr, StreamMode},
     metrics,
     proxy_protocol::{self, Addresses},
     rate_limit::{PerIpGuard, PerIpLimit},
@@ -367,11 +367,243 @@ struct ListenerGroup {
     listeners: Vec<Arc<TcpListener>>,
 }
 
+fn metrics_addrs_equivalent(a: &MetricsAddr, b: &MetricsAddr) -> bool {
+    match (a, b) {
+        (MetricsAddr::Tcp(x), MetricsAddr::Tcp(y)) => x == y,
+        #[cfg(unix)]
+        (MetricsAddr::Unix(x), MetricsAddr::Unix(y)) => {
+            metrics::canonicalize_unix_metrics_path(x) == metrics::canonicalize_unix_metrics_path(y)
+        }
+        #[cfg(unix)]
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn encode_inherited_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ',' => out.push_str("%2C"),
+            '=' => out.push_str("%3D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn decode_inherited_path(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+enum BoundMetricsListener {
+    Tcp(Arc<TcpListener>),
+    #[cfg(unix)]
+    Unix(Arc<tokio::net::UnixListener>),
+}
+
+enum InheritedMetricsListener {
+    Tcp(SocketAddr, std::net::TcpListener),
+    #[cfg(unix)]
+    Unix(PathBuf, std::os::unix::net::UnixListener),
+}
+
+impl InheritedMetricsListener {
+    fn matches(&self, target: &MetricsAddr) -> bool {
+        match (self, target) {
+            (Self::Tcp(addr, _), MetricsAddr::Tcp(target_addr)) => addr == target_addr,
+            #[cfg(unix)]
+            (Self::Unix(path, _), MetricsAddr::Unix(target_path)) => {
+                metrics::canonicalize_unix_metrics_path(path)
+                    == metrics::canonicalize_unix_metrics_path(target_path)
+            }
+            #[cfg(unix)]
+            _ => false,
+        }
+    }
+
+    fn into_pending(self) -> Result<PendingMetricsListener> {
+        match self {
+            Self::Tcp(addr, std_listener) => {
+                let listener = TcpListener::from_std(std_listener).with_context(|| {
+                    format!("failed to adopt inherited metrics listener on {addr}")
+                })?;
+                Ok(PendingMetricsListener::new_tcp(
+                    addr,
+                    BoundMetricsListener::Tcp(Arc::new(listener)),
+                ))
+            }
+            #[cfg(unix)]
+            Self::Unix(path, std_listener) => {
+                use std::os::unix::fs::MetadataExt;
+                let listener =
+                    tokio::net::UnixListener::from_std(std_listener).with_context(|| {
+                        format!(
+                            "failed to adopt inherited Unix metrics listener on {}",
+                            path.display()
+                        )
+                    })?;
+                let socket_id = std::fs::symlink_metadata(&path)
+                    .ok()
+                    .map(|meta| (meta.dev(), meta.ino()));
+                Ok(PendingMetricsListener::new_unix(
+                    path,
+                    BoundMetricsListener::Unix(Arc::new(listener)),
+                    socket_id,
+                    false,
+                ))
+            }
+        }
+    }
+}
+
+struct PendingMetricsListener {
+    address: MetricsAddr,
+    listener: Option<BoundMetricsListener>,
+    #[cfg(unix)]
+    socket_id: Option<metrics::UnixSocketIdentity>,
+    #[cfg(unix)]
+    unlink_on_drop: bool,
+}
+
+impl PendingMetricsListener {
+    fn new_tcp(addr: SocketAddr, listener: BoundMetricsListener) -> Self {
+        Self {
+            address: MetricsAddr::Tcp(addr),
+            listener: Some(listener),
+            #[cfg(unix)]
+            socket_id: None,
+            #[cfg(unix)]
+            unlink_on_drop: false,
+        }
+    }
+
+    #[cfg(unix)]
+    fn new_unix(
+        path: PathBuf,
+        listener: BoundMetricsListener,
+        socket_id: Option<metrics::UnixSocketIdentity>,
+        unlink_on_drop: bool,
+    ) -> Self {
+        Self {
+            address: MetricsAddr::Unix(path),
+            listener: Some(listener),
+            socket_id,
+            unlink_on_drop,
+        }
+    }
+
+    #[cfg(unix)]
+    fn into_parts(
+        mut self,
+    ) -> (
+        MetricsAddr,
+        BoundMetricsListener,
+        Option<metrics::UnixSocketIdentity>,
+    ) {
+        self.unlink_on_drop = false;
+        let listener = self
+            .listener
+            .take()
+            .expect("pending metrics listener present");
+        (self.address.clone(), listener, self.socket_id)
+    }
+
+    #[cfg(not(unix))]
+    fn into_parts(mut self) -> (MetricsAddr, BoundMetricsListener) {
+        let listener = self
+            .listener
+            .take()
+            .expect("pending metrics listener present");
+        (self.address.clone(), listener)
+    }
+}
+
+impl Drop for PendingMetricsListener {
+    fn drop(&mut self) {
+        self.listener = None;
+        #[cfg(unix)]
+        if self.unlink_on_drop
+            && let MetricsAddr::Unix(path) = &self.address
+        {
+            metrics::cleanup_unix_metrics_socket(path, self.socket_id);
+        }
+    }
+}
+
+async fn bind_metrics_listener(
+    address: &MetricsAddr,
+    freebind: bool,
+) -> Result<PendingMetricsListener> {
+    match address {
+        MetricsAddr::Tcp(addr) => {
+            let listener = crate::stream::bind_listener_with_freebind(*addr, false, freebind)
+                .await
+                .with_context(|| format!("could not bind metrics listener on {addr}"))?;
+            Ok(PendingMetricsListener::new_tcp(
+                *addr,
+                BoundMetricsListener::Tcp(Arc::new(listener)),
+            ))
+        }
+        #[cfg(unix)]
+        MetricsAddr::Unix(path) => {
+            let (listener, socket_id) = metrics::bind_unix_metrics_listener(path)?;
+            Ok(PendingMetricsListener::new_unix(
+                path.clone(),
+                BoundMetricsListener::Unix(Arc::new(listener)),
+                Some(socket_id),
+                true,
+            ))
+        }
+    }
+}
+
 struct MetricsListenerGroup {
-    address: SocketAddr,
+    address: MetricsAddr,
     stop: CancellationToken,
     tracker: TaskTracker,
-    listener: Arc<TcpListener>,
+    listener: BoundMetricsListener,
+    #[cfg(unix)]
+    socket_id: Option<metrics::UnixSocketIdentity>,
+}
+
+impl MetricsListenerGroup {
+    async fn stop_and_cleanup(self) {
+        let Self {
+            address,
+            stop,
+            tracker,
+            listener,
+            #[cfg(unix)]
+            socket_id,
+        } = self;
+        stop.cancel();
+        tracker.wait().await;
+        drop(listener);
+        #[cfg(unix)]
+        if let MetricsAddr::Unix(path) = address {
+            metrics::cleanup_unix_metrics_socket(&path, socket_id);
+        }
+    }
 }
 
 pub struct Runtime {
@@ -379,7 +611,7 @@ pub struct Runtime {
     listeners: HashMap<SocketAddr, ListenerGroup>,
     metrics_listener: Option<MetricsListenerGroup>,
     inherited_listeners: HashMap<SocketAddr, Vec<std::net::TcpListener>>,
-    inherited_metrics: Option<(SocketAddr, std::net::TcpListener)>,
+    inherited_metrics: Option<InheritedMetricsListener>,
     workers: JoinSet<Result<()>>,
     generation: CancellationToken,
     renewals: CancellationToken,
@@ -576,15 +808,27 @@ impl Runtime {
             }
         }
         if let Some(metrics_group) = &self.metrics_listener {
-            let dup_fd = dup_cloexec(metrics_group.listener.as_raw_fd()).with_context(|| {
-                format!("dup failed for metrics listener {}", metrics_group.address)
-            })?;
-            fd_specs.push(format!(
-                "metrics:{}={}",
-                metrics_group.address,
-                dup_fd.as_raw_fd()
-            ));
-            dup_fds.push(dup_fd);
+            match (&metrics_group.address, &metrics_group.listener) {
+                (MetricsAddr::Tcp(addr), BoundMetricsListener::Tcp(listener)) => {
+                    let dup_fd = dup_cloexec(listener.as_raw_fd())
+                        .with_context(|| format!("dup failed for metrics listener {addr}"))?;
+                    fd_specs.push(format!("metrics:{addr}={}", dup_fd.as_raw_fd()));
+                    dup_fds.push(dup_fd);
+                }
+                #[cfg(unix)]
+                (MetricsAddr::Unix(path), BoundMetricsListener::Unix(listener)) => {
+                    if let Some(path_str) = path.to_str() {
+                        let dup_fd = dup_cloexec(listener.as_raw_fd()).with_context(|| {
+                            format!("dup failed for Unix metrics listener {}", path.display())
+                        })?;
+                        let encoded = encode_inherited_path(path_str);
+                        fd_specs.push(format!("metrics-unix:{encoded}={}", dup_fd.as_raw_fd()));
+                        dup_fds.push(dup_fd);
+                    }
+                }
+                #[cfg(unix)]
+                _ => {}
+            }
         }
 
         // Create readiness pipe (parent reads, child writes) and drain status pipe
@@ -687,6 +931,8 @@ impl Runtime {
             group.stop.cancel();
         }
         if let Some(metrics_group) = self.metrics_listener.take() {
+            // Do NOT unlink a Unix metrics socket during SIGUSR2 upgrade drain:
+            // the replacement process inherited the listening FD on that path.
             metrics_group.stop.cancel();
             metrics_group.tracker.wait().await;
         }
@@ -825,7 +1071,7 @@ impl Runtime {
                 .transpose()?;
             let max_connections = config.max_connections;
             let max_connections_per_ip = config.max_connections_per_ip;
-            let metrics_addr = config.metrics_addr;
+            let metrics_addr = config.metrics_addr.clone();
             let http = (!config.sites.is_empty()).then_some(config.http_addr);
             let https_listeners = config.https_listeners();
             let mut addresses = BTreeMap::new();
@@ -1041,15 +1287,17 @@ impl Runtime {
 
         // Defer listener binding until after TLS provisioning succeeds so we never leave
         // unbound listening sockets hanging clients during slow ACME issuance.
-        let keep_metrics = self
-            .metrics_listener
-            .as_ref()
-            .is_some_and(|group| metrics_addr == Some(group.address) && group.address.port() != 0);
+        let keep_metrics = self.metrics_listener.as_ref().is_some_and(|group| {
+            metrics_addr
+                .as_ref()
+                .is_some_and(|next| metrics_addrs_equivalent(next, &group.address))
+                && group.address.tcp().is_none_or(|addr| addr.port() != 0)
+        });
         let removed_metrics_addr = (!keep_metrics)
             .then(|| {
                 self.metrics_listener
                     .as_ref()
-                    .map(|group| group.address)
+                    .and_then(|group| group.address.tcp())
                     .filter(|addr| addr.port() != 0)
             })
             .flatten();
@@ -1110,25 +1358,26 @@ impl Runtime {
         // Bind a non-conflicting metrics listener before stopping any conflicting live listeners,
         // so an invalid or occupied metrics_addr fails fast without disrupting live traffic.
         let metrics_is_conflicting = !keep_metrics
-            && metrics_addr.is_some_and(|addr| {
-                addr.port() != 0
-                    && (removed_addrs.iter().any(|&old| addrs_conflict(old, addr))
-                        || removed_metrics_addr.is_some_and(|old| addrs_conflict(old, addr)))
-            });
-        let mut bound_metrics = if !keep_metrics
+            && metrics_addr
+                .as_ref()
+                .and_then(MetricsAddr::tcp)
+                .is_some_and(|addr| {
+                    addr.port() != 0
+                        && (removed_addrs.iter().any(|&old| addrs_conflict(old, addr))
+                            || removed_metrics_addr.is_some_and(|old| addrs_conflict(old, addr)))
+                });
+        let mut bound_metrics: Option<PendingMetricsListener> = if !keep_metrics
             && !metrics_is_conflicting
-            && let Some(new_metrics_addr) = metrics_addr
+            && let Some(new_metrics_addr) = metrics_addr.as_ref()
         {
-            if let Some((_, inherited_std)) = self
+            if let Some(inherited) = self
                 .inherited_metrics
-                .take_if(|(addr, _)| *addr == new_metrics_addr)
+                .take_if(|inherited| inherited.matches(new_metrics_addr))
             {
-                match TcpListener::from_std(inherited_std).with_context(|| {
-                    format!("failed to adopt inherited metrics listener on {new_metrics_addr}")
-                }) {
-                    Ok(listener) => {
-                        tracing::info!(address = %new_metrics_addr, "adopted inherited metrics listener from parent process");
-                        Some((new_metrics_addr, listener))
+                match inherited.into_pending() {
+                    Ok(pending) => {
+                        tracing::info!(address = %pending.address, "adopted inherited metrics listener from parent process");
+                        Some(pending)
                     }
                     Err(error) => {
                         self.restart_renewals_if_needed(renewals_paused);
@@ -1136,12 +1385,8 @@ impl Runtime {
                     }
                 }
             } else {
-                match crate::stream::bind_listener_with_freebind(new_metrics_addr, false, freebind)
-                    .await
-                    .with_context(|| {
-                        format!("could not bind metrics listener on {new_metrics_addr}")
-                    }) {
-                    Ok(listener) => Some((new_metrics_addr, listener)),
+                match bind_metrics_listener(new_metrics_addr, freebind).await {
+                    Ok(pending) => Some(pending),
                     Err(error) => {
                         self.restart_renewals_if_needed(renewals_paused);
                         return Err(error);
@@ -1168,13 +1413,18 @@ impl Runtime {
                 }
             }
             if !keep_metrics
-                && let Some(old_metrics) = self
-                    .metrics_listener
-                    .take_if(|group| addrs_conflict(group.address, new_addr))
+                && let Some(old_metrics) = self.metrics_listener.take_if(|group| {
+                    group
+                        .address
+                        .tcp()
+                        .is_some_and(|addr| addrs_conflict(addr, new_addr))
+                })
             {
-                old_metrics.stop.cancel();
-                old_metrics.tracker.wait().await;
-                stopped_conflicting_metrics = Some(old_metrics.address);
+                let old_tcp = old_metrics.address.tcp();
+                old_metrics.stop_and_cleanup().await;
+                if let Some(addr) = old_tcp {
+                    stopped_conflicting_metrics = Some(addr);
+                }
             }
             match bind_sockets(new_addr, new_stream, freebind).await {
                 Ok(sockets) => bound_conflicting.push((new_addr, new_stream, sockets)),
@@ -1193,14 +1443,9 @@ impl Runtime {
                         }
                     }
                     if let Some(old_metrics_addr) = stopped_conflicting_metrics {
-                        match crate::stream::bind_listener_with_freebind(
-                            old_metrics_addr,
-                            false,
-                            self.freebind,
-                        )
-                        .await
-                        {
-                            Ok(listener) => self.spawn_metrics_listener(old_metrics_addr, listener),
+                        let restore_addr = MetricsAddr::Tcp(old_metrics_addr);
+                        match bind_metrics_listener(&restore_addr, self.freebind).await {
+                            Ok(pending) => self.spawn_metrics_listener(pending),
                             Err(rebind_error) => tracing::error!(
                                 address = %old_metrics_addr,
                                 error = %format_args!("{rebind_error:#}"),
@@ -1217,7 +1462,9 @@ impl Runtime {
 
         // Bind a conflicting metrics listener after stopping the old conflicting listener so bind
         // errors preserve the active config via rollback.
-        if metrics_is_conflicting && let Some(new_metrics_addr) = metrics_addr {
+        if metrics_is_conflicting
+            && let Some(new_metrics_addr) = metrics_addr.as_ref().and_then(MetricsAddr::tcp)
+        {
             for &old_addr in &removed_addrs {
                 if addrs_conflict(old_addr, new_metrics_addr)
                     && let Some(group) = self.listeners.remove(&old_addr)
@@ -1227,19 +1474,21 @@ impl Runtime {
                     stopped_conflicting.push((old_addr, group.stream));
                 }
             }
-            if let Some(old_group) = self
-                .metrics_listener
-                .take_if(|group| addrs_conflict(group.address, new_metrics_addr))
-            {
-                old_group.stop.cancel();
-                old_group.tracker.wait().await;
-                stopped_conflicting_metrics = Some(old_group.address);
+            if let Some(old_group) = self.metrics_listener.take_if(|group| {
+                group
+                    .address
+                    .tcp()
+                    .is_some_and(|addr| addrs_conflict(addr, new_metrics_addr))
+            }) {
+                let old_tcp = old_group.address.tcp();
+                old_group.stop_and_cleanup().await;
+                if let Some(addr) = old_tcp {
+                    stopped_conflicting_metrics = Some(addr);
+                }
             }
-            match crate::stream::bind_listener_with_freebind(new_metrics_addr, false, freebind)
-                .await
-                .with_context(|| format!("could not bind metrics listener on {new_metrics_addr}"))
-            {
-                Ok(listener) => bound_metrics = Some((new_metrics_addr, listener)),
+            let target = MetricsAddr::Tcp(new_metrics_addr);
+            match bind_metrics_listener(&target, freebind).await {
+                Ok(pending) => bound_metrics = Some(pending),
                 Err(error) => {
                     drop(bound_conflicting);
                     drop(bound_non_conflicting);
@@ -1254,14 +1503,9 @@ impl Runtime {
                         }
                     }
                     if let Some(old_metrics_addr) = stopped_conflicting_metrics {
-                        match crate::stream::bind_listener_with_freebind(
-                            old_metrics_addr,
-                            false,
-                            self.freebind,
-                        )
-                        .await
-                        {
-                            Ok(listener) => self.spawn_metrics_listener(old_metrics_addr, listener),
+                        let restore_addr = MetricsAddr::Tcp(old_metrics_addr);
+                        match bind_metrics_listener(&restore_addr, self.freebind).await {
+                            Ok(pending) => self.spawn_metrics_listener(pending),
                             Err(rebind_error) => tracing::error!(
                                 address = %old_metrics_addr,
                                 error = %format_args!("{rebind_error:#}"),
@@ -1289,8 +1533,7 @@ impl Runtime {
             group.tracker.wait().await;
         }
         if !keep_metrics && let Some(old_metrics) = self.metrics_listener.take() {
-            old_metrics.stop.cancel();
-            old_metrics.tracker.wait().await;
+            old_metrics.stop_and_cleanup().await;
         }
         self.reap_finished_workers();
 
@@ -1317,8 +1560,8 @@ impl Runtime {
             self.spawn_listener(address, stream, sockets);
         }
 
-        if let Some((metrics_addr, listener)) = bound_metrics {
-            self.spawn_metrics_listener(metrics_addr, listener);
+        if let Some(pending) = bound_metrics {
+            self.spawn_metrics_listener(pending);
         }
 
         if let Some(server) = health {
@@ -1344,6 +1587,18 @@ impl Runtime {
 
         // Drop any unused inherited FDs (e.g. listeners removed from the new config).
         self.inherited_listeners.clear();
+        #[cfg(unix)]
+        if let Some(InheritedMetricsListener::Unix(path, std_listener)) =
+            self.inherited_metrics.take()
+        {
+            drop(std_listener);
+            let still_in_use = self.metrics_listener.as_ref().is_some_and(|group| {
+                metrics_addrs_equivalent(&group.address, &MetricsAddr::Unix(path.clone()))
+            });
+            if !still_in_use {
+                metrics::cleanup_unix_metrics_socket(&path, None);
+            }
+        }
         self.inherited_metrics = None;
 
         crate::blocking_telemetry::global().configure(&blocking_telemetry_cfg);
@@ -1377,23 +1632,43 @@ impl Runtime {
         Ok(())
     }
 
-    fn spawn_metrics_listener(&mut self, address: SocketAddr, listener: TcpListener) {
+    fn spawn_metrics_listener(&mut self, pending: PendingMetricsListener) {
+        #[cfg(unix)]
+        let (address, listener, socket_id) = pending.into_parts();
+        #[cfg(not(unix))]
+        let (address, listener) = pending.into_parts();
         let stop = CancellationToken::new();
         let tracker = TaskTracker::new();
-        let bound_addr = listener.local_addr().unwrap_or(address);
-        let listener = Arc::new(listener);
-        tracing::info!(address = %bound_addr, "metrics listener ready");
         let task_stop = stop.clone();
-        let task_listener = listener.clone();
-        tracker.spawn(async move {
-            metrics::serve_metrics_listener_arc(task_listener, task_stop).await;
-        });
+        match &listener {
+            BoundMetricsListener::Tcp(tcp) => {
+                let bound_addr = tcp.local_addr().ok();
+                tracing::info!(
+                    address = %bound_addr.map(MetricsAddr::Tcp).unwrap_or_else(|| address.clone()),
+                    "metrics listener ready"
+                );
+                let task_listener = Arc::clone(tcp);
+                tracker.spawn(async move {
+                    metrics::serve_metrics_listener_arc(task_listener, task_stop).await;
+                });
+            }
+            #[cfg(unix)]
+            BoundMetricsListener::Unix(unix) => {
+                tracing::info!(address = %address, "metrics listener ready");
+                let task_listener = Arc::clone(unix);
+                tracker.spawn(async move {
+                    metrics::serve_unix_metrics_listener_arc(task_listener, task_stop).await;
+                });
+            }
+        }
         tracker.close();
         self.metrics_listener = Some(MetricsListenerGroup {
             address,
             stop,
             tracker,
             listener,
+            #[cfg(unix)]
+            socket_id,
         });
     }
 
@@ -1476,8 +1751,7 @@ impl Runtime {
             group.stop.cancel();
         }
         if let Some(metrics_group) = self.metrics_listener.take() {
-            metrics_group.stop.cancel();
-            metrics_group.tracker.wait().await;
+            metrics_group.stop_and_cleanup().await;
         }
         self.renewals.cancel();
         self.generation.cancel();
@@ -1604,7 +1878,7 @@ fn create_cloexec_pipe() -> std::io::Result<(std::os::unix::io::OwnedFd, std::os
 
 type InheritedFds = (
     HashMap<SocketAddr, Vec<std::net::TcpListener>>,
-    Option<(SocketAddr, std::net::TcpListener)>,
+    Option<InheritedMetricsListener>,
 );
 
 #[cfg(unix)]
@@ -1612,9 +1886,9 @@ fn adopt_inherited_fds_spec(
     raw: &str,
     reserved: &std::collections::HashSet<libc::c_int>,
 ) -> InheritedFds {
-    use std::os::unix::io::FromRawFd;
+    use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
     let mut listeners: HashMap<SocketAddr, Vec<std::net::TcpListener>> = HashMap::new();
-    let mut metrics_listener: Option<(SocketAddr, std::net::TcpListener)> = None;
+    let mut metrics_listener: Option<InheritedMetricsListener> = None;
     let mut seen_fds = std::collections::HashSet::new();
     for item in raw.split(',').filter(|s| !s.trim().is_empty()) {
         let Some((key, fd_str)) = item.trim().rsplit_once('=') else {
@@ -1637,11 +1911,45 @@ fn adopt_inherited_fds_spec(
             tracing::warn!(fd, "ignoring duplicate FD in RADDY_INHERITED_FDS");
             continue;
         }
-        // Restore FD_CLOEXEC and take ownership immediately so invalid addresses still close the FD.
+        // Restore FD_CLOEXEC and take ownership immediately so invalid specs still close the FD.
         unsafe {
             let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        if let Some(raw_path) = key.strip_prefix("metrics-unix:") {
+            let Some(path_str) = decode_inherited_path(raw_path) else {
+                tracing::warn!(
+                    path = raw_path,
+                    fd,
+                    "malformed percent-encoded Unix metrics path in RADDY_INHERITED_FDS; closing FD"
+                );
+                continue;
+            };
+            if path_str.is_empty() || path_str.contains('\0') {
+                tracing::warn!(
+                    path = path_str,
+                    fd,
+                    "invalid Unix metrics path in RADDY_INHERITED_FDS; closing FD"
+                );
+                continue;
+            }
+            let std_unix =
+                unsafe { std::os::unix::net::UnixListener::from_raw_fd(owned_fd.into_raw_fd()) };
+            if let Err(error) = std_unix.set_nonblocking(true) {
+                tracing::warn!(
+                    path = path_str,
+                    fd,
+                    %error,
+                    "failed to set nonblocking on inherited Unix metrics listener"
+                );
+                continue;
+            }
+            metrics_listener = Some(InheritedMetricsListener::Unix(
+                PathBuf::from(path_str),
+                std_unix,
+            ));
+            continue;
+        }
         let (is_metrics, addr_str) = match key.strip_prefix("metrics:") {
             Some(rest) => (true, rest),
             None => (false, key),
@@ -1654,12 +1962,13 @@ fn adopt_inherited_fds_spec(
             );
             continue;
         };
+        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(owned_fd.into_raw_fd()) };
         if let Err(error) = std_listener.set_nonblocking(true) {
             tracing::warn!(%addr, fd, %error, "failed to set nonblocking on inherited listener");
             continue;
         }
         if is_metrics {
-            metrics_listener = Some((addr, std_listener));
+            metrics_listener = Some(InheritedMetricsListener::Tcp(addr, std_listener));
         } else {
             listeners.entry(addr).or_default().push(std_listener);
         }
@@ -3005,7 +3314,7 @@ mod tests {
         let mut runtime = Runtime::new();
         runtime
             .apply(Config {
-                metrics_addr: Some(addr1),
+                metrics_addr: Some(addr1.into()),
                 streams: vec![tcp_stream_config(
                     stream_addr,
                     "127.0.0.1:9".parse().unwrap(),
@@ -3037,7 +3346,7 @@ mod tests {
         // Reload metrics_addr from addr1 -> addr2: addr1 closes and addr2 serves /healthz.
         runtime
             .apply(Config {
-                metrics_addr: Some(addr2),
+                metrics_addr: Some(addr2.into()),
                 streams: vec![tcp_stream_config(
                     stream_addr,
                     "127.0.0.1:9".parse().unwrap(),
@@ -3069,6 +3378,257 @@ mod tests {
         runtime.shutdown(Duration::from_secs(1)).await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_metrics_listener_starts_reloads_protects_files_and_cleans_up() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!("raddy-um-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sock1 = base.join("m1.sock");
+        let sock2 = base.join("m2.sock");
+        let regular_file = base.join("keep.txt");
+        std::fs::write(&regular_file, b"important").unwrap();
+
+        // Pre-create a stale socket at sock1 to verify safe stale-socket replacement.
+        {
+            let _stale = std::os::unix::net::UnixListener::bind(&sock1).unwrap();
+        }
+        assert!(sock1.exists());
+
+        let stream_port = free_port().await;
+        let stream_addr = SocketAddr::from(([127, 0, 0, 1], stream_port));
+
+        let scrape_unix = |path: PathBuf, target: &'static str| async move {
+            let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
+            s.write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                metrics_addr: Some(MetricsAddr::Unix(sock1.clone())),
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let meta1 = std::fs::symlink_metadata(&sock1).unwrap();
+        assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+        let ino1 = meta1.ino();
+
+        let prom = scrape_unix(sock1.clone(), "/metrics").await;
+        assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(prom.contains("raddy_uptime_since_reload_seconds"));
+
+        let json = scrape_unix(sock1.clone(), "/metrics?format=json").await;
+        assert!(json.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(json.contains("\"since_reload_seconds\""));
+
+        // Reloading with the same Unix metrics_addr keeps the existing socket (same inode).
+        runtime
+            .apply(Config {
+                metrics_addr: Some(MetricsAddr::Unix(sock1.clone())),
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::symlink_metadata(&sock1).unwrap().ino(), ino1);
+
+        // Reloading to a regular file path must fail without touching the file or sock1.
+        let err = runtime
+            .apply(Config {
+                metrics_addr: Some(MetricsAddr::Unix(regular_file.clone())),
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await;
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&regular_file).unwrap(), b"important");
+        assert!(
+            scrape_unix(sock1.clone(), "/healthz")
+                .await
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+
+        // Reloading sock1 -> sock2 removes sock1 and serves /healthz on sock2 (0o600).
+        runtime
+            .apply(Config {
+                metrics_addr: Some(MetricsAddr::Unix(sock2.clone())),
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !sock1.exists(),
+            "previous Unix metrics socket must be unlinked"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&sock2)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(
+            scrape_unix(sock2.clone(), "/healthz")
+                .await
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+
+        // Clean shutdown removes sock2.
+        runtime.shutdown(Duration::from_secs(1)).await;
+        assert!(
+            !sock2.exists(),
+            "Unix metrics socket must be removed on shutdown"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_metrics_refuses_active_hijack_preserves_symlink_alias_and_cleans_unused_inherited()
+     {
+        use std::os::unix::fs::MetadataExt;
+
+        let base = std::env::temp_dir().join(format!("raddy-f03-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let real_sock = real_dir.join("m.sock");
+        let alias_sock = link_dir.join("m.sock");
+
+        let stream_port = free_port().await;
+        let stream_addr = SocketAddr::from(([127, 0, 0, 1], stream_port));
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(Config {
+                metrics_addr: Some(MetricsAddr::Unix(real_sock.clone())),
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ino_before = std::fs::symlink_metadata(&real_sock).unwrap().ino();
+
+        // F-03(a): Second process / bind attempt against an active socket must fail without hijacking it.
+        let hijack_err = metrics::bind_unix_metrics_listener(&real_sock).unwrap_err();
+        assert!(
+            format!("{hijack_err:#}").contains("already in use"),
+            "expected active socket refusal, got {hijack_err:#}"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&real_sock).unwrap().ino(),
+            ino_before
+        );
+
+        // F-03(b): Reloading between symlink aliases must hit keep_metrics and keep the socket alive!
+        runtime
+            .apply(Config {
+                metrics_addr: Some(MetricsAddr::Unix(alias_sock.clone())),
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            real_sock.exists(),
+            "socket must not disappear on symlink alias reload"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&real_sock).unwrap().ino(),
+            ino_before
+        );
+
+        // Verify live /healthz still responds through the symlink alias.
+        let mut s = tokio::net::UnixStream::connect(&alias_sock).await.unwrap();
+        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+
+        runtime.shutdown(Duration::from_secs(1)).await;
+        assert!(!real_sock.exists());
+
+        // F-06: Percent-encoding round-trips paths containing `,`, `=`, `%`, and unused inherited
+        // Unix metrics socket is cleaned up when the new config removes `metrics_addr`.
+        let tricky = "/tmp/a,b=c%20/metrics.sock";
+        assert_eq!(
+            decode_inherited_path(&encode_inherited_path(tricky)).as_deref(),
+            Some(tricky)
+        );
+
+        let orphan_sock = real_dir.join("orphan.sock");
+        let std_unix = std::os::unix::net::UnixListener::bind(&orphan_sock).unwrap();
+        let mut child_rt = Runtime::new();
+        child_rt.inherited_metrics = Some(InheritedMetricsListener::Unix(
+            orphan_sock.clone(),
+            std_unix,
+        ));
+        child_rt
+            .apply(Config {
+                metrics_addr: None,
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !orphan_sock.exists(),
+            "unused inherited Unix metrics socket must be unlinked when metrics_addr is removed"
+        );
+        child_rt.shutdown(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn reload_swaps_ports_between_metrics_addr_and_regular_listener() {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3090,7 +3650,7 @@ mod tests {
         let mut runtime = Runtime::new();
         runtime
             .apply(Config {
-                metrics_addr: Some(addr_b),
+                metrics_addr: Some(addr_b.into()),
                 streams: vec![tcp_stream_config(addr_a, backend_addr, 2)],
                 ..Default::default()
             })
@@ -3107,7 +3667,7 @@ mod tests {
         // Simultaneously swap ports: stream moves A -> B, metrics moves B -> A!
         runtime
             .apply(Config {
-                metrics_addr: Some(addr_a),
+                metrics_addr: Some(addr_a.into()),
                 streams: vec![tcp_stream_config(addr_b, backend_addr, 2)],
                 ..Default::default()
             })
@@ -3202,7 +3762,7 @@ mod tests {
             .apply(Config {
                 http_addr,
                 https_addr,
-                metrics_addr: Some(occupied_addr),
+                metrics_addr: Some(occupied_addr.into()),
                 data_dir: temp_dir.clone(),
                 sites: vec![crate::config::SiteConfig {
                     hosts: vec![host_rejected.to_owned()],
@@ -3641,7 +4201,7 @@ mod tests {
         // conflicting listeners, the original `initial_addr` listener must remain untouched.
         let err = runtime
             .apply(Config {
-                metrics_addr: Some(occupied_addr),
+                metrics_addr: Some(occupied_addr.into()),
                 streams: vec![tcp_stream_config(rebound_addr, backend_addr, 2)],
                 ..Default::default()
             })

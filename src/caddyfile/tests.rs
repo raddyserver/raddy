@@ -1790,6 +1790,8 @@ tcp://127.0.0.1:5432 {
     for invalid in [
         "{ metrics_addr 127.0.0.1:0 }\nhttp://a:8080 { respond ok }",
         "{ metrics_addr 127.0.0.1:8080 }\nhttp://a:8080 { respond ok }",
+        "{ metrics_addr unix/ }\nhttp://a:8080 { respond ok }",
+        "{ metrics_addr unix://host/metrics.sock }\nhttp://a:8080 { respond ok }",
         "{ access_log file }\nhttp://a:8080 { respond ok }",
         "http://a:8080 { rate_limit 0 1m }",
         "http://a:8080 { rate_limit 10 0s }",
@@ -1801,6 +1803,42 @@ tcp://127.0.0.1:5432 {
         "tls://a.test:9443 { proxy 127.0.0.1:8443 { health_interval 0s } }",
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");
+    }
+
+    #[cfg(unix)]
+    {
+        for raw in [
+            "{ metrics_addr unix:///etc/raddy/metrics.sock }\nhttp://a:8080 { respond ok }",
+            "{ metrics_addr unix//etc/raddy/metrics.sock }\nhttp://a:8080 { respond ok }",
+            "{ metrics_addr unix:/etc/raddy/metrics.sock }\nhttp://a:8080 { respond ok }",
+        ] {
+            let cfg = parse(raw).unwrap();
+            assert_eq!(
+                cfg.metrics_addr,
+                Some(crate::config::MetricsAddr::Unix(PathBuf::from(
+                    "/etc/raddy/metrics.sock"
+                )))
+            );
+            let decoded: crate::config::Config =
+                serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            decoded.validate().unwrap();
+            assert_eq!(decoded.metrics_addr, cfg.metrics_addr);
+        }
+
+        let dir = std::env::temp_dir().join(format!("raddy-unix-metrics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raddyfile = dir.join("Raddyfile");
+        std::fs::write(
+            &raddyfile,
+            "{ metrics_addr unix/metrics.sock }\nhttp://a:8080 { respond ok }\n",
+        )
+        .unwrap();
+        let loaded = super::parse_file(&raddyfile).unwrap();
+        assert_eq!(
+            loaded.metrics_addr,
+            Some(crate::config::MetricsAddr::Unix(dir.join("metrics.sock")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

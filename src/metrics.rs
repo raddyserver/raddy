@@ -8,8 +8,8 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
     sync::Semaphore,
 };
 use tokio_util::sync::CancellationToken;
@@ -753,6 +753,248 @@ pub async fn serve_metrics_listener_arc(listener: Arc<TcpListener>, stop: Cancel
     serve_metrics_listener_with(listener, stop, global()).await;
 }
 
+/// Device + inode identity of a bound Unix metrics socket, used to ensure cleanup
+/// only unlinks the exact socket inode created by this listener.
+#[cfg(unix)]
+pub type UnixSocketIdentity = (u64, u64);
+
+/// Canonicalizes the parent directory of a Unix socket path so symlink aliases
+/// (e.g. `/var/run/raddy.sock` vs `/run/raddy.sock`) compare equal.
+#[cfg(unix)]
+pub fn canonicalize_unix_metrics_path(path: &std::path::Path) -> std::path::PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(canon_parent) => canon_parent.join(file_name),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Binds a Unix domain socket for the metrics/health listener with `0600` permissions.
+///
+/// - Refuses to overwrite non-socket files, symlinks, or directories.
+/// - Probes any existing socket via `connect` and refuses to hijack an active listener.
+/// - Creates the socket inside a private `0700` staging directory, sets `0600`, and
+///   atomically `rename`s it into place so the socket never exists at `path` with looser
+///   permissions (falling back to direct bind only if the staging path exceeds `sun_path`).
+#[cfg(unix)]
+pub fn bind_unix_metrics_listener(
+    path: &std::path::Path,
+) -> anyhow::Result<(tokio::net::UnixListener, UnixSocketIdentity)> {
+    use std::{
+        io::ErrorKind,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        },
+        sync::atomic::AtomicU64,
+    };
+
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let mut had_stale_socket = false;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                anyhow::bail!(
+                    "refusing to replace non-socket path {} for metrics_addr",
+                    path.display()
+                );
+            }
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    anyhow::bail!(
+                        "metrics socket {} is already in use by another process",
+                        path.display()
+                    );
+                }
+                Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+                    had_stale_socket = true;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
+                    ) =>
+                {
+                    anyhow::bail!(
+                        "metrics socket {} is already in use by another process",
+                        path.display()
+                    );
+                }
+                Err(err) => {
+                    anyhow::bail!(
+                        "could not probe existing metrics socket {}: {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            anyhow::bail!(
+                "could not inspect metrics socket path {}: {err}",
+                path.display()
+            );
+        }
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let max_sun = crate::config::unix_sun_path_max_len();
+
+    // Fast, TOCTOU-free path: bind inside a private 0700 directory, chmod 0600, then rename.
+    let mut stage_dir = None;
+    for _ in 0..8 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate_dir = parent.join(format!(".r{}-{seq}", std::process::id()));
+        let candidate_sock = candidate_dir.join("s");
+        if candidate_sock.as_os_str().as_bytes().len() > max_sun {
+            break;
+        }
+        match std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&candidate_dir)
+        {
+            Ok(()) => {
+                stage_dir = Some((candidate_dir, candidate_sock));
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+
+    if let Some((dir, tmp_sock)) = stage_dir {
+        let bind_res = (|| -> anyhow::Result<(tokio::net::UnixListener, UnixSocketIdentity)> {
+            let listener = tokio::net::UnixListener::bind(&tmp_sock).map_err(|err| {
+                anyhow::anyhow!("could not bind metrics socket {}: {err}", path.display())
+            })?;
+            std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(0o600)).map_err(
+                |err| {
+                    anyhow::anyhow!(
+                        "could not set 0600 permissions on metrics socket {}: {err}",
+                        path.display()
+                    )
+                },
+            )?;
+            let meta = std::fs::symlink_metadata(&tmp_sock).map_err(|err| {
+                anyhow::anyhow!("could not stat metrics socket {}: {err}", path.display())
+            })?;
+            let id = (meta.dev(), meta.ino());
+            std::fs::rename(&tmp_sock, path).map_err(|err| {
+                anyhow::anyhow!(
+                    "could not place metrics socket at {}: {err}",
+                    path.display()
+                )
+            })?;
+            Ok((listener, id))
+        })();
+        if bind_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_sock);
+        }
+        let _ = std::fs::remove_dir(&dir);
+        return bind_res;
+    }
+
+    // Fallback when `parent` is near the OS `sun_path` limit: remove stale socket, bind directly.
+    if had_stale_socket {
+        std::fs::remove_file(path).map_err(|err| {
+            anyhow::anyhow!(
+                "could not remove stale metrics socket {}: {err}",
+                path.display()
+            )
+        })?;
+    }
+    let listener = tokio::net::UnixListener::bind(path).map_err(|err| {
+        anyhow::anyhow!("could not bind metrics socket {}: {err}", path.display())
+    })?;
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        let _ = std::fs::remove_file(path);
+        anyhow::anyhow!("could not stat metrics socket {}: {err}", path.display())
+    })?;
+    if !meta.file_type().is_socket() {
+        drop(listener);
+        anyhow::bail!(
+            "metrics socket path {} changed to non-socket during bind",
+            path.display()
+        );
+    }
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+        anyhow::bail!(
+            "could not set 0600 permissions on metrics socket {}: {err}",
+            path.display()
+        );
+    }
+    Ok((listener, (meta.dev(), meta.ino())))
+}
+
+/// Removes a Unix domain socket created for `metrics_addr` if it is still a socket
+/// (and matches `expected_id` when provided).
+#[cfg(unix)]
+pub fn cleanup_unix_metrics_socket(
+    path: &std::path::Path,
+    expected_id: Option<UnixSocketIdentity>,
+) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+        && expected_id.is_none_or(|id| (meta.dev(), meta.ino()) == id)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Serves minimal HTTP/1.1 `/metrics`, `/metrics?format=json`, and `/healthz` endpoints
+/// over a Unix domain socket listener until `stop` is cancelled.
+#[cfg(unix)]
+pub async fn serve_unix_metrics_listener_arc(
+    listener: Arc<tokio::net::UnixListener>,
+    stop: CancellationToken,
+) {
+    serve_unix_metrics_listener_with(listener, stop, global()).await;
+}
+
+#[cfg(unix)]
+async fn serve_unix_metrics_listener_with(
+    listener: Arc<tokio::net::UnixListener>,
+    stop: CancellationToken,
+    metrics: &'static Metrics,
+) {
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
+    loop {
+        let stream = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            }
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(SCRAPE_TIMEOUT, handle_scrape(stream, metrics)).await;
+        });
+    }
+}
+
 async fn serve_metrics_listener_with(
     listener: Arc<TcpListener>,
     stop: CancellationToken,
@@ -782,7 +1024,10 @@ async fn serve_metrics_listener_with(
     }
 }
 
-async fn handle_scrape(mut stream: TcpStream, metrics: &'static Metrics) {
+async fn handle_scrape<S>(mut stream: S, metrics: &'static Metrics)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut buf = [0u8; MAX_SCRAPE_REQUEST_BYTES];
     let mut len = 0usize;
     let header_end = loop {
@@ -1011,14 +1256,17 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     }
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
+async fn write_http_response<S>(
+    stream: &mut S,
     status: &str,
     content_type: &str,
     extra_headers: &str,
     body: &[u8],
     head_only: bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let header = format!(
         "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
@@ -1067,6 +1315,8 @@ fn process_open_fds() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpStream;
+
     use super::*;
 
     #[test]

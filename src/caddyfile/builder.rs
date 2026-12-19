@@ -417,14 +417,40 @@ impl Builder {
             "metrics_addr" => {
                 no_children(directive)?;
                 one_arg(directive)?;
-                let addr = parse_listen(args[0], &directive.args[0])?;
-                if addr.port() == 0 {
-                    return Err(at(
-                        &directive.args[0],
-                        "metrics_addr port must be in 1..65535",
-                    ));
+                if args[0].starts_with("unix:") || args[0].starts_with("unix/") {
+                    let parsed: crate::config::MetricsAddr = args[0]
+                        .parse()
+                        .map_err(|err| at(&directive.args[0], format!("{err}")))?;
+                    #[cfg(unix)]
+                    let parsed = match parsed {
+                        crate::config::MetricsAddr::Unix(path) => {
+                            let resolved = if path.is_absolute() {
+                                path
+                            } else if let Some(parent) = directive.args[0]
+                                .source
+                                .as_deref()
+                                .and_then(|source| source.parent())
+                                && !parent.as_os_str().is_empty()
+                            {
+                                parent.join(path)
+                            } else {
+                                path
+                            };
+                            crate::config::MetricsAddr::Unix(resolved)
+                        }
+                        other => other,
+                    };
+                    self.config.metrics_addr = Some(parsed);
+                } else {
+                    let addr = parse_listen(args[0], &directive.args[0])?;
+                    if addr.port() == 0 {
+                        return Err(at(
+                            &directive.args[0],
+                            "metrics_addr port must be in 1..65535",
+                        ));
+                    }
+                    self.config.metrics_addr = Some(crate::config::MetricsAddr::Tcp(addr));
                 }
-                self.config.metrics_addr = Some(addr);
             }
             "access_log" => {
                 no_children(directive)?;

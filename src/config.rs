@@ -1,15 +1,111 @@
 use std::{
     collections::BTreeMap,
-    env,
+    env, fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
+    str::FromStr,
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cloudflare::CloudflareConfig;
+
+/// Address for the local metrics/health HTTP listener (`metrics_addr`).
+///
+/// Accepts either a TCP socket address (e.g. `127.0.0.1:9100`) or a Unix domain
+/// socket path (e.g. `unix:///etc/raddy/metrics.sock`, `unix//etc/raddy/metrics.sock`,
+/// `unix:/etc/raddy/metrics.sock`, or `unix/metrics.sock`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MetricsAddr {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl MetricsAddr {
+    pub fn tcp(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Tcp(addr) => Some(*addr),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn unix_path(&self) -> Option<&Path> {
+        match self {
+            Self::Tcp(_) => None,
+            Self::Unix(path) => Some(path.as_path()),
+        }
+    }
+}
+
+impl From<SocketAddr> for MetricsAddr {
+    fn from(addr: SocketAddr) -> Self {
+        Self::Tcp(addr)
+    }
+}
+
+impl fmt::Display for MetricsAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(addr) => write!(f, "{addr}"),
+            #[cfg(unix)]
+            Self::Unix(path) => {
+                if path.is_absolute() {
+                    write!(f, "unix://{}", path.display())
+                } else {
+                    write!(f, "unix/{}", path.display())
+                }
+            }
+        }
+    }
+}
+
+impl FromStr for MetricsAddr {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        if let Some(path) = parse_unix_socket_path(trimmed) {
+            validate_unix_socket_path_for(path, trimmed, "metrics_addr")?;
+            #[cfg(unix)]
+            {
+                return Ok(Self::Unix(PathBuf::from(path)));
+            }
+            #[cfg(not(unix))]
+            {
+                bail!(
+                    "Unix domain socket metrics_addr is only supported on Unix platforms: {trimmed:?}"
+                );
+            }
+        }
+        if trimmed.starts_with("unix:") || trimmed.starts_with("unix/") {
+            bail!(
+                "invalid Unix domain socket metrics_addr {trimmed:?}; expected unix:///abs/path.sock, unix//abs/path.sock, or unix/rel/path.sock"
+            );
+        }
+        let addr = trimmed
+            .parse::<SocketAddr>()
+            .with_context(|| format!("invalid metrics_addr {trimmed:?}"))?;
+        Ok(Self::Tcp(addr))
+    }
+}
+
+impl Serialize for MetricsAddr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for MetricsAddr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -598,7 +694,7 @@ pub struct Config {
     #[serde(default)]
     pub max_connections_per_ip: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metrics_addr: Option<SocketAddr>,
+    pub metrics_addr: Option<MetricsAddr>,
     #[serde(default)]
     pub access_log: AccessLogMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1699,6 +1795,10 @@ impl Config {
         if let Some(upgrade_binary) = &mut self.upgrade_binary {
             resolve_one(upgrade_binary, base_dir);
         }
+        #[cfg(unix)]
+        if let Some(MetricsAddr::Unix(path)) = &mut self.metrics_addr {
+            resolve_one(path, base_dir);
+        }
         for stream in &mut self.streams {
             for pair in &mut stream.certificates {
                 resolve_one(&mut pair.certificate_file, base_dir);
@@ -2527,24 +2627,33 @@ impl Config {
                 stream.mode == StreamMode::TlsTerminate,
             ));
         }
-        if let Some(metrics_addr) = self.metrics_addr {
-            let port = metrics_addr.port();
-            if port == 0 {
-                bail!("metrics_addr port must be in 1..65535");
-            }
-            if (!self.sites.is_empty()
-                && port == self.http_addr.port()
-                && ips_overlap(metrics_addr.ip(), self.http_addr.ip()))
-                || by_port.get(&port).is_some_and(|addrs| {
-                    addrs.iter().any(|a| ips_overlap(metrics_addr.ip(), a.ip()))
-                })
-                || streams.get(&port).is_some_and(|entries| {
-                    entries
-                        .iter()
-                        .any(|(a, _, _, _)| ips_overlap(metrics_addr.ip(), a.ip()))
-                })
-            {
-                bail!("metrics_addr conflicts with another listener on TCP port {port}");
+        if let Some(metrics_addr) = &self.metrics_addr {
+            match metrics_addr {
+                MetricsAddr::Tcp(metrics_addr) => {
+                    let port = metrics_addr.port();
+                    if port == 0 {
+                        bail!("metrics_addr port must be in 1..65535");
+                    }
+                    if (!self.sites.is_empty()
+                        && port == self.http_addr.port()
+                        && ips_overlap(metrics_addr.ip(), self.http_addr.ip()))
+                        || by_port.get(&port).is_some_and(|addrs| {
+                            addrs.iter().any(|a| ips_overlap(metrics_addr.ip(), a.ip()))
+                        })
+                        || streams.get(&port).is_some_and(|entries| {
+                            entries
+                                .iter()
+                                .any(|(a, _, _, _)| ips_overlap(metrics_addr.ip(), a.ip()))
+                        })
+                    {
+                        bail!("metrics_addr conflicts with another listener on TCP port {port}");
+                    }
+                }
+                #[cfg(unix)]
+                MetricsAddr::Unix(path) => {
+                    let raw = path.to_string_lossy();
+                    validate_unix_socket_path_for(&raw, &metrics_addr.to_string(), "metrics_addr")?;
+                }
             }
         }
         Ok(())
@@ -2735,19 +2844,40 @@ pub fn parse_http_unix_upstream(s: &str) -> Option<(bool, &str)> {
     parse_unix_socket_path(s).map(|path| (false, path))
 }
 
+#[cfg(unix)]
+pub(crate) fn unix_sun_path_max_len() -> usize {
+    // SAFETY: zeroed `sockaddr_un` is used strictly to query the platform `sun_path` buffer size.
+    let sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    std::mem::size_of_val(&sun.sun_path).saturating_sub(1)
+}
+
 fn validate_unix_socket_path(path: &str, raw: &str) -> Result<()> {
+    validate_unix_socket_path_for(path, raw, "upstream")
+}
+
+fn validate_unix_socket_path_for(path: &str, raw: &str, kind: &str) -> Result<()> {
     #[cfg(not(unix))]
     {
         let _ = path;
-        bail!("Unix domain socket upstreams are only supported on Unix platforms: {raw:?}");
+        bail!("Unix domain socket {kind} is only supported on Unix platforms: {raw:?}");
     }
     #[cfg(unix)]
     {
-        if path.is_empty() || path.ends_with('/') {
-            bail!("Unix domain socket upstream requires a non-empty socket path: {raw:?}");
+        if path.is_empty()
+            || path.ends_with('/')
+            || matches!(path.rsplit('/').next(), None | Some("" | "." | ".."))
+        {
+            bail!("Unix domain socket {kind} requires a non-empty socket file path: {raw:?}");
         }
         if path.contains('\0') {
-            bail!("Unix domain socket path must not contain NUL bytes: {raw:?}");
+            bail!("Unix domain socket {kind} path must not contain NUL bytes: {raw:?}");
+        }
+        let max_len = unix_sun_path_max_len();
+        if path.len() > max_len {
+            bail!(
+                "Unix domain socket {kind} path exceeds {max_len} bytes ({} bytes): {raw:?}",
+                path.len()
+            );
         }
         Ok(())
     }
@@ -3799,6 +3929,56 @@ mod tests {
             decoded.metrics_addr,
             Some("127.0.0.1:9100".parse().unwrap())
         );
+        #[cfg(unix)]
+        {
+            for (raw, expected) in [
+                ("unix:///etc/raddy/metrics.sock", "/etc/raddy/metrics.sock"),
+                ("unix//etc/raddy/metrics.sock", "/etc/raddy/metrics.sock"),
+                ("unix:/etc/raddy/metrics.sock", "/etc/raddy/metrics.sock"),
+                ("unix/metrics.sock", "metrics.sock"),
+            ] {
+                let parsed: MetricsAddr = raw.parse().unwrap();
+                assert_eq!(parsed, MetricsAddr::Unix(PathBuf::from(expected)));
+                let json = serde_json::to_string(&parsed).unwrap();
+                let round_tripped: MetricsAddr = serde_json::from_str(&json).unwrap();
+                assert_eq!(round_tripped, parsed);
+            }
+            for bad in [
+                "unix://host/metrics.sock",
+                "unix/",
+                "unix///",
+                "unix:///tmp/",
+                "unix:///tmp/.",
+                "unix:///tmp/..",
+                "unix//bad\0.sock",
+            ] {
+                let err = bad.parse::<MetricsAddr>().unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("metrics_addr"),
+                    "error for {bad:?} should mention metrics_addr, got {err:#}"
+                );
+            }
+            let too_long = format!("unix:///tmp/{}.sock", "a".repeat(120));
+            assert!(
+                too_long.parse::<MetricsAddr>().is_err(),
+                "must reject overlong sun_path"
+            );
+            let mut rel_cfg = Config {
+                metrics_addr: Some(MetricsAddr::Unix(PathBuf::from("metrics.sock"))),
+                ..Config::default()
+            };
+            rel_cfg.resolve_ip_set_paths(Path::new("/etc/raddy"));
+            assert_eq!(
+                rel_cfg.metrics_addr,
+                Some(MetricsAddr::Unix(PathBuf::from("/etc/raddy/metrics.sock")))
+            );
+            let bad_unix_cfg = Config {
+                metrics_addr: Some(MetricsAddr::Unix(PathBuf::from("/tmp/"))),
+                sites: vec![site(8080, false)],
+                ..Config::default()
+            };
+            assert!(bad_unix_cfg.validate().is_err());
+        }
         assert_eq!(decoded.max_connections_per_ip, 64);
         assert_eq!(decoded.access_log, AccessLogMode::Stdout);
         assert_eq!(decoded.sites[0].proxy.fail_duration_secs, Some(15));

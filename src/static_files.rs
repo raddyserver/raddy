@@ -1429,6 +1429,14 @@ fn map_open_error(error: io::Error) -> StaticError {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => StaticError::NotFound,
         io::ErrorKind::PermissionDenied => StaticError::Forbidden,
         _ if error.raw_os_error() == Some(libc::ELOOP) => StaticError::Forbidden,
+        #[cfg(unix)]
+        _ if matches!(
+            error.raw_os_error(),
+            Some(libc::ENXIO) | Some(libc::EOPNOTSUPP)
+        ) =>
+        {
+            StaticError::NotFound
+        }
         _ => error.into(),
     }
 }
@@ -1465,6 +1473,23 @@ impl ProtectedPaths {
                         .chain(std::iter::once(&pair.private_key_file))
                 })
             }))
+            .chain({
+                #[cfg(unix)]
+                {
+                    config
+                        .metrics_addr
+                        .as_ref()
+                        .and_then(|addr| match addr {
+                            crate::config::MetricsAddr::Unix(path) => Some(path),
+                            crate::config::MetricsAddr::Tcp(_) => None,
+                        })
+                        .into_iter()
+                }
+                #[cfg(not(unix))]
+                {
+                    std::iter::empty()
+                }
+            })
         {
             if let Ok(canonical) = canonicalize_best_effort(path) {
                 #[cfg(unix)]
