@@ -343,9 +343,7 @@ async fn run_server(
                             Ok((new_ut, new_ud)) => {
                                 upgrade_timeout = new_ut;
                                 upgrade_drain_timeout = new_ud;
-                                raddy::metrics::global()
-                                    .total_reloads_ok
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                raddy::metrics::global().record_reload_ok();
                                 tracing::info!(config = %path.display(), "configuration reloaded");
                             }
                             Err(error) => {

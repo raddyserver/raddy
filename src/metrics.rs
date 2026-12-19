@@ -101,6 +101,7 @@ pub struct Metrics {
     core_health_states: RwLock<Vec<(String, Arc<std::sync::atomic::AtomicBool>)>>,
     extra_prom_renderers: RwLock<Vec<ExtraMetricsRenderer>>,
     started_at: Instant,
+    last_reload_offset_secs: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -147,6 +148,7 @@ impl Metrics {
             core_health_states: RwLock::new(Vec::new()),
             extra_prom_renderers: RwLock::new(Vec::new()),
             started_at: Instant::now(),
+            last_reload_offset_secs: AtomicU64::new(0),
         }
     }
 
@@ -282,9 +284,23 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a successful config reload and resets the time-since-reload counter.
+    #[inline]
+    pub fn record_reload_ok(&self) {
+        self.total_reloads_ok.fetch_add(1, Ordering::Relaxed);
+        self.last_reload_offset_secs
+            .store(self.started_at.elapsed().as_secs(), Ordering::Relaxed);
+    }
+
     /// Seconds elapsed since this metrics instance was created.
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+
+    /// Seconds elapsed since startup or the most recent successful config reload (`SIGUSR1`).
+    pub fn since_reload_secs(&self) -> u64 {
+        self.uptime_secs()
+            .saturating_sub(self.last_reload_offset_secs.load(Ordering::Relaxed))
     }
 
     /// Renders all metrics in Prometheus text exposition format (`version=0.0.4`).
@@ -319,6 +335,7 @@ impl Metrics {
         let reloads_ok = self.total_reloads_ok.load(Ordering::Relaxed);
         let reloads_err = self.total_reloads_err.load(Ordering::Relaxed);
         let uptime = self.uptime_secs();
+        let since_reload = self.since_reload_secs();
         let open_fds = process_open_fds();
         let certs = self.cert_expiries();
 
@@ -329,6 +346,12 @@ impl Metrics {
         );
         let _ = writeln!(out, "# TYPE raddy_uptime_seconds gauge");
         let _ = writeln!(out, "raddy_uptime_seconds {uptime}");
+        let _ = writeln!(
+            out,
+            "# HELP raddy_uptime_since_reload_seconds Seconds since process start or last successful config reload."
+        );
+        let _ = writeln!(out, "# TYPE raddy_uptime_since_reload_seconds gauge");
+        let _ = writeln!(out, "raddy_uptime_since_reload_seconds {since_reload}");
 
         if let Some(fds) = open_fds {
             let _ = writeln!(
@@ -666,6 +689,7 @@ impl Metrics {
             .collect();
         let value = serde_json::json!({
             "uptime_seconds": self.uptime_secs(),
+            "since_reload_seconds": self.since_reload_secs(),
             "open_fds": process_open_fds(),
             "active_connections": {
                 "http": self.active_http_conns.load(Ordering::Relaxed).max(0),
@@ -1160,6 +1184,7 @@ mod tests {
         assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(prom.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
         assert!(prom.contains("raddy_uptime_seconds "));
+        assert!(prom.contains("raddy_uptime_since_reload_seconds "));
 
         let json = fetch(
             addr,
@@ -1171,6 +1196,7 @@ mod tests {
         let (_, body) = json.split_once("\r\n\r\n").unwrap();
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
         assert!(parsed["uptime_seconds"].is_u64());
+        assert!(parsed["since_reload_seconds"].is_u64());
 
         let health = fetch(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -1203,5 +1229,22 @@ mod tests {
 
         stop.cancel();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn since_reload_resets_on_record_reload_ok() {
+        let mut metrics = Metrics::new();
+        metrics.started_at = Instant::now() - Duration::from_secs(120);
+        assert!(metrics.uptime_secs() >= 120);
+        assert_eq!(metrics.since_reload_secs(), metrics.uptime_secs());
+
+        metrics.record_reload_ok();
+        assert_eq!(metrics.total_reloads_ok.load(Ordering::Relaxed), 1);
+        assert!(metrics.since_reload_secs() <= 1);
+        assert!(metrics.uptime_secs() >= 120);
+
+        let parsed: serde_json::Value = serde_json::from_str(&metrics.render_json()).unwrap();
+        assert!(parsed["uptime_seconds"].as_u64().unwrap() >= 120);
+        assert!(parsed["since_reload_seconds"].as_u64().unwrap() <= 1);
     }
 }
