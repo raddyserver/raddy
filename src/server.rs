@@ -1008,6 +1008,11 @@ impl HostRoutes {
             if !self.wildcard.contains_key(suffix) {
                 self.wildcard.insert(suffix.to_owned(), index);
             }
+        } else if let Ok(std::net::IpAddr::V6(v6)) =
+            pattern.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+        {
+            self.exact.entry(format!("[{v6}]")).or_insert(index);
+            self.exact.entry(v6.to_string()).or_insert(index);
         } else {
             self.exact.entry(pattern).or_insert(index);
         }
@@ -5697,14 +5702,28 @@ impl Server {
         Vec<(SocketAddr, Arc<Self>, HttpTlsAcceptor)>,
         Option<Arc<CertificateStore>>,
     )> {
+        self.prepare_tls_endpoints_with_pki(cloudflare, None, stop)
+            .await
+    }
+
+    pub(crate) async fn prepare_tls_endpoints_with_pki(
+        self: &Arc<Self>,
+        cloudflare: Option<Arc<crate::cloudflare::Cloudflare>>,
+        local_pki: Option<Arc<crate::local_pki::LocalPki>>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<(
+        Vec<(SocketAddr, Arc<Self>, HttpTlsAcceptor)>,
+        Option<Arc<CertificateStore>>,
+    )> {
         let addresses = self.config.https_listeners();
         if addresses.is_empty() {
             return Ok((Vec::new(), None));
         }
-        let store = CertificateStore::with_challenges(
+        let store = CertificateStore::with_challenges_and_pki(
             self.config.clone(),
             cloudflare,
             self.http_challenges.clone(),
+            local_pki,
         );
         store.provision(Some(stop)).await?;
         let mut endpoints = Vec::with_capacity(addresses.len());

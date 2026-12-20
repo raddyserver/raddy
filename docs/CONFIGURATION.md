@@ -35,7 +35,7 @@ Save `compose.yaml` next to your `Raddyfile`:
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.13
+    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.14
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -55,7 +55,7 @@ volumes:
   raddy-data:
 ```
 
-Prebuilt images are published for `linux/amd64` and `linux/arm64` under `ghcr.io/raddyserver/raddy:v0.6.0-rc.13` (and `:latest` tracks the newest stable release). Images can also be loaded from the release archives with `docker load`. To build from a checkout instead, replace `image:` with `build: .` and run `docker compose build`.
+Prebuilt images are published for `linux/amd64` and `linux/arm64` under `ghcr.io/raddyserver/raddy:v0.6.0-rc.14` (and `:latest` tracks the newest stable release). Images can also be loaded from the release archives with `docker load`. To build from a checkout instead, replace `image:` with `build: .` and run `docker compose build`.
 
 With host networking, omit `ports:`. Raddy binds directly on the host: make sure the ports are free and restrict access to internal listeners with `bind` or a firewall. An upstream such as `127.0.0.1:10001` reaches a service (such as Xray) running on the same Linux host. The mounted configuration and any mounted certificates must be readable by UID `10001`.
 
@@ -74,7 +74,7 @@ A named HTTPS site without PEM files or a Cloudflare token uses **ACME HTTP-01**
 - **`tls_session_tickets on | off` (default `on`):** Set `off` to disable TLS 1.3 `NewSessionTicket` messages and TLS 1.2 session resumption (matching `nginx` `ssl_session_tickets off`).
 - **`tls_alpn_mode strict | nginx | permissive` (default `strict`):** Both `strict` and `nginx` send a fatal `no_application_protocol` alert on unknown ALPN lists and succeed when the client sends no ALPN (matching nginx 1.21.4+); `nginx` additionally accepts `http/1.0` and `http/0.9`. Set `permissive` to accept unknown ALPN lists without an alert and fall back to HTTP/1.1.
 - **HTTP/1 parity & timeouts:** `http1_profile default | nginx`, `server_header <value|off>`, `client_header_timeout <dur|off>`, `keepalive_timeout <dur|off>`, and `h2c_retry_stale_get on | off` (global and per-`reverse_proxy`).
-- **Catchall TLS fallback (`https://*` / `https://*:443`):** Adding a `*` HTTPS site with a PEM certificate (`tls cert.pem key.pem`) serves that certificate and response (including `handle_errors 400` for missing/malformed `Host`) for any unknown SNI or SNI-less connection on the listener—matching `nginx` `default_server`—while still letting exact/wildcard Layer 4 TLS passthrough routes on the same port take precedence.
+- **Catchall TLS fallback (`https://*` / `https://*:443` / `:8443`):** Adding a `*` HTTPS site with a PEM certificate (`tls cert.pem key.pem`) or `tls internal` serves HTTPS for any unknown SNI or SNI-less connection on the listener—matching `nginx` `default_server`—while still letting exact/wildcard Layer 4 TLS passthrough routes on the same port take precedence. With `tls internal`, catchall/hostless sites automatically mint per-SNI leaf certificates on demand.
 - **Global `tcp_keepalive`, `log_level`, `blocking_telemetry`, and `SIGUSR2` upgrades:**
   - `tcp_keepalive off | <idle> [<interval> [<retries>]]` (default `60s 15s 4`, e.g., `tcp_keepalive 300s 30s 4`) across client and upstream TCP sockets.
   - `log_level <trace|debug|info|warn|error|filter>` accepts full `EnvFilter` expressions (e.g., `raddy=debug,hyper=warn`), applied when `RUST_LOG` is unset and reloadable on `SIGUSR1`.
@@ -145,6 +145,52 @@ app.example.se, *.app.example.se {
 
 In JSON, configure top-level `"hostup": {"api_token": "...", "api_token_env": "HOSTUP_API_KEY"}`, optional `"default_dns_provider": "hostup"`, and per-site `"dns_provider": "hostup" | "cloudflare"`.
 
+### Internal CA (`tls internal`)
+
+For local development, private LAN/VPN endpoints, IP-only nodes, or internal microservices without public DNS or ACME, set **`tls internal`** (or `tls internal { on_demand }` / `tls { issuer internal; on_demand }`):
+
+```caddyfile
+# Named domains, wildcards, and mixed HTTP + HTTPS site blocks:
+example.local, *.example.local {
+    tls internal
+    reverse_proxy http://127.0.0.1:8080
+}
+
+http://localhost, https://localhost {
+    tls internal
+    respond "Hello from local HTTPS"
+}
+
+# IPv4 / IPv6 literals (no SNI required):
+https://127.0.0.1:8443, https://[::1]:8443 {
+    tls internal
+    respond "IP literal TLS"
+}
+
+# Catchall / hostless HTTPS (automatic per-SNI on-demand minting + IP fallback):
+:9443 {
+    tls internal
+    respond "On-demand internal TLS"
+}
+
+# Layer 4 TLS termination (`tls://`, `tcp://`, or `layer4`):
+tls://l4.example.local:10443 {
+    tls internal
+    tls_alpn h2 http/1.1
+    proxy 127.0.0.1:9000
+}
+```
+
+In JSON, set `"tls_internal": true` (alias `"internal": true`) and optional `"tls_on_demand": true` (alias `"on_demand": true`) on any HTTPS entry in `"sites"` or `"type": "tls_terminate"` entry in `"streams"`.
+
+- **2-tier ECDSA P-256 Local PKI:** Raddy maintains a 10-year Root CA (`Raddy Local Authority - ECC Root`) and a 60-day auto-rotated Intermediate CA (`Raddy Local Authority - ECC Intermediate`), serving full `leaf + intermediate` chains (`BasicConstraints: CA:FALSE`, `DigitalSignature`, `ServerAuth`, `SanType::IpAddress` for IPs, `SanType::DnsName` for hosts/wildcards).
+- **Storage & offline validation:** Persisted under `<data_dir>/pki/local/{root.crt,root.key,intermediate.crt,intermediate.key}` (`0644` certificates, `0600` private keys), resolving `<data_dir>` from `RADDY_DATA_DIR`, explicit `data_dir`, `$STATE_DIRECTORY` / `/var/lib/raddy` (systemd), `/data` (Docker), or `~/.local/share/raddy`. `raddy validate` runs completely offline with zero filesystem writes, and `raddy run` automatically falls back to an in-memory ephemeral CA if storage is read-only. Raddy logs the `root.crt` path at `INFO` when `tls internal` activates.
+- **On-demand SNI, reloads & observability:** Catchall (`https://*`, `:8443`, `tcp://:port { tls internal }`) and `tls internal { on_demand }` listeners mint per-SNI leaf certificates on the fly in a bounded `1,024`-entry LRU cache (serving a `localhost` / `127.0.0.1` / `::1` fallback leaf when no SNI is sent). `SIGUSR1` reloads preserve the Root/Intermediate CA and valid cached leaves, background tasks renew leaves and the Intermediate CA before expiry, `/metrics` exports `raddy_cert_expiry_seconds`, and `file_server` blocks webroot access to `<data_dir>/pki/local`.
+- **Trusting `root.crt`:**
+  - **curl:** `curl --cacert /var/lib/raddy/pki/local/root.crt https://example.local/`
+  - **Debian / Ubuntu:** `sudo cp /var/lib/raddy/pki/local/root.crt /usr/local/share/ca-certificates/raddy-local-root.crt && sudo update-ca-certificates`
+  - **macOS:** `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/.local/share/raddy/pki/local/root.crt`
+
 ## Routing, TLS passthrough, and PROXY protocol
 
 **WebSocket handling:** `reverse_proxy http://...` (and `unix//...`) supports HTTP/1.1 WebSocket upgrades (`wss://` behind Raddy TLS termination) with no extra directives. After `101 Switching Protocols`, an upgraded connection has **no idle timeout** and uses a zero-heap-when-idle relay (`WsRelay`). Once Raddy reads EOF from either peer, the other direction has up to **10 seconds** of half-close grace to finish draining before both sockets close. This does not change TCP or TLS passthrough or the `stream_idle_timeout` setting.
@@ -171,7 +217,7 @@ tcp://:443 {
 
 Configure Cloudflare DNS-01 or existing PEM files for the wildcard HTTPS site. Without a `tls` directive inside the block, `tls://` inspects ClientHello for SNI and forwards the original TLS bytes end-to-end without terminating TLS (suitable for Xray REALITY and other mTLS/passthrough backends).
 
-**Layer 4 TLS termination (`tls_terminate`):** Add one or more `tls <cert.pem> <key.pem>` directives (and optional `tls_alpn <proto...>`) inside `tcp://:port`, `tls://host:port`, or `layer4` routes (JSON: `"type": "tls_terminate"`, `"certificates"`, `"alpn"`) to terminate TLS at Layer 4 and forward decrypted raw TCP bytes (with optional `proxy_protocol v1|v2`) to TCP or Unix-socket upstreams—analogous to nginx `stream { listen 443 ssl; proxy_pass ...; }`. Supports multi-certificate SAN/wildcard selection and shares port `:443` cleanly alongside `https://` sites and `tls://` passthrough routes.
+**Layer 4 TLS termination (`tls_terminate`):** Add `tls internal` or one or more `tls <cert.pem> <key.pem>` directives (and optional `tls_alpn <proto...>`) inside `tcp://:port`, `tls://host:port`, or `layer4` routes (JSON: `"type": "tls_terminate"`, `"tls_internal": true` or `"certificates"`, `"tls_alpn"`) to terminate TLS at Layer 4 and forward decrypted raw TCP bytes (with optional `proxy_protocol v1|v2`) to TCP or Unix-socket upstreams—analogous to nginx `stream { listen 443 ssl; proxy_pass ...; }`. Supports multi-certificate SAN/wildcard selection, on-demand `tls internal` SNI minting, and shares port `:443` cleanly alongside `https://` sites and `tls://` passthrough routes.
 
 Inside `proxy` (in `tls://`, `tcp://`, and `layer4`), multiple upstreams can be listed inline (`proxy addr1 addr2`) or inside a block with `to` / `upstream` directives (`proxy { to addr1 addr2 }` or repeated `to` lines). L4 upstreams use round-robin balancing with automatic failover to the next backend on connect error, a TTL-respecting DNS cache for hostname upstreams, and TCP `SO_KEEPALIVE` (`60s` idle / `15s` interval / `4` retries on Linux/macOS) on client and upstream sockets. `idle_timeout` defaults to `300s` (`5m`) and accepts `off` / `0s` (`idle_timeout_secs: 0` in JSON, also accepted by global `stream_idle_timeout`) to disable the L4 idle timer for long-lived quiet tunnels while relying on TCP keepalive to clean up half-open peers. `max_handshake_bytes` defaults to `16384` and can be raised up to `65536` for large post-quantum ClientHello handshakes.
 

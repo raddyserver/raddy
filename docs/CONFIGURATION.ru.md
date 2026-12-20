@@ -47,14 +47,14 @@ two.example.com {
 
 ## Docker
 
-Готовые образы публикуются для `linux/amd64` и `linux/arm64` под тегом `ghcr.io/raddyserver/raddy:v0.6.0-rc.13` (тег `:latest` указывает на последний стабильный релиз). Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
+Готовые образы публикуются для `linux/amd64` и `linux/arm64` под тегом `ghcr.io/raddyserver/raddy:v0.6.0-rc.14` (тег `:latest` указывает на последний стабильный релиз). Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
 
 ```sh
 docker build -t raddy:local .
 docker run --rm --name raddy -p 80:80 -p 443:443 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
   --mount type=volume,src=raddy-data,dst=/data \
-  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.13
+  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.14
 ```
 
 Перед запуском адаптируйте `Raddyfile`: адреса upstream должны быть доступны из контейнера, а для статики нужно смонтировать каталог. Для дополнительных TCP listener публикуйте соответствующие порты отдельными `-p`. Сертификаты и ACME-аккаунт храните в `/data`; монтируемые конфиг и сертификаты должны быть доступны для чтения UID `10001`. `CF_API_TOKEN` нужен только при использовании Cloudflare и передаётся из окружения хоста.
@@ -72,7 +72,7 @@ docker run --rm --name raddy -p 80:80 -p 443:443 \
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.13
+    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.14
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -156,6 +156,52 @@ app.example.se, *.app.example.se {
 
 В JSON задаются `"hostup": {"api_token": "...", "api_token_env": "HOSTUP_API_KEY"}`, опциональный `"default_dns_provider": "hostup"` и `"dns_provider": "hostup" | "cloudflare"` в объекте сайта.
 
+### Локальный CA (`tls internal`)
+
+Для локальной разработки, приватных LAN/VPN-узлов, IP-адресов без домена и внутренних сервисов без публичного DNS или ACME укажите **`tls internal`** (либо `tls internal { on_demand }` / `tls { issuer internal; on_demand }`):
+
+```caddyfile
+# Домены, wildcard и смешанные блоки HTTP + HTTPS:
+example.local, *.example.local {
+    tls internal
+    reverse_proxy http://127.0.0.1:8080
+}
+
+http://localhost, https://localhost {
+    tls internal
+    respond "Hello from local HTTPS"
+}
+
+# IPv4 / IPv6-адреса (работают без SNI):
+https://127.0.0.1:8443, https://[::1]:8443 {
+    tls internal
+    respond "IP literal TLS"
+}
+
+# Catchall / порт без хоста (автоматический выпуск по SNI на лету + IP fallback):
+:9443 {
+    tls internal
+    respond "On-demand internal TLS"
+}
+
+# Layer 4 TLS-терминация (`tls://`, `tcp://` или `layer4`):
+tls://l4.example.local:10443 {
+    tls internal
+    tls_alpn h2 http/1.1
+    proxy 127.0.0.1:9000
+}
+```
+
+В JSON укажите `"tls_internal": true` (или `"internal": true`) и опционально `"tls_on_demand": true` (или `"on_demand": true`) в объекте сайта `"sites"` либо в `"streams"` с `"type": "tls_terminate"`.
+
+- **Двухъярусный локальный ECDSA P-256 PKI:** Raddy создаёт 10-летний корневой CA (`Raddy Local Authority - ECC Root`) и 60-дневный промежуточный CA (`Raddy Local Authority - ECC Intermediate`) с автообновлением, отдавая полную цепочку `leaf + intermediate` (`BasicConstraints: CA:FALSE`, `DigitalSignature`, `ServerAuth`, `SanType::IpAddress` для IP и `SanType::DnsName` для доменов/wildcard).
+- **Хранение и офлайн-проверка:** файлы сохраняются в `<data_dir>/pki/local/{root.crt,root.key,intermediate.crt,intermediate.key}` (`0644` сертификаты, `0600` приватные ключи); `<data_dir>` определяется по приоритету `RADDY_DATA_DIR`, явный `data_dir`, `$STATE_DIRECTORY` / `/var/lib/raddy` (systemd), `/data` (Docker) или `~/.local/share/raddy`. `raddy validate` всегда работает полностью офлайн без записи на диск, а при read-only ФС `raddy run` автоматически переключается на in-memory CA. При активации `tls internal` путь к `root.crt` выводится в `INFO`-лог.
+- **On-demand SNI, reload и метрики:** для catchall (`https://*`, `:8443`, `tcp://:port { tls internal }`) и `tls internal { on_demand }` листовые сертификаты выпускаются на лету в ограниченном LRU-кэше на `1 024` записи (при подключении по IP без SNI отдаётся fallback-сертификат на `localhost` / `127.0.0.1` / `::1`). Перезагрузка по `SIGUSR1` сохраняет Root/Intermediate CA и кэш листьев, фоновая задача продлевает сертификаты до истечения срока, `/metrics` экспортирует `raddy_cert_expiry_seconds`, а `file_server` блокирует доступ к `<data_dir>/pki/local` внутри webroot.
+- **Доверие к `root.crt`:**
+  - **curl:** `curl --cacert /var/lib/raddy/pki/local/root.crt https://example.local/`
+  - **Debian / Ubuntu:** `sudo cp /var/lib/raddy/pki/local/root.crt /usr/local/share/ca-certificates/raddy-local-root.crt && sudo update-ca-certificates`
+  - **macOS:** `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/.local/share/raddy/pki/local/root.crt`
+
 Минимальная конфигурация для HTTP без Cloudflare:
 
 ```json
@@ -186,9 +232,10 @@ app.example.se, *.app.example.se {
   - `root`: каталог статики; по умолчанию ищутся `index.html`, `index.htm`.
   - `index`: собственный приоритет index-файлов.
   - `tls`: включить TLS, по умолчанию `true`.
+  - `tls_internal` (`internal`): использовать встроенный двухъярусный локальный CA (`tls internal`) вместо ACME или внешних PEM-файлов; опционально `tls_on_demand` (`on_demand`) включает выпуск по SNI на лету.
   - `certificate_file`, `private_key_file`: использовать существующие PEM вместо ACME.
 
-`hosts: ["*"]` доступен только при `tls: false`: нельзя выпустить сертификат на произвольный хост. Для автоматического HTTPS нужны открытый порт 80 (HTTP-01) или публичная DNS-зона Cloudflare (DNS-01).
+`hosts: ["*"]` для HTTPS поддерживается с готовыми PEM-сертификатами или с `tls internal` (`"tls_internal": true`); для автоматического ACME необходимо перечислить конкретные доменные имена и иметь открытый порт 80 (HTTP-01) или DNS-зону Cloudflare/HostUp (DNS-01).
 
 ## DNS CLI
 
@@ -236,7 +283,7 @@ tcp://:5432 {
 
 Для TLS все блоки с одним портом объединяются в один listener. Имя до `:port` — только SNI, а не адрес bind. Для TCP `:port` означает `default_bind` (по умолчанию `0.0.0.0`); можно указать `tcp://127.0.0.1:5432`. Для TLS bind задаётся внутри блока: `bind 127.0.0.1`. На общем порту адрес bind должен совпадать, а заданные параметры TLS-инспекции должны совпадать между `tls://` блоками.
 
-`tls://` без вложенной директивы `tls` работает как **passthrough**: Raddy читает ClientHello, выбирает backend и передаёт исходные TLS-байты (подходит для Xray REALITY и других сквозных TLS-бэкендов). Если внутри `tcp://:port`, `tls://host:port` или маршрута `layer4` указать одну или несколько директив `tls <cert.pem> <key.pem>` (и опционально `tls_alpn <proto...>`, JSON: `"type": "tls_terminate"`), включается **Layer 4 TLS-терминация** (аналог nginx `stream { listen 443 ssl; proxy_pass ...; }`) с выбором сертификата по SAN/wildcard и передачей расшифрованного TCP-потока (с опциональным `proxy_protocol v1|v2`) в TCP или Unix-сокет. Приоритет на общем порту: точный SNI, wildcard на одну DNS-метку, затем `tls://*:port`, затем `tcp://`. Внутри каждого уровня SNI маршруты с фильтром IP (`handle remote_ip` / `remote_ip_file`) проверяются в порядке объявления раньше безусловного маршрута. Одинаковый безусловный шаблон одновременно в `tls://` и HTTPS запрещён, но `tls://` маршрут с IP-фильтром может разделять SNI с HTTPS-сайтом: клиенты с несовпадающим IP переходят на HTTPS-терминацию (и используют быстрый путь `HttpsDirect` без `peek`, если ни один passthrough/TCP-маршрут не подходит для их IP). Обычный TCP или полноценный ClientHello без подходящего маршрута попадает в TCP fallback, если он настроен. Невалидный или незавершённый ClientHello не переключается на TCP. Если клиент ничего не отправляет, TCP fallback получает соединение после таймаута распознавания TLS (по умолчанию 10 с); для протоколов, где сервер говорит первым, лучше использовать отдельный порт.
+`tls://` без вложенной директивы `tls` работает как **passthrough**: Raddy читает ClientHello, выбирает backend и передаёт исходные TLS-байты (подходит для Xray REALITY и других сквозных TLS-бэкендов). Если внутри `tcp://:port`, `tls://host:port` или маршрута `layer4` указать `tls internal` либо одну или несколько директив `tls <cert.pem> <key.pem>` (и опционально `tls_alpn <proto...>`, JSON: `"type": "tls_terminate"`, `"tls_internal": true` или `"certificates"`), включается **Layer 4 TLS-терминация** (аналог nginx `stream { listen 443 ssl; proxy_pass ...; }`) с выбором сертификата по SAN/wildcard (или on-demand выпуском по SNI для `tls internal`) и передачей расшифрованного TCP-потока (с опциональным `proxy_protocol v1|v2`) в TCP или Unix-сокет. Приоритет на общем порту: точный SNI, wildcard на одну DNS-метку, затем `tls://*:port`, затем `tcp://`. Внутри каждого уровня SNI маршруты с фильтром IP (`handle remote_ip` / `remote_ip_file`) проверяются в порядке объявления раньше безусловного маршрута. Одинаковый безусловный шаблон одновременно в `tls://` и HTTPS запрещён, но `tls://` маршрут с IP-фильтром может разделять SNI с HTTPS-сайтом: клиенты с несовпадающим IP переходят на HTTPS-терминацию (и используют быстрый путь `HttpsDirect` без `peek`, если ни один passthrough/TCP-маршрут не подходит для их IP). Обычный TCP или полноценный ClientHello без подходящего маршрута попадает в TCP fallback, если он настроен. Невалидный или незавершённый ClientHello не переключается на TCP. Если клиент ничего не отправляет, TCP fallback получает соединение после таймаута распознавания TLS (по умолчанию 10 с); для протоколов, где сервер говорит первым, лучше использовать отдельный порт.
 
 Внутри `proxy` (в `tls://`, `tcp://` и `layer4`) можно перечислять несколько upstream в одной строке (`proxy addr1 addr2`) или внутри блока через `to` / `upstream` (`proxy { to addr1 addr2 }` или несколько строк `to`). Несколько upstream балансируются по round-robin с автоматическим failover на следующий backend при ошибке подключения. Для доменных upstream используется TTL-кэш DNS, а на клиентских и upstream-сокетах включается TCP `SO_KEEPALIVE` (`60s` idle / `15s` interval / `4` повтора на Linux/macOS).
 

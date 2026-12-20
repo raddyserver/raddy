@@ -3462,6 +3462,8 @@ mod tests {
             idle_timeout_secs: 300,
             handshake_timeout_secs: 10,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         };
         let proxy = StreamProxy::new(config);
         for (sni, pattern) in [
@@ -3626,6 +3628,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         });
 
         let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3683,6 +3687,8 @@ mod tests {
             idle_timeout_secs: 1,
             handshake_timeout_secs: 1,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         };
         let result = timeout(
             Duration::from_secs(2),
@@ -4019,6 +4025,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
         assert!(ip_filtered.may_match_ip("198.51.100.5".parse().unwrap()));
@@ -4047,6 +4055,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
         assert!(with_catchall.may_match_ip("203.0.113.5".parse().unwrap()));
@@ -4249,6 +4259,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -4325,6 +4337,8 @@ mod tests {
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 5,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap(),
         );
@@ -4393,6 +4407,8 @@ mod tests {
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 5,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap(),
         );
@@ -4477,6 +4493,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 30,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4561,6 +4579,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -4634,6 +4654,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
         assert_eq!(
@@ -4659,6 +4681,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
         assert_eq!(
@@ -4744,6 +4768,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -4819,6 +4845,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -4953,6 +4981,8 @@ mod tests {
             idle_timeout_secs: 0,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -4992,6 +5022,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 30,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -5082,6 +5114,8 @@ mod tests {
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 5,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap(),
         );
@@ -5199,6 +5233,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -5247,6 +5283,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -5288,6 +5326,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
         let xroute = &xhttp_proxy.routes[0];
@@ -5469,6 +5509,8 @@ mod tests {
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 5,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap()
             .with_tls_acceptor(acceptor),
@@ -5543,6 +5585,8 @@ mod tests {
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 5,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap(),
         );
@@ -5613,6 +5657,8 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         })
         .unwrap();
 
@@ -5668,6 +5714,8 @@ mod tests {
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 1,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap()
             .with_tls_acceptor(acceptor),

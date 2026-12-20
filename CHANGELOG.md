@@ -4,6 +4,17 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.14] - 2026-12-20
+
+### Added
+
+- **Caddy-style `tls internal` and persistent 2-tier Local PKI (`src/local_pki.rs`, `src/config.rs`, `src/caddyfile/builder.rs`, `src/acme.rs`, `src/runtime.rs`, `src/server.rs`, `src/static_files.rs`, `deploy/raddy.service`)**:
+  - Added full Caddy-style `tls internal` support across HTTP/HTTPS site blocks (named domains, wildcards `*.example.local`, IPv4/IPv6 literals `https://127.0.0.1:8443` / `https://[::1]:8443`, mixed `http://localhost, https://localhost` multi-address blocks, catchall/hostless `https://*` and `:8443`, `tls internal { on_demand }`, and `tls { issuer internal; on_demand }`), Layer 4 TLS termination (`tls://host:port { tls internal; ... }`, `tcp://:port { tls internal; ... }`, `layer4 { :port { tls internal; ... } }`), and JSON configuration (`"tls_internal": true` / `"internal": true` and `"tls_on_demand": true` / `"on_demand": true` on both `sites` and `tls_terminate` `streams`).
+  - Implemented a 2-tier ECDSA P-256 local Certificate Authority matching Caddy's hierarchy: a 10-year Root CA (`Raddy Local Authority - ECC Root`) and a 60-day auto-renewed Intermediate CA (`Raddy Local Authority - ECC Intermediate`), persisted under `<data_dir>/pki/local/{root.crt,root.key,intermediate.crt,intermediate.key}` (`0644` certificates, `0600` private keys) with `<data_dir>` resolved from `RADDY_DATA_DIR`, explicit `data_dir`, `$STATE_DIRECTORY` / `/var/lib/raddy`, `/data`, or `~/.local/share/raddy`.
+  - Minted ECDSA P-256 end-entity leaf certificates (`BasicConstraints: CA:FALSE`, `KeyUsage::DigitalSignature`, `ExtendedKeyUsage::ServerAuth`, full `leaf + intermediate` chain) with proper `SanType::IpAddress` for IPv4/IPv6 literals and `SanType::DnsName` for DNS/wildcard hosts.
+  - Added automatic on-demand per-SNI leaf minting with a bounded `1,024`-entry LRU cache and strict RFC DNS SNI validation on catchall/hostless `tls internal` listeners (`*` / `:port`) and `tls internal { on_demand }`, serving a multi-SAN `localhost` / `127.0.0.1` / `::1` fallback leaf when clients connect without SNI or by raw IP.
+  - Guaranteed offline zero-side-effect `raddy validate`, automatic in-memory ephemeral CA fallback when storage is read-only, `INFO` logging of the `root.crt` path on activation, `SIGUSR1` reload preservation of the Root/Intermediate CA and cached leaves, background leaf & intermediate renewal, `raddy_cert_expiry_seconds` Prometheus export, and static-file webroot protection of `<data_dir>/pki/local` keys.
+
 ## [0.6.0-rc.13] - 2026-12-20
 
 ### Added

@@ -616,6 +616,7 @@ pub struct Runtime {
     generation: CancellationToken,
     renewals: CancellationToken,
     cert_store: Option<Arc<CertificateStore>>,
+    local_pki: Option<Arc<crate::local_pki::LocalPki>>,
     had_l4_certs: bool,
     connections: Connections,
     limit: Arc<ConnectionLimit>,
@@ -743,6 +744,7 @@ impl Runtime {
             generation: CancellationToken::new(),
             renewals: CancellationToken::new(),
             cert_store: None,
+            local_pki: None,
             had_l4_certs: false,
             connections: Connections::default(),
             limit: Arc::default(),
@@ -1049,6 +1051,7 @@ impl Runtime {
             .iter()
             .any(|stream| stream.mode == StreamMode::TlsTerminate)
             .then(|| config.clone());
+        let local_pki_config = config.has_tls_internal().then(|| config.clone());
         let tcp_keepalive = config.tcp_keepalive;
         let (
             max_connections,
@@ -1114,10 +1117,7 @@ impl Runtime {
 
             let (http_build, global_trusted_proxies) = if http.is_some() {
                 let cloudflare = (!config.cloudflare.api_token.is_empty()
-                    && config
-                        .sites
-                        .iter()
-                        .any(|site| site.tls && !site.has_configured_certificates()))
+                    && config.sites.iter().any(|site| site.uses_acme()))
                 .then(|| -> Result<_> {
                     Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?))
                 })
@@ -1163,33 +1163,96 @@ impl Runtime {
         let mut new_cert_store = None;
         let mut renewals_paused = false;
 
+        let next_local_pki = if let Some(pki_cfg) = &local_pki_config {
+            if let Some(existing) = self
+                .local_pki
+                .as_ref()
+                .filter(|p| p.matches_config(pki_cfg))
+            {
+                Some(existing.clone())
+            } else {
+                Some(crate::local_pki::LocalPki::load_or_init(pki_cfg).await?)
+            }
+        } else {
+            None
+        };
+
         // Initialize L4 TlsTerminate certificates, acceptors, and proxies BEFORE pausing
         // previous generation's ACME renewals so any L4 config/cert failure cannot leave
         // HTTPS ACME renewals halted (H-02).
         let mut l4_cert_expiries: BTreeMap<String, i64> = BTreeMap::new();
+        let mut l4_static_expiries: Vec<(String, i64)> = Vec::new();
+        let mut l4_internal_resolvers: Vec<Arc<crate::local_pki::InternalStreamCertResolver>> =
+            Vec::new();
         if let Some(tls_cfg) = &terminate_tls_config {
             for stream in terminate_streams {
-                let hosts: Vec<String> = stream
-                    .routes
-                    .iter()
-                    .filter_map(|r| r.sni.clone())
-                    .filter(|s| s != "*")
-                    .collect();
-                let resolver = crate::acme::load_static_cert_resolver(&stream.certificates, &hosts)
-                    .await
+                let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+                    if stream.tls_internal {
+                        let pki = next_local_pki
+                            .clone()
+                            .context("local PKI was not initialized for tls_internal stream")?;
+                        let static_certs = if stream.certificates.is_empty() {
+                            None
+                        } else {
+                            Some(
+                            crate::acme::load_static_cert_resolver(&stream.certificates, &[])
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "failed to load TLS certificates for stream listener {}",
+                                        stream.listen
+                                    )
+                                })?,
+                        )
+                        };
+                        let route_snis: Vec<Option<String>> =
+                            stream.routes.iter().map(|r| r.sni.clone()).collect();
+                        let resolver = crate::local_pki::InternalStreamCertResolver::build(
+                        pki,
+                        static_certs,
+                        stream.listen.ip(),
+                        &route_snis,
+                        stream.tls_on_demand,
+                    )
                     .with_context(|| {
                         format!(
-                            "failed to load TLS certificates for stream listener {}",
+                            "failed to provision tls internal certificates for stream listener {}",
                             stream.listen
                         )
                     })?;
-                for (host, not_after) in resolver.cert_expiry_entries() {
-                    l4_cert_expiries
-                        .entry(host)
-                        .and_modify(|existing| *existing = (*existing).min(not_after))
-                        .or_insert(not_after);
-                }
-                let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> = resolver;
+                        for (host, not_after) in resolver.cert_expiry_entries() {
+                            l4_cert_expiries
+                                .entry(host)
+                                .and_modify(|existing| *existing = (*existing).min(not_after))
+                                .or_insert(not_after);
+                        }
+                        l4_internal_resolvers.push(resolver.clone());
+                        resolver
+                    } else {
+                        let hosts: Vec<String> = stream
+                            .routes
+                            .iter()
+                            .filter_map(|r| r.sni.clone())
+                            .filter(|s| s != "*")
+                            .collect();
+                        let resolver =
+                            crate::acme::load_static_cert_resolver(&stream.certificates, &hosts)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "failed to load TLS certificates for stream listener {}",
+                                        stream.listen
+                                    )
+                                })?;
+                        for (host, not_after) in resolver.cert_expiry_entries() {
+                            l4_static_expiries.push((host.clone(), not_after));
+                            l4_cert_expiries
+                                .entry(host)
+                                .and_modify(|existing| *existing = (*existing).min(not_after))
+                                .or_insert(not_after);
+                        }
+                        resolver
+                    };
                 let default_acceptor = crate::acme::build_stream_tls_acceptor(
                     tls_cfg,
                     dyn_resolver.clone(),
@@ -1238,14 +1301,16 @@ impl Runtime {
                 self.renewals.cancel();
                 renewals_paused = true;
             }
-            let (tls_endpoints, cert_store) =
-                match server.prepare_tls_endpoints(cloudflare, &generation).await {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.restart_renewals_if_needed(renewals_paused);
-                        return Err(error);
-                    }
-                };
+            let (tls_endpoints, cert_store) = match server
+                .prepare_tls_endpoints_with_pki(cloudflare, next_local_pki.clone(), &generation)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.restart_renewals_if_needed(renewals_paused);
+                    return Err(error);
+                }
+            };
             for (https, view, acceptor) in tls_endpoints {
                 stream_ports.entry(https).or_default().https = Some(HttpsEndpoint {
                     server: view,
@@ -1656,13 +1721,41 @@ impl Runtime {
         std::mem::replace(&mut self.renewals, next_renewals.clone()).cancel();
         let had_certs = self.cert_store.is_some() || self.had_l4_certs;
         self.cert_store = new_cert_store;
+        self.local_pki = next_local_pki;
         self.had_l4_certs = !l4_cert_expiries.is_empty();
         if let Some(store) = &self.cert_store {
             store.set_extra_cert_expiries(l4_cert_expiries);
             store.publish_cert_expiries();
-            store.spawn_renewals(next_renewals);
+            store.spawn_renewals(next_renewals.clone());
         } else if !l4_cert_expiries.is_empty() || had_certs {
             metrics::global().set_cert_expiries(l4_cert_expiries);
+        }
+        if let Some(pki) = &self.local_pki {
+            let store_weak = self.cert_store.as_ref().map(Arc::downgrade);
+            pki.spawn_renewals(next_renewals, move || {
+                let mut refreshed_l4: BTreeMap<String, i64> = BTreeMap::new();
+                for (host, exp) in &l4_static_expiries {
+                    refreshed_l4
+                        .entry(host.clone())
+                        .and_modify(|e| *e = (*e).min(*exp))
+                        .or_insert(*exp);
+                }
+                for resolver in &l4_internal_resolvers {
+                    for (host, exp) in resolver.cert_expiry_entries() {
+                        refreshed_l4
+                            .entry(host)
+                            .and_modify(|e| *e = (*e).min(exp))
+                            .or_insert(exp);
+                    }
+                }
+                let refreshed_vec: Vec<(String, i64)> = refreshed_l4.into_iter().collect();
+                if let Some(store) = store_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                    store.set_extra_cert_expiries(refreshed_vec);
+                    let _ = store.refresh_internal_sites_from_pki();
+                } else {
+                    metrics::global().set_cert_expiries(refreshed_vec);
+                }
+            });
         }
 
         Ok(())
@@ -2525,6 +2618,8 @@ mod tests {
             listen,
             mode: StreamMode::Tcp,
             certificates: Vec::new(),
+            tls_internal: false,
+            tls_on_demand: false,
             tls_alpn: Vec::new(),
             routes: vec![StreamRouteConfig {
                 sni: None,
@@ -2889,6 +2984,8 @@ mod tests {
                 idle_timeout_secs,
                 handshake_timeout_secs: 5,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             }],
             ..Default::default()
         };
@@ -3046,6 +3143,8 @@ mod tests {
                     idle_timeout_secs: 5,
                     handshake_timeout_secs: 5,
                     max_handshake_bytes: 16384,
+                    tls_internal: false,
+                    tls_on_demand: false,
                 }],
                 ..Default::default()
             })
@@ -3115,6 +3214,8 @@ mod tests {
                     idle_timeout_secs: 5,
                     handshake_timeout_secs: 5,
                     max_handshake_bytes: 16384,
+                    tls_internal: false,
+                    tls_on_demand: false,
                 })
                 .unwrap(),
             )),
@@ -3222,6 +3323,8 @@ mod tests {
                     idle_timeout_secs: 5,
                     handshake_timeout_secs: 5,
                     max_handshake_bytes: 16384,
+                    tls_internal: false,
+                    tls_on_demand: false,
                 }],
                 ..Default::default()
             })
@@ -4063,6 +4166,8 @@ mod tests {
                         idle_timeout_secs: 5,
                         handshake_timeout_secs: 30,
                         max_handshake_bytes: 16384,
+                        tls_internal: false,
+                        tls_on_demand: false,
                     },
                     StreamConfig {
                         listen,
@@ -4079,6 +4184,8 @@ mod tests {
                         idle_timeout_secs: 5,
                         handshake_timeout_secs: 30,
                         max_handshake_bytes: 16384,
+                        tls_internal: false,
+                        tls_on_demand: false,
                     },
                 ],
                 ..Default::default()
@@ -4180,6 +4287,8 @@ mod tests {
                         idle_timeout_secs: 5,
                         handshake_timeout_secs: 2,
                         max_handshake_bytes: 16384,
+                        tls_internal: false,
+                        tls_on_demand: false,
                     },
                     tcp_stream_config(shared_addr, backend_addr, 2),
                 ],
@@ -4679,6 +4788,8 @@ tls://raw.example.test:{p_shared} {{
             idle_timeout_secs: 5,
             handshake_timeout_secs: 5,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         });
 
         assert!(runtime.apply(broken_cfg).await.is_err());
@@ -4709,6 +4820,8 @@ tls://raw.example.test:{p_shared} {{
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 5,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap(),
         );
@@ -4728,6 +4841,8 @@ tls://raw.example.test:{p_shared} {{
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 5,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap(),
         );
@@ -4805,6 +4920,8 @@ tls://raw.example.test:{p_shared} {{
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 2,
                 max_handshake_bytes: 512,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap(),
         );
@@ -4823,6 +4940,8 @@ tls://raw.example.test:{p_shared} {{
                 idle_timeout_secs: 5,
                 handshake_timeout_secs: 10,
                 max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
             })
             .unwrap(),
         );
@@ -4961,6 +5080,8 @@ tls://raw.example.test:{p_shared} {{
                     idle_timeout_secs: 5,
                     handshake_timeout_secs: 10,
                     max_handshake_bytes: 16384,
+                    tls_internal: false,
+                    tls_on_demand: false,
                 },
                 // Share the port with a passthrough stream so we also exercise Endpoint::Tls
                 // shared-port drain cancellation (M-03).
@@ -4978,6 +5099,8 @@ tls://raw.example.test:{p_shared} {{
                     idle_timeout_secs: 5,
                     handshake_timeout_secs: 10,
                     max_handshake_bytes: 16384,
+                    tls_internal: false,
+                    tls_on_demand: false,
                 },
             ],
             ..Default::default()
@@ -5086,6 +5209,295 @@ tls://raw.example.test:{p_shared} {{
         );
         drop(stalled);
         backend_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tls_internal_https_l4_on_demand_reload_metrics_and_webroot_protection() {
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-rt-tls-internal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let webroot = dir.join("www");
+        let data_dir = webroot.join("state");
+        std::fs::create_dir_all(&webroot).unwrap();
+        std::fs::write(webroot.join("hello.txt"), b"public-ok").unwrap();
+
+        let http_port = free_port().await;
+        let https_port = free_port().await;
+        let catchall_port = free_port().await;
+        let l4_port = free_port().await;
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = echo_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let caddyfile_v1 = format!(
+            r#"
+{{
+    data_dir "{data_dir}"
+    http_addr 127.0.0.1:{http_port}
+    https_addr 127.0.0.1:{https_port}
+    metrics_addr off
+    layer4 {{
+        127.0.0.1:{l4_port} {{
+            tls internal
+            tls_alpn custom/1 http/1.1
+            @named {{
+                tls sni l4.example.local
+            }}
+            route @named {{
+                proxy {echo_addr}
+            }}
+            route {{
+                proxy {echo_addr}
+            }}
+        }}
+    }}
+}}
+
+http://localhost:{http_port}, https://localhost:{https_port} {{
+    tls internal
+    respond "mixed-localhost"
+}}
+
+example.local:{https_port}, *.example.local:{https_port} {{
+    tls internal
+    root * "{webroot}"
+    file_server
+}}
+
+https://127.0.0.1:{https_port} {{
+    tls internal
+    respond "ip-literal-v4"
+}}
+
+:{} {{
+    bind 127.0.0.1
+    tls internal {{
+        on_demand
+    }}
+    respond "catchall-on-demand"
+}}
+"#,
+            catchall_port,
+            data_dir = data_dir.display(),
+            webroot = webroot.display(),
+        );
+
+        let config_v1 = crate::caddyfile::parse(&caddyfile_v1).expect("parse v1 tls internal");
+        config_v1.validate().expect("validate v1 tls internal");
+
+        let mut runtime = Runtime::new();
+        runtime
+            .apply(config_v1)
+            .await
+            .expect("apply v1 tls internal");
+
+        let root_crt_path = data_dir.join("pki/local/root.crt");
+        let root_key_path = data_dir.join("pki/local/root.key");
+        assert!(root_crt_path.is_file(), "root.crt must be persisted");
+        assert!(root_key_path.is_file(), "root.key must be persisted");
+        let root_pem_v1 = std::fs::read(&root_crt_path).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        use rustls::pki_types::pem::PemObject as _;
+        let root_der = rustls::pki_types::CertificateDer::from_pem_slice(&root_pem_v1).unwrap();
+        roots.add(root_der).unwrap();
+        let roots = Arc::new(roots);
+
+        let make_http_connector = |alpn: &[&[u8]]| {
+            let mut cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        };
+        let connector = make_http_connector(&[b"http/1.1"]);
+
+        // 1. Plain HTTP side of mixed block works on http_port.
+        {
+            let mut tcp = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+            tcp.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            tcp.read_to_end(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf);
+            assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
+            assert!(text.ends_with("mixed-localhost"));
+        }
+
+        // 2. HTTPS side of mixed block, named host, wildcard host, and IPv4 literal (no SNI!) all verify against root.crt!
+        for (sni_str, host_hdr, path, expected_status, expected_sub) in [
+            ("localhost", "localhost", "/", "200", "mixed-localhost"),
+            (
+                "example.local",
+                "example.local",
+                "/hello.txt",
+                "200",
+                "public-ok",
+            ),
+            (
+                "api.example.local",
+                "api.example.local",
+                "/hello.txt",
+                "200",
+                "public-ok",
+            ),
+            // Webroot protection: state/pki/local/root.key inside webroot must return 404!
+            (
+                "example.local",
+                "example.local",
+                "/state/pki/local/root.key",
+                "404",
+                "",
+            ),
+            ("127.0.0.1", "127.0.0.1", "/", "200", "ip-literal-v4"),
+        ] {
+            let tcp = TcpStream::connect(("127.0.0.1", https_port)).await.unwrap();
+            let server_name = rustls::pki_types::ServerName::try_from(sni_str.to_owned()).unwrap();
+            let mut tls = connector.connect(server_name, tcp).await.unwrap();
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+            tls.write_all(req.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut buf = Vec::new();
+            tls.read_to_end(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf);
+            assert!(
+                text.starts_with(&format!("HTTP/1.1 {expected_status}")),
+                "unexpected status for {sni_str}{path}: {text}"
+            );
+            if !expected_sub.is_empty() {
+                assert!(
+                    text.contains(expected_sub),
+                    "missing {expected_sub:?} in {text}"
+                );
+            }
+        }
+
+        // 3. Catchall hostless listener (:catchall_port) mints per-SNI on-demand leaf AND serves IP literal without SNI!
+        let on_demand_serial_before = {
+            let tcp = TcpStream::connect(("127.0.0.1", catchall_port))
+                .await
+                .unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("dynamic1.dev.internal").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            let peer_certs = tls.get_ref().1.peer_certificates().unwrap();
+            assert_eq!(peer_certs.len(), 2, "must send leaf + intermediate chain");
+            let leaf_bytes = peer_certs[0].as_ref().to_vec();
+            tls.write_all(
+                b"GET / HTTP/1.1\r\nHost: dynamic1.dev.internal\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = Vec::new();
+            tls.read_to_end(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf).contains("catchall-on-demand"));
+            leaf_bytes
+        };
+        {
+            // Raw IP connect to catchall port (no SNI in ClientHello) verifies via fallback SANs!
+            let tcp = TcpStream::connect(("127.0.0.1", catchall_port))
+                .await
+                .unwrap();
+            let ip_name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+            let mut tls = connector.connect(ip_name, tcp).await.unwrap();
+            tls.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            tls.read_to_end(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf).contains("catchall-on-demand"));
+        }
+
+        // 4. Layer 4 tls_terminate with tls internal works for both named SNI and on-demand catchall SNI!
+        let l4_conn = make_http_connector(&[b"custom/1"]);
+        for sni_name in ["l4.example.local", "arbitrary.l4.internal"] {
+            let tcp = TcpStream::connect(("127.0.0.1", l4_port)).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from(sni_name.to_owned()).unwrap();
+            let mut tls = l4_conn.connect(sni, tcp).await.unwrap();
+            assert_eq!(
+                tls.get_ref().1.alpn_protocol(),
+                Some(b"custom/1".as_slice())
+            );
+            tls.write_all(b"ping-l4").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut reply = [0u8; 7];
+            tls.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ping-l4");
+        }
+
+        // 5. Prometheus metrics include raddy_cert_expiry_seconds for tls internal hosts.
+        let rendered_metrics = metrics::global().render_prometheus();
+        assert!(
+            rendered_metrics.contains("raddy_cert_expiry_seconds{host=\"example.local\"}"),
+            "missing example.local expiry metric in:\n{rendered_metrics}"
+        );
+        assert!(
+            rendered_metrics.contains("raddy_cert_expiry_seconds{host=\"l4.example.local\"}"),
+            "missing l4.example.local expiry metric in:\n{rendered_metrics}"
+        );
+
+        // 6. SIGUSR1 reload (Runtime::apply with updated config) preserves root.crt AND cached on-demand leaf!
+        let caddyfile_v2 = caddyfile_v1.replace("catchall-on-demand", "reloaded-catchall");
+        let config_v2 = crate::caddyfile::parse(&caddyfile_v2).unwrap();
+        runtime
+            .apply(config_v2)
+            .await
+            .expect("reload tls internal config");
+        assert_eq!(
+            std::fs::read(&root_crt_path).unwrap(),
+            root_pem_v1,
+            "Root CA must never regenerate across SIGUSR1 reload"
+        );
+        {
+            let tcp = TcpStream::connect(("127.0.0.1", catchall_port))
+                .await
+                .unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("dynamic1.dev.internal").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            let leaf_after_reload = tls.get_ref().1.peer_certificates().unwrap()[0]
+                .as_ref()
+                .to_vec();
+            assert_eq!(
+                leaf_after_reload, on_demand_serial_before,
+                "valid cached on-demand leaf must be preserved across SIGUSR1 reload"
+            );
+            tls.write_all(
+                b"GET / HTTP/1.1\r\nHost: dynamic1.dev.internal\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = Vec::new();
+            tls.read_to_end(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf).contains("reloaded-catchall"));
+        }
+
+        runtime.shutdown(Duration::from_secs(2)).await;
+        echo_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

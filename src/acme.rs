@@ -352,6 +352,7 @@ pub struct CertificateStore {
     certificates: Vec<RwLock<Option<SiteCertificates>>>,
     extra_cert_expiries: RwLock<Vec<(String, i64)>>,
     config: Arc<Config>,
+    local_pki: OnceCell<Arc<crate::local_pki::LocalPki>>,
     cloudflare: OnceCell<Option<Arc<Cloudflare>>>,
     hostup: OnceCell<Option<Arc<HostupClient>>>,
     injected_cloudflare: bool,
@@ -371,18 +372,32 @@ impl CertificateStore {
         cloudflare: Option<Arc<Cloudflare>>,
         http_challenges: Arc<HttpChallenges>,
     ) -> Arc<Self> {
-        Self::with_providers(config, cloudflare, None, http_challenges)
+        Self::with_providers_and_pki(config, cloudflare, None, http_challenges, None)
     }
 
-    pub(crate) fn with_providers(
+    pub(crate) fn with_challenges_and_pki(
+        config: Arc<Config>,
+        cloudflare: Option<Arc<Cloudflare>>,
+        http_challenges: Arc<HttpChallenges>,
+        local_pki: Option<Arc<crate::local_pki::LocalPki>>,
+    ) -> Arc<Self> {
+        Self::with_providers_and_pki(config, cloudflare, None, http_challenges, local_pki)
+    }
+
+    pub(crate) fn with_providers_and_pki(
         config: Arc<Config>,
         cloudflare: Option<Arc<Cloudflare>>,
         hostup: Option<Arc<HostupClient>>,
         http_challenges: Arc<HttpChallenges>,
+        local_pki: Option<Arc<crate::local_pki::LocalPki>>,
     ) -> Arc<Self> {
         let certificates = (0..config.sites.len()).map(|_| RwLock::new(None)).collect();
         let injected_cloudflare = cloudflare.is_some();
         let injected_hostup = hostup.is_some();
+        let local_pki_cell = match local_pki {
+            Some(pki) => OnceCell::new_with(Some(pki)),
+            None => OnceCell::new(),
+        };
         let cloudflare_cell = match cloudflare {
             Some(client) => OnceCell::new_with(Some(Some(client))),
             None => OnceCell::new(),
@@ -396,6 +411,7 @@ impl CertificateStore {
             certificates,
             extra_cert_expiries: RwLock::new(Vec::new()),
             config,
+            local_pki: local_pki_cell,
             cloudflare: cloudflare_cell,
             hostup: hostup_cell,
             injected_cloudflare,
@@ -405,8 +421,41 @@ impl CertificateStore {
         })
     }
 
+    pub(crate) fn local_pki(&self) -> Option<Arc<crate::local_pki::LocalPki>> {
+        self.local_pki.get().cloned()
+    }
+
+    async fn ensure_local_pki(&self) -> Result<Arc<crate::local_pki::LocalPki>> {
+        self.local_pki
+            .get_or_try_init(|| crate::local_pki::LocalPki::load_or_init(&self.config))
+            .await
+            .cloned()
+    }
+
+    pub(crate) fn refresh_internal_sites_from_pki(&self) -> Result<()> {
+        let Some(pki) = self.local_pki.get() else {
+            return Ok(());
+        };
+        for (index, site) in self.config.sites.iter().enumerate() {
+            if !site.tls || !site.tls_internal {
+                continue;
+            }
+            let addr = site.listen.unwrap_or(self.config.https_addr);
+            let mut extra_ips = Vec::new();
+            if !addr.ip().is_unspecified() && site.hosts.iter().any(|h| h == "*") {
+                extra_ips.push(addr.ip());
+            }
+            let (cert, _) = pki.leaf_for_hosts(&site.hosts, &extra_ips)?;
+            if let Some(slot) = self.certificates.get(index) {
+                *write_lock(slot) = Some(SiteCertificates::single(&site.hosts, cert));
+            }
+        }
+        self.publish_cert_expiries();
+        Ok(())
+    }
+
     fn site_dns_provider(&self, site: &SiteConfig) -> Option<DnsChallengeProvider> {
-        if !site.tls || site.has_configured_certificates() {
+        if !site.uses_acme() {
             return None;
         }
         if let Some(provider) = self.config.effective_dns_provider(site) {
@@ -492,6 +541,9 @@ impl CertificateStore {
         let mut wildcard = HashMap::new();
         let mut catchall = None;
         let mut ip_fallback = None;
+        let mut has_non_internal_ip_or_catchall = false;
+        let mut internal_ip_hosts = Vec::new();
+        let mut has_internal_catchall = false;
         let mut site_count = 0usize;
         let mut sole_site = None;
         for (index, site) in self.config.sites.iter().enumerate().filter(|(_, site)| {
@@ -499,36 +551,64 @@ impl CertificateStore {
         }) {
             site_count += 1;
             sole_site = Some(index);
+            let on_demand = site.effective_tls_on_demand();
             for host in &site.hosts {
                 let normalized = normalize_host(host);
                 if normalized == "*" {
-                    catchall.get_or_insert(index);
+                    catchall.get_or_insert((index, on_demand));
+                    if site.tls_internal {
+                        has_internal_catchall = true;
+                    } else {
+                        has_non_internal_ip_or_catchall = true;
+                    }
                 } else if let Some(suffix) = normalized.strip_prefix("*.") {
                     wildcard
                         .entry(suffix.to_owned())
-                        .or_insert_with(|| (index, normalized));
+                        .or_insert_with(|| (index, normalized, on_demand));
                 } else {
-                    if ip_fallback.is_none()
-                        && normalized
-                            .trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok()
+                    if let Ok(ip) = normalized
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
                     {
-                        ip_fallback = Some(index);
+                        if ip_fallback.is_none() {
+                            ip_fallback = Some(index);
+                        }
+                        if site.tls_internal {
+                            internal_ip_hosts.push(ip.to_string());
+                        } else {
+                            has_non_internal_ip_or_catchall = true;
+                        }
                     }
-                    exact.entry(normalized).or_insert(index);
+                    exact.entry(normalized).or_insert((index, on_demand));
                 }
             }
         }
         let fallback = catchall
+            .map(|(idx, _)| idx)
             .or(ip_fallback)
             .or_else(|| (site_count == 1).then_some(sole_site).flatten());
+        let internal_ip_fallback_key = if !has_non_internal_ip_or_catchall
+            && (has_internal_catchall || !internal_ip_hosts.is_empty())
+        {
+            let mut extra_ips = Vec::new();
+            if !address.ip().is_unspecified() {
+                extra_ips.push(address.ip());
+            }
+            if let Some(pki) = self.local_pki() {
+                let _ = pki.fallback_leaf(&internal_ip_hosts, &extra_ips);
+            }
+            Some((internal_ip_hosts, extra_ips))
+        } else {
+            None
+        };
         ListenerCertificates {
+            local_pki: self.local_pki(),
             store: self.clone(),
             exact,
             wildcard,
             catchall,
             fallback,
+            internal_ip_fallback_key,
         }
     }
 
@@ -541,11 +621,10 @@ impl CertificateStore {
     }
 
     pub(crate) fn needs_http01(&self) -> bool {
-        self.config.sites.iter().any(|site| {
-            site.tls
-                && !site.has_configured_certificates()
-                && self.site_dns_provider(site).is_none()
-        })
+        self.config
+            .sites
+            .iter()
+            .any(|site| site.uses_acme() && self.site_dns_provider(site).is_none())
     }
 
     pub(crate) fn has_pending_http01(&self) -> bool {
@@ -553,10 +632,7 @@ impl CertificateStore {
             return false;
         }
         for (index, site) in self.config.sites.iter().enumerate() {
-            if !site.tls
-                || site.has_configured_certificates()
-                || self.site_dns_provider(site).is_some()
-            {
+            if !site.uses_acme() || self.site_dns_provider(site).is_some() {
                 continue;
             }
             let Some(site_certs) = self
@@ -591,15 +667,38 @@ impl CertificateStore {
                 _ => None,
             }
         }
-        type CertGroupKey = (Vec<String>, Vec<(PathBuf, PathBuf)>, u8);
-        let mut groups: BTreeMap<CertGroupKey, (Vec<usize>, Vec<Vec<String>>)> = BTreeMap::new();
-        for (index, site) in self
+        if self
             .config
             .sites
             .iter()
-            .enumerate()
-            .filter(|(_, s)| s.tls && (!renewal || !s.has_configured_certificates()))
+            .any(|site| site.tls && site.tls_internal)
         {
+            let pki = self.ensure_local_pki().await?;
+            if renewal {
+                let pki_clone = pki.clone();
+                tokio::task::spawn_blocking(move || pki_clone.refresh_renewals()).await??;
+            }
+            for (index, site) in self.config.sites.iter().enumerate() {
+                if !site.tls || !site.tls_internal {
+                    continue;
+                }
+                let addr = site.listen.unwrap_or(self.config.https_addr);
+                let mut extra_ips = Vec::new();
+                if !addr.ip().is_unspecified() && site.hosts.iter().any(|h| h == "*") {
+                    extra_ips.push(addr.ip());
+                }
+                let (cert, _) = pki.leaf_for_hosts(&site.hosts, &extra_ips)?;
+                if let Some(slot) = self.certificates.get(index) {
+                    *write_lock(slot) = Some(SiteCertificates::single(&site.hosts, cert));
+                }
+            }
+        }
+
+        type CertGroupKey = (Vec<String>, Vec<(PathBuf, PathBuf)>, u8);
+        let mut groups: BTreeMap<CertGroupKey, (Vec<usize>, Vec<Vec<String>>)> = BTreeMap::new();
+        for (index, site) in self.config.sites.iter().enumerate().filter(|(_, s)| {
+            s.tls && !s.tls_internal && (!renewal || !s.has_configured_certificates())
+        }) {
             let pairs = site
                 .configured_certificates()
                 .into_iter()
@@ -818,7 +917,7 @@ impl CertificateStore {
 
     fn any_automatic_cert_needs_renewal(&self) -> bool {
         for (index, site) in self.config.sites.iter().enumerate() {
-            if !site.tls || site.has_configured_certificates() {
+            if !site.uses_acme() {
                 continue;
             }
             let Some(site_certs) = self
@@ -839,8 +938,11 @@ impl CertificateStore {
 
     fn next_renewal_delay(&self) -> Duration {
         let mut delay = RENEW_INTERVAL;
+        if let Some(pki) = self.local_pki.get() {
+            delay = delay.min(pki.next_renewal_delay());
+        }
         for (index, site) in self.config.sites.iter().enumerate() {
-            if !site.tls || site.has_configured_certificates() {
+            if !site.uses_acme() {
                 continue;
             }
             let Some(site_certs) = self
@@ -1790,10 +1892,12 @@ impl std::fmt::Debug for CertificateStore {
 #[derive(Debug)]
 struct ListenerCertificates {
     store: Arc<CertificateStore>,
-    exact: HashMap<String, usize>,
-    wildcard: HashMap<String, (usize, String)>,
-    catchall: Option<usize>,
+    local_pki: Option<Arc<crate::local_pki::LocalPki>>,
+    exact: HashMap<String, (usize, bool)>,
+    wildcard: HashMap<String, (usize, String, bool)>,
+    catchall: Option<(usize, bool)>,
     fallback: Option<usize>,
+    internal_ip_fallback_key: Option<(Vec<String>, Vec<std::net::IpAddr>)>,
 }
 
 impl ListenerCertificates {
@@ -1804,15 +1908,15 @@ impl ListenerCertificates {
                 let host = normalize_host_cow(server_name);
                 self.exact
                     .get(host.as_ref())
-                    .copied()
+                    .map(|(idx, _)| *idx)
                     .or_else(|| {
                         let (label, suffix) = host.split_once('.')?;
                         if label.is_empty() {
                             return None;
                         }
-                        self.wildcard.get(suffix).map(|(idx, _)| *idx)
+                        self.wildcard.get(suffix).map(|(idx, _, _)| *idx)
                     })
-                    .or(self.catchall)
+                    .or_else(|| self.catchall.map(|(idx, _)| idx))
             }
             None => self.fallback,
         }
@@ -1824,7 +1928,13 @@ impl ResolvesServerCert for ListenerCertificates {
         match client_hello.server_name() {
             Some(raw_sni) => {
                 let host = normalize_host_cow(raw_sni);
-                if let Some(&index) = self.exact.get(host.as_ref()) {
+                if let Some(&(index, on_demand)) = self.exact.get(host.as_ref()) {
+                    if on_demand
+                        && let Some(pki) = &self.local_pki
+                        && let Some(cert) = pki.resolve_on_demand(host.as_ref())
+                    {
+                        return Some(cert);
+                    }
                     let guard = read_lock(self.store.certificates.get(index)?);
                     return guard
                         .as_ref()?
@@ -1832,18 +1942,36 @@ impl ResolvesServerCert for ListenerCertificates {
                 }
                 if let Some((label, suffix)) = host.split_once('.')
                     && !label.is_empty()
-                    && let Some((index, pattern)) = self.wildcard.get(suffix)
+                    && let Some((index, pattern, on_demand)) = self.wildcard.get(suffix)
                 {
+                    if *on_demand
+                        && let Some(pki) = &self.local_pki
+                        && let Some(cert) = pki.resolve_on_demand(host.as_ref())
+                    {
+                        return Some(cert);
+                    }
                     let guard = read_lock(self.store.certificates.get(*index)?);
                     return guard
                         .as_ref()?
                         .resolve(Some(host.as_ref()), Some(pattern.as_str()));
                 }
-                let index = self.catchall?;
+                let (index, on_demand) = self.catchall?;
+                if on_demand
+                    && let Some(pki) = &self.local_pki
+                    && let Some(cert) = pki.resolve_on_demand(host.as_ref())
+                {
+                    return Some(cert);
+                }
                 let guard = read_lock(self.store.certificates.get(index)?);
                 guard.as_ref()?.resolve(Some(host.as_ref()), Some("*"))
             }
             None => {
+                if let (Some(pki), Some((hosts, extra_ips))) =
+                    (&self.local_pki, &self.internal_ip_fallback_key)
+                    && let Ok((cert, _)) = pki.fallback_leaf(hosts, extra_ips)
+                {
+                    return Some(cert);
+                }
                 let index = self.fallback?;
                 let guard = read_lock(self.store.certificates.get(index)?);
                 guard.as_ref()?.resolve(None, None)
@@ -1876,6 +2004,20 @@ pub struct StaticCertResolver(SiteCertificates);
 impl StaticCertResolver {
     pub fn cert_expiry_entries(&self) -> Vec<(String, i64)> {
         self.0.cert_expiry_entries()
+    }
+
+    pub fn resolve_matching_sni(&self, normalized_sni: &str) -> Option<Arc<CertifiedKey>> {
+        self.0
+            .by_exact_san
+            .get(normalized_sni)
+            .or_else(|| {
+                let (label, suffix) = normalized_sni.split_once('.')?;
+                if label.is_empty() {
+                    return None;
+                }
+                self.0.by_wildcard_san.get(suffix)
+            })
+            .cloned()
     }
 }
 
@@ -1962,17 +2104,24 @@ pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
         .iter()
         .filter(|stream| stream.mode == StreamMode::TlsTerminate)
     {
+        if stream.certificates.is_empty() {
+            continue;
+        }
         let pairs: Vec<(&Path, &Path)> = stream
             .certificates
             .iter()
             .map(|p| (p.certificate_file.as_path(), p.private_key_file.as_path()))
             .collect();
-        let hosts: Vec<String> = stream
-            .routes
-            .iter()
-            .filter_map(|r| r.sni.clone())
-            .filter(|s| s != "*")
-            .collect();
+        let hosts: Vec<String> = if stream.tls_internal {
+            Vec::new()
+        } else {
+            stream
+                .routes
+                .iter()
+                .filter_map(|r| r.sni.clone())
+                .filter(|s| s != "*")
+                .collect()
+        };
         load_site_pem_pairs(&pairs, &hosts, &mut cache)
             .await
             .with_context(|| {

@@ -3545,3 +3545,206 @@ fn l02_parse_time_stream_and_layer4_validation_diagnostics() {
     .expect_err("empty ALPN must fail");
     assert!(err.to_string().starts_with("3:"));
 }
+
+#[test]
+fn tls_internal_caddyfile_sites_streams_and_json_roundtrip() {
+    let caddyfile = r#"
+{
+    http_port 18080
+    https_port 18443
+    layer4 {
+        :19443 {
+            tls internal {
+                on_demand
+            }
+            tls_alpn h2 http/1.1
+            @api {
+                tls sni api.l4.local *.wild.l4.local
+            }
+            route @api {
+                proxy 127.0.0.1:9001
+            }
+            route {
+                proxy 127.0.0.1:9002
+            }
+        }
+    }
+}
+
+example.local, *.example.local {
+    tls internal
+    respond "named-and-wildcard"
+}
+
+http://localhost:18080, https://localhost:18443 {
+    tls internal
+    respond "mixed-localhost"
+}
+
+https://127.0.0.1:28443 {
+    tls internal
+    respond "ipv4"
+}
+
+https://[::1]:28444 {
+    bind ::1
+    tls internal
+    respond "ipv6"
+}
+
+https://*:28445 {
+    tls internal
+    respond "https-star"
+}
+
+:28446 {
+    tls internal {
+        on_demand
+    }
+    respond "hostless-port"
+}
+
+:28447 {
+    tls {
+        issuer internal
+        on_demand
+    }
+    respond "issuer-internal-block"
+}
+
+tls://sni.stream.local:19444 {
+    tls internal
+    tls_alpn http/1.1
+    proxy 127.0.0.1:9003
+}
+
+tcp://:19445 {
+    tls internal
+    proxy 127.0.0.1:9004
+}
+"#;
+
+    let config = parse(caddyfile).expect("tls internal Caddyfile should parse");
+    config
+        .validate()
+        .expect("tls internal Caddyfile should validate without ACME tokens");
+    assert!(config.has_tls_internal());
+
+    // Verify HTTP vs HTTPS split on mixed block.
+    let http_local = config
+        .sites
+        .iter()
+        .find(|s| !s.tls && s.hosts == vec!["localhost"])
+        .expect("http://localhost site");
+    assert!(!http_local.tls_internal);
+    let https_local = config
+        .sites
+        .iter()
+        .find(|s| s.tls && s.hosts == vec!["localhost"])
+        .expect("https://localhost site");
+    assert!(https_local.tls_internal);
+
+    // Verify catchall & explicit on_demand flags.
+    let star_site = config
+        .sites
+        .iter()
+        .find(|s| s.listen.map(|a| a.port()) == Some(28445))
+        .unwrap();
+    assert!(star_site.tls_internal);
+    assert!(star_site.effective_tls_on_demand());
+
+    let hostless_site = config
+        .sites
+        .iter()
+        .find(|s| s.listen.map(|a| a.port()) == Some(28446))
+        .unwrap();
+    assert!(hostless_site.tls_internal);
+    assert!(hostless_site.tls_on_demand);
+    assert_eq!(hostless_site.hosts, vec!["*"]);
+
+    let issuer_site = config
+        .sites
+        .iter()
+        .find(|s| s.listen.map(|a| a.port()) == Some(28447))
+        .unwrap();
+    assert!(issuer_site.tls_internal);
+    assert!(issuer_site.tls_on_demand);
+
+    // Verify all 3 L4 tls_terminate stream forms (layer4, tls://, tcp://).
+    assert_eq!(config.streams.len(), 3);
+    for stream in &config.streams {
+        assert_eq!(stream.mode, StreamMode::TlsTerminate);
+        assert!(stream.tls_internal);
+        assert!(stream.certificates.is_empty());
+    }
+    assert!(config.streams[0].tls_on_demand);
+    assert!(config.streams[0].effective_tls_on_demand());
+    assert!(!config.streams[1].effective_tls_on_demand());
+    assert!(config.streams[2].effective_tls_on_demand());
+
+    // Caddyfile -> JSON -> Config round-trip parity!
+    let json_str = serde_json::to_string_pretty(&config).expect("serialize Config to JSON");
+    let roundtrip: crate::config::Config =
+        serde_json::from_str(&json_str).expect("deserialize Config from JSON");
+    roundtrip
+        .validate()
+        .expect("round-tripped JSON Config must validate");
+    assert_eq!(roundtrip.sites.len(), config.sites.len());
+    assert_eq!(roundtrip.streams.len(), config.streams.len());
+    for (a, b) in config.sites.iter().zip(roundtrip.sites.iter()) {
+        assert_eq!(a.hosts, b.hosts);
+        assert_eq!(a.tls, b.tls);
+        assert_eq!(a.tls_internal, b.tls_internal);
+        assert_eq!(a.tls_on_demand, b.tls_on_demand);
+        assert_eq!(a.listen, b.listen);
+    }
+    for (a, b) in config.streams.iter().zip(roundtrip.streams.iter()) {
+        assert_eq!(a.listen, b.listen);
+        assert_eq!(a.mode, b.mode);
+        assert_eq!(a.tls_internal, b.tls_internal);
+        assert_eq!(a.tls_on_demand, b.tls_on_demand);
+    }
+
+    // Also verify JSON `"internal": true` and `"on_demand": true` field aliases!
+    let alias_json = r#"{
+        "sites": [
+            {
+                "hosts": ["*"] ,
+                "internal": true,
+                "on_demand": true,
+                "responses": [{"path": "/", "status": 200, "body": "ok"}]
+            }
+        ],
+        "streams": [
+            {
+                "listen": "127.0.0.1:29443",
+                "type": "tls_terminate",
+                "internal": true,
+                "on_demand": true,
+                "routes": [{"sni": "*", "upstreams": ["127.0.0.1:9000"]}]
+            }
+        ]
+    }"#;
+    let alias_cfg: crate::config::Config =
+        serde_json::from_str(alias_json).expect("alias JSON should parse");
+    alias_cfg.validate().expect("alias JSON should validate");
+    assert!(alias_cfg.sites[0].tls_internal && alias_cfg.sites[0].tls_on_demand);
+    assert!(alias_cfg.streams[0].tls_internal && alias_cfg.streams[0].tls_on_demand);
+
+    // Negative checks: invalid combinations must fail cleanly.
+    assert!(parse("http://localhost {\n    tls internal\n    respond \"no\"\n}").is_err());
+    assert!(
+        parse("example.local {\n    tls {\n        on_demand\n    }\n    respond \"no\"\n}")
+            .is_err()
+    );
+    assert!(
+        parse("example.local {\n    tls internal\n    tls /a.crt /a.key\n    respond \"no\"\n}")
+            .is_err()
+    );
+    assert!(
+        parse(
+            "tcp://:9443 {\n    tls internal\n    tls /a.crt /a.key\n    proxy 127.0.0.1:9000\n}"
+        )
+        .is_err()
+    );
+}

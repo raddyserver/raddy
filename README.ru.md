@@ -13,7 +13,7 @@ Raddy — высокопроизводительный обратный прок
   - **Xray и Ferrum XHTTP (`h2c+unix//`, 2-VM):** `420.0–491.6 МиБ/с` на Xray `26.11.9` (`+38%–44%` к `nginx grpc_pass` с пулом `keepalive`, `0` против `1 862` ошибок churn) и `876.4 МиБ/с` на Ferrum `0.29.0` · **Layer 4 TLS-терминация:** `54 811 RPS` / `1 010.2–1 121.6 МиБ/с` (`+24.1%` к HAProxy)
   - **Bulk Layer 4 TCP (Linux `splice(2)`):** `1 163.5 МиБ/с` (линейная скорость 10 Гбит/с NIC за `0.20s` CPU — в `4.25×` меньше CPU, чем у HAProxy; `6 545.8 МиБ/с` на loopback)
   - **Память WebSocket:** `133.0 МиБ` на `10 000` открытых WSS-туннелей и `234.1 → 31.0 МиБ` на `20 000` туннелей (`~10 КиБ/туннель`, `12 → 40 012 → 12` FD)
-- **Автоматический HTTPS и мульти-сертификаты:** **ACME HTTP-01** без настройки и без DNS-токена, встроенные **Cloudflare DNS-01** и **HostUp API v2 DNS-01** (`acme_dns hostup` / `tls { dns hostup }`), а также несколько директив `tls <cert> <key>` в одном сайте или Layer 4 listener с автоматическим выбором по SAN и wildcard.
+- **Автоматический HTTPS, локальный CA (`tls internal`) и мульти-сертификаты:** **ACME HTTP-01** без настройки и без DNS-токена, встроенные **Cloudflare DNS-01** и **HostUp API v2 DNS-01** (`acme_dns hostup` / `tls { dns hostup }`), двухъярусный локальный ECDSA P-256 CA **`tls internal`** в стиле Caddy (домены, wildcard, IP-адреса, catchall on-demand SNI и L4 `tls_terminate`), а также несколько директив `tls <cert> <key>` в одном сайте или Layer 4 listener с автоматическим выбором по SAN и wildcard.
 - **Общий порт Layer 4, проводная совместимость с nginx и маршрутизация по IP:** совмещайте HTTPS, Layer 4 TLS-терминацию (`tls_terminate` с `tls_alpn`), SNI TLS passthrough (Xray REALITY) и обычный TCP на порту `:443`; включайте полный профиль совместимости с nginx (`profile nginx-1.28-openssl-3`); фильтруйте подсети за `O(log N)` (`remote_ip` / `client_ip`), используйте `trusted_proxies` с защитой от спуфинга справа налево и PROXY protocol v1/v2 (`from_trusted`).
 - **Устойчивые туннели, защита от блокировок и обновление без простоя:** Unix domain socket upstream для HTTP/1.1, WebSocket, `h2c` и Layer 4; возобновляемые сессии XHTTP (`xhttp_resumption`), активные проверки мостов (`bridge_probe`), подписанный `h2c` транзит `mesh`, `s3_decoy`, `probe_detector`, `packet_shaping` и `TCP_INFO` `blocking_telemetry`; мгновенный pre-send failover потоковых `h2c`/HTTP-запросов; горячая перезагрузка `SIGUSR1`; интеграция с `systemd` (`Type=notify`) и обновление бинарника без обрыва соединений по `SIGUSR2`.
 - **Встроенная наблюдаемость, WAF и rate limiting:** Unix-сокет метрик Prometheus (`0.0.4`) + JSON `/metrics`, `/healthz` и `/readyz` по умолчанию (`$RUNTIME_DIRECTORY/metrics.sock` `0660`, `raddy_build_info`, `raddy_cert_expiry_seconds`, `raddy_waf_*_total`), нативный линейный Rust **WAF** (`waf` и `coraza_waf` с 22-правильным OWASP-пресетом и потоковой проверкой префикса тела `process_partial`), многозонный `rate_limit` за `O(1)` и `max_connections_per_ip`.
@@ -28,12 +28,12 @@ Raddy — высокопроизводительный обратный прок
 }
 ```
 
-Запустите контейнер (`ghcr.io/raddyserver/raddy:v0.6.0-rc.13` или `:latest` для последнего стабильного релиза):
+Запустите контейнер (`ghcr.io/raddyserver/raddy:v0.6.0-rc.14` или `:latest` для последнего стабильного релиза):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
-  ghcr.io/raddyserver/raddy:v0.6.0-rc.13
+  ghcr.io/raddyserver/raddy:v0.6.0-rc.14
 ```
 
 Откройте `http://127.0.0.1:8080/`. Для этого примера не нужны домен или DNS-токен. Для продакшн-развёртывания на Linux с сохранением сертификатов или через `systemd` (`deploy/raddy.service`) смотрите [пример Docker Compose (Linux, сеть хоста)](docs/CONFIGURATION.ru.md#docker-compose-linux-сеть-хоста).
@@ -47,7 +47,7 @@ docker run --rm -p 127.0.0.1:8080:8080 \
 
 ## Что дальше
 
-- [Автоматический HTTPS без DNS-токена (ACME HTTP-01)](docs/CONFIGURATION.ru.md#автоматический-https-http-01)
+- [Автоматический HTTPS без DNS-токена (ACME HTTP-01)](docs/CONFIGURATION.ru.md#автоматический-https-http-01) · [Локальный CA (`tls internal`)](docs/CONFIGURATION.ru.md#локальный-ca-tls-internal)
 - [Автоматический HTTPS и wildcard через Cloudflare DNS-01](docs/CONFIGURATION.ru.md#cloudflare-dns-01) · [HostUp DNS-01](docs/CONFIGURATION.ru.md#hostup-dns-01)
 - [TCP, Layer 4 `tls_terminate` / passthrough, маршрутизация и PROXY protocol](docs/CONFIGURATION.ru.md#tcp-и-tls-passthrough)
 - [Unix-сокеты, маршрутизация по IP (CIDR), `trusted_proxies` (Cloudflare) и настройка HTTP/2](docs/CONFIGURATION.ru.md#unix-domain-socket-upstream)

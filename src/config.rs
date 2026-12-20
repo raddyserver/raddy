@@ -649,6 +649,8 @@ pub struct Config {
     pub https_addr: SocketAddr,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    #[serde(skip)]
+    pub(crate) data_dir_explicit: bool,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default = "default_acme_ca")]
@@ -809,6 +811,18 @@ pub struct StreamConfig {
     pub routes: Vec<StreamRouteConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<CertificateFilePair>,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "internal"
+    )]
+    pub tls_internal: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "on_demand"
+    )]
+    pub tls_on_demand: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tls_alpn: Vec<String>,
     #[serde(default = "default_stream_connect_timeout")]
@@ -832,6 +846,15 @@ impl StreamConfig {
         } else {
             &self.tls_alpn
         }
+    }
+
+    pub fn effective_tls_on_demand(&self) -> bool {
+        self.tls_internal
+            && (self.tls_on_demand
+                || self
+                    .routes
+                    .iter()
+                    .any(|r| matches!(r.sni.as_deref(), None | Some("*"))))
     }
 }
 
@@ -1071,6 +1094,18 @@ pub struct SiteConfig {
     pub hosts: Vec<String>,
     #[serde(default = "default_true")]
     pub tls: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "internal"
+    )]
+    pub tls_internal: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "on_demand"
+    )]
+    pub tls_on_demand: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_provider: Option<DnsChallengeProvider>,
     #[serde(default)]
@@ -1166,6 +1201,16 @@ impl SiteConfig {
 
     pub fn has_configured_certificates(&self) -> bool {
         self.certificate_file.is_some() || !self.certificates.is_empty()
+    }
+
+    pub fn uses_acme(&self) -> bool {
+        self.tls && !self.tls_internal && !self.has_configured_certificates()
+    }
+
+    pub fn effective_tls_on_demand(&self) -> bool {
+        self.tls
+            && self.tls_internal
+            && (self.tls_on_demand || self.hosts.iter().any(|h| h.trim() == "*"))
     }
 
     pub fn ordered_response_headers(&self) -> Vec<(String, String)> {
@@ -1634,6 +1679,7 @@ impl Default for Config {
             http_addr: default_http_addr(),
             https_addr: default_https_addr(),
             data_dir: default_data_dir(),
+            data_dir_explicit: false,
             email: None,
             acme_ca: default_acme_ca(),
             cloudflare: CloudflareSettings::default(),
@@ -1714,9 +1760,13 @@ impl Config {
             .with_context(|| format!("failed to read configuration {}", path.display()))?;
         let mut value: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("invalid JSON configuration in {}", path.display()))?;
+        let has_explicit_data_dir = value
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("data_dir"));
         expand_json_env(&mut value, &mut 0)?;
         let mut config: Self = serde_json::from_value(value)
             .with_context(|| format!("invalid JSON configuration in {}", path.display()))?;
+        config.data_dir_explicit = has_explicit_data_dir;
         config
             .source_files
             .push(tokio::fs::canonicalize(path).await?);
@@ -2251,9 +2301,29 @@ impl Config {
                     "sites[{index}] cannot configure certificate_file/private_key_file/certificates when tls is false"
                 );
             }
+            if !site.tls && (site.tls_internal || site.tls_on_demand) {
+                bail!(
+                    "sites[{index}] cannot configure tls_internal or tls_on_demand when tls is false"
+                );
+            }
+            if site.tls_on_demand && !site.tls_internal {
+                bail!("sites[{index}] tls_on_demand requires tls_internal");
+            }
+            if site.tls_internal && site.has_configured_certificates() {
+                bail!(
+                    "sites[{index}] cannot combine tls_internal with certificate_file/private_key_file/certificates"
+                );
+            }
+            if site.tls_internal && site.dns_provider.is_some() {
+                bail!("sites[{index}] cannot combine tls_internal with ACME dns_provider");
+            }
             crate::routes::validate_index_files(&site.index)
                 .with_context(|| format!("invalid sites[{index}].index"))?;
-            if site.tls && !site.has_configured_certificates() {
+            if site.tls_internal {
+                crate::local_pki::validate_internal_hosts(&site.hosts)
+                    .with_context(|| format!("invalid sites[{index}].hosts for tls_internal"))?;
+            }
+            if site.uses_acme() {
                 let dns_provider = self.effective_dns_provider(site);
                 match dns_provider {
                     Some(DnsChallengeProvider::Cloudflare) => {
@@ -2293,14 +2363,18 @@ impl Config {
                 {
                     bail!("invalid host name {host:?} in sites[{index}]");
                 }
-                let is_ip = host
+                let parsed_ip = host
                     .trim_matches(['[', ']'])
                     .parse::<std::net::IpAddr>()
-                    .is_ok();
-                if !is_ip {
+                    .ok();
+                if parsed_ip.is_none() {
                     validate_sni_pattern(host)?;
                 }
-                let normalized = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+                let normalized = match parsed_ip {
+                    Some(std::net::IpAddr::V4(v4)) => v4.to_string(),
+                    Some(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+                    None => host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase(),
+                };
                 if normalized.is_empty()
                     || !site_names.insert((
                         site.tls.then(|| site.listen.unwrap_or(self.https_addr)),
@@ -2309,7 +2383,7 @@ impl Config {
                 {
                     bail!("empty or duplicate site name {host:?} in sites[{index}]");
                 }
-                if normalized == "*" && site.tls && !site.has_configured_certificates() {
+                if normalized == "*" && site.uses_acme() {
                     bail!(
                         "a wildcard-only host cannot receive an ACME certificate; list concrete names"
                     );
@@ -2364,9 +2438,12 @@ impl Config {
             }
             match stream.mode {
                 StreamMode::TlsTerminate => {
-                    if stream.certificates.is_empty() {
+                    if stream.tls_on_demand && !stream.tls_internal {
+                        bail!("streams[{index}] tls_on_demand requires tls_internal");
+                    }
+                    if stream.certificates.is_empty() && !stream.tls_internal {
                         bail!(
-                            "streams[{index}] with type \"tls_terminate\" requires at least one certificate/key pair"
+                            "streams[{index}] with type \"tls_terminate\" requires at least one certificate/key pair or tls_internal"
                         );
                     }
                     for (cert_index, pair) in stream.certificates.iter().enumerate() {
@@ -2379,11 +2456,22 @@ impl Config {
                         }
                     }
                     validate_tls_alpn(&stream.tls_alpn, &format!("streams[{index}].tls_alpn"))?;
+                    if stream.tls_internal {
+                        let stream_hosts: Vec<String> =
+                            stream.routes.iter().filter_map(|r| r.sni.clone()).collect();
+                        crate::local_pki::validate_internal_hosts(&stream_hosts).with_context(
+                            || format!("invalid streams[{index}] route sni for tls_internal"),
+                        )?;
+                    }
                 }
                 StreamMode::Tcp | StreamMode::TlsPassthrough => {
-                    if !stream.certificates.is_empty() || !stream.tls_alpn.is_empty() {
+                    if !stream.certificates.is_empty()
+                        || !stream.tls_alpn.is_empty()
+                        || stream.tls_internal
+                        || stream.tls_on_demand
+                    {
                         bail!(
-                            "streams[{index}] certificates and tls_alpn are only valid for tls_terminate streams"
+                            "streams[{index}] certificates, tls_internal, and tls_alpn are only valid for tls_terminate streams"
                         );
                     }
                 }
@@ -2497,6 +2585,14 @@ impl Config {
             .filter(|s| s.tls)
             .map(|s| s.listen.unwrap_or(self.https_addr))
             .collect()
+    }
+
+    pub fn has_tls_internal(&self) -> bool {
+        self.sites.iter().any(|s| s.tls && s.tls_internal)
+            || self
+                .streams
+                .iter()
+                .any(|s| s.mode == StreamMode::TlsTerminate && s.tls_internal)
     }
 
     fn validate_listener_ports(&self) -> Result<()> {
@@ -2745,7 +2841,7 @@ impl Config {
     }
 
     pub fn effective_dns_provider(&self, site: &SiteConfig) -> Option<DnsChallengeProvider> {
-        if !site.tls || site.has_configured_certificates() {
+        if !site.uses_acme() {
             return None;
         }
         if let Some(provider) = site.dns_provider.or(self.default_dns_provider) {
@@ -3290,6 +3386,8 @@ mod tests {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
             mode: StreamMode::Tcp,
             certificates: Vec::new(),
+            tls_internal: false,
+            tls_on_demand: false,
             tls_alpn: Vec::new(),
             routes: vec![StreamRouteConfig {
                 sni: None,
@@ -4663,6 +4761,8 @@ mod tests {
             idle_timeout_secs: default_stream_idle_timeout(),
             handshake_timeout_secs: default_stream_handshake_timeout(),
             max_handshake_bytes: default_stream_handshake_limit(),
+            tls_internal: false,
+            tls_on_demand: false,
         };
 
         // H-01 & M-01: JSON tls_terminate with omitted sni (None) and per-route tls_alpn validates
@@ -4802,6 +4902,8 @@ mod tests {
                     idle_timeout_secs: default_stream_idle_timeout(),
                     handshake_timeout_secs: default_stream_handshake_timeout(),
                     max_handshake_bytes: default_stream_handshake_limit(),
+                    tls_internal: false,
+                    tls_on_demand: false,
                 }],
                 ..Default::default()
             };

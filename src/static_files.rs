@@ -1451,10 +1451,14 @@ struct ProtectedPaths {
     files: Vec<PathBuf>,
     data_dir: Option<PathBuf>,
     data_dir_abs: Option<PathBuf>,
+    local_pki_dir: Option<PathBuf>,
+    local_pki_dir_abs: Option<PathBuf>,
     #[cfg(unix)]
     identities: Vec<(u64, u64)>,
     #[cfg(unix)]
     data_dir_identity: RwLock<Option<(u64, u64)>>,
+    #[cfg(unix)]
+    local_pki_dir_identity: RwLock<Option<(u64, u64)>>,
 }
 
 impl ProtectedPaths {
@@ -1526,6 +1530,28 @@ impl ProtectedPaths {
         } else {
             protected.data_dir_abs = Some(data);
         }
+        if let Ok(pki_dir) =
+            canonicalize_best_effort(&crate::local_pki::resolve_local_pki_dir(config))
+        {
+            #[cfg(unix)]
+            if let Ok(metadata) = std::fs::metadata(&pki_dir) {
+                use std::os::unix::fs::MetadataExt;
+                *protected
+                    .local_pki_dir_identity
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((metadata.dev(), metadata.ino()));
+            }
+            if starts_with_fs(root, &pki_dir) {
+                protected.local_pki_dir = Some(PathBuf::new());
+                protected.local_pki_dir_abs = Some(pki_dir);
+            } else if let Some(relative) = strip_prefix_fs(&pki_dir, root) {
+                protected.local_pki_dir = Some(relative);
+                protected.local_pki_dir_abs = Some(pki_dir);
+            } else {
+                protected.local_pki_dir_abs = Some(pki_dir);
+            }
+        }
         Ok(protected)
     }
 
@@ -1535,10 +1561,17 @@ impl ProtectedPaths {
                 .data_dir
                 .as_ref()
                 .is_some_and(|data| starts_with_fs(path, data))
+            || self
+                .local_pki_dir
+                .as_ref()
+                .is_some_and(|pki| starts_with_fs(path, pki))
     }
 
     fn has_dir_protection(&self) -> bool {
-        self.data_dir.is_some() || self.data_dir_abs.is_some()
+        self.data_dir.is_some()
+            || self.data_dir_abs.is_some()
+            || self.local_pki_dir.is_some()
+            || self.local_pki_dir_abs.is_some()
     }
 
     fn contains_metadata(&self, _metadata: &Metadata) -> bool {
@@ -1549,26 +1582,35 @@ impl ProtectedPaths {
             if self.identities.contains(&pair) {
                 return true;
             }
-            let cached = *self
-                .data_dir_identity
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if cached == Some(pair) {
+            let check_dir_slot =
+                |slot: &RwLock<Option<(u64, u64)>>, abs: Option<&PathBuf>| -> bool {
+                    let cached = *slot.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if cached == Some(pair) {
+                        return true;
+                    }
+                    if (cached.is_none() || _metadata.is_dir())
+                        && let Some(dir_abs) = abs
+                    {
+                        let refreshed = std::fs::metadata(dir_abs)
+                            .ok()
+                            .map(|meta| (meta.dev(), meta.ino()));
+                        if refreshed != cached {
+                            *slot
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = refreshed;
+                        }
+                        return refreshed == Some(pair);
+                    }
+                    false
+                };
+            if check_dir_slot(&self.data_dir_identity, self.data_dir_abs.as_ref()) {
                 return true;
             }
-            if (cached.is_none() || _metadata.is_dir())
-                && let Some(data_abs) = &self.data_dir_abs
-            {
-                let refreshed = std::fs::metadata(data_abs)
-                    .ok()
-                    .map(|meta| (meta.dev(), meta.ino()));
-                if refreshed != cached {
-                    *self
-                        .data_dir_identity
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = refreshed;
-                }
-                return refreshed == Some(pair);
+            if check_dir_slot(
+                &self.local_pki_dir_identity,
+                self.local_pki_dir_abs.as_ref(),
+            ) {
+                return true;
             }
             false
         }
@@ -3058,6 +3100,8 @@ mod tests {
             idle_timeout_secs: 60,
             handshake_timeout_secs: 10,
             max_handshake_bytes: 16384,
+            tls_internal: false,
+            tls_on_demand: false,
         });
 
         let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();

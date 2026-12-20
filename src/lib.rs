@@ -12,6 +12,7 @@ pub mod hostup;
 mod http1_pool;
 mod http1_proxy_fast;
 pub mod ip_set;
+pub mod local_pki;
 pub mod mesh;
 pub mod metrics;
 pub mod nginx_parity;

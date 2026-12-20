@@ -40,6 +40,8 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 RuntimeDirectory=raddy
 RuntimeDirectoryMode=0750
+StateDirectory=raddy
+StateDirectoryMode=0750
 ReadOnlyPaths=/etc/raddy
 ReadWritePaths=/var/lib/raddy
 
