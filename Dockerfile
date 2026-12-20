@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 FROM rust:1.94.0-bookworm AS build
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=${GIT_COMMIT}
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 RUN cargo build --release --locked
 
@@ -12,6 +14,9 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin raddy \
     && install -d -o raddy -g raddy -m 0700 /data \
     && install -d -o raddy -g raddy -m 0755 /etc/raddy \
+    && printf ':80 {\n    respond /healthz "ok" 200\n}\n' > /etc/raddy/Raddyfile \
+    && printf '{"sites":[{"hosts":["*"],"tls":false,"responses":[{"path":"/healthz","status":200,"body":"ok"}]}]}\n' > /etc/raddy/raddy.json \
+    && chown 10001:10001 /etc/raddy/Raddyfile /etc/raddy/raddy.json \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/target/release/raddy /usr/local/bin/raddy
 COPY LICENSE NOTICE /usr/share/doc/raddy/

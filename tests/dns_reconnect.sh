@@ -1,8 +1,22 @@
 #!/bin/sh
-# Run on Linux with unprivileged user namespaces, iproute2, Python 3 and openssl.
+# Run on Linux with unprivileged user namespaces (or root/sudo), iproute2, Python 3 and openssl.
 set -eu
 if [ "${1-}" != --isolated ]; then
-    exec unshare --user --map-root-user --mount --net --propagation private sh "$0" --isolated "$@"
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    if [ $# -ge 1 ] && [ -e "$1" ]; then
+        bin_abs=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
+        shift
+        set -- "$bin_abs" "$@"
+    fi
+    cd /tmp
+    if [ "$(id -u)" -eq 0 ]; then
+        exec unshare --mount --net --propagation private sh "$script_dir/dns_reconnect.sh" --isolated "$@"
+    fi
+    if unshare --user --map-root-user true 2>/dev/null; then
+        exec unshare --user --map-root-user --mount --net --propagation private sh "$script_dir/dns_reconnect.sh" --isolated "$@"
+    fi
+    echo "dns_reconnect.sh: unprivileged user namespaces are restricted on this kernel/AppArmor profile; re-run with sudo." >&2
+    exit 1
 fi
 shift
 ip link set lo up

@@ -99,6 +99,8 @@ pub async fn serve_connection_with_drain(
     let mut stream = stream;
     let mut buffer = BytesMut::with_capacity(INITIAL_BUFFER_CAPACITY);
     let mut sync_iters: u32 = 0;
+    let mut first_turn = true;
+    let mut last_hit: Option<(String, String, Arc<StaticFiles>, Arc<CachedFile>)> = None;
     loop {
         if buffer.is_empty() {
             if buffer.capacity() > SHRINK_BUFFER_THRESHOLD {
@@ -111,7 +113,8 @@ pub async fn serve_connection_with_drain(
         let read = if !buffer.is_empty() {
             sync_iters += 1;
             read_request_buffered(&mut stream, &mut buffer, server.max_header_size()).await?
-        } else {
+        } else if first_turn {
+            first_turn = false;
             match stream.try_read_buf(&mut buffer) {
                 Ok(0) => ReadRequest::Closed,
                 Ok(_) => {
@@ -134,17 +137,38 @@ pub async fn serve_connection_with_drain(
                 }
                 Err(err) => return Err(err.into()),
             }
+        } else {
+            sync_iters = 0;
+            tokio::select! {
+                biased;
+                _ = connections.drain.cancelled() => return Ok(()),
+                result = read_request(&mut stream, &mut buffer, server.max_header_size()) => result?,
+            }
         };
         let request = match read {
             ReadRequest::Closed => return Ok(()),
             ReadRequest::Delegate => None,
             ReadRequest::Parsed(request) => Some(request),
         };
-        let static_target = request.as_ref().and_then(|req| {
+        let conn_hit = request.as_ref().and_then(|req| {
             let host = req.host(&buffer);
             let path = req.path(&buffer);
-            server.static_site(host, path)
+            let (ch, cp, cf, cfile) = last_hit.as_ref()?;
+            if ch == host && cp == path && cf.is_fresh_cached(cfile) {
+                Some(())
+            } else {
+                None
+            }
         });
+        let static_target = if conn_hit.is_some() {
+            last_hit.as_ref().map(|(_, _, cf, _)| cf)
+        } else {
+            request.as_ref().and_then(|req| {
+                let host = req.host(&buffer);
+                let path = req.path(&buffer);
+                server.static_site(host, path)
+            })
+        };
         let (Some(request), Some(files)) = (request, static_target) else {
             let stream = BufferedStream::new(buffer.freeze(), stream);
             return super::server::serve_connection_with_drain(
@@ -193,6 +217,51 @@ pub async fn serve_connection_with_drain(
         }
 
         let head = request.method == StaticMethod::Head;
+        if conn_hit.is_some() {
+            crate::metrics::global()
+                .total_static_hits
+                .fetch_add(1, Ordering::Relaxed);
+            let (_, _, cf, cfile) = last_hit.as_ref().expect("conn_hit checked");
+            let query = if cfile.redirect_location().is_some() {
+                request.query(&buffer).map(str::to_owned)
+            } else {
+                None
+            };
+            buffer.advance(request.consumed);
+            let mut force_close = close;
+            if let Some(location) = cfile.redirect_location() {
+                send_redirect(
+                    &mut stream,
+                    location,
+                    query.as_deref(),
+                    &cf.response_headers,
+                    close,
+                )
+                .await?;
+            } else if send_file(
+                &mut stream,
+                cf,
+                cfile,
+                request.conditions.as_ref(),
+                head,
+                close,
+            )
+            .await?
+            {
+                force_close = true;
+            }
+            if force_close {
+                return Ok(());
+            }
+            if sync_iters >= 32 {
+                sync_iters = 0;
+                tokio::task::consume_budget().await;
+            }
+            continue;
+        }
+
+        let files = Arc::clone(files);
+        let host_for_cache = request.host(&buffer);
         let path = request.path(&buffer);
         let resolved = if let Some(cached) = files.resolve_cached(path) {
             Ok(cached)
@@ -200,6 +269,17 @@ pub async fn serve_connection_with_drain(
             sync_iters = 0;
             files.resolve(path).await
         };
+        if let Ok(ref file) = resolved
+            && !path.contains('%')
+            && files.is_fresh_cached(file)
+        {
+            last_hit = Some((
+                host_for_cache.to_owned(),
+                path.to_owned(),
+                Arc::clone(&files),
+                Arc::clone(file),
+            ));
+        }
         let query = if let Ok(ref file) = resolved
             && file.redirect_location().is_some()
         {
@@ -223,7 +303,7 @@ pub async fn serve_connection_with_drain(
                     .await?;
                 } else if send_file(
                     &mut stream,
-                    files,
+                    &files,
                     &file,
                     request.conditions.as_ref(),
                     head,

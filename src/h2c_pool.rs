@@ -982,12 +982,24 @@ impl Pool {
     pub(crate) async fn request(
         &self,
         target: H2cTarget<'_>,
-        mut request: Request<Body>,
+        request: Request<Body>,
         h2_config: H2Config,
     ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), BoxError> {
+        self.request_recoverable(target, request, h2_config)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) async fn request_recoverable(
+        &self,
+        target: H2cTarget<'_>,
+        mut request: Request<Body>,
+        h2_config: H2Config,
+    ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), (BoxError, Option<Body>)> {
         match &self.inner {
             PoolInner::Multiplexed(pool) => {
-                Box::pin(pool.request(target, request, h2_config)).await
+                Box::pin(pool.request_recoverable(target, request, h2_config)).await
             }
             PoolInner::Exclusive { idle } => {
                 let mut replay_parts = clone_empty_request_parts(&request);
@@ -995,10 +1007,16 @@ impl Pool {
                     let (conn, reused) = if attempt == 0 {
                         match idle.take_ready() {
                             Some(conn) => (conn, true),
-                            None => (Self::dial_exclusive(target, h2_config).await?, false),
+                            None => match Self::dial_exclusive(target, h2_config).await {
+                                Ok(c) => (c, false),
+                                Err(err) => return Err((err, Some(request.into_body()))),
+                            },
                         }
                     } else {
-                        (Self::dial_exclusive(target, h2_config).await?, false)
+                        match Self::dial_exclusive(target, h2_config).await {
+                            Ok(c) => (c, false),
+                            Err(err) => return Err((err, Some(request.into_body()))),
+                        }
                     };
                     struct DiscardOnDrop<'a> {
                         permit: &'a H2StreamPermit,
@@ -1045,9 +1063,9 @@ impl Pool {
                                     drop(permit);
                                 }
                                 Some(unsent) => {
-                                    drop(unsent);
+                                    let body = unwrap_request(unsent).into_body();
                                     drop(permit);
-                                    return Err(error.into_error().into());
+                                    return Err((error.into_error().into(), Some(body)));
                                 }
                                 None => {
                                     drop(permit);
@@ -1067,7 +1085,7 @@ impl Pool {
                                         request = Request::from_parts(parts, empty_body());
                                         continue;
                                     }
-                                    return Err(err.into());
+                                    return Err((err.into(), None));
                                 }
                             }
                         }
@@ -1594,12 +1612,13 @@ impl MultiplexedPool {
         }
     }
 
-    async fn request(
+    #[allow(clippy::result_large_err)]
+    async fn request_recoverable(
         self: &Arc<Self>,
         target: H2cTarget<'_>,
         mut request: Request<Body>,
         h2_config: H2Config,
-    ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), BoxError> {
+    ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), (BoxError, Option<Body>)> {
         let mut skip_generations: Vec<u64> = Vec::new();
         let mut replay_parts = clone_empty_request_parts(&request);
 
@@ -1608,11 +1627,17 @@ impl MultiplexedPool {
                 match self.try_acquire_ready(&skip_generations).await {
                     AcquireResult::Ready(acquired) => (acquired, true),
                     AcquireResult::Pending(_) | AcquireResult::None => {
-                        self.connect(target, h2_config, &skip_generations).await?
+                        match self.connect(target, h2_config, &skip_generations).await {
+                            Ok(c) => c,
+                            Err(err) => return Err((err, Some(request.into_body()))),
+                        }
                     }
                 }
             } else {
-                self.connect(target, h2_config, &skip_generations).await?
+                match self.connect(target, h2_config, &skip_generations).await {
+                    Ok(c) => c,
+                    Err(err) => return Err((err, Some(request.into_body()))),
+                }
             };
             let wrapped = wrap_request(request, &permit);
             match tx.try_send_request(wrapped).await {
@@ -1634,13 +1659,13 @@ impl MultiplexedPool {
                         skip_generations.push(generation);
                     }
                     Some(unsent) => {
-                        drop(unsent);
+                        let body = unwrap_request(unsent).into_body();
                         drop(permit);
                         let err = error.into_error();
                         if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
                             self.evict(generation);
                         }
-                        return Err(err.into());
+                        return Err((err.into(), Some(body)));
                     }
                     None => {
                         drop(permit);
@@ -1667,7 +1692,7 @@ impl MultiplexedPool {
                             request = Request::from_parts(parts, empty_body());
                             continue;
                         }
-                        return Err(err.into());
+                        return Err((err.into(), None));
                     }
                 },
             }

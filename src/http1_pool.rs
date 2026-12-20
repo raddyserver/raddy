@@ -152,22 +152,44 @@ impl Pool {
         });
     }
 
+    #[cfg(test)]
     pub(crate) async fn request(
+        self: &Arc<Self>,
+        target: Http1Target<'_>,
+        request: Request<Body>,
+        replayable: bool,
+    ) -> Result<(Response<Incoming>, Lease), BoxError> {
+        self.request_recoverable(target, request, replayable)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) async fn request_recoverable(
         self: &Arc<Self>,
         target: Http1Target<'_>,
         mut request: Request<Body>,
         replayable: bool,
-    ) -> Result<(Response<Incoming>, Lease), BoxError> {
+    ) -> Result<(Response<Incoming>, Lease), (BoxError, Option<Body>)> {
         if !request.headers().contains_key(HOST) {
             match target {
                 Http1Target::Tcp(_, origin) => {
-                    let authority = origin.authority().ok_or("missing upstream authority")?;
+                    let Some(authority) = origin.authority() else {
+                        return Err((
+                            "missing upstream authority".into(),
+                            Some(request.into_body()),
+                        ));
+                    };
                     let host = if authority.port_u16() == Some(80) {
                         authority.host()
                     } else {
                         authority.as_str()
                     };
-                    request.headers_mut().insert(HOST, host.parse()?);
+                    let hv: HeaderValue = match host.parse() {
+                        Ok(v) => v,
+                        Err(e) => return Err((e.into(), Some(request.into_body()))),
+                    };
+                    request.headers_mut().insert(HOST, hv);
                 }
                 #[cfg(unix)]
                 Http1Target::Unix(_, _) => {
@@ -236,7 +258,7 @@ impl Pool {
                             request = Request::from_parts(parts, empty_body());
                             break;
                         }
-                        return Err(err.into());
+                        return Err((err.into(), None));
                     }
                 },
             }
@@ -246,38 +268,60 @@ impl Pool {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let io = match target {
             Http1Target::Tcp(connector, origin) => {
-                let socket = connector.clone().call(origin.clone()).await?;
-                TokioIo::new(UpstreamStream::Tcp(socket.into_inner()))
+                match connector.clone().call(origin.clone()).await {
+                    Ok(socket) => TokioIo::new(UpstreamStream::Tcp(socket.into_inner())),
+                    Err(err) => return Err((err.into(), Some(request.into_body()))),
+                }
             }
             #[cfg(unix)]
             Http1Target::Unix(path, connect_timeout) => {
-                let stream =
-                    tokio::time::timeout(connect_timeout, tokio::net::UnixStream::connect(path))
-                        .await
-                        .map_err(|_| {
+                let stream = match tokio::time::timeout(
+                    connect_timeout,
+                    tokio::net::UnixStream::connect(path),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return Err((e.into(), Some(request.into_body()))),
+                    Err(_) => {
+                        return Err((
                             std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
                                 "upstream Unix socket connect timed out",
                             )
-                        })??;
+                            .into(),
+                            Some(request.into_body()),
+                        ));
+                    }
+                };
                 TokioIo::new(UpstreamStream::Unix(stream))
             }
         };
-        let (mut tx, conn) = http1::handshake(io).await?;
+        let (mut tx, conn) = match http1::Builder::new().max_headers(1024).handshake(io).await {
+            Ok(pair) => pair,
+            Err(err) => return Err((err.into(), Some(request.into_body()))),
+        };
         tokio::spawn(async move {
             if let Err(error) = conn.await {
                 tracing::debug!(%error, "HTTP/1.1 pooled upstream connection closed");
             }
         });
-        tx.ready().await?;
-        let response = tx.send_request(request).await?;
-        Ok((
-            response,
-            Lease {
-                pool: self.clone(),
-                tx,
-            },
-        ))
+        if let Err(err) = tx.ready().await {
+            return Err((err.into(), Some(request.into_body())));
+        }
+        match tx.try_send_request(request).await {
+            Ok(response) => Ok((
+                response,
+                Lease {
+                    pool: self.clone(),
+                    tx,
+                },
+            )),
+            Err(mut error) => {
+                let unsent = error.take_message().map(Request::into_body);
+                Err((error.into_error().into(), unsent))
+            }
+        }
     }
 }
 

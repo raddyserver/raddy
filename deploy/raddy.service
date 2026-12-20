@@ -38,6 +38,8 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
+RuntimeDirectory=raddy
+RuntimeDirectoryMode=0750
 ReadOnlyPaths=/etc/raddy
 ReadWritePaths=/var/lib/raddy
 

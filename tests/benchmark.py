@@ -75,7 +75,7 @@ def sample(pids):
     return cpu, rss
 
 
-def nginx_config(root, plain, secure, backend, origin=None):
+def nginx_config(root, plain, secure, backend, origin=None, disable_tickets=False):
     relay = """
         location / {
             proxy_pass http://files;
@@ -84,6 +84,7 @@ def nginx_config(root, plain, secure, backend, origin=None):
             proxy_buffering off;
         }""" if origin else ""
     upstream = f"    upstream files {{ server 127.0.0.1:{origin}; keepalive 128; }}" if origin else ""
+    tickets = "\n        ssl_session_tickets off;\n        ssl_session_cache off;" if disable_tickets else ""
     return f'''
 worker_processes 1;
 error_log stderr error;
@@ -109,9 +110,7 @@ http {{
         listen 127.0.0.1:{secure} ssl;
         ssl_certificate {root}/cert.pem;
         ssl_certificate_key {root}/key.pem;
-        ssl_protocols TLSv1.3;
-        ssl_session_tickets off;
-        ssl_session_cache off;
+        ssl_protocols TLSv1.3;{tickets}
         root {root}/public;{relay}
         location /proxy {{
             proxy_pass http://echo;
@@ -363,11 +362,27 @@ def distinct_ports(*excluded):
             return first, second
 
 
+def order_physical_cpus(cpus):
+    primary, siblings, seen = [], [], set()
+    for cpu in sorted(cpus):
+        topo = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            key = (
+                int((topo / "physical_package_id").read_text().strip()),
+                int((topo / "core_id").read_text().strip()),
+            )
+        except OSError:
+            key = (0, cpu)
+        (siblings if key in seen else primary).append(cpu)
+        seen.add(key)
+    return primary + siblings
+
+
 def main(args):
     if not sys_is_linux():
         raise SystemExit("This benchmark uses Linux /proc and CPU affinity")
     with ExitStack() as stack:
-        cpus = sorted(os.sched_getaffinity(0))
+        cpus = order_physical_cpus(os.sched_getaffinity(0))
         if len(cpus) < 3:
             raise SystemExit("At least three CPUs are needed to isolate server, generator and backend")
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="raddy-bench-")))
@@ -399,7 +414,7 @@ end
         if args.layer4 or args.http_relay:
             tcp_backend, tls_backend = distinct_ports(*backends)
             cfg = root / "backend.conf"
-            cfg.write_text(nginx_config(root, tcp_backend, tls_backend, backends[0]))
+            cfg.write_text(nginx_config(root, tcp_backend, tls_backend, backends[0], disable_tickets=args.layer4))
             log = stack.enter_context((root / "backend.log").open("w+"))
             process = subprocess.Popen(["taskset", "-c", str(cpus[2]), args.nginx, "-p", str(root),
                                         "-c", str(cfg), "-g", "daemon off;"], stdout=log, stderr=subprocess.STDOUT)

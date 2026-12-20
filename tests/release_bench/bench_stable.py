@@ -138,20 +138,50 @@ def run_wss(proxy, root, cores, https, version):
             break
 
 
+def order_physical_cpus(cpus):
+    primary, siblings, seen = [], [], set()
+    for cpu in sorted(cpus):
+        topo = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology')
+        try:
+            key = (
+                int((topo / 'physical_package_id').read_text().strip()),
+                int((topo / 'core_id').read_text().strip()),
+            )
+        except OSError:
+            key = (0, cpu)
+        (siblings if key in seen else primary).append(cpu)
+        seen.add(key)
+    return primary + siblings
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--pingap', type=Path, help='Include a Pingap binary')
     parser.add_argument('--only-pingap', action='store_true', help='Collect supplemental results')
+    parser.add_argument('--binary', action='append', default=[], metavar='LABEL=PATH',
+                        help='Include an explicit raddy binary (repeatable; overrides default VERSIONS when --only-binaries is set)')
+    parser.add_argument('--only-binaries', action='store_true', help='Run only --binary entries (and --pingap if passed)')
     parser.add_argument('--suite', choices=('http', 'wss'), help='Run a single suite')
     args = parser.parse_args()
     if args.only_pingap and not args.pingap:
         parser.error('--only-pingap requires --pingap')
-    versions = list(VERSIONS) if not args.only_pingap else []
+    if args.only_binaries and not args.binary and not args.pingap:
+        parser.error('--only-binaries requires at least one --binary or --pingap')
+    custom_binaries = {}
+    for spec in args.binary:
+        if '=' not in spec:
+            parser.error(f'invalid --binary {spec!r}: expected LABEL=PATH')
+        label, raw_path = spec.split('=', 1)
+        custom_binaries[label] = Path(raw_path).resolve()
+    versions = [] if (args.only_pingap or args.only_binaries) else list(VERSIONS)
+    for label in custom_binaries:
+        if label not in versions:
+            versions.append(label)
     if args.pingap:
         args.pingap = args.pingap.resolve()
         pingap_version = subprocess.check_output([args.pingap, '--version'], text=True).strip()
         versions.append(pingap_version)
-    cpu0, cpu1, cpu2, cpu3, *_ = sorted(os.sched_getaffinity(0))
+    cpu0, cpu1, cpu2, cpu3, *_ = order_physical_cpus(os.sched_getaffinity(0))
     proxy_cores = f'{cpu0},{cpu1}'
     load_cores = f'{cpu2},{cpu3}'
     emit(suite='environment', machine=os.uname().machine, kernel=os.uname().release,
@@ -188,7 +218,8 @@ http://localhost, https://localhost {{
                         if args.pingap and version == pingap_version:
                             cmd = pingap_command(args.pingap, root, http, https, origin, origin, threads=2)
                         else:
-                            cmd = [ROOT / 'bin' / version, '--config', config, 'run', '--grace-period-secs', 0]
+                            bin_path = custom_binaries.get(version, ROOT / 'bin' / version)
+                            cmd = [bin_path, '--config', config, 'run', '--grace-period-secs', 0]
                         with process(*command(proxy_cores, *cmd), cwd=root, env=proxy_env) as proxy:
                             await_listener(http, proxy)
                             await_listener(https, proxy)

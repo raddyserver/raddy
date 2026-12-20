@@ -1838,6 +1838,11 @@ tcp://127.0.0.1:5432 {
             loaded.metrics_addr,
             Some(crate::config::MetricsAddr::Unix(dir.join("metrics.sock")))
         );
+        assert!(!loaded.metrics_addr_off);
+
+        let off_cfg = parse("{ metrics_addr off }\nhttp://a:8080 { respond ok }").unwrap();
+        assert_eq!(off_cfg.metrics_addr, None);
+        assert!(off_cfg.metrics_addr_off);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2449,6 +2454,17 @@ example.com {
     // Explicit http:// site must reject `tls cert key` and `tls { ... }`.
     assert!(parse("http://a.example.test:8080 { tls cert.pem key.pem\n respond ok }").is_err());
     assert!(parse("http://a.example.test:8080 { tls { email a@b.com }\n respond ok }").is_err());
+
+    // Mixed `http://..., https://... { tls ... }` multi-address blocks apply `tls` to the
+    // HTTPS site and leave the HTTP site plaintext (matching Caddy v2 & Raddy v0.5.0).
+    let mixed =
+        parse("http://localhost, https://localhost {\n    tls cert.pem key.pem\n    respond ok\n}")
+            .unwrap();
+    assert_eq!(mixed.sites.len(), 2);
+    let plain_site = mixed.sites.iter().find(|s| !s.tls).unwrap();
+    let tls_site = mixed.sites.iter().find(|s| s.tls).unwrap();
+    assert!(plain_site.certificate_file.is_none());
+    assert!(tls_site.certificate_file.is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

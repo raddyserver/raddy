@@ -1043,6 +1043,7 @@ impl Runtime {
         let probe_detector_cfg = config.probe_detector.clone();
         let upgrade_binary = config.upgrade_binary.clone();
         let freebind = config.freebind;
+        let metrics_addr_implicit = config.metrics_addr_implicit;
         let terminate_tls_config = config
             .streams
             .iter()
@@ -1387,6 +1388,41 @@ impl Runtime {
             } else {
                 match bind_metrics_listener(new_metrics_addr, freebind).await {
                     Ok(pending) => Some(pending),
+                    Err(error) if metrics_addr_implicit => {
+                        #[cfg(unix)]
+                        {
+                            let run_raddy_addr =
+                                MetricsAddr::Unix(PathBuf::from("/run/raddy/metrics.sock"));
+                            if *new_metrics_addr != run_raddy_addr
+                                && crate::config::unix_dir_is_writable(Path::new("/run/raddy"))
+                                && let Ok(pending) =
+                                    bind_metrics_listener(&run_raddy_addr, freebind).await
+                            {
+                                tracing::info!(
+                                    primary = %new_metrics_addr,
+                                    fallback = %run_raddy_addr,
+                                    "default metrics directory is not writable; bound fallback metrics socket"
+                                );
+                                Some(pending)
+                            } else {
+                                tracing::warn!(
+                                    address = %new_metrics_addr,
+                                    error = %format_args!("{error:#}"),
+                                    "could not bind default metrics socket; continuing without metrics listener"
+                                );
+                                None
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            tracing::warn!(
+                                address = %new_metrics_addr,
+                                error = %format_args!("{error:#}"),
+                                "could not bind default metrics socket; continuing without metrics listener"
+                            );
+                            None
+                        }
+                    }
                     Err(error) => {
                         self.restart_renewals_if_needed(renewals_paused);
                         return Err(error);
@@ -1640,6 +1676,8 @@ impl Runtime {
         let stop = CancellationToken::new();
         let tracker = TaskTracker::new();
         let task_stop = stop.clone();
+        let drain = self.connections.drain.clone();
+        let h2_drain = self.connections.h2_drain.clone();
         match &listener {
             BoundMetricsListener::Tcp(tcp) => {
                 let bound_addr = tcp.local_addr().ok();
@@ -1649,7 +1687,13 @@ impl Runtime {
                 );
                 let task_listener = Arc::clone(tcp);
                 tracker.spawn(async move {
-                    metrics::serve_metrics_listener_arc(task_listener, task_stop).await;
+                    metrics::serve_metrics_listener_arc_with_drain(
+                        task_listener,
+                        task_stop,
+                        drain,
+                        h2_drain,
+                    )
+                    .await;
                 });
             }
             #[cfg(unix)]
@@ -1657,7 +1701,13 @@ impl Runtime {
                 tracing::info!(address = %address, "metrics listener ready");
                 let task_listener = Arc::clone(unix);
                 tracker.spawn(async move {
-                    metrics::serve_unix_metrics_listener_arc(task_listener, task_stop).await;
+                    metrics::serve_unix_metrics_listener_arc_with_drain(
+                        task_listener,
+                        task_stop,
+                        drain,
+                        h2_drain,
+                    )
+                    .await;
                 });
             }
         }
@@ -1750,9 +1800,6 @@ impl Runtime {
         for group in self.listeners.values() {
             group.stop.cancel();
         }
-        if let Some(metrics_group) = self.metrics_listener.take() {
-            metrics_group.stop_and_cleanup().await;
-        }
         self.renewals.cancel();
         self.generation.cancel();
         self.connections.drain.cancel();
@@ -1785,6 +1832,9 @@ impl Runtime {
         if forced {
             self.connections.force.cancel();
             let _ = timeout(Duration::from_secs(5), self.connections.tasks.wait()).await;
+        }
+        if let Some(metrics_group) = self.metrics_listener.take() {
+            metrics_group.stop_and_cleanup().await;
         }
     }
 }
@@ -3425,7 +3475,7 @@ mod tests {
             .unwrap();
 
         let meta1 = std::fs::symlink_metadata(&sock1).unwrap();
-        assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+        assert_eq!(meta1.permissions().mode() & 0o777, 0o660);
         let ino1 = meta1.ino();
 
         let prom = scrape_unix(sock1.clone(), "/metrics").await;
@@ -3471,7 +3521,7 @@ mod tests {
                 .starts_with("HTTP/1.1 200 OK\r\n")
         );
 
-        // Reloading sock1 -> sock2 removes sock1 and serves /healthz on sock2 (0o600).
+        // Reloading sock1 -> sock2 removes sock1 and serves /healthz on sock2 (0o660).
         runtime
             .apply(Config {
                 metrics_addr: Some(MetricsAddr::Unix(sock2.clone())),
@@ -3494,7 +3544,7 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
-            0o600
+            0o660
         );
         assert!(
             scrape_unix(sock2.clone(), "/healthz")
@@ -3625,6 +3675,25 @@ mod tests {
             !orphan_sock.exists(),
             "unused inherited Unix metrics socket must be unlinked when metrics_addr is removed"
         );
+
+        // Implicit default metrics socket must be best-effort (warns and continues if path cannot bind).
+        let blocked_dir = real_dir.join("not-a-dir");
+        std::fs::write(&blocked_dir, b"file").unwrap();
+        child_rt
+            .apply(Config {
+                metrics_addr: Some(MetricsAddr::Unix(blocked_dir.join("metrics.sock"))),
+                metrics_addr_implicit: true,
+                streams: vec![tcp_stream_config(
+                    stream_addr,
+                    "127.0.0.1:9".parse().unwrap(),
+                    2,
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(child_rt.metrics_listener.is_none());
+
         child_rt.shutdown(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(&base);
     }

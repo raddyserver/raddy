@@ -17,6 +17,18 @@ const WARN_LIMIT_PER_WINDOW: u64 = 20;
 enum HandshakeNoise {
     Closed,
     InvalidContentType,
+    MiddleboxCcs,
+}
+
+pub(crate) fn is_middlebox_ccs_probe(error: &io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::PeerMisbehaved(
+            rustls::PeerMisbehaved::IllegalMiddleboxChangeCipherSpec
+        ))
+    )
 }
 
 fn classify(error: &io::Error) -> Option<HandshakeNoise> {
@@ -25,6 +37,7 @@ fn classify(error: &io::Error) -> Option<HandshakeNoise> {
         | io::ErrorKind::ConnectionAborted
         | io::ErrorKind::BrokenPipe
         | io::ErrorKind::UnexpectedEof => Some(HandshakeNoise::Closed),
+        _ if is_middlebox_ccs_probe(error) => Some(HandshakeNoise::MiddleboxCcs),
         _ if matches!(
             error
                 .get_ref()
@@ -101,6 +114,10 @@ impl HandshakeLog {
         let counter = match classify(&error) {
             Some(HandshakeNoise::Closed) => &self.closed,
             Some(HandshakeNoise::InvalidContentType) => &self.invalid_content_type,
+            Some(HandshakeNoise::MiddleboxCcs) => {
+                tracing::debug!(%peer, %error, "TLS handshake failed (middlebox CCS probe)");
+                return;
+            }
             None => {
                 if self.allow_warning() {
                     tracing::warn!(%peer, %error, "TLS handshake failed");

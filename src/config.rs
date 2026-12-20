@@ -695,6 +695,10 @@ pub struct Config {
     pub max_connections_per_ip: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_addr: Option<MetricsAddr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metrics_addr_off: bool,
+    #[serde(skip)]
+    pub metrics_addr_implicit: bool,
     #[serde(default)]
     pub access_log: AccessLogMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1653,6 +1657,8 @@ impl Default for Config {
             max_connections: 0,
             max_connections_per_ip: 0,
             metrics_addr: None,
+            metrics_addr_off: false,
+            metrics_addr_implicit: false,
             access_log: AccessLogMode::Off,
             log_level: None,
             tcp_keepalive: TcpKeepaliveConfig::default(),
@@ -2807,6 +2813,111 @@ impl Config {
     pub fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.request_timeout_secs)
     }
+
+    /// Applies the default Unix metrics socket (`$RUNTIME_DIRECTORY/metrics.sock` under systemd,
+    /// `/run/raddy/metrics.sock` when `<config_dir>` is read-only and `/run/raddy` is writable,
+    /// or `<config_dir>/metrics.sock`) or CLI/env override (`--metrics-addr` / `RADDY_METRICS_ADDR`)
+    /// when the config file did not explicitly set `metrics_addr` or `metrics_addr off`.
+    pub fn apply_default_metrics_addr(
+        &mut self,
+        config_path: &Path,
+        cli_override: Option<&str>,
+    ) -> Result<()> {
+        let runtime_dir = first_systemd_runtime_dir();
+        self.apply_default_metrics_addr_with_runtime_dir(
+            config_path,
+            cli_override,
+            runtime_dir.as_deref(),
+        )
+    }
+
+    pub fn apply_default_metrics_addr_with_runtime_dir(
+        &mut self,
+        config_path: &Path,
+        cli_override: Option<&str>,
+        runtime_dir: Option<&Path>,
+    ) -> Result<()> {
+        if self.metrics_addr.is_some() || self.metrics_addr_off {
+            self.metrics_addr_implicit = false;
+            return Ok(());
+        }
+        if let Some(raw) = cli_override.map(str::trim).filter(|s| !s.is_empty()) {
+            if matches!(raw, "off" | "none") {
+                self.metrics_addr = None;
+                self.metrics_addr_off = true;
+                self.metrics_addr_implicit = false;
+                return Ok(());
+            }
+            let mut parsed: MetricsAddr = raw.parse()?;
+            if let MetricsAddr::Tcp(addr) = parsed
+                && addr.port() == 0
+            {
+                bail!("metrics_addr port must be in 1..65535");
+            }
+            #[cfg(unix)]
+            if let MetricsAddr::Unix(path) = &mut parsed
+                && !path.is_absolute()
+                && let Some(parent) = config_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                *path = parent.join(&*path);
+            }
+            self.metrics_addr = Some(parsed);
+            self.metrics_addr_implicit = false;
+            self.validate_listener_ports()?;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let parent = if let Some(rt_dir) = runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+                rt_dir
+            } else {
+                let cfg_parent = config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let run_raddy = Path::new("/run/raddy");
+                if cfg_parent.exists()
+                    && !unix_dir_is_writable(cfg_parent)
+                    && unix_dir_is_writable(run_raddy)
+                {
+                    run_raddy
+                } else {
+                    cfg_parent
+                }
+            };
+            let sock = parent.join("metrics.sock");
+            if sock.as_os_str().as_bytes().len() <= unix_sun_path_max_len() {
+                self.metrics_addr = Some(MetricsAddr::Unix(sock));
+                self.metrics_addr_implicit = true;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (config_path, runtime_dir);
+        Ok(())
+    }
+}
+
+fn first_systemd_runtime_dir() -> Option<PathBuf> {
+    let raw = std::env::var_os("RUNTIME_DIRECTORY")?;
+    std::env::split_paths(&raw).find(|p| !p.as_os_str().is_empty())
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_dir_is_writable(dir: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `cpath` is a valid NUL-terminated path passed to POSIX `access(2)`.
+    unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
 /// Parses a Unix domain socket address into its filesystem path:
@@ -3978,6 +4089,69 @@ mod tests {
                 ..Config::default()
             };
             assert!(bad_unix_cfg.validate().is_err());
+
+            // Default metrics socket derives `<config_dir>/metrics.sock` as implicit,
+            // prefers `$RUNTIME_DIRECTORY/metrics.sock` under systemd, and respects
+            // `metrics_addr_off`, explicit config, and CLI/env overrides.
+            let mut default_cfg = Config::default();
+            default_cfg
+                .apply_default_metrics_addr_with_runtime_dir(
+                    Path::new("/etc/raddy/Raddyfile"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                default_cfg.metrics_addr,
+                Some(MetricsAddr::Unix(PathBuf::from("/etc/raddy/metrics.sock")))
+            );
+            assert!(default_cfg.metrics_addr_implicit);
+
+            let mut systemd_cfg = Config::default();
+            systemd_cfg
+                .apply_default_metrics_addr_with_runtime_dir(
+                    Path::new("/etc/raddy/Raddyfile"),
+                    None,
+                    Some(Path::new("/run/raddy")),
+                )
+                .unwrap();
+            assert_eq!(
+                systemd_cfg.metrics_addr,
+                Some(MetricsAddr::Unix(PathBuf::from("/run/raddy/metrics.sock")))
+            );
+            assert!(systemd_cfg.metrics_addr_implicit);
+
+            let mut off_cfg = Config {
+                metrics_addr_off: true,
+                ..Config::default()
+            };
+            off_cfg
+                .apply_default_metrics_addr(
+                    Path::new("/etc/raddy/Raddyfile"),
+                    Some("127.0.0.1:9100"),
+                )
+                .unwrap();
+            assert_eq!(off_cfg.metrics_addr, None);
+
+            let mut env_off = Config::default();
+            env_off
+                .apply_default_metrics_addr(Path::new("/etc/raddy/Raddyfile"), Some("off"))
+                .unwrap();
+            assert_eq!(env_off.metrics_addr, None);
+            assert!(env_off.metrics_addr_off);
+
+            let mut env_custom = Config::default();
+            env_custom
+                .apply_default_metrics_addr(
+                    Path::new("/etc/raddy/Raddyfile"),
+                    Some("unix:///run/raddy.sock"),
+                )
+                .unwrap();
+            assert_eq!(
+                env_custom.metrics_addr,
+                Some(MetricsAddr::Unix(PathBuf::from("/run/raddy.sock")))
+            );
+            assert!(!env_custom.metrics_addr_implicit);
         }
         assert_eq!(decoded.max_connections_per_ip, 64);
         assert_eq!(decoded.access_log, AccessLogMode::Stdout);

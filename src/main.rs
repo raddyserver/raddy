@@ -43,12 +43,16 @@ fn apply_config_log_level(handle: &LogFilterHandle, config_level: Option<&str>) 
 #[derive(Parser)]
 #[command(
     name = "raddy",
-    version,
+    version = env!("RADDY_BUILD_VERSION"),
     about = "High-performance HTTP(S) server with Cloudflare DNS-01"
 )]
 struct Cli {
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
+    /// Fallback metrics/health listener address when not set in config
+    /// (defaults to `$RUNTIME_DIRECTORY/metrics.sock` under systemd or `<config_dir>/metrics.sock`; set `off` to disable).
+    #[arg(long, env = "RADDY_METRICS_ADDR", global = true)]
+    metrics_addr: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -176,6 +180,9 @@ async fn run(cli: Cli, log_filter: LogFilterHandle) -> Result<()> {
     apply_config_log_level(&log_filter, config.log_level.as_deref());
     match cli.command {
         Command::Validate => {
+            let mut config = config;
+            config.apply_default_metrics_addr(&config_path, cli.metrics_addr.as_deref())?;
+            config.validate()?;
             raddy::acme::validate_configured_certificates(&config).await?;
             let sites = config.sites.len();
             let streams = config.streams.len();
@@ -191,9 +198,13 @@ async fn run(cli: Cli, log_filter: LogFilterHandle) -> Result<()> {
             Ok(())
         }
         Command::Run { grace_period_secs } => {
+            let mut config = config;
+            config.apply_default_metrics_addr(&config_path, cli.metrics_addr.as_deref())?;
+            config.validate()?;
             run_server(
                 &config_path,
                 config,
+                cli.metrics_addr,
                 Duration::from_secs(grace_period_secs),
                 log_filter,
             )
@@ -286,6 +297,7 @@ fn default_config() -> PathBuf {
 async fn run_server(
     path: &Path,
     config: Config,
+    metrics_addr_override: Option<String>,
     grace: Duration,
     log_filter: LogFilterHandle,
 ) -> Result<()> {
@@ -329,7 +341,12 @@ async fn run_server(
                         let mono_usec = raddy::runtime::monotonic_usec();
                         raddy::runtime::sd_notify(&format!("RELOADING=1\nMONOTONIC_USEC={mono_usec}"));
                         let result = async {
-                            let new_config = Config::load(path).await?;
+                            let mut new_config = Config::load(path).await?;
+                            new_config.apply_default_metrics_addr(
+                                path,
+                                metrics_addr_override.as_deref(),
+                            )?;
+                            new_config.validate()?;
                             let new_log_level = new_config.log_level.clone();
                             let new_upgrade_timeout = Duration::from_secs(new_config.upgrade_timeout_secs);
                             let new_upgrade_drain = Duration::from_secs(new_config.upgrade_drain_timeout_secs);
@@ -384,6 +401,7 @@ async fn run_server(
     if let Some(drain_max) = upgraded_drain {
         runtime.drain_for_upgrade(drain_max, force_signal).await;
     } else {
+        raddy::runtime::sd_notify("STOPPING=1");
         tracing::info!(grace_secs = grace.as_secs(), "shutting down listeners");
         runtime.shutdown_with_force(grace, force_signal).await;
     }

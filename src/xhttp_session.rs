@@ -236,6 +236,36 @@ pub fn extract_session_from_request(
     }))
 }
 
+/// Builds the normalized upstream URI path (and optional non-control query string) for an XHTTP
+/// session request: `/{normalized_prefix}/{session_id}[/{seq}][?query]`.
+///
+/// Always includes `{session_id}` in the path so header-only `X-Raddy-Session` requests
+/// (`GET /rxh` + `POST /rxh`) map to the Xray/Ferrum upstream session path (`/{prefix}/{id}`).
+pub fn build_upstream_session_path(
+    path_prefix: &str,
+    session_id: &str,
+    seq: Option<u64>,
+    orig_query: Option<&str>,
+) -> String {
+    let prefix = normalize_prefix(path_prefix);
+    let base = if prefix == "/" { "" } else { prefix };
+    let mut out = match seq {
+        Some(n) => format!("{base}/{session_id}/{n}"),
+        None => format!("{base}/{session_id}"),
+    };
+    if let Some(q) = orig_query {
+        let filtered: Vec<&str> = q
+            .split('&')
+            .filter(|kv| !kv.is_empty() && *kv != "ctrl=1" && *kv != "ctrl=true")
+            .collect();
+        if !filtered.is_empty() {
+            out.push('?');
+            out.push_str(&filtered.join("&"));
+        }
+    }
+    out
+}
+
 /// Parses `X-Raddy-Offset: <Y>` or `Range: bytes=<Y>-` from request headers.
 pub fn parse_resume_offset(
     headers: &HeaderMap,
@@ -499,6 +529,8 @@ pub struct XhttpSession {
     downlink: Mutex<DownlinkState>,
     downlink_ack_monitor: Mutex<Option<DownlinkAckTrack>>,
     uplink: Mutex<UplinkState>,
+    uplink_rx_slot: Mutex<Option<mpsc::Receiver<Bytes>>>,
+    pinned_upstream: AtomicUsize,
     packet_flush_lock: AsyncMutex<()>,
     epoch: Instant,
     idle_timeout: Duration,
@@ -555,6 +587,8 @@ impl XhttpSession {
                 pending_packet_bytes: 0,
                 upstream_tx: uplink_tx,
             }),
+            uplink_rx_slot: Mutex::new(None),
+            pinned_upstream: AtomicUsize::new(usize::MAX),
             packet_flush_lock: AsyncMutex::new(()),
             epoch,
             idle_timeout,
@@ -838,7 +872,62 @@ impl XhttpSession {
         ul.upstream_tx = Some(tx);
     }
 
+    /// Stashes the session's `stream-up` receiver until a sequence-less `stream-up` `POST`
+    /// actually arrives, avoiding a premature sequence-less upstream `POST` when the client
+    /// opens `GET` first in `packet-up` mode.
+    pub fn stash_uplink_receiver(&self, rx: mpsc::Receiver<Bytes>) {
+        let mut slot = self
+            .uplink_rx_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *slot = Some(rx);
+    }
+
+    /// Claims the stashed `stream-up` receiver once a `stream-up` `POST` arrives.
+    pub fn take_stashed_uplink_receiver(&self) -> Option<mpsc::Receiver<Bytes>> {
+        self.uplink_rx_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// Atomically returns the session's pinned upstream index (if `< upstreams_len`), or
+    /// initializes it once using `choose` so concurrent `GET` and `POST` hit the same backend.
+    pub fn choose_or_get_pinned_upstream(
+        &self,
+        upstreams_len: usize,
+        choose: impl FnOnce() -> usize,
+    ) -> usize {
+        if upstreams_len <= 1 {
+            return 0;
+        }
+        let cur = self.pinned_upstream.load(Ordering::Acquire);
+        if cur < upstreams_len {
+            return cur;
+        }
+        let candidate = choose() % upstreams_len;
+        match self.pinned_upstream.compare_exchange(
+            cur,
+            candidate,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => candidate,
+            Err(existing) if existing < upstreams_len => existing,
+            Err(_) => candidate,
+        }
+    }
+
+    pub fn set_pinned_upstream(&self, idx: usize) {
+        self.pinned_upstream.store(idx, Ordering::Release);
+    }
+
     pub fn close_uplink_sender(&self) {
+        let _ = self
+            .uplink_rx_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         let freed = {
             let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
             ul.upstream_tx.take();
@@ -1248,6 +1337,118 @@ impl XhttpSession {
                 tx.send(chunk)
                     .await
                     .map_err(|_| XhttpError::UpstreamClosed)?;
+            }
+            let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
+            ul.upload_acked_bytes = ul.upload_acked_bytes.saturating_add(len);
+            acked = ul.upload_acked_bytes;
+        }
+
+        Ok(PacketUpOutcome {
+            ack_bytes: acked,
+            duplicate,
+            stalled: self.is_stalled(),
+        })
+    }
+
+    /// Reorders and deduplicates `packet-up` (`POST /{prefix}/{session_id}/{seq}`) packets and
+    /// invokes `send_packet(pkt_seq, pkt_bytes)` in strict sequence order (`0, 1, 2, ...`).
+    ///
+    /// Used by the HTTP proxy path so each ready packet is forwarded to Xray/Ferrum as its own
+    /// `POST /{prefix}/{session_id}/{pkt_seq}` request rather than collapsed into a sequence-less
+    /// `stream-up` request.
+    pub async fn forward_packet_up_ordered<F, Fut>(
+        &self,
+        seq: u64,
+        payload: Bytes,
+        max_pending_bytes: usize,
+        mut send_packet: F,
+    ) -> std::result::Result<PacketUpOutcome, XhttpError>
+    where
+        F: FnMut(u64, Bytes) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), XhttpError>>,
+    {
+        let _flush_guard = self.packet_flush_lock.lock().await;
+        self.touch();
+
+        let (mut ready_to_send, duplicate, acked_snapshot) = {
+            if self.downlink_closed.load(Ordering::Acquire) {
+                return Err(XhttpError::UpstreamClosed);
+            }
+            let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
+            if ul.upstream_tx.is_none() {
+                return Err(XhttpError::UpstreamClosed);
+            }
+            if seq < ul.next_expected_seq {
+                (Vec::new(), true, ul.upload_acked_bytes)
+            } else if seq > ul.next_expected_seq {
+                if seq.saturating_sub(ul.next_expected_seq) > MAX_PACKET_UP_REORDER_GAP {
+                    return Err(XhttpError::PacketReorderWindowExceeded {
+                        acked: ul.upload_acked_bytes,
+                    });
+                }
+                if ul.pending_packets.contains_key(&seq) {
+                    (Vec::new(), true, ul.upload_acked_bytes)
+                } else {
+                    if ul.pending_packet_bytes.saturating_add(payload.len()) > max_pending_bytes {
+                        return Err(XhttpError::PacketReorderWindowExceeded {
+                            acked: ul.upload_acked_bytes,
+                        });
+                    }
+                    if !try_reserve_exact_global_bytes(
+                        &self.total_pending_packet_bytes,
+                        self.max_total_ring_bytes,
+                        payload.len(),
+                    ) {
+                        return Err(XhttpError::PacketReorderWindowExceeded {
+                            acked: ul.upload_acked_bytes,
+                        });
+                    }
+                    ul.pending_packet_bytes = ul.pending_packet_bytes.saturating_add(payload.len());
+                    ul.pending_packets.insert(seq, payload);
+                    (Vec::new(), false, ul.upload_acked_bytes)
+                }
+            } else {
+                let mut ready = Vec::new();
+                ready.push((seq, payload));
+                let mut next_seq = ul.next_expected_seq.saturating_add(1);
+                let mut flushed_pending_bytes = 0usize;
+                while let Some(next_payload) = ul.pending_packets.remove(&next_seq) {
+                    let nlen = next_payload.len();
+                    ul.pending_packet_bytes = ul.pending_packet_bytes.saturating_sub(nlen);
+                    flushed_pending_bytes = flushed_pending_bytes.saturating_add(nlen);
+                    ready.push((next_seq, next_payload));
+                    next_seq = next_seq.saturating_add(1);
+                }
+                if flushed_pending_bytes > 0 {
+                    self.total_pending_packet_bytes
+                        .fetch_sub(flushed_pending_bytes, Ordering::AcqRel);
+                }
+                ul.next_expected_seq = next_seq;
+                (ready, false, ul.upload_acked_bytes)
+            }
+        };
+
+        let mut acked = acked_snapshot;
+        let mut iter = ready_to_send.drain(..);
+        while let Some((pkt_seq, chunk)) = iter.next() {
+            let len = chunk.len() as u64;
+            if let Err(err) = send_packet(pkt_seq, chunk.clone()).await {
+                // Re-stash unsent packets (including the failed one) so a client retry can recover
+                // if the upstream failure was transient, unless pending capacity would overflow.
+                let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
+                ul.next_expected_seq = pkt_seq;
+                for (rem_seq, rem_chunk) in iter {
+                    if try_reserve_exact_global_bytes(
+                        &self.total_pending_packet_bytes,
+                        self.max_total_ring_bytes,
+                        rem_chunk.len(),
+                    ) {
+                        ul.pending_packet_bytes =
+                            ul.pending_packet_bytes.saturating_add(rem_chunk.len());
+                        ul.pending_packets.insert(rem_seq, rem_chunk);
+                    }
+                }
+                return Err(err);
             }
             let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
             ul.upload_acked_bytes = ul.upload_acked_bytes.saturating_add(len);
@@ -1953,6 +2154,10 @@ impl XhttpSessionManager {
             self.resumed_up_total.fetch_add(1, Ordering::Relaxed);
         }
         Ok(outcome)
+    }
+
+    pub fn record_resumed_up(&self) {
+        self.resumed_up_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Marks `session_id` stalled and detaches its wedged downlink writer so control/polling
@@ -2999,5 +3204,88 @@ mod tests {
         assert_eq!(mgr.total_pending_packet_bytes(), 64);
         assert!(mgr.close_session(sid_d, ExpireReason::Idle));
         assert_eq!(mgr.total_pending_packet_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn build_upstream_session_path_and_ordered_packet_forwarding() {
+        assert_eq!(
+            build_upstream_session_path(
+                "/rxh/",
+                "550e8400-e29b-41d4-a716-446655440000",
+                None,
+                None
+            ),
+            "/rxh/550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(
+            build_upstream_session_path(
+                "/xhttp",
+                "550e8400-e29b-41d4-a716-446655440000",
+                Some(7),
+                Some("x_padding=abc&ctrl=1")
+            ),
+            "/xhttp/550e8400-e29b-41d4-a716-446655440000/7?x_padding=abc"
+        );
+
+        let mgr = XhttpSessionManager::new(XhttpResumptionConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let (sess, rx) = mgr.create_session("ordered-pkt-sess-01").unwrap();
+        sess.stash_uplink_receiver(rx);
+        assert_eq!(sess.choose_or_get_pinned_upstream(3, || 2), 2);
+        assert_eq!(sess.choose_or_get_pinned_upstream(3, || 0), 2);
+
+        let delivered = Arc::new(Mutex::new(Vec::<(u64, Vec<u8>)>::new()));
+        // Out-of-order seq=1 buffers first without calling send_packet.
+        let d1 = Arc::clone(&delivered);
+        let out1 = sess
+            .forward_packet_up_ordered(1, Bytes::from_static(b"world"), 65536, move |s, b| {
+                let d1 = Arc::clone(&d1);
+                async move {
+                    d1.lock().unwrap().push((s, b.to_vec()));
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(out1.ack_bytes, 0);
+        assert!(!out1.duplicate);
+        assert!(delivered.lock().unwrap().is_empty());
+
+        // seq=0 flushes both (0, "hello") and (1, "world") in sequence order!
+        let d0 = Arc::clone(&delivered);
+        let out0 = sess
+            .forward_packet_up_ordered(0, Bytes::from_static(b"hello"), 65536, move |s, b| {
+                let d0 = Arc::clone(&d0);
+                async move {
+                    d0.lock().unwrap().push((s, b.to_vec()));
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(out0.ack_bytes, 10);
+        assert!(!out0.duplicate);
+
+        // Duplicate seq=0 is suppressed without re-invoking send_packet.
+        let d_dup = Arc::clone(&delivered);
+        let out_dup = sess
+            .forward_packet_up_ordered(0, Bytes::from_static(b"hello"), 65536, move |s, b| {
+                let d_dup = Arc::clone(&d_dup);
+                async move {
+                    d_dup.lock().unwrap().push((s, b.to_vec()));
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert!(out_dup.duplicate);
+        assert_eq!(out_dup.ack_bytes, 10);
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![(0, b"hello".to_vec()), (1, b"world".to_vec())]
+        );
+        assert!(sess.take_stashed_uplink_receiver().is_some());
     }
 }

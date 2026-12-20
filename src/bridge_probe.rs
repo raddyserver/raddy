@@ -18,12 +18,15 @@ use http::{Request, header::HOST};
 use http_body_util::{BodyExt, Empty};
 use hyper_rustls::ConfigBuilderExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::{
+    digest::{SHA256, digest},
+    rand::{SecureRandom, SystemRandom},
+};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+    ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -260,9 +263,68 @@ impl ServerCertVerifier for BridgeSkipVerify {
     }
 }
 
-/// Builds a `rustls::ClientConfig` aligned with `ferrum` (ALPN `["h2", "http/1.1"]`,
-/// TLS 1.3 + TLS 1.2 cipher suite ordering, and in-memory TLS session resumption).
-pub fn build_ferrum_aligned_tls_config(insecure_skip_verify: bool) -> Result<ClientConfig> {
+#[derive(Debug)]
+struct PinCaptureSkipVerify {
+    provider: Arc<CryptoProvider>,
+    leaf_sha256_hex: Arc<Mutex<Option<String>>>,
+}
+
+impl ServerCertVerifier for PinCaptureSkipVerify {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, RustlsError> {
+        let digest_bytes = digest(&SHA256, end_entity.as_ref());
+        let mut hex = String::with_capacity(64);
+        for b in digest_bytes.as_ref() {
+            let _ = write!(hex, "{b:02x}");
+        }
+        if let Ok(mut slot) = self.leaf_sha256_hex.lock() {
+            *slot = Some(hex);
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn ferrum_ordered_crypto_provider() -> Arc<CryptoProvider> {
     let base = rustls::crypto::ring::default_provider();
     const PREFERRED_SUITES: &[rustls::CipherSuite] = &[
         rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
@@ -283,7 +345,13 @@ pub fn build_ferrum_aligned_tls_config(insecure_skip_verify: bool) -> Result<Cli
     }
     let mut provider = base;
     provider.cipher_suites = ordered_suites;
-    let provider = Arc::new(provider);
+    Arc::new(provider)
+}
+
+/// Builds a `rustls::ClientConfig` aligned with `ferrum` (ALPN `["h2", "http/1.1"]`,
+/// TLS 1.3 + TLS 1.2 cipher suite ordering, and in-memory TLS session resumption).
+pub fn build_ferrum_aligned_tls_config(insecure_skip_verify: bool) -> Result<ClientConfig> {
+    let provider = ferrum_ordered_crypto_provider();
 
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -294,11 +362,30 @@ pub fn build_ferrum_aligned_tls_config(insecure_skip_verify: bool) -> Result<Cli
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(BridgeSkipVerify(provider)))
             .with_no_client_auth()
+    } else if let Some(roots) = load_env_ssl_cert_file_roots() {
+        builder.with_root_certificates(roots).with_no_client_auth()
     } else {
         builder.with_webpki_roots().with_no_client_auth()
     };
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
+}
+
+fn load_env_ssl_cert_file_roots() -> Option<RootCertStore> {
+    let cert_file = std::env::var_os("SSL_CERT_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())?;
+    let pem = std::fs::read(&cert_file).ok()?;
+    let certs = CertificateDer::pem_slice_iter(&pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    if certs.is_empty() {
+        return None;
+    }
+    let mut roots = RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(certs);
+    (added > 0).then_some(roots)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -765,7 +852,6 @@ async fn execute_probe(
             transfer_bytes,
             budget,
             insecure_skip_verify,
-            tls_config,
         )
         .await;
     }
@@ -809,6 +895,42 @@ where
         .alpn_protocol()
         .is_some_and(|alpn| alpn == b"h2");
 
+    run_xhttp_over_negotiated_stream(
+        tls_stream,
+        sni,
+        xhttp_path,
+        transfer_bytes,
+        negotiated_h2,
+        deadline,
+    )
+    .await
+    .map_err(|e| e.into_probe_error())
+}
+
+enum CleartextProbeFailure {
+    PreResponse(ProbeError),
+    PostResponse(ProbeError),
+}
+
+impl CleartextProbeFailure {
+    fn into_probe_error(self) -> ProbeError {
+        match self {
+            Self::PreResponse(e) | Self::PostResponse(e) => e,
+        }
+    }
+}
+
+async fn run_xhttp_over_negotiated_stream<S>(
+    stream: S,
+    sni: &str,
+    xhttp_path: &str,
+    transfer_bytes: usize,
+    negotiated_h2: bool,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<(), CleartextProbeFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     // HTTP/2 or HTTP/1.1 XHTTP request + full `transfer_bytes` body transfer
     let target_path = if xhttp_path.contains('?') {
         format!("{xhttp_path}&bytes={transfer_bytes}")
@@ -817,20 +939,26 @@ where
     };
 
     if negotiated_h2 {
-        let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)?;
+        let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)
+            .map_err(CleartextProbeFailure::PreResponse)?;
         let (mut tx, conn) = timeout(
             rem,
             hyper::client::conn::http2::Builder::new(TokioExecutor::new())
                 .adaptive_window(true)
-                .handshake::<_, Empty<Bytes>>(TokioIo::new(tls_stream)),
+                .handshake::<_, Empty<Bytes>>(TokioIo::new(stream)),
         )
         .await
-        .map_err(|_| ProbeError::new(ProbeFailureStage::Xhttp, "H2 handshake timed out"))?
+        .map_err(|_| {
+            CleartextProbeFailure::PreResponse(ProbeError::new(
+                ProbeFailureStage::Xhttp,
+                "H2 handshake timed out",
+            ))
+        })?
         .map_err(|e| {
-            ProbeError::new(
+            CleartextProbeFailure::PreResponse(ProbeError::new(
                 ProbeFailureStage::Xhttp,
                 format!("H2 handshake failed: {e}"),
-            )
+            ))
         })?;
         let _conn_guard = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
@@ -841,34 +969,53 @@ where
             .header("user-agent", "Ferrum/0.29.0")
             .header("x-raddy-probe-bytes", transfer_bytes.to_string())
             .body(Empty::<Bytes>::new())
-            .map_err(|e| ProbeError::new(ProbeFailureStage::Xhttp, e.to_string()))?;
-
-        let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)?;
-        let resp = timeout(rem, tx.send_request(req))
-            .await
-            .map_err(|_| ProbeError::new(ProbeFailureStage::Xhttp, "XHTTP H2 response timed out"))?
             .map_err(|e| {
-                ProbeError::new(
+                CleartextProbeFailure::PreResponse(ProbeError::new(
                     ProbeFailureStage::Xhttp,
-                    format!("XHTTP H2 request failed: {e}"),
-                )
+                    e.to_string(),
+                ))
             })?;
 
-        read_probe_response(resp, transfer_bytes, deadline).await
+        let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)
+            .map_err(CleartextProbeFailure::PreResponse)?;
+        let resp = timeout(rem, tx.send_request(req))
+            .await
+            .map_err(|_| {
+                CleartextProbeFailure::PreResponse(ProbeError::new(
+                    ProbeFailureStage::Xhttp,
+                    "XHTTP H2 response timed out",
+                ))
+            })?
+            .map_err(|e| {
+                CleartextProbeFailure::PreResponse(ProbeError::new(
+                    ProbeFailureStage::Xhttp,
+                    format!("XHTTP H2 request failed: {e}"),
+                ))
+            })?;
+
+        read_probe_response(resp, transfer_bytes, deadline)
+            .await
+            .map_err(CleartextProbeFailure::PostResponse)
     } else {
-        let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)?;
+        let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)
+            .map_err(CleartextProbeFailure::PreResponse)?;
         let (mut tx, conn) = timeout(
             rem,
             hyper::client::conn::http1::Builder::new()
-                .handshake::<_, Empty<Bytes>>(TokioIo::new(tls_stream)),
+                .handshake::<_, Empty<Bytes>>(TokioIo::new(stream)),
         )
         .await
-        .map_err(|_| ProbeError::new(ProbeFailureStage::Xhttp, "HTTP/1.1 handshake timed out"))?
+        .map_err(|_| {
+            CleartextProbeFailure::PreResponse(ProbeError::new(
+                ProbeFailureStage::Xhttp,
+                "HTTP/1.1 handshake timed out",
+            ))
+        })?
         .map_err(|e| {
-            ProbeError::new(
+            CleartextProbeFailure::PreResponse(ProbeError::new(
                 ProbeFailureStage::Xhttp,
                 format!("HTTP/1.1 handshake failed: {e}"),
-            )
+            ))
         })?;
         let _conn_guard = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
@@ -881,25 +1028,33 @@ where
             .header("x-raddy-probe-bytes", transfer_bytes.to_string())
             .header("connection", "close")
             .body(Empty::<Bytes>::new())
-            .map_err(|e| ProbeError::new(ProbeFailureStage::Xhttp, e.to_string()))?;
+            .map_err(|e| {
+                CleartextProbeFailure::PreResponse(ProbeError::new(
+                    ProbeFailureStage::Xhttp,
+                    e.to_string(),
+                ))
+            })?;
 
-        let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)?;
+        let rem = remaining_budget(deadline, ProbeFailureStage::Xhttp)
+            .map_err(CleartextProbeFailure::PreResponse)?;
         let resp = timeout(rem, tx.send_request(req))
             .await
             .map_err(|_| {
-                ProbeError::new(
+                CleartextProbeFailure::PreResponse(ProbeError::new(
                     ProbeFailureStage::Xhttp,
                     "XHTTP HTTP/1.1 response timed out",
-                )
+                ))
             })?
             .map_err(|e| {
-                ProbeError::new(
+                CleartextProbeFailure::PreResponse(ProbeError::new(
                     ProbeFailureStage::Xhttp,
                     format!("XHTTP HTTP/1.1 request failed: {e}"),
-                )
+                ))
             })?;
 
-        read_probe_response(resp, transfer_bytes, deadline).await
+        read_probe_response(resp, transfer_bytes, deadline)
+            .await
+            .map_err(CleartextProbeFailure::PostResponse)
     }
 }
 
@@ -1083,16 +1238,175 @@ fn is_xray_ferrum_cli(bin: &Path) -> bool {
             && !lower.contains("probe"))
 }
 
-fn classify_ferrum_stderr(stderr: &str) -> ProbeFailureStage {
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("stall") || lower.contains("timeout") {
-        ProbeFailureStage::Stall
-    } else if lower.contains("tls") || lower.contains("handshake") {
-        ProbeFailureStage::Tls
-    } else if lower.contains("tcp") || lower.contains("connect") {
+fn classify_ferrum_output(output: &str) -> ProbeFailureStage {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("connection refused")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("invalid probe upstream")
+    {
         ProbeFailureStage::Tcp
+    } else if lower.contains("tls")
+        || lower.contains("utls")
+        || lower.contains("handshake")
+        || lower.contains("certificate")
+        || lower.contains("x509")
+        || lower.contains("unknownissuer")
+        || lower.contains("badcertificate")
+        || lower.contains("causedasendentity")
+        || lower.contains("pinnedpeercertsha256")
+        || lower.contains("peer cert")
+        || lower.contains("noapplicationprotocol")
+        || lower.contains("no_application_protocol")
+        || lower.contains("application protocol")
+        || lower.contains("alpn")
+    {
+        ProbeFailureStage::Tls
+    } else if lower.contains("dial tcp")
+        || lower.contains("failed to dial")
+        || lower.contains("tcp")
+        || lower.contains("connect")
+    {
+        ProbeFailureStage::Tcp
+    } else if lower.contains("stall") || lower.contains("timeout") || lower.contains("deadline") {
+        ProbeFailureStage::Stall
     } else {
         ProbeFailureStage::Xhttp
+    }
+}
+
+fn is_alpn_mismatch_output(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("noapplicationprotocol")
+        || lower.contains("no_application_protocol")
+        || lower.contains("application protocol")
+        || lower.contains("alpn")
+}
+
+fn summarize_ferrum_output(raw: &str) -> String {
+    let relevant: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("Xray ")
+                && !line.starts_with("ferrum ")
+                && !line.starts_with("A unified platform for anti-censorship")
+                && !line.contains("Reading config:")
+                && !line.contains("core: Xray ")
+                && !line.contains("socks inbound listening")
+                && !line.contains("listening tcp on 127.0.0.1")
+                && !line.contains("is deprecated, will be removed soon")
+                && !line.contains("TCP Connect request to ")
+                && !line.contains(" accepted tcp:")
+                && !line.contains("app/dispatcher: default route for ")
+                && !line.contains("transport/internet/tcp: dialing TCP to ")
+                && !line.contains("proxy/freedom: connection opened to ")
+                && !(line.contains("connection ends ")
+                    && (!line.contains("error=") || line.contains("error=none")))
+        })
+        .collect();
+    relevant.join(" | ")
+}
+
+fn spawn_bounded_pipe_reader<R>(pipe: Option<R>) -> JoinHandle<Vec<u8>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(p) = pipe {
+            let _ = p.take(64 * 1024).read_to_end(&mut buf).await;
+        }
+        buf
+    })
+}
+
+async fn collect_child_output(
+    stdout_task: JoinHandle<Vec<u8>>,
+    stderr_task: JoinHandle<Vec<u8>>,
+) -> String {
+    let stderr_bytes = timeout(Duration::from_millis(200), stderr_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let stdout_bytes = timeout(Duration::from_millis(200), stdout_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stderr.trim().to_owned(),
+        (true, false) => stdout.trim().to_owned(),
+        (false, false) => format!("{}\n{}", stderr.trim(), stdout.trim()),
+    }
+}
+
+fn pinned_cert_cache() -> &'static Mutex<HashMap<(String, String), String>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn fetch_peer_leaf_cert_sha256(
+    upstream: &str,
+    sni: &str,
+    deadline: tokio::time::Instant,
+) -> Option<String> {
+    let server_name = ServerName::try_from(sni.to_owned()).ok()?;
+    let tcp = connect_tcp_with_deadline(upstream, deadline).await.ok()?;
+    let _ = tcp.set_nodelay(true);
+    let captured = Arc::new(Mutex::new(None));
+    let provider = ferrum_ordered_crypto_provider();
+    let mut cfg = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .ok()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinCaptureSkipVerify {
+            provider,
+            leaf_sha256_hex: captured.clone(),
+        }))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let rem = remaining_budget(deadline, ProbeFailureStage::Tls).ok()?;
+    let mut tls = timeout(
+        rem,
+        TlsConnector::from(Arc::new(cfg)).connect(server_name, tcp),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let _ = tls.shutdown().await;
+    captured.lock().ok().and_then(|mut g| g.take())
+}
+
+async fn get_or_fetch_pinned_cert_sha256(
+    upstream: &str,
+    sni: &str,
+    deadline: tokio::time::Instant,
+) -> Option<(String, bool)> {
+    let key = (upstream.to_owned(), sni.to_owned());
+    if let Ok(guard) = pinned_cert_cache().lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return Some((cached.clone(), true));
+    }
+    let fetched = fetch_peer_leaf_cert_sha256(upstream, sni, deadline).await?;
+    if let Ok(mut guard) = pinned_cert_cache().lock() {
+        if guard.len() >= MAX_TRACKED_BRIDGE_PROBES {
+            guard.clear();
+        }
+        guard.insert(key, fetched.clone());
+    }
+    Some((fetched, false))
+}
+
+fn evict_pinned_cert_sha256(upstream: &str, sni: &str) {
+    if let Ok(mut guard) = pinned_cert_cache().lock() {
+        guard.remove(&(upstream.to_owned(), sni.to_owned()));
     }
 }
 
@@ -1240,7 +1554,6 @@ async fn execute_external_ferrum_probe(
     transfer_bytes: usize,
     budget: Duration,
     insecure_skip_verify: bool,
-    tls_config: &Arc<ClientConfig>,
 ) -> Result<(), ProbeError> {
     let deadline = tokio::time::Instant::now() + budget;
     if is_xray_ferrum_cli(bin) {
@@ -1251,7 +1564,6 @@ async fn execute_external_ferrum_probe(
             xhttp_path,
             transfer_bytes,
             insecure_skip_verify,
-            tls_config,
             deadline,
         )
         .await;
@@ -1276,7 +1588,7 @@ async fn execute_external_ferrum_probe(
         .arg("--timeout")
         .arg(budget.as_secs().max(1).to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if insecure_skip_verify {
@@ -1289,14 +1601,8 @@ async fn execute_external_ferrum_probe(
             format!("failed to launch ferrum binary {}: {e}", bin.display()),
         )
     })?;
-    let stderr_pipe = child.stderr.take();
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(64 * 1024).read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let stdout_task = spawn_bounded_pipe_reader(child.stdout.take());
+    let stderr_task = spawn_bounded_pipe_reader(child.stderr.take());
 
     let rem = remaining_budget(deadline, ProbeFailureStage::Stall)?;
     let status = match timeout(rem, child.wait()).await {
@@ -1304,6 +1610,7 @@ async fn execute_external_ferrum_probe(
         Ok(Err(e)) => {
             let _ = child.start_kill();
             let _ = timeout(Duration::from_millis(200), child.wait()).await;
+            stdout_task.abort();
             stderr_task.abort();
             return Err(ProbeError::new(
                 ProbeFailureStage::Tcp,
@@ -1313,7 +1620,7 @@ async fn execute_external_ferrum_probe(
         Err(_) => {
             let _ = child.start_kill();
             let _ = timeout(Duration::from_millis(200), child.wait()).await;
-            let _ = timeout(Duration::from_millis(200), stderr_task).await;
+            let _ = collect_child_output(stdout_task, stderr_task).await;
             return Err(ProbeError::new(
                 ProbeFailureStage::Stall,
                 "external ferrum probe timed out",
@@ -1321,21 +1628,19 @@ async fn execute_external_ferrum_probe(
         }
     };
 
-    let stderr_bytes = timeout(Duration::from_millis(200), stderr_task)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+    let combined = collect_child_output(stdout_task, stderr_task).await;
     if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let summary = summarize_ferrum_output(&combined);
+    let detail = if summary.is_empty() {
+        combined.trim()
+    } else {
+        summary.as_str()
+    };
     Err(ProbeError::new(
-        classify_ferrum_stderr(&stderr),
-        format!(
-            "external ferrum probe exited with {status}: {}",
-            stderr.trim()
-        ),
+        classify_ferrum_output(detail),
+        format!("external ferrum probe exited with {status}: {detail}"),
     ))
 }
 
@@ -1347,28 +1652,154 @@ async fn execute_ferrum_run_config_probe(
     xhttp_path: &str,
     transfer_bytes: usize,
     insecure_skip_verify: bool,
-    tls_config: &Arc<ClientConfig>,
     deadline: tokio::time::Instant,
 ) -> Result<(), ProbeError> {
     let (up_host, up_port) = parse_upstream_host_port(upstream)?;
+
+    // Xray 26+ and Ferrum 0.29+ removed `"allowInsecure": true` in favor of
+    // `"pinnedPeerCertSha256"` + `"verifyPeerCertByName"`. When `insecure_skip_verify`
+    // is enabled, resolve and cache the peer leaf certificate's SHA-256 digest (falling
+    // back cleanly if the port is unreachable so `bin` still executes and classifies the
+    // failure, and refreshing once on cached-pin mismatch after cert rotation).
+    let mut pin_info = if insecure_skip_verify {
+        get_or_fetch_pinned_cert_sha256(upstream, sni, deadline).await
+    } else {
+        None
+    };
+
+    for attempt in 0..2 {
+        let pinned_sha = pin_info.as_ref().map(|(sha, _)| sha.as_str());
+        let used_cached_pin = pin_info.as_ref().is_some_and(|(_, from_cache)| *from_cache);
+
+        match execute_single_ferrum_run_attempt(
+            bin,
+            &up_host,
+            up_port,
+            sni,
+            xhttp_path,
+            transfer_bytes,
+            pinned_sha,
+            true,
+            deadline,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err((err, raw_output)) => {
+                // If an HTTP/1.1-only TLS endpoint rejected ALPN `["h2"]` or omitted ALPN and
+                // rejected the HTTP/2 client preface without any outbound dial/TLS error, retry
+                // once with `["http/1.1"]`.
+                let non_routine = summarize_ferrum_output(&raw_output);
+                let h1_fallback_candidate = is_alpn_mismatch_output(&non_routine)
+                    || (non_routine.is_empty()
+                        && (err.message.starts_with("H2 handshake failed")
+                            || err.message.starts_with("XHTTP H2 request failed")));
+                if h1_fallback_candidate
+                    && remaining_budget(deadline, ProbeFailureStage::Tls).is_ok()
+                {
+                    return execute_single_ferrum_run_attempt(
+                        bin,
+                        &up_host,
+                        up_port,
+                        sni,
+                        xhttp_path,
+                        transfer_bytes,
+                        pinned_sha,
+                        false,
+                        deadline,
+                    )
+                    .await
+                    .map_err(|(e, _)| e);
+                }
+
+                // If a cached self-signed certificate pin became stale after rotation, refresh once.
+                if attempt == 0
+                    && insecure_skip_verify
+                    && used_cached_pin
+                    && err.stage == ProbeFailureStage::Tls
+                    && remaining_budget(deadline, ProbeFailureStage::Tls).is_ok()
+                {
+                    evict_pinned_cert_sha256(upstream, sni);
+                    pin_info = get_or_fetch_pinned_cert_sha256(upstream, sni, deadline).await;
+                    continue;
+                }
+
+                return Err(err);
+            }
+        }
+    }
+
+    Err(ProbeError::new(
+        ProbeFailureStage::Tls,
+        "external ferrum probe failed after certificate pin refresh",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_ferrum_run_attempt(
+    bin: &Path,
+    up_host: &str,
+    up_port: u16,
+    sni: &str,
+    xhttp_path: &str,
+    transfer_bytes: usize,
+    pinned_cert_sha256: Option<&str>,
+    use_h2: bool,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<(), (ProbeError, String)> {
     let reserve = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| {
-        ProbeError::new(
-            ProbeFailureStage::Tcp,
-            format!("failed to reserve local port for ferrum probe: {e}"),
+        (
+            ProbeError::new(
+                ProbeFailureStage::Tcp,
+                format!("failed to reserve local port for ferrum probe: {e}"),
+            ),
+            String::new(),
         )
     })?;
     let socks_addr = reserve.local_addr().map_err(|e| {
-        ProbeError::new(
-            ProbeFailureStage::Tcp,
-            format!("failed to read reserved local port: {e}"),
+        (
+            ProbeError::new(
+                ProbeFailureStage::Tcp,
+                format!("failed to read reserved local port: {e}"),
+            ),
+            String::new(),
         )
     })?;
     drop(reserve);
 
-    let socks_user = generate_random_hex(16)?;
-    let socks_pass = generate_random_hex(16)?;
+    let socks_user = generate_random_hex(16).map_err(|e| (e, String::new()))?;
+    let socks_pass = generate_random_hex(16).map_err(|e| (e, String::new()))?;
+
+    let alpn = if use_h2 {
+        serde_json::json!(["h2"])
+    } else {
+        serde_json::json!(["http/1.1"])
+    };
+    let mut tls_settings = serde_json::json!({
+        "serverName": sni,
+        "fingerprint": "chrome",
+        "alpn": alpn
+    });
+    if let Some(pin) = pinned_cert_sha256
+        && let Some(obj) = tls_settings.as_object_mut()
+    {
+        obj.insert(
+            "pinnedPeerCertSha256".to_owned(),
+            serde_json::Value::String(pin.to_owned()),
+        );
+        obj.insert(
+            "verifyPeerCertByName".to_owned(),
+            serde_json::Value::String(String::new()),
+        );
+    }
+
+    // Use `protocol: "freedom"` with `"network": "raw", "security": "tls"` so `ferrum`/`xray`
+    // originates the authentic Chrome uTLS handshake directly on the wire to `up_host:up_port`,
+    // while Raddy drives the cleartext HTTP/2 (or HTTP/1.1) XHTTP GET transfer over SOCKS5
+    // without double-wrapping TLS or XHTTP. `finalRules: [{"action": "allow"}]` permits
+    // probing loopback/RFC1918 targets under Ferrum's default outbound firewall.
     let cfg_json = serde_json::json!({
-        "log": { "loglevel": "warning" },
+        "log": { "loglevel": "info" },
         "inbounds": [{
             "tag": "probe-in",
             "listen": "127.0.0.1",
@@ -1386,58 +1817,58 @@ async fn execute_ferrum_run_config_probe(
         "outbounds": [{
             "tag": "probe-out",
             "protocol": "freedom",
+            "settings": {
+                "finalRules": [{ "action": "allow" }]
+            },
             "streamSettings": {
-                "network": "xhttp",
+                "network": "raw",
                 "security": "tls",
-                "tlsSettings": {
-                    "serverName": sni,
-                    "allowInsecure": insecure_skip_verify,
-                    "fingerprint": "chrome",
-                    "alpn": ["h2", "http/1.1"]
-                },
-                "xhttpSettings": { "path": xhttp_path }
+                "tlsSettings": tls_settings
             }
         }]
     });
-    let (_cfg_guard, cfg_path) = create_private_probe_config(cfg_json.to_string().as_bytes())?;
+    let (_cfg_guard, cfg_path) = create_private_probe_config(cfg_json.to_string().as_bytes())
+        .map_err(|e| (e, String::new()))?;
 
     let mut cmd = TokioCommand::new(bin);
     cmd.arg("run")
         .arg("-c")
         .arg(&cfg_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| {
-        ProbeError::new(
-            ProbeFailureStage::Tcp,
-            format!("failed to launch ferrum binary {}: {e}", bin.display()),
+        (
+            ProbeError::new(
+                ProbeFailureStage::Tcp,
+                format!("failed to launch ferrum binary {}: {e}", bin.display()),
+            ),
+            String::new(),
         )
     })?;
-    let stderr_pipe = child.stderr.take();
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(64 * 1024).read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let stdout_task = spawn_bounded_pipe_reader(child.stdout.take());
+    let stderr_task = spawn_bounded_pipe_reader(child.stderr.take());
 
     let mut stream = loop {
         if let Ok(Some(status)) = child.try_wait() {
-            let stderr_bytes = timeout(Duration::from_millis(200), stderr_task)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
-            return Err(ProbeError::new(
-                classify_ferrum_stderr(&stderr),
-                format!("ferrum run -c exited with {status}: {}", stderr.trim()),
+            let combined = collect_child_output(stdout_task, stderr_task).await;
+            let summary = summarize_ferrum_output(&combined);
+            let detail = if summary.is_empty() {
+                combined.trim()
+            } else {
+                summary.as_str()
+            };
+            return Err((
+                ProbeError::new(
+                    classify_ferrum_output(detail),
+                    format!("ferrum run -c exited with {status}: {detail}"),
+                ),
+                combined,
             ));
         }
-        let rem = remaining_budget(deadline, ProbeFailureStage::Tcp)?;
+        let rem =
+            remaining_budget(deadline, ProbeFailureStage::Tcp).map_err(|e| (e, String::new()))?;
         match timeout(
             rem.min(Duration::from_millis(100)),
             TcpStream::connect(socks_addr),
@@ -1446,16 +1877,17 @@ async fn execute_ferrum_run_config_probe(
         {
             Ok(Ok(s)) => break s,
             Ok(Err(_)) | Err(_) => {
-                let rem = remaining_budget(deadline, ProbeFailureStage::Tcp)?;
+                let rem = remaining_budget(deadline, ProbeFailureStage::Tcp)
+                    .map_err(|e| (e, String::new()))?;
                 tokio::time::sleep(rem.min(Duration::from_millis(15))).await;
             }
         }
     };
 
     let _ = stream.set_nodelay(true);
-    let res = match socks5_connect(
+    let probe_outcome = match socks5_connect(
         &mut stream,
-        &up_host,
+        up_host,
         up_port,
         &socks_user,
         &socks_pass,
@@ -1464,22 +1896,43 @@ async fn execute_ferrum_run_config_probe(
     .await
     {
         Ok(()) => {
-            run_tls_xhttp_over_stream(
+            run_xhttp_over_negotiated_stream(
                 stream,
                 sni,
                 xhttp_path,
                 transfer_bytes,
-                tls_config,
+                use_h2,
                 deadline,
             )
             .await
         }
-        Err(e) => Err(e),
+        Err(e) => Err(CleartextProbeFailure::PreResponse(e)),
     };
+
+    // Give ferrum/xray a brief moment on pre-response failure to flush its outbound dial/TLS error line.
+    if matches!(probe_outcome, Err(CleartextProbeFailure::PreResponse(_))) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let _ = child.start_kill();
     let _ = timeout(Duration::from_millis(200), child.wait()).await;
-    let _ = timeout(Duration::from_millis(100), stderr_task).await;
-    res
+    let combined = collect_child_output(stdout_task, stderr_task).await;
+
+    match probe_outcome {
+        Ok(()) => Ok(()),
+        Err(CleartextProbeFailure::PostResponse(err)) => Err((err, combined)),
+        Err(CleartextProbeFailure::PreResponse(err)) => {
+            let summary = summarize_ferrum_output(&combined);
+            if !summary.is_empty() {
+                let stage = classify_ferrum_output(&summary);
+                Err((
+                    ProbeError::new(stage, format!("{}: {summary}", err.message)),
+                    combined,
+                ))
+            } else {
+                Err((err, combined))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1792,7 +2245,6 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&hang_script, perms).unwrap();
 
-        let tls_cfg = Arc::new(build_ferrum_aligned_tls_config(true).unwrap());
         let err = execute_external_ferrum_probe(
             &hang_script,
             "127.0.0.1:443",
@@ -1801,7 +2253,6 @@ mod tests {
             163_840,
             Duration::from_millis(250),
             true,
-            &tls_cfg,
         )
         .await
         .unwrap_err();
@@ -1814,7 +2265,12 @@ mod tests {
             assert!(!alive, "timed-out probe child pid {pid} leaked");
         }
 
-        // 2) `ferrum-*` binary name invokes `run -c <ephemeral-config.json>`.
+        // 2) `ferrum-*` binary name invokes `run -c <ephemeral-config.json>` with raw+tls freedom
+        //    outbound (Chrome uTLS, no double-wrap, and no removed `allowInsecure` key).
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
         let args_log = dir.join("ferrum-args.log");
         let ferrum_mock = dir.join("ferrum-0-mock");
         std::fs::write(
@@ -1832,13 +2288,12 @@ mod tests {
 
         let ferrum_err = execute_external_ferrum_probe(
             &ferrum_mock,
-            "127.0.0.1:8443",
+            &format!("127.0.0.1:{closed_port}"),
             "sni.example.test",
             "/xhttp/custom",
             163_840,
             Duration::from_secs(2),
             true,
-            &tls_cfg,
         )
         .await
         .unwrap_err();
@@ -1853,16 +2308,333 @@ mod tests {
         let acct = &logged_json["inbounds"][0]["settings"]["accounts"][0];
         assert_eq!(acct["user"].as_str().unwrap().len(), 32);
         assert_eq!(acct["pass"].as_str().unwrap().len(), 32);
+        assert_eq!(logged_json["outbounds"][0]["protocol"], "freedom");
+        assert_eq!(
+            logged_json["outbounds"][0]["streamSettings"]["network"],
+            "raw"
+        );
+        assert_eq!(
+            logged_json["outbounds"][0]["streamSettings"]["security"],
+            "tls"
+        );
         assert_eq!(
             logged_json["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"],
             "sni.example.test"
         );
         assert_eq!(
-            logged_json["outbounds"][0]["streamSettings"]["xhttpSettings"]["path"],
-            "/xhttp/custom"
+            logged_json["outbounds"][0]["streamSettings"]["tlsSettings"]["fingerprint"],
+            "chrome"
+        );
+        assert!(
+            logged_json["outbounds"][0]["streamSettings"]["tlsSettings"]
+                .get("allowInsecure")
+                .is_none(),
+            "removed allowInsecure field must never be emitted"
+        );
+
+        // 3) Startup errors printed ONLY to stdout (as Ferrum 0.29+ and Xray 26+ do on exit 23)
+        //    must be captured and classified rather than discarded via Stdio::null().
+        let stdout_mock = dir.join("xray-stdout-mock");
+        std::fs::write(
+            &stdout_mock,
+            "#!/bin/sh\necho 'Xray 26.11.9 (Xray, Penetrates Everything.)'\necho 'Failed to start: main: failed to load config > Failed to build TLS config.'\nexit 23\n",
+        )
+        .unwrap();
+        let mut sperms = std::fs::metadata(&stdout_mock).unwrap().permissions();
+        sperms.set_mode(0o755);
+        std::fs::set_permissions(&stdout_mock, sperms).unwrap();
+
+        let stdout_err = execute_external_ferrum_probe(
+            &stdout_mock,
+            &format!("127.0.0.1:{closed_port}"),
+            "sni.example.test",
+            "/xhttp/custom",
+            163_840,
+            Duration::from_secs(2),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stdout_err.stage, ProbeFailureStage::Tls);
+        assert!(
+            stdout_err.message.contains("Failed to build TLS config"),
+            "stdout error was lost: {}",
+            stdout_err.message
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_ferrum_live_binaries_pass_160kb_and_detect_stall_tls_tcp_alpn_and_rotation() {
+        use hyper::server::conn::http1 as h1_server;
+        use std::sync::RwLock;
+
+        let mut candidates = Vec::new();
+        for fixed in ["/usr/local/bin/ferrum", "/usr/local/bin/xray"] {
+            let p = PathBuf::from(fixed);
+            if p.is_file() {
+                candidates.push(p);
+            }
+        }
+        if let Some(path_os) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_os) {
+                for name in ["ferrum", "xray"] {
+                    let p = dir.join(name);
+                    if p.is_file() {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let binaries: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|p| {
+                let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                seen.insert(canon)
+            })
+            .collect();
+        if binaries.is_empty() {
+            return;
+        }
+
+        let sni = "bridge.example.test";
+        let acceptor_slot = Arc::new(RwLock::new(test_tls_acceptor(sni)));
+        let response_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(163_840));
+        let drop_early = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slot_clone = acceptor_slot.clone();
+        let bytes_clone = response_bytes.clone();
+        let drop_clone = drop_early.clone();
+        let h2_handle = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = slot_clone.read().unwrap().clone();
+                let response_bytes = bytes_clone.clone();
+                let drop_early = drop_clone.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let _ = h2_server::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let total = response_bytes.load(Ordering::Acquire);
+                                let should_drop = drop_early.load(Ordering::Acquire);
+                                async move {
+                                    if !should_drop {
+                                        let payload = Bytes::from(vec![b'x'; total]);
+                                        let body: http_body_util::combinators::BoxBody<
+                                            Bytes,
+                                            std::io::Error,
+                                        > = Full::new(payload)
+                                            .map_err(|never| match never {})
+                                            .boxed();
+                                        Ok::<_, Infallible>(Response::new(body))
+                                    } else {
+                                        let stream = futures_util::stream::unfold(
+                                            0u8,
+                                            move |step| async move {
+                                                match step {
+                                                    0 => Some((
+                                                        Ok::<_, std::io::Error>(Frame::data(
+                                                            Bytes::from(vec![b'x'; total]),
+                                                        )),
+                                                        1,
+                                                    )),
+                                                    1 => {
+                                                        tokio::time::sleep(Duration::from_millis(
+                                                            20,
+                                                        ))
+                                                        .await;
+                                                        Some((
+                                                            Err(std::io::Error::new(
+                                                                std::io::ErrorKind::ConnectionReset,
+                                                                "simulated TSPU RST at 20 KB",
+                                                            )),
+                                                            2,
+                                                        ))
+                                                    }
+                                                    _ => None,
+                                                }
+                                            },
+                                        );
+                                        let body: http_body_util::combinators::BoxBody<
+                                            Bytes,
+                                            std::io::Error,
+                                        > = StreamBody::new(stream).boxed();
+                                        Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(body)
+                                                .unwrap(),
+                                        )
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        // HTTP/1.1-only TLS server (`alpn = ["http/1.1"]`) to verify automatic H2 -> H1 fallback.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let h1_cert = rcgen::generate_simple_self_signed(vec![sni.to_owned()]).unwrap();
+        let mut h1_tls_cfg = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(h1_cert.cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                    h1_cert.signing_key.serialize_der(),
+                )),
+            )
+            .unwrap();
+        h1_tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let h1_acceptor = TlsAcceptor::from(Arc::new(h1_tls_cfg));
+        let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h1_addr = h1_listener.local_addr().unwrap();
+        let h1_handle = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = h1_listener.accept().await else {
+                    break;
+                };
+                let acceptor = h1_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let _ = h1_server::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(|_req: Request<Incoming>| async move {
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(vec![
+                                    b'h';
+                                    163_840
+                                ]))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        for bin in &binaries {
+            evict_pinned_cert_sha256(&addr.to_string(), sni);
+            evict_pinned_cert_sha256(&h1_addr.to_string(), sni);
+            response_bytes.store(163_840, Ordering::Release);
+            drop_early.store(false, Ordering::Release);
+
+            let active_healthy = Arc::new(AtomicBool::new(true));
+            let target = BridgeProbeTarget::new("0.0.0.0:443", addr.to_string())
+                .with_active_healthy(active_healthy.clone());
+            let cfg = BridgeProbeConfig {
+                enabled: true,
+                interval_secs: 60,
+                timeout_secs: 8,
+                sni: sni.to_owned(),
+                xhttp_path: "/xhttp/probe".to_owned(),
+                transfer_bytes: 163_840,
+                tls_fingerprint: FerrumTlsFingerprint::ExternalFerrum,
+                ferrum_binary: Some(bin.clone()),
+                fall: 2,
+                rise: 1,
+                insecure_skip_verify: true,
+            };
+            let runner = BridgeProbeRunner::new(cfg.clone(), vec![target]).unwrap();
+
+            // 1) Healthy 160 KiB H2 transfer passes with real ferrum/xray binary.
+            runner
+                .probe_target(0)
+                .await
+                .unwrap_or_else(|e| panic!("{} healthy H2 probe failed: {e}", bin.display()));
+            assert!(active_healthy.load(Ordering::Acquire));
+
+            // 2) Simulated 20 KiB TSPU stall/RST classifies as Stall and drains after fall=2.
+            response_bytes.store(20 * 1024, Ordering::Release);
+            drop_early.store(true, Ordering::Release);
+            let stall1 = runner.probe_target(0).await.unwrap_err();
+            assert_eq!(stall1.stage, ProbeFailureStage::Stall, "{}", bin.display());
+            assert!(active_healthy.load(Ordering::Acquire));
+            let stall2 = runner.probe_target(0).await.unwrap_err();
+            assert_eq!(stall2.stage, ProbeFailureStage::Stall, "{}", bin.display());
+            assert!(!active_healthy.load(Ordering::Acquire));
+
+            // Restore 160 KiB -> rise=1 recovers healthy state.
+            response_bytes.store(163_840, Ordering::Release);
+            drop_early.store(false, Ordering::Release);
+            runner.probe_target(0).await.unwrap();
+            assert!(active_healthy.load(Ordering::Acquire));
+
+            // 3) Rotate self-signed server certificate while old pin is cached -> refresh succeeds.
+            *acceptor_slot.write().unwrap() = test_tls_acceptor(sni);
+            runner.probe_target(0).await.unwrap_or_else(|e| {
+                panic!(
+                    "{} failed after self-signed cert rotation: {e}",
+                    bin.display()
+                )
+            });
+
+            // 4) Untrusted self-signed cert with insecure_skip_verify=false fails at Tls stage.
+            let strict_runner = BridgeProbeRunner::new(
+                BridgeProbeConfig {
+                    insecure_skip_verify: false,
+                    fall: 1,
+                    ..cfg.clone()
+                },
+                vec![BridgeProbeTarget::new("0.0.0.0:443", addr.to_string())],
+            )
+            .unwrap();
+            let tls_err = strict_runner.probe_target(0).await.unwrap_err();
+            assert_eq!(
+                tls_err.stage,
+                ProbeFailureStage::Tls,
+                "{}: {}",
+                bin.display(),
+                tls_err
+            );
+
+            // 5) Closed TCP port fails at Tcp stage.
+            let dead_runner = BridgeProbeRunner::new(
+                BridgeProbeConfig {
+                    fall: 1,
+                    ..cfg.clone()
+                },
+                vec![BridgeProbeTarget::new("0.0.0.0:443", dead_addr.to_string())],
+            )
+            .unwrap();
+            let tcp_err = dead_runner.probe_target(0).await.unwrap_err();
+            assert_eq!(
+                tcp_err.stage,
+                ProbeFailureStage::Tcp,
+                "{}: {}",
+                bin.display(),
+                tcp_err
+            );
+
+            // 6) HTTP/1.1-only TLS server succeeds via ALPN fallback.
+            let h1_runner = BridgeProbeRunner::new(
+                cfg,
+                vec![BridgeProbeTarget::new("0.0.0.0:443", h1_addr.to_string())],
+            )
+            .unwrap();
+            h1_runner.probe_target(0).await.unwrap_or_else(|e| {
+                panic!("{} HTTP/1.1 fallback probe failed: {e}", bin.display())
+            });
+        }
+
+        h2_handle.abort();
+        h1_handle.abort();
     }
 
     #[cfg(unix)]

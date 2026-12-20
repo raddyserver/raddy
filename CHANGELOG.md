@@ -4,6 +4,45 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.13] - 2026-12-20
+
+### Added
+
+- **Build provenance, `/readyz` readiness probe, and systemd metrics socket defaults (`build.rs`, `src/metrics.rs`, `src/config.rs`, `src/runtime.rs`, `src/main.rs`, `deploy/raddy.service`, `Dockerfile`)**:
+  - Embedded git commit SHA (`RADDY_GIT_COMMIT`) into `raddy --version` (`raddy 0.6.0-rc.13 (<sha>)`), JSON `/metrics` (`"version"` and `"commit"`), and Prometheus `raddy_build_info{version,commit} 1`.
+  - Added `GET /readyz` on the metrics listener returning `200 OK` (`ready\n`) while active and `503 Service Unavailable` (`draining\n`) during `SIGTERM` / `SIGUSR2` drain; kept the metrics listener active throughout the graceful shutdown drain window and emitted `sd_notify("STOPPING=1")` on shutdown.
+  - Added `RuntimeDirectory=raddy` (`0750`) to `deploy/raddy.service`, mode `0660` on Unix metrics sockets (allowing `Group=raddy` agents to scrape without root), and automatic fallback from read-only config directories (such as `/etc/raddy` under `ProtectSystem=strict`) to `$RUNTIME_DIRECTORY/metrics.sock` or `/run/raddy/metrics.sock`.
+
+### Fixed
+
+- **Resumable XHTTP (`xhttp_resumption`) compatibility with live Xray-core & Ferrum (`src/xhttp_session.rs`, `src/server.rs`)**:
+  - Held upstream `stream-up` `POST` streams and `H2StreamPermit`s alive across immediate `200 OK` response headers until the uplink body stream completes instead of prematurely closing `uplink_sender`.
+  - Deferred `stream-up` upstream `POST` spawning until a sequence-less `POST` arrives, forwarded `packet-up` (`POST /{prefix}/{id}/{seq}`) packets in sequence order to `/{prefix}/{id}/{seq}` (without `Content-Length` on `h2c`), pinned each session to a consistent upstream backend, and normalized header-only `X-Raddy-Session` paths to `/{prefix}/{id}[/{seq}]`.
+- **RU bridge active end-to-end probe (`external_ferrum`) compatibility with Ferrum `0.29.0` & Xray `26.11.9` (`src/bridge_probe.rs`, `tests/xray_soak.py`)**:
+  - Switched `external_ferrum` generated outbound config to `freedom` (`"network": "raw"`, `"security": "tls"`, `"fingerprint": "chrome"`, `"finalRules": [{"action": "allow"}]`) with cleartext HTTP/2 (automatic HTTP/1.1 fallback on ALPN/preface mismatch) over password-authenticated local SOCKS5 (`0700`/`0600`), eliminating double TLS+XHTTP wrapping.
+  - Replaced removed `"allowInsecure": true` with cached leaf-DER `pinnedPeerCertSha256` (with automatic pin refresh on certificate rotation) and captured bounded `stdout` + `stderr` for accurate `Tcp`/`Tls`/`Xhttp`/`Stall` failure stage classification.
+  - Updated `tests/xray_soak.py` with a 2-certificate PKI (`CA:TRUE` root + `CA:FALSE` SAN leaf for `rustls-webpki`), automatic `h2c://` upstream selection for Xray `stream-up`/`stream-one`, `--xray-bin`, isolated `metrics_addr`, `raddy_process_open_fds` `/metrics` fallback under `setcap`, and preflight retry riding through REALITY `PostConfig`.
+- **HTTP/2 0-stream idle timeout, Rapid Reset cap & bounded drain (`src/server.rs`)**:
+  - Enforced `client_header_timeout` (pre-first-stream) and `keepalive_timeout` (0 active streams) on HTTP/2 connections without sending unsolicited `PING` frames when `h2_keepalive_interval` is `off`, locked `.max_pending_accept_reset_streams(Some(20))`, and bounded post-`GOAWAY` `PING ACK` wait to `250 ms` once in-flight HTTP/2 streams reach zero.
+- **Multi-upstream pre-send failover & client-disconnect classification (`src/http1_pool.rs`, `src/h2c_pool.rs`, `src/server.rs`)**:
+  - Added `request_recoverable` across `http1_pool`, `h2c_pool`, and `ProxyClients` so pre-send connect/pool failures recover the untouched streaming `Body` (`gRPC`, `XHTTP`, chunked `POST`) and immediately fail over to the next healthy upstream instead of returning `502`.
+  - Classified mid-upload client body disconnects (`UploadBody`) as `400 Bad Request` without incrementing `raddy_upstream_errors_total` or tripping passive upstream `fail_duration` cooldowns.
+- **HTTP parser, hop-by-hop header & Caddyfile parity fixes (`src/server.rs`, `src/http1_pool.rs`, `src/http1_proxy_fast.rs`, `src/mesh.rs`, `src/caddyfile/builder.rs`, `src/main.rs`, `src/config.rs`)**:
+  - Raised upstream HTTP/1.1 client `max_headers` from `100` to `1024` (matching `http1_proxy_fast`), capped inbound HTTP/1.1 server `max_headers` at `256`, stripped `Proxy-Connection` across both HTTP/1.1 proxy paths, hardened `mesh::strip_hop_by_hop_headers` against non-ASCII `Connection:` bytes and `Content-Length`/`Host` smuggling while stripping `Trailer`, allowed `tls` inside mixed `http://..., https://...` multi-address site blocks, and ran `apply_default_metrics_addr` before `config.validate()` across `run`, `validate`, and `SIGUSR1` reload.
+- **Log noise & REALITY probe classification (`src/server.rs`, `src/tls_log.rs`)**:
+  - Downgraded client header/idle read timeouts in `log_connection_result` and `IllegalMiddleboxChangeCipherSpec` probes (emitted by Xray REALITY startup `PostConfig` checks) to `debug` without polluting `/debug/failed-hellos`.
+- **Large-body HTTPS proxy, 1 MiB H2 static thread count & 1 KiB HTTP static hot-path (`src/http1_proxy_fast.rs`, `src/server.rs`, `src/static_server.rs`, `src/static_files.rs`)**:
+  - Expanded `http1_proxy_fast` response body relay buffers up to `64 KiB` so TLS 1.3 seals full `16 KiB` records instead of `8 KiB` records (raising collocated 2-VM `c2d-standard-4` HTTPS HTTP/1.1 throughput to `827.2 MiB/s` on `64 KiB` GET, `719.3 MiB/s` on `64 KiB` POST, and `1,169.9 MiB/s` on `1 MiB` GET with `16.1×` lower 1-VM p99 latency), added a `5 ms` multi-record read window for `<= 64 KiB` TLS `POST` bodies, replaced uncached `tokio::fs::File` streaming with semaphore-bounded (`32` permits) `256 KiB` `pread` (`FileExt::read_at`) chunks (cutting `1 MiB` H2 static peak threads by `73.5%` from `351` to `93–95` and RSS by `83.2%` to `66.8 MiB`), and eliminated redundant keep-alive `EAGAIN` reads and cross-core static-cache `RwLock` bounces on `static_server` (`119,302 RPS`, `2.45×` nginx).
+- **Dependency security & test harnesses (`Cargo.lock`, `tests/dns_reconnect.sh`, `tests/benchmark.py`, `tests/benchmark_charts.py`, `tests/release_bench/bench_stable.py`)**:
+  - Updated `serde_json` to `1.0.157` and `url` to `2.5.9` (`cargo audit` clean), fixed `tests/dns_reconnect.sh` under `sudo` and Ubuntu AppArmor userns restrictions, restored default nginx TLS session tickets in `tests/benchmark.py` proxy mode, ordered benchmark CPU pinning by distinct physical cores, and fixed version parsing in `tests/benchmark_charts.py`.
+
+## [0.6.0-rc.12] - 2026-12-19
+
+### Changed
+
+- **Default Unix domain socket `metrics_addr` & CLI/env overrides (`src/config.rs`, `src/runtime.rs`, `src/metrics.rs`, `src/main.rs`)**:
+  - Defaulted `metrics_addr` to `<config_dir>/metrics.sock` when omitted (`metrics_addr off` disables metrics; `--metrics-addr` / `RADDY_METRICS_ADDR` override config), binding Unix metrics sockets atomically before `chmod` and unlinking them cleanly on shutdown or port swap.
+
 ## [0.6.0-rc.11] - 2026-12-19
 
 ### Added
@@ -242,7 +281,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Adaptive Linux zero-copy `splice(2)` Layer 4 relay & non-blocking reload**: Added adaptive Linux `splice(2)` promotion (`BiCopyTcp` starts in zero-lock userspace for full small-packet speed and promotes to pooled zero-copy `splice(2)` after 2 consecutive full 16 KiB reads, draining pooled `pipe2` FDs back to exact startup FD baseline when tunnels close) and offloaded `Runtime::apply` / `Config::load` CIDR file validation and compilation to `tokio::task::spawn_blocking`.
-  - **Linux benchmarks vs `nginx 1.26.3` (1 CPU, amd64)**: `tcp-keepalive` reaches `151,059 RPS` (`100.3%` nginx), bulk 256 MiB Layer 4 TCP reaches `5,994–6,545 MiB/s` (`2.30–2.59×` faster, `3.3–5.0×` less CPU than nginx `ngx_stream_module`), HTTPS HTTP/2 over Unix socket reaches `75,734 RPS` (`+58.9%`, `4.8×` lower p99) on `unix//` and `52,249 RPS` (`+9.6%`, `3.6×` lower p99) on `h2c+unix//`, and live Xray 26.11.9 VLESS XHTTP `stream-up` over `h2c+unix//` reaches `320.6 MiB/s` (`4.71×` faster, `33%` less CPU than nginx `grpc_pass`).
+  - **Linux benchmarks vs `nginx 1.26.3` (1 CPU, amd64)**: `tcp-keepalive` reaches `151,059 RPS` (`100.3%` nginx), bulk 256 MiB Layer 4 TCP reaches `5,994–6,545 MiB/s` (`2.30–2.59×` faster, `3.3–5.0×` less CPU than nginx `ngx_stream_module`), HTTPS HTTP/2 over Unix socket reaches `75,734 RPS` (vs default unpooled `proxy_pass http://unix:...`; comparable to nginx with an explicit `upstream { keepalive ...; }` pool while retaining lower tail latency) on `unix//` and `52,249 RPS` (`+9.6%`, `3.6×` lower p99) on `h2c+unix//`, and live Xray 26.11.9 VLESS XHTTP `stream-up` over `h2c+unix//` reaches `320.6 MiB/s` (compared against Xray gRPC over nginx `grpc_pass`).
 
 ### Security
 

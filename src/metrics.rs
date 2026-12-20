@@ -2,7 +2,7 @@ use std::{
     fmt::Write as _,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -100,6 +100,7 @@ pub struct Metrics {
     l4_backend_collectors: RwLock<Vec<L4BackendCollector>>,
     core_health_states: RwLock<Vec<(String, Arc<std::sync::atomic::AtomicBool>)>>,
     extra_prom_renderers: RwLock<Vec<ExtraMetricsRenderer>>,
+    draining: AtomicBool,
     started_at: Instant,
     last_reload_offset_secs: AtomicU64,
 }
@@ -147,9 +148,20 @@ impl Metrics {
             l4_backend_collectors: RwLock::new(Vec::new()),
             core_health_states: RwLock::new(Vec::new()),
             extra_prom_renderers: RwLock::new(Vec::new()),
+            draining: AtomicBool::new(false),
             started_at: Instant::now(),
             last_reload_offset_secs: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -340,6 +352,17 @@ impl Metrics {
         let certs = self.cert_expiries();
 
         let mut out = String::with_capacity(2048 + certs.len() * 64);
+        let _ = writeln!(
+            out,
+            "# HELP raddy_build_info Build version and git commit metadata."
+        );
+        let _ = writeln!(out, "# TYPE raddy_build_info gauge");
+        let _ = writeln!(
+            out,
+            "raddy_build_info{{version=\"{}\",commit=\"{}\"}} 1",
+            escape_prom_label(env!("CARGO_PKG_VERSION")),
+            escape_prom_label(env!("RADDY_GIT_COMMIT"))
+        );
         let _ = writeln!(
             out,
             "# HELP raddy_uptime_seconds Process uptime in seconds."
@@ -688,6 +711,8 @@ impl Metrics {
             })
             .collect();
         let value = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": env!("RADDY_GIT_COMMIT"),
             "uptime_seconds": self.uptime_secs(),
             "since_reload_seconds": self.since_reload_secs(),
             "open_fds": process_open_fds(),
@@ -743,14 +768,37 @@ impl Metrics {
     }
 }
 
-/// Serves minimal HTTP/1.1 `/metrics`, `/metrics?format=json`, and `/healthz` endpoints
+/// Serves minimal HTTP/1.1 `/metrics`, `/metrics?format=json`, `/healthz`, and `/readyz` endpoints
 /// from [`global()`] until `stop` is cancelled.
 pub async fn serve_metrics_listener(listener: TcpListener, stop: CancellationToken) {
-    serve_metrics_listener_with(Arc::new(listener), stop, global()).await;
+    serve_metrics_listener_with(
+        Arc::new(listener),
+        stop,
+        CancellationToken::new(),
+        CancellationToken::new(),
+        global(),
+    )
+    .await;
 }
 
 pub async fn serve_metrics_listener_arc(listener: Arc<TcpListener>, stop: CancellationToken) {
-    serve_metrics_listener_with(listener, stop, global()).await;
+    serve_metrics_listener_with(
+        listener,
+        stop,
+        CancellationToken::new(),
+        CancellationToken::new(),
+        global(),
+    )
+    .await;
+}
+
+pub async fn serve_metrics_listener_arc_with_drain(
+    listener: Arc<TcpListener>,
+    stop: CancellationToken,
+    drain: CancellationToken,
+    h2_drain: CancellationToken,
+) {
+    serve_metrics_listener_with(listener, stop, drain, h2_drain, global()).await;
 }
 
 /// Device + inode identity of a bound Unix metrics socket, used to ensure cleanup
@@ -775,11 +823,11 @@ pub fn canonicalize_unix_metrics_path(path: &std::path::Path) -> std::path::Path
     }
 }
 
-/// Binds a Unix domain socket for the metrics/health listener with `0600` permissions.
+/// Binds a Unix domain socket for the metrics/health listener with `0660` permissions.
 ///
 /// - Refuses to overwrite non-socket files, symlinks, or directories.
 /// - Probes any existing socket via `connect` and refuses to hijack an active listener.
-/// - Creates the socket inside a private `0700` staging directory, sets `0600`, and
+/// - Creates the socket inside a private `0700` staging directory, sets `0660`, and
 ///   atomically `rename`s it into place so the socket never exists at `path` with looser
 ///   permissions (falling back to direct bind only if the staging path exceeds `sun_path`).
 #[cfg(unix)]
@@ -850,7 +898,7 @@ pub fn bind_unix_metrics_listener(
     };
     let max_sun = crate::config::unix_sun_path_max_len();
 
-    // Fast, TOCTOU-free path: bind inside a private 0700 directory, chmod 0600, then rename.
+    // Fast, TOCTOU-free path: bind inside a private 0700 directory, chmod 0660, then rename.
     let mut stage_dir = None;
     for _ in 0..8 {
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -877,10 +925,10 @@ pub fn bind_unix_metrics_listener(
             let listener = tokio::net::UnixListener::bind(&tmp_sock).map_err(|err| {
                 anyhow::anyhow!("could not bind metrics socket {}: {err}", path.display())
             })?;
-            std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(0o600)).map_err(
+            std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(0o660)).map_err(
                 |err| {
                     anyhow::anyhow!(
-                        "could not set 0600 permissions on metrics socket {}: {err}",
+                        "could not set 0660 permissions on metrics socket {}: {err}",
                         path.display()
                     )
                 },
@@ -927,11 +975,11 @@ pub fn bind_unix_metrics_listener(
             path.display()
         );
     }
-    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)) {
         drop(listener);
         let _ = std::fs::remove_file(path);
         anyhow::bail!(
-            "could not set 0600 permissions on metrics socket {}: {err}",
+            "could not set 0660 permissions on metrics socket {}: {err}",
             path.display()
         );
     }
@@ -955,20 +1003,39 @@ pub fn cleanup_unix_metrics_socket(
     }
 }
 
-/// Serves minimal HTTP/1.1 `/metrics`, `/metrics?format=json`, and `/healthz` endpoints
+/// Serves minimal HTTP/1.1 `/metrics`, `/metrics?format=json`, `/healthz`, and `/readyz` endpoints
 /// over a Unix domain socket listener until `stop` is cancelled.
 #[cfg(unix)]
 pub async fn serve_unix_metrics_listener_arc(
     listener: Arc<tokio::net::UnixListener>,
     stop: CancellationToken,
 ) {
-    serve_unix_metrics_listener_with(listener, stop, global()).await;
+    serve_unix_metrics_listener_with(
+        listener,
+        stop,
+        CancellationToken::new(),
+        CancellationToken::new(),
+        global(),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+pub async fn serve_unix_metrics_listener_arc_with_drain(
+    listener: Arc<tokio::net::UnixListener>,
+    stop: CancellationToken,
+    drain: CancellationToken,
+    h2_drain: CancellationToken,
+) {
+    serve_unix_metrics_listener_with(listener, stop, drain, h2_drain, global()).await;
 }
 
 #[cfg(unix)]
 async fn serve_unix_metrics_listener_with(
     listener: Arc<tokio::net::UnixListener>,
     stop: CancellationToken,
+    drain: CancellationToken,
+    h2_drain: CancellationToken,
     metrics: &'static Metrics,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
@@ -988,9 +1055,12 @@ async fn serve_unix_metrics_listener_with(
             drop(stream);
             continue;
         };
+        let is_draining = drain.is_cancelled() || h2_drain.is_cancelled() || metrics.is_draining();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = tokio::time::timeout(SCRAPE_TIMEOUT, handle_scrape(stream, metrics)).await;
+            let _ =
+                tokio::time::timeout(SCRAPE_TIMEOUT, handle_scrape(stream, metrics, is_draining))
+                    .await;
         });
     }
 }
@@ -998,6 +1068,8 @@ async fn serve_unix_metrics_listener_with(
 async fn serve_metrics_listener_with(
     listener: Arc<TcpListener>,
     stop: CancellationToken,
+    drain: CancellationToken,
+    h2_drain: CancellationToken,
     metrics: &'static Metrics,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
@@ -1017,14 +1089,17 @@ async fn serve_metrics_listener_with(
             drop(stream);
             continue;
         };
+        let is_draining = drain.is_cancelled() || h2_drain.is_cancelled() || metrics.is_draining();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = tokio::time::timeout(SCRAPE_TIMEOUT, handle_scrape(stream, metrics)).await;
+            let _ =
+                tokio::time::timeout(SCRAPE_TIMEOUT, handle_scrape(stream, metrics, is_draining))
+                    .await;
         });
     }
 }
 
-async fn handle_scrape<S>(mut stream: S, metrics: &'static Metrics)
+async fn handle_scrape<S>(mut stream: S, metrics: &'static Metrics, is_draining: bool)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1172,6 +1247,22 @@ where
                 "text/plain; charset=utf-8",
                 "",
                 b"ok\n",
+                head_only,
+            )
+            .await;
+        }
+        "/readyz" => {
+            let (status, body): (&str, &[u8]) = if is_draining {
+                ("503 Service Unavailable", b"draining\n")
+            } else {
+                ("200 OK", b"ready\n")
+            };
+            let _ = write_http_response(
+                &mut stream,
+                status,
+                "text/plain; charset=utf-8",
+                "",
+                body,
                 head_only,
             )
             .await;
@@ -1433,6 +1524,7 @@ mod tests {
         let prom = fetch(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(prom.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+        assert!(prom.contains("raddy_build_info{version=\""));
         assert!(prom.contains("raddy_uptime_seconds "));
         assert!(prom.contains("raddy_uptime_since_reload_seconds "));
 
@@ -1445,12 +1537,18 @@ mod tests {
         assert!(json.contains("Content-Type: application/json\r\n"));
         let (_, body) = json.split_once("\r\n\r\n").unwrap();
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+        assert!(parsed["commit"].is_string());
         assert!(parsed["uptime_seconds"].is_u64());
         assert!(parsed["since_reload_seconds"].is_u64());
 
         let health = fetch(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(health.ends_with("\r\n\r\nok\n"));
+
+        let ready = fetch(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ready.ends_with("\r\n\r\nready\n"));
 
         let missing = fetch(addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));

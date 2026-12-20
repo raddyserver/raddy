@@ -54,6 +54,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           docker build --tag "raddy-build:$ARCH" \
+            --build-arg "GIT_COMMIT=$(git rev-parse --short=7 HEAD)" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" .
           tmp=$(mktemp -d)

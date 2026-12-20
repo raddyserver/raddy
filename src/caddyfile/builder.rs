@@ -417,7 +417,10 @@ impl Builder {
             "metrics_addr" => {
                 no_children(directive)?;
                 one_arg(directive)?;
-                if args[0].starts_with("unix:") || args[0].starts_with("unix/") {
+                if matches!(args[0], "off" | "none") {
+                    self.config.metrics_addr = None;
+                    self.config.metrics_addr_off = true;
+                } else if args[0].starts_with("unix:") || args[0].starts_with("unix/") {
                     let parsed: crate::config::MetricsAddr = args[0]
                         .parse()
                         .map_err(|err| at(&directive.args[0], format!("{err}")))?;
@@ -441,6 +444,7 @@ impl Builder {
                         other => other,
                     };
                     self.config.metrics_addr = Some(parsed);
+                    self.config.metrics_addr_off = false;
                 } else {
                     let addr = parse_listen(args[0], &directive.args[0])?;
                     if addr.port() == 0 {
@@ -450,6 +454,7 @@ impl Builder {
                         ));
                     }
                     self.config.metrics_addr = Some(crate::config::MetricsAddr::Tcp(addr));
+                    self.config.metrics_addr_off = false;
                 }
             }
             "access_log" => {
@@ -1004,6 +1009,7 @@ impl Builder {
                 .or_default()
                 .push(address.host);
         }
+        let block_has_non_http_addr = groups.keys().any(|&(_, exp_http, _)| !exp_http);
         for ((tls, explicit_http, port), hosts) in groups {
             let mut site = SiteConfig {
                 hosts,
@@ -1028,6 +1034,9 @@ impl Builder {
                     > 1;
             if multiple_handlers || directive.children.iter().any(needs_http_routes) {
                 for child in &directive.children {
+                    if child.name.text == "tls" && explicit_http && block_has_non_http_addr {
+                        continue;
+                    }
                     if child.name.text == "tls"
                         || child.name.text == "xhttp_resumption"
                         || (child.name.text == "s3_decoy"
@@ -1098,6 +1107,9 @@ impl Builder {
             } else {
                 let mut file_server = false;
                 for child in &directive.children {
+                    if child.name.text == "tls" && explicit_http && block_has_non_http_addr {
+                        continue;
+                    }
                     if child.name.text != "bind" {
                         self.site_directive(child, &mut site, &mut file_server, explicit_http)?;
                     }

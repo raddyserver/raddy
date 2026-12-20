@@ -1,6 +1,22 @@
-# Raddy v0.5.1 vs v0.5.2 vs v0.5.3 on Debian AMD64
+# Raddy release progression: HTTP throughput and 20,000-tunnel WSS memory
 
 [Home](../README.md) · [HTTP reverse proxy comparison](BENCHMARKS.proxy.md) · [Raw results (v0.5.1/v0.5.2)](benchmarks/stable-051-052-debian.jsonl) · [Raw results (v0.5.3)](benchmarks/stable-053-debian.jsonl)
+
+## `v0.6.0-rc.13` vs `v0.5.0` validation (`c2d-standard-4`, Debian 13.8)
+
+Running `tests/release_bench/bench_stable.py` on GCE `c2d-standard-4` (`AMD EPYC 7B13`, Debian 13.8 `6.12.121+deb13-cloud-amd64`, 2 proxy CPUs, Go `stable_load` origin/generator) confirms `v0.6.0-rc.13` improves HTTP/HTTPS reverse-proxy throughput by **+4.4% to +14.2%** (`-26%` to `-33%` proxy CPU per request) over `v0.5.0` while holding 20,000 simultaneous WSS tunnels in **234.1 MiB** RSS and returning cleanly to **31.0 MiB** RSS and **12** file descriptors (`12 → 40,012 → 12`) 20 seconds after disconnect:
+
+| Workload (`bench_stable.py`, 2 proxy CPUs) | `v0.5.0` | **`v0.6.0-rc.13`** | `v0.6.0-rc.13` vs `v0.5.0` | Pingap `0.17.0` |
+|---|---:|---:|---:|---:|
+| HTTP GET, keep-alive | 33,827 RPS (`53.4 µs` CPU) | **36,413 RPS (`35.6 µs` CPU)** | **+7.6% (−33.3% CPU/req)** | 26,278 RPS (`74.2 µs` CPU) |
+| HTTPS GET, keep-alive | 30,607 RPS (`62.3 µs` CPU) | **34,364 RPS (`46.0 µs` CPU)** | **+12.3% (−26.1% CPU/req)** | 17,482 RPS (`112.0 µs` CPU) |
+| HTTPS GET, reconnect | 1,588 RPS (`390.7 µs` CPU) | **1,657 RPS (`366.8 µs` CPU)** | **+4.4% (−6.1% CPU/req)** | 1,297 RPS (`755.4 µs` CPU) |
+| HTTPS POST, keep-alive (`1 KiB`) | 27,896 RPS (`68.5 µs` CPU) | **31,845 RPS (`49.4 µs` CPU)** | **+14.2% (−27.9% CPU/req)** | 16,442 RPS (`119.2 µs` CPU) |
+| **20,000 simultaneous WSS tunnels** (`open → 20s`) | 533.5 → 533.3 MiB | **234.1 → 31.0 MiB** (`12 → 40,012 → 12` FDs) | **−56.1% open / −94.2% idle RSS** | Failed past 5,000 tunnels |
+
+---
+
+## Historical `v0.5.1` → `v0.5.2` → `v0.5.3` baseline
 
 With 20,000 simultaneous WSS tunnels open, Raddy `v0.5.3` used **234.0 MiB** of resident memory (~10.0 KiB/tunnel delta) and returned to **33.2 MiB** 20 seconds after disconnect — a **58.3% (-327.5 MiB) reduction in active memory** compared with `v0.5.2` (**561.5 → 41.1 MiB**) and `v0.5.1` (**533.4 → 533.1 MiB**). On the 2-CPU Go-origin reverse proxy suite, `v0.5.3` increased HTTPS POST throughput by **+34.8%** (`68,719 → 92,604` RPS) and HTTPS GET keep-alive by **+9.9%** (`94,016 → 103,333` RPS).
 

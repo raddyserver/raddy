@@ -6,8 +6,9 @@
 	h2_keepalive_interval off
 	access_log off
 
-	# Опциональные метрики Prometheus/JSON (/metrics, /metrics?format=json, /healthz)
-	# и ограничение одновременных подключений с одного IP:
+	# Метрики Prometheus/JSON (/metrics, /metrics?format=json, /healthz, /readyz):
+	# по умолчанию создаётся Unix-сокет $RUNTIME_DIRECTORY/metrics.sock (или ./metrics.sock, 0660);
+	# укажите `metrics_addr off` для отключения или TCP-адрес на loopback:
 	# metrics_addr 127.0.0.1:9100
 	# max_connections_per_ip 256
 

@@ -1,6 +1,6 @@
-{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.72, "p99_ms": 2.951, "A": 0, "AAAA": 0}
-{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.646, "p99_ms": 2.799, "A": 0, "AAAA": 0}
-{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.608, "p99_ms": 2.53, "A": 0, "AAAA": 0}
-{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.551, "p99_ms": 2.332, "A": 0, "AAAA": 0}
-{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.54, "p99_ms": 2.1, "A": 0, "AAAA": 0}
-{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.524, "p99_ms": 2.149, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.494, "p99_ms": 1.569, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.498, "p99_ms": 1.562, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.467, "p99_ms": 1.689, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.484, "p99_ms": 1.571, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "127.0.0.1", "warmup_queries": {}, "samples": 1000, "rate": 100.0, "p50_ms": 1.487, "p99_ms": 1.529, "A": 0, "AAAA": 0}
+{"implementation": "raddy", "backend": "origin.raddy.test.", "warmup_queries": {"28": 1, "1": 1}, "samples": 1000, "rate": 100.0, "p50_ms": 1.48, "p99_ms": 1.554, "A": 0, "AAAA": 0}

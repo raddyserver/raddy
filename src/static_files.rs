@@ -1010,6 +1010,11 @@ impl StaticFiles {
         }))
     }
 
+    #[inline]
+    pub(crate) fn is_fresh_cached(&self, file: &CachedFile) -> bool {
+        !self.ttl.is_zero() && self.capacity > 0 && file.opened_at.elapsed() < self.ttl
+    }
+
     pub(crate) fn resolve_cached(&self, uri_path: &str) -> Option<Arc<CachedFile>> {
         if self.ttl.is_zero() || self.capacity == 0 || uri_path.contains('%') {
             return None;

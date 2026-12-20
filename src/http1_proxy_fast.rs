@@ -684,7 +684,20 @@ where
             }
             let total_needed = parsed.header_len + body_len;
             if down_read.len() < total_needed {
+                down_read.reserve(total_needed - down_read.len());
                 let _ = try_read_nonblocking(&mut stream, &mut down_read, total_needed).await;
+            }
+            if secure && down_read.len() < total_needed {
+                let _ = timeout(Duration::from_millis(5), async {
+                    while down_read.len() < total_needed {
+                        down_read.reserve(total_needed - down_read.len());
+                        match stream.read_buf(&mut down_read).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                })
+                .await;
             }
             if down_read.len() < total_needed {
                 if let Some(h) = held.take() {
@@ -1285,6 +1298,7 @@ fn trim_ows(mut s: &[u8]) -> &[u8] {
 fn is_standard_hop_by_hop(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"connection")
         || name.eq_ignore_ascii_case(b"keep-alive")
+        || name.eq_ignore_ascii_case(b"proxy-connection")
         || name.eq_ignore_ascii_case(b"proxy-authenticate")
         || name.eq_ignore_ascii_case(b"proxy-authorization")
         || name.eq_ignore_ascii_case(b"te")
@@ -2484,6 +2498,10 @@ async fn relay_response<S: AsyncWrite + Unpin>(
                 flush_timed(downstream).await?;
             }
             while remaining > 0 {
+                let want_cap = remaining.min(SHRINK_BUF_THRESHOLD);
+                if up_read.capacity() < want_cap {
+                    up_read.reserve(want_cap - up_read.len());
+                }
                 let n = read_upstream_body_buf(&mut upstream, up_read, stream_idle_timeout).await?;
                 if n == 0 {
                     return Err(io::Error::new(
@@ -2552,6 +2570,9 @@ async fn relay_response<S: AsyncWrite + Unpin>(
                 flush_timed(downstream).await?;
             }
             loop {
+                if up_read.capacity() < SHRINK_BUF_THRESHOLD {
+                    up_read.reserve(SHRINK_BUF_THRESHOLD - up_read.len());
+                }
                 let n = read_upstream_body_buf(&mut upstream, up_read, stream_idle_timeout).await?;
                 if n == 0 {
                     break;
@@ -2836,6 +2857,10 @@ async fn relay_chunked_body<S: AsyncWrite + Unpin>(
         // Stream chunk payload + trailing \r\n.
         while remaining > 0 {
             if buf.is_empty() {
+                let want_cap = remaining.min(SHRINK_BUF_THRESHOLD);
+                if buf.capacity() < want_cap {
+                    buf.reserve(want_cap);
+                }
                 read_chunk_bytes(upstream, buf, idle_timeout).await?;
             }
             let take = buf.len().min(remaining);

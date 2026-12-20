@@ -866,14 +866,18 @@ where
 pub fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     let mut nominated: Vec<HeaderName> = Vec::new();
     for value in headers.get_all(http::header::CONNECTION) {
-        if let Ok(text) = value.to_str() {
-            for token in text.split(',') {
-                let trimmed = token.trim();
-                if !trimmed.is_empty()
-                    && let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes())
-                {
-                    nominated.push(name);
-                }
+        for raw_token in value.as_bytes().split(|&b| b == b',') {
+            let trimmed = trim_ascii_ows(raw_token);
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case(b"keep-alive")
+                || trimmed.eq_ignore_ascii_case(b"content-length")
+                || trimmed.eq_ignore_ascii_case(b"host")
+                || trimmed.eq_ignore_ascii_case(b"te")
+            {
+                continue;
+            }
+            if let Ok(name) = HeaderName::from_bytes(trimmed) {
+                nominated.push(name);
             }
         }
     }
@@ -883,21 +887,40 @@ pub fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     headers.remove(http::header::CONNECTION);
     headers.remove(HeaderName::from_static("keep-alive"));
     headers.remove(HeaderName::from_static("proxy-connection"));
+    headers.remove(http::header::TRAILER);
     headers.remove(http::header::TRANSFER_ENCODING);
     headers.remove(http::header::UPGRADE);
 
     if headers.contains_key(http::header::TE) {
         let keep_trailers = headers.get_all(http::header::TE).iter().any(|val| {
-            val.to_str().is_ok_and(|text| {
-                text.split(',')
-                    .any(|item| item.trim().eq_ignore_ascii_case("trailers"))
-            })
+            val.as_bytes()
+                .split(|&b| b == b',')
+                .any(|item| trim_ascii_ows(item).eq_ignore_ascii_case(b"trailers"))
         });
         headers.remove(http::header::TE);
         if keep_trailers {
             headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
         }
     }
+}
+
+#[inline]
+fn trim_ascii_ows(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first == b' ' || first == b'\t' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last == b' ' || last == b'\t' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 /// Front-mesh router handling signed marker verification, transit admission control,

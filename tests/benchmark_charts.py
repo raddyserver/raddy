@@ -127,7 +127,8 @@ def main():
     for name, metric, title, subtitle, value_label in charts:
         prefix = "layer4-" if args.layer4 else "http-relay-" if cases is HTTP_RELAY_CASES else ""
         if cases is HTTP_RELAY_CASES:
-            version = metadata["raddy"].split()[-1]
+            raddy_parts = metadata["raddy"].split()
+            version = (raddy_parts[1] if len(raddy_parts) > 1 else raddy_parts[-1]).lstrip("v")
             subtitle = f"Raddy v{version} · {subtitle}"
         (args.output / f"{prefix}{name}").write_text(render(results, cases, servers, metric, title, subtitle, value_label))
 
