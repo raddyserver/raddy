@@ -3536,6 +3536,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         };
         let proxy = StreamProxy::new(config);
         for (sni, pattern) in [
@@ -3702,6 +3704,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         });
 
         let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3761,6 +3765,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         };
         let result = timeout(
             Duration::from_secs(2),
@@ -4099,6 +4105,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
         assert!(ip_filtered.may_match_ip("198.51.100.5".parse().unwrap()));
@@ -4129,6 +4137,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
         assert!(with_catchall.may_match_ip("203.0.113.5".parse().unwrap()));
@@ -4333,6 +4343,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -4411,6 +4423,8 @@ mod tests {
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap(),
         );
@@ -4481,6 +4495,8 @@ mod tests {
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap(),
         );
@@ -4567,6 +4583,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4653,6 +4671,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -4728,6 +4748,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
         assert_eq!(
@@ -4755,6 +4777,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
         assert_eq!(
@@ -4842,6 +4866,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -4919,6 +4945,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -5056,6 +5084,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -5097,6 +5127,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -5189,6 +5221,8 @@ mod tests {
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap(),
         );
@@ -5308,6 +5342,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -5358,6 +5394,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -5401,6 +5439,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
         let xroute = &xhttp_proxy.routes[0];
@@ -5589,6 +5629,8 @@ mod tests {
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap()
             .with_tls_acceptor(acceptor),
@@ -5665,6 +5707,8 @@ mod tests {
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap(),
         );
@@ -5737,6 +5781,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         })
         .unwrap();
 
@@ -5794,6 +5840,8 @@ mod tests {
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap()
             .with_tls_acceptor(acceptor),

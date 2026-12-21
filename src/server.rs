@@ -5857,6 +5857,27 @@ impl Server {
             local_pki,
         );
         store.provision(Some(stop)).await?;
+        let endpoints = self.build_tls_endpoints_with_store(&store, stop)?;
+        Ok((endpoints, Some(store)))
+    }
+
+    pub(crate) fn config(&self) -> &Arc<Config> {
+        &self.config
+    }
+
+    pub(crate) fn http_challenges(&self) -> &Arc<crate::acme::HttpChallenges> {
+        &self.http_challenges
+    }
+
+    pub(crate) fn build_tls_endpoints_with_store(
+        self: &Arc<Self>,
+        store: &Arc<CertificateStore>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<(SocketAddr, Arc<Self>, HttpTlsAcceptor)>> {
+        let addresses = self.config.https_listeners();
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut endpoints = Vec::with_capacity(addresses.len());
         let global_access_log = self.config.access_log != AccessLogMode::Off;
         for address in addresses {
@@ -5945,7 +5966,7 @@ impl Server {
         for (address, view, _) in &endpoints {
             view.handshake_log.start(*address, stop.clone());
         }
-        Ok((endpoints, Some(store)))
+        Ok(endpoints)
     }
 
     pub(crate) fn tls_sni_specificity(&self, sni: &str) -> Option<u8> {

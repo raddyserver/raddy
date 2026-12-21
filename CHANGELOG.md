@@ -4,6 +4,16 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.16] - 2026-12-21
+
+### Added
+
+- **Native ACME (HTTP-01 & DNS-01) and hot auto-renewal for Layer 4 `tls_terminate` streams (`src/config.rs`, `src/caddyfile/builder.rs`, `src/acme.rs`, `src/runtime.rs`, `src/server.rs`, `src/local_pki.rs`, `tests/acme_l4_pebble.py`)**:
+  - Extended `tls://host:port { ... }` and `layer4 { :port { ... } }` TLS termination directives to support full automatic ACME parity with HTTPS site blocks: `tls acme`, `tls acme { ... }`, `tls <email@domain>`, `tls force_automate`, and `tls { acme; issuer acme; dns cloudflare [token]; dns hostup [token]; email <addr>; ca <url>; protocols tls1.2 tls1.3 }`, plus JSON `"tls_acme": true` (alias `"acme": true`) and `"dns_provider": "cloudflare" | "hostup"` on both `StreamConfig` and `StreamRouteConfig` (100% backward-compatible: bare `tls://host:port` without `tls` remains `tls_passthrough`).
+  - Preserved per-route ACME opt-in and per-route `dns_provider` overrides when merging multiple `tls://` or `layer4` blocks onto a shared port alongside static `tls <cert> <key>`, `tls internal`, `tls_passthrough` (Xray REALITY), and `https://` sites, deduplicating ACME orders automatically across co-hosted HTTPS sites and L4 routes.
+  - Added strict offline validation (`raddy validate` makes zero network calls or `data_dir` writes): requires explicit DNS SNI on ACME routes (rejecting catchall `*` and IPv4/IPv6 literals), requires a configured DNS-01 provider for wildcard `*.example.com` L4 routes, automatically binds `http_addr` for `/.well-known/acme-challenge/<token>` when L4 HTTP-01 is active even with `sites: []`, and avoids opening port `80` (`http_addr`) when `sites: []` and only DNS-01 is used.
+  - Wired composite `StreamCertResolver` into `CertificateStore` so background ACME renewals hot-swap L4 certificates atomically without restarting listeners or dropping open L4 TCP/TLS tunnels, exported L4 ACME certificate expiries in `raddy_cert_expiry_seconds{host="<sni>"}`, and preserved active ACME renewal loops across failed `SIGUSR1` reloads (`H-02`).
+
 ## [0.6.0-rc.15] - 2026-12-21
 
 ### Added
@@ -408,6 +418,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.0-rc.16]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.15...v0.6.0-rc.16
 [0.6.0-rc.15]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.14...v0.6.0-rc.15
 [0.6.0-rc.14]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.13...v0.6.0-rc.14
 [0.6.0-rc.13]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.12...v0.6.0-rc.13

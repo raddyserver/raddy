@@ -1157,6 +1157,8 @@ impl Builder {
             certificates: Vec::new(),
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
             tls_alpn: Vec::new(),
             connect_timeout_secs: self.connect_timeout_secs,
             idle_timeout_secs: self.idle_timeout_secs,
@@ -1236,14 +1238,7 @@ impl Builder {
                     handshake_token = Some(&child.name);
                 }
                 "tls" => {
-                    parse_stream_tls_directive(
-                        child,
-                        &mut settings.mode,
-                        &mut settings.certificates,
-                        &mut settings.tls_internal,
-                        &mut settings.tls_on_demand,
-                        "stream",
-                    )?;
+                    self.parse_stream_tls_directive(child, &mut settings, "stream")?;
                 }
                 "tls_alpn" => {
                     parse_tls_alpn_args(child, &mut block_tls_alpn)?;
@@ -1273,7 +1268,7 @@ impl Builder {
         {
             return Err(at(
                 tok,
-                "tls_alpn requires tls <cert_file> <key_file> or tls internal on a stream block",
+                "tls_alpn requires tls <cert_file> <key_file>, tls internal, or tls acme on a stream block",
             ));
         }
         let mut routes = handled_routes;
@@ -2304,6 +2299,8 @@ impl Builder {
             certificates: Vec::new(),
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
             tls_alpn: Vec::new(),
             connect_timeout_secs: self.connect_timeout_secs,
             idle_timeout_secs: self.idle_timeout_secs,
@@ -2374,6 +2371,7 @@ impl Builder {
                                         .clone(),
                                     tls_alpn: Vec::new(),
                                     bridge_probe: proxy_cfg.bridge_probe.clone(),
+                                    ..StreamRouteConfig::default()
                                 });
                                 route_tokens.push(&child.name);
                             }
@@ -2397,6 +2395,7 @@ impl Builder {
                                 health_expected_statuses: proxy_cfg.health_expected_statuses,
                                 tls_alpn: Vec::new(),
                                 bridge_probe: proxy_cfg.bridge_probe,
+                                ..StreamRouteConfig::default()
                             });
                             route_tokens.push(&child.name);
                         }
@@ -2446,14 +2445,7 @@ impl Builder {
                     handshake_token = Some(&child.name);
                 }
                 "tls" => {
-                    parse_stream_tls_directive(
-                        child,
-                        &mut stream.mode,
-                        &mut stream.certificates,
-                        &mut stream.tls_internal,
-                        &mut stream.tls_on_demand,
-                        "layer4",
-                    )?;
+                    self.parse_stream_tls_directive(child, &mut stream, "layer4")?;
                 }
                 "tls_alpn" => {
                     parse_tls_alpn_args(child, &mut stream.tls_alpn)?;
@@ -2483,7 +2475,7 @@ impl Builder {
         {
             return Err(at(
                 tok,
-                "tls_alpn requires tls <cert_file> <key_file> or tls internal on a layer4 listener",
+                "tls_alpn requires tls <cert_file> <key_file>, tls internal, or tls acme on a layer4 listener",
             ));
         }
         if matches!(
@@ -2557,6 +2549,167 @@ impl Builder {
             }
             self.config.streams.push(stream);
         }
+        Ok(())
+    }
+
+    fn parse_stream_tls_directive(
+        &mut self,
+        child: &Directive,
+        stream: &mut StreamConfig,
+        context_label: &str,
+    ) -> Result<()> {
+        let args = strings(&child.args);
+        let mut saw_internal = false;
+        let mut saw_acme = false;
+        match args.as_slice() {
+            ["internal"] => {
+                saw_internal = true;
+            }
+            ["acme"] => {
+                saw_acme = true;
+            }
+            ["force_automate"] if child.children.is_empty() => {
+                saw_acme = true;
+            }
+            [email]
+                if child.children.is_empty()
+                    && email.contains('@')
+                    && !email.contains('/')
+                    && !email.contains('\\') =>
+            {
+                saw_acme = true;
+                set_email(&mut self.config, email, &child.args[0])?;
+            }
+            [] if !child.children.is_empty() => {}
+            [_cert, _key] if child.children.is_empty() => {
+                if stream.tls_internal || stream.tls_acme || stream.dns_provider.is_some() {
+                    return Err(at(
+                        &child.name,
+                        format!(
+                            "{context_label} tls internal or acme cannot be combined with certificate files in the same block"
+                        ),
+                    ));
+                }
+                stream.mode = StreamMode::TlsTerminate;
+                let pair = CertificateFilePair {
+                    certificate_file: resolve_source_path(&child.args[0]),
+                    private_key_file: resolve_source_path(&child.args[1]),
+                };
+                if !stream.certificates.contains(&pair) {
+                    stream.certificates.push(pair);
+                }
+                return Ok(());
+            }
+            _ => {
+                return Err(at(
+                    &child.name,
+                    format!(
+                        "{context_label} tls expects internal, acme, an email, <cert_file> <key_file>, or a supported block for TLS termination"
+                    ),
+                ));
+            }
+        }
+        for opt in &child.children {
+            match opt.name.text.as_str() {
+                "internal" => {
+                    no_children(opt)?;
+                    if !opt.args.is_empty() {
+                        return Err(at(&opt.name, "internal takes no arguments"));
+                    }
+                    saw_internal = true;
+                }
+                "acme" => {
+                    no_children(opt)?;
+                    if !opt.args.is_empty() {
+                        return Err(at(&opt.name, "acme takes no arguments"));
+                    }
+                    saw_acme = true;
+                }
+                "issuer" => {
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    match strings(&opt.args)[0] {
+                        "internal" => saw_internal = true,
+                        "acme" => saw_acme = true,
+                        other => {
+                            return Err(at(
+                                &opt.args[0],
+                                format!(
+                                    "unsupported tls issuer {other:?}; expected internal or acme"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                "on_demand" => {
+                    no_children(opt)?;
+                    if !opt.args.is_empty() {
+                        return Err(at(&opt.name, "on_demand takes no arguments"));
+                    }
+                    stream.tls_on_demand = true;
+                }
+                "dns" => {
+                    saw_acme = true;
+                    let provider = self.apply_dns_provider(opt)?;
+                    if stream
+                        .dns_provider
+                        .replace(provider)
+                        .is_some_and(|prev| prev != provider)
+                    {
+                        return Err(at(&opt.name, "conflicting DNS providers in one tls block"));
+                    }
+                }
+                "email" => {
+                    saw_acme = true;
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    set_email(&mut self.config, strings(&opt.args)[0], &opt.args[0])?;
+                }
+                "ca" => {
+                    saw_acme = true;
+                    no_children(opt)?;
+                    one_arg(opt)?;
+                    let ca = strings(&opt.args)[0];
+                    if self.config.acme_ca != Config::default().acme_ca && self.config.acme_ca != ca
+                    {
+                        return Err(at(&opt.name, "all sites must use the same ACME CA"));
+                    }
+                    self.config.acme_ca = ca.to_owned();
+                }
+                "protocols"
+                    if strings(&opt.args) == ["tls1.2", "tls1.3"] && opt.children.is_empty() => {}
+                other => {
+                    return Err(at(
+                        &opt.name,
+                        format!("unsupported {context_label} tls option {other:?}"),
+                    ));
+                }
+            }
+        }
+        if !saw_internal && !saw_acme {
+            return Err(at(
+                &child.name,
+                format!(
+                    "{context_label} tls block requires internal, acme, issuer, dns, email, or ca"
+                ),
+            ));
+        }
+        let next_internal = stream.tls_internal || saw_internal;
+        let next_acme = stream.tls_acme || saw_acme || stream.dns_provider.is_some();
+        if stream.tls_on_demand && !next_internal {
+            return Err(at(&child.name, "on_demand requires tls internal"));
+        }
+        if !stream.certificates.is_empty() || (next_internal && next_acme) {
+            return Err(at(
+                &child.name,
+                format!(
+                    "{context_label} tls internal, tls acme, and static certificate files cannot be combined in the same block"
+                ),
+            ));
+        }
+        stream.mode = StreamMode::TlsTerminate;
+        stream.tls_internal = next_internal;
+        stream.tls_acme = next_acme;
         Ok(())
     }
 }
@@ -2657,6 +2810,7 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
         health_expected_statuses: proxy_cfg.health_expected_statuses,
         tls_alpn: Vec::new(),
         bridge_probe: proxy_cfg.bridge_probe,
+        ..StreamRouteConfig::default()
     })
 }
 
@@ -3736,7 +3890,8 @@ struct ParsedCloudflare {
 
 fn cloudflare(directive: &Directive) -> Result<ParsedCloudflare> {
     let mut args = strings(&directive.args);
-    if matches!(directive.name.text.as_str(), "dns" | "acme_dns") {
+    let is_dns_selector = matches!(directive.name.text.as_str(), "dns" | "acme_dns");
+    if is_dns_selector {
         if args.first() != Some(&"cloudflare") {
             return Err(at(
                 &directive.name,
@@ -3752,6 +3907,9 @@ fn cloudflare(directive: &Directive) -> Result<ParsedCloudflare> {
         timeout_secs: None,
         retries: None,
     };
+    if is_dns_selector && args.is_empty() && !directive.has_block {
+        return Ok(settings);
+    }
     if let [token] = args.as_slice() {
         if !directive.children.is_empty() {
             return Err(at(
@@ -3804,11 +3962,14 @@ fn merge_cloudflare(
     source: ParsedCloudflare,
     token: &Token,
 ) -> Result<()> {
-    if !target.api_token.is_empty() && target.api_token != source.api_token {
-        return Err(at(
-            token,
-            "all sites must use the same Cloudflare API token",
-        ));
+    if !source.api_token.is_empty() {
+        if !target.api_token.is_empty() && target.api_token != source.api_token {
+            return Err(at(
+                token,
+                "all sites must use the same Cloudflare API token",
+            ));
+        }
+        target.api_token = source.api_token;
     }
     if let Some(zone_token) = source.zone_token {
         if target
@@ -3823,7 +3984,6 @@ fn merge_cloudflare(
         }
         target.zone_token = Some(zone_token);
     }
-    target.api_token = source.api_token;
     if let Some(api_base) = source.api_base {
         if target
             .api_base
@@ -4533,132 +4693,6 @@ fn merge_stream_settings(
     Ok(())
 }
 
-fn parse_stream_tls_directive(
-    child: &Directive,
-    mode: &mut StreamMode,
-    certificates: &mut Vec<CertificateFilePair>,
-    tls_internal: &mut bool,
-    tls_on_demand: &mut bool,
-    context_label: &str,
-) -> Result<()> {
-    let args = strings(&child.args);
-    match args.as_slice() {
-        ["internal"] => {
-            if !certificates.is_empty() {
-                return Err(at(
-                    &child.name,
-                    format!(
-                        "{context_label} tls internal cannot be combined with certificate files in the same block"
-                    ),
-                ));
-            }
-            *mode = StreamMode::TlsTerminate;
-            *tls_internal = true;
-            for opt in &child.children {
-                match opt.name.text.as_str() {
-                    "on_demand" => {
-                        no_children(opt)?;
-                        if !opt.args.is_empty() {
-                            return Err(at(&opt.name, "on_demand takes no arguments"));
-                        }
-                        *tls_on_demand = true;
-                    }
-                    "protocols"
-                        if strings(&opt.args) == ["tls1.2", "tls1.3"]
-                            && opt.children.is_empty() => {}
-                    other => {
-                        return Err(at(
-                            &opt.name,
-                            format!("unsupported {context_label} tls internal option {other:?}"),
-                        ));
-                    }
-                }
-            }
-        }
-        [] if !child.children.is_empty() => {
-            if !certificates.is_empty() {
-                return Err(at(
-                    &child.name,
-                    format!(
-                        "{context_label} tls internal cannot be combined with certificate files in the same block"
-                    ),
-                ));
-            }
-            let mut saw_internal = false;
-            for opt in &child.children {
-                match opt.name.text.as_str() {
-                    "internal" => {
-                        no_children(opt)?;
-                        if !opt.args.is_empty() {
-                            return Err(at(&opt.name, "internal takes no arguments"));
-                        }
-                        saw_internal = true;
-                    }
-                    "issuer" => {
-                        no_children(opt)?;
-                        one_arg(opt)?;
-                        if strings(&opt.args)[0] != "internal" {
-                            return Err(at(
-                                &opt.args[0],
-                                "unsupported tls issuer; expected internal",
-                            ));
-                        }
-                        saw_internal = true;
-                    }
-                    "on_demand" => {
-                        no_children(opt)?;
-                        if !opt.args.is_empty() {
-                            return Err(at(&opt.name, "on_demand takes no arguments"));
-                        }
-                        *tls_on_demand = true;
-                    }
-                    "protocols"
-                        if strings(&opt.args) == ["tls1.2", "tls1.3"]
-                            && opt.children.is_empty() => {}
-                    other => {
-                        return Err(at(
-                            &opt.name,
-                            format!("unsupported {context_label} tls option {other:?}"),
-                        ));
-                    }
-                }
-            }
-            if !saw_internal {
-                return Err(at(
-                    &child.name,
-                    format!("{context_label} tls block requires internal or issuer internal"),
-                ));
-            }
-            *mode = StreamMode::TlsTerminate;
-            *tls_internal = true;
-        }
-        [_cert, _key] if child.children.is_empty() => {
-            if *tls_internal {
-                return Err(at(
-                    &child.name,
-                    format!(
-                        "{context_label} tls internal cannot be combined with certificate files in the same block"
-                    ),
-                ));
-            }
-            *mode = StreamMode::TlsTerminate;
-            certificates.push(CertificateFilePair {
-                certificate_file: resolve_source_path(&child.args[0]),
-                private_key_file: resolve_source_path(&child.args[1]),
-            });
-        }
-        _ => {
-            return Err(at(
-                &child.name,
-                format!(
-                    "{context_label} tls expects internal or <cert_file> <key_file> for TLS termination"
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn parse_tls_alpn_args(child: &Directive, dest: &mut Vec<String>) -> Result<()> {
     no_children(child)?;
     if child.args.is_empty() {
@@ -4689,6 +4723,43 @@ fn merge_stream_tls_options(
     source: &StreamConfig,
     source_routes: &mut [StreamRouteConfig],
 ) {
+    let target_pure_acme = (target.tls_acme || target.dns_provider.is_some())
+        && target.certificates.is_empty()
+        && !target.tls_internal
+        && target
+            .routes
+            .iter()
+            .all(|r| !r.tls_acme && r.dns_provider.is_none());
+    let source_pure_acme = (source.tls_acme || source.dns_provider.is_some())
+        && source.certificates.is_empty()
+        && !source.tls_internal
+        && source_routes
+            .iter()
+            .all(|r| !r.tls_acme && r.dns_provider.is_none());
+    if !(target_pure_acme
+        && source_pure_acme
+        && target.tls_acme == source.tls_acme
+        && target.dns_provider == source.dns_provider)
+    {
+        if target.tls_acme || target.dns_provider.is_some() {
+            let target_acme = std::mem::replace(&mut target.tls_acme, false);
+            let target_dns = target.dns_provider.take();
+            for route in &mut target.routes {
+                route.tls_acme |= target_acme || target_dns.is_some();
+                if route.dns_provider.is_none() {
+                    route.dns_provider = target_dns;
+                }
+            }
+        }
+        if source.tls_acme || source.dns_provider.is_some() {
+            for route in source_routes.iter_mut() {
+                route.tls_acme |= source.tls_acme || source.dns_provider.is_some();
+                if route.dns_provider.is_none() {
+                    route.dns_provider = source.dns_provider;
+                }
+            }
+        }
+    }
     target.tls_internal |= source.tls_internal;
     target.tls_on_demand |= source.tls_on_demand;
     let has_unconditional_catchall = |routes: &[StreamRouteConfig]| {

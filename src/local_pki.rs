@@ -723,6 +723,10 @@ impl InternalStreamCertResolver {
         }))
     }
 
+    pub(crate) fn has_exact_route(&self, normalized_host: &str) -> bool {
+        self.exact_routes.contains_key(normalized_host)
+    }
+
     pub fn cert_expiry_entries(&self) -> Vec<(String, i64)> {
         let mut out: HashMap<String, i64> = HashMap::new();
         if let Some(static_certs) = &self.static_certs {

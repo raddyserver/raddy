@@ -35,7 +35,7 @@ Save `compose.yaml` next to your `Raddyfile`:
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.15
+    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.16
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -55,7 +55,7 @@ volumes:
   raddy-data:
 ```
 
-Prebuilt images are published for `linux/amd64` and `linux/arm64` under `ghcr.io/raddyserver/raddy:v0.6.0-rc.15` (and `:latest` tracks the newest stable release). Images can also be loaded from the release archives with `docker load`. To build from a checkout instead, replace `image:` with `build: .` and run `docker compose build`.
+Prebuilt images are published for `linux/amd64` and `linux/arm64` under `ghcr.io/raddyserver/raddy:v0.6.0-rc.16` (and `:latest` tracks the newest stable release). Images can also be loaded from the release archives with `docker load`. To build from a checkout instead, replace `image:` with `build: .` and run `docker compose build`.
 
 With host networking, omit `ports:`. Raddy binds directly on the host: make sure the ports are free and restrict access to internal listeners with `bind` or a firewall. An upstream such as `127.0.0.1:10001` reaches a service (such as Xray) running on the same Linux host. The mounted configuration and any mounted certificates must be readable by UID `10001`.
 
@@ -217,7 +217,26 @@ tcp://:443 {
 
 Configure Cloudflare DNS-01 or existing PEM files for the wildcard HTTPS site. Without a `tls` directive inside the block, `tls://` inspects ClientHello for SNI and forwards the original TLS bytes end-to-end without terminating TLS (suitable for Xray REALITY and other mTLS/passthrough backends).
 
-**Layer 4 TLS termination (`tls_terminate`):** Add `tls internal` or one or more `tls <cert.pem> <key.pem>` directives (and optional `tls_alpn <proto...>`) inside `tcp://:port`, `tls://host:port`, or `layer4` routes (JSON: `"type": "tls_terminate"`, `"tls_internal": true` or `"certificates"`, `"tls_alpn"`) to terminate TLS at Layer 4 and forward decrypted raw TCP bytes (with optional `proxy_protocol v1|v2`) to TCP or Unix-socket upstreams—analogous to nginx `stream { listen 443 ssl; proxy_pass ...; }`. Supports multi-certificate SAN/wildcard selection, on-demand `tls internal` SNI minting, and shares port `:443` cleanly alongside `https://` sites and `tls://` passthrough routes.
+**Layer 4 TLS termination (`tls_terminate`) & native Layer 4 ACME:** Inside `tls://host:port`, `tcp://:port`, or `layer4` listeners, add **`tls acme`**, **`tls <email@domain>`**, **`tls { dns cloudflare [token] }`**, **`tls { dns hostup [token] }`**, `tls internal`, or one or more `tls <cert.pem> <key.pem>` directives (plus optional `tls_alpn <proto...>`) to terminate TLS at Layer 4 and forward decrypted raw TCP bytes (with optional `proxy_protocol v1|v2`) to TCP or Unix-socket upstreams—analogous to nginx `stream { listen 443 ssl; proxy_pass ...; }` with built-in automatic ACME issuance and zero-drop hot renewal:
+
+```caddyfile
+# Automatic ACME HTTP-01 (or global DNS-01 if `cloudflare` / `hostup` / `acme_dns` is configured):
+tls://vless.example.com:443 {
+    tls acme
+    tls_alpn h2 http/1.1
+    proxy 127.0.0.1:10001
+}
+
+# Explicit DNS-01 wildcard at Layer 4 (no port 80 listener needed when `sites` is empty):
+tls://*.edge.example.com:443 {
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
+    proxy 127.0.0.1:10002
+}
+```
+
+In JSON, set `"type": "tls_terminate"` with `"tls_acme": true` (alias `"acme": true`) and optional `"dns_provider": "cloudflare" | "hostup"` on the stream entry or on individual entries in `"routes"` (allowing ACME routes, static `"certificates"` routes, and `"tls_internal": true` routes to share one port, alongside `https://` sites and `tls://` passthrough routes). ACME L4 routes require an explicit DNS SNI (catchall `*` and IP literals are rejected; `*.example.com` wildcards require DNS-01). When L4 HTTP-01 is active and `"sites"` is empty, Raddy automatically opens `http_addr` (`:80`) solely to serve `/.well-known/acme-challenge/<token>`; when `"sites"` is empty and only DNS-01 is used, port `80` is not bound. Renewed certificates swap atomically in memory without restarting listeners or dropping active L4 streams and update `raddy_cert_expiry_seconds{host="<sni>"}` automatically.
 
 Inside `proxy` (in `tls://`, `tcp://`, and `layer4`), multiple upstreams can be listed inline (`proxy addr1 addr2`) or inside a block with `to` / `upstream` directives (`proxy { to addr1 addr2 }` or repeated `to` lines). L4 upstreams use round-robin balancing with automatic failover to the next backend on connect error, a TTL-respecting DNS cache for hostname upstreams, and TCP `SO_KEEPALIVE` (`60s` idle / `15s` interval / `4` retries on Linux/macOS) on client and upstream sockets. `idle_timeout` defaults to `300s` (`5m`) and accepts `off` / `0s` (`idle_timeout_secs: 0` in JSON, also accepted by global `stream_idle_timeout`) to disable the L4 idle timer for long-lived quiet tunnels while relying on TCP keepalive to clean up half-open peers. `max_handshake_bytes` defaults to `16384` and can be raised up to `65536` for large post-quantum ClientHello handshakes.
 

@@ -3748,3 +3748,344 @@ tcp://:19445 {
         .is_err()
     );
 }
+
+#[test]
+fn l4_acme_caddyfile_syntax_merging_validation_and_json_roundtrip() {
+    use crate::config::{Config, DnsChallengeProvider, StreamMode};
+
+    // 1. Single L4 HTTP-01 ACME stream (`sites` empty -> still needs HTTP-01 listener on http_addr).
+    let http01_only = parse(
+        r#"
+tls://vless.example.test:8443 {
+    tls acme
+    tls_alpn h2 http/1.1
+    proxy 127.0.0.1:10001
+}
+"#,
+    )
+    .expect("tls acme stream should parse");
+    http01_only
+        .validate()
+        .expect("HTTP-01 L4 stream should validate");
+    assert!(http01_only.sites.is_empty());
+    assert_eq!(http01_only.streams.len(), 1);
+    assert_eq!(http01_only.streams[0].mode, StreamMode::TlsTerminate);
+    assert!(http01_only.streams[0].tls_acme);
+    assert_eq!(http01_only.streams[0].dns_provider, None);
+    assert!(http01_only.has_stream_acme());
+    assert!(http01_only.needs_stream_http01());
+    assert!(http01_only.needs_http_listener());
+
+    // 2. Single L4 DNS-01 Cloudflare stream (`sites` empty -> does NOT need port 80 HTTP listener!).
+    let cf_token = "0123456789abcdef0123456789abcdef01234567";
+    let dns01_only = parse(&format!(
+        r#"
+tls://*.wild.example.test:80 {{
+    tls {{
+        dns cloudflare {cf_token}
+        email ops@example.test
+        ca https://acme-staging-v02.api.letsencrypt.org/directory
+        protocols tls1.2 tls1.3
+    }}
+    proxy 127.0.0.1:10002
+}}
+"#
+    ))
+    .expect("DNS-01 L4 stream on port 80 should parse");
+    // Notice this listens on port 80! Because `sites` is empty and it uses DNS-01 (not HTTP-01),
+    // port 80 is NOT needed for HTTP-01 challenges so listening on :80 succeeds without conflict!
+    dns01_only
+        .validate()
+        .expect("DNS-01 L4 stream without HTTP sites should not reserve port 80");
+    assert!(!dns01_only.needs_stream_http01());
+    assert!(!dns01_only.needs_http_listener());
+    assert_eq!(dns01_only.email.as_deref(), Some("ops@example.test"));
+    assert_eq!(
+        dns01_only.acme_ca,
+        "https://acme-staging-v02.api.letsencrypt.org/directory"
+    );
+    assert_eq!(
+        dns01_only.effective_stream_dns_provider(
+            &dns01_only.streams[0],
+            &dns01_only.streams[0].routes[0]
+        ),
+        Some(DnsChallengeProvider::Cloudflare)
+    );
+
+    // Token-less `tls { dns cloudflare }` inheriting from global `cloudflare { api_token ... }` (and rejecting missing token).
+    let global_cf = parse(&format!(
+        "{{\n    cloudflare {{\n        api_token {cf_token}\n    }}\n}}\ntls://*.sub.example.test:18443 {{\n    tls {{\n        dns cloudflare\n    }}\n    proxy 127.0.0.1:10002\n}}"
+    ))
+    .expect("token-less dns cloudflare with global cloudflare block should parse and validate");
+    assert_eq!(global_cf.cloudflare.api_token, cf_token);
+    assert!(
+        parse("tls://*.sub.example.test:18443 {\n    tls {\n        dns cloudflare\n    }\n    proxy 127.0.0.1:10002\n}")
+            .is_err(),
+        "token-less dns cloudflare without global token must fail validation"
+    );
+
+    // 3. All shorthand forms (`tls <email>`, `tls force_automate`, `tls { acme }`,
+    // `tls { issuer acme }`, `tls acme { dns hostup ... }`, and `layer4` blocks).
+    let forms = parse(
+        r#"
+{
+    http_port 18080
+    https_port 18443
+    layer4 {
+        :19443 {
+            tls acme
+            tls_alpn h2
+            @sni {
+                tls sni l4a.example.test l4b.example.test
+            }
+            route @sni {
+                proxy 127.0.0.1:10010
+            }
+        }
+    }
+}
+
+tls://mail.example.test:19444 {
+    tls admin@example.test
+    proxy 127.0.0.1:10011
+}
+
+tls://auto.example.test:19445 {
+    tls force_automate
+    proxy 127.0.0.1:10012
+}
+
+tls://block1.example.test:19446 {
+    tls {
+        acme
+    }
+    proxy 127.0.0.1:10013
+}
+
+tls://block2.example.test:19447 {
+    tls {
+        issuer acme
+    }
+    proxy 127.0.0.1:10014
+}
+
+tls://*.hostup.example.test:19448 {
+    tls acme {
+        dns hostup {
+            api_token hostup-secret-token-123456
+        }
+    }
+    proxy 127.0.0.1:10015
+}
+"#,
+    )
+    .expect("all L4 ACME directive forms should parse");
+    forms
+        .validate()
+        .expect("all L4 ACME directive forms should validate");
+    assert_eq!(forms.email.as_deref(), Some("admin@example.test"));
+    assert_eq!(forms.streams.len(), 6);
+    for s in &forms.streams {
+        assert_eq!(s.mode, StreamMode::TlsTerminate);
+        assert!(s.uses_acme());
+    }
+    // Global `hostup.api_token` was populated by the HostUp block; explicit per-stream HostUp wins on 19448,
+    // and routes without an explicit `dns_provider` inherit global `hostup.api_token` automatically!
+    let s_hostup = forms
+        .streams
+        .iter()
+        .find(|s| s.listen.port() == 19448)
+        .unwrap();
+    assert_eq!(s_hostup.dns_provider, Some(DnsChallengeProvider::Hostup));
+    assert_eq!(
+        forms.effective_stream_dns_provider(s_hostup, &s_hostup.routes[0]),
+        Some(DnsChallengeProvider::Hostup)
+    );
+
+    // 4. Shared `:18443` multiplexing: TlsPassthrough + HTTPS site + L4 TlsTerminate mixing
+    // ACME (Cloudflare), ACME (HostUp), static PEM, and `tls internal` on the SAME port!
+    let mux = parse(&format!(
+        r#"
+{{
+    http_port 18080
+    https_port 18443
+}}
+
+tls://reality.example.test:18443 {{
+    proxy 127.0.0.1:20001
+}}
+
+tls://*.cf.example.test:18443 {{
+    tls {{
+        dns cloudflare {cf_token}
+    }}
+    tls_alpn h2
+    proxy 127.0.0.1:20002
+}}
+
+tls://*.hu.example.test:18443 {{
+    tls {{
+        dns hostup {{
+            api_token hostup-secret-token-123456
+        }}
+    }}
+    tls_alpn http/1.1
+    proxy 127.0.0.1:20003
+}}
+
+tls://static.example.test:18443 {{
+    tls /etc/certs/static.crt /etc/certs/static.key
+    proxy 127.0.0.1:20004
+}}
+
+tls://dev.internal:18443 {{
+    tls internal
+    proxy 127.0.0.1:20005
+}}
+
+https://web.example.test:18443 {{
+    respond "https-ok"
+}}
+"#
+    ))
+    .expect("shared-port L4 ACME + static + internal + passthrough + HTTPS should parse");
+    mux.validate()
+        .expect("shared-port L4 ACME + static + internal + passthrough + HTTPS should validate");
+    assert_eq!(mux.sites.len(), 1);
+    assert_eq!(mux.streams.len(), 2); // 1 TlsPassthrough + 1 merged TlsTerminate
+    let pass = mux
+        .streams
+        .iter()
+        .find(|s| s.mode == StreamMode::TlsPassthrough)
+        .expect("TlsPassthrough stream preserved");
+    assert!(!pass.uses_acme());
+    let term = mux
+        .streams
+        .iter()
+        .find(|s| s.mode == StreamMode::TlsTerminate)
+        .expect("merged TlsTerminate stream");
+    assert!(
+        !term.tls_acme,
+        "stream-level tls_acme pushed down to ACME routes on mixed port"
+    );
+    assert!(term.tls_internal);
+    assert_eq!(term.certificates.len(), 1);
+    assert_eq!(term.routes.len(), 4);
+
+    let r_cf = term
+        .routes
+        .iter()
+        .find(|r| r.sni.as_deref() == Some("*.cf.example.test"))
+        .unwrap();
+    assert!(term.route_uses_acme(r_cf));
+    assert_eq!(
+        mux.effective_stream_dns_provider(term, r_cf),
+        Some(DnsChallengeProvider::Cloudflare)
+    );
+    assert_eq!(r_cf.tls_alpn, vec!["h2"]);
+
+    let r_hu = term
+        .routes
+        .iter()
+        .find(|r| r.sni.as_deref() == Some("*.hu.example.test"))
+        .unwrap();
+    assert!(term.route_uses_acme(r_hu));
+    assert_eq!(
+        mux.effective_stream_dns_provider(term, r_hu),
+        Some(DnsChallengeProvider::Hostup)
+    );
+    assert_eq!(r_hu.tls_alpn, vec!["http/1.1"]);
+
+    let r_static = term
+        .routes
+        .iter()
+        .find(|r| r.sni.as_deref() == Some("static.example.test"))
+        .unwrap();
+    assert!(!term.route_uses_acme(r_static));
+
+    let r_internal = term
+        .routes
+        .iter()
+        .find(|r| r.sni.as_deref() == Some("dev.internal"))
+        .unwrap();
+    assert!(!term.route_uses_acme(r_internal));
+
+    // Full JSON roundtrip & `"acme": true` alias parity.
+    let json = serde_json::to_string_pretty(&mux).expect("serialize mux Config");
+    let roundtrip: Config = serde_json::from_str(&json).expect("deserialize mux Config");
+    roundtrip
+        .validate()
+        .expect("roundtripped mux Config validates");
+
+    let alias_cfg: Config = serde_json::from_str(
+        r#"{
+            "http_addr": "127.0.0.1:18080",
+            "streams": [{
+                "listen": "127.0.0.1:18443",
+                "type": "tls_terminate",
+                "routes": [{
+                    "sni": "alias.example.test",
+                    "acme": true,
+                    "upstreams": ["127.0.0.1:9000"]
+                }]
+            }]
+        }"#,
+    )
+    .expect("route acme alias JSON should parse");
+    alias_cfg
+        .validate()
+        .expect("route acme alias JSON should validate");
+    assert!(alias_cfg.streams[0].uses_acme());
+    assert!(alias_cfg.needs_stream_http01());
+
+    // 5. Negative checks: catchall `*`, IP literals, wildcard without DNS-01, HTTP-01 port 80
+    // conflict with `sites: []`, and conflicting TLS modes in one block (`caddyfile::parse`
+    // runs `Config::validate()` before returning, so all of these must return `Err`).
+    for invalid_caddyfile in [
+        "tls://*:8443 {\n    tls acme\n    proxy 127.0.0.1:9000\n}",
+        "tcp://:8443 {\n    tls acme\n    proxy 127.0.0.1:9000\n}",
+        "tls://192.0.2.10:8443 {\n    tls acme\n    proxy 127.0.0.1:9000\n}",
+        "tls://*.wild.example.test:8443 {\n    tls acme\n    proxy 127.0.0.1:9000\n}",
+        "tls://conflict-port80.example.test:80 {\n    tls acme\n    proxy 127.0.0.1:9000\n}",
+        "tls://a.example.test:8443 {\n    tls internal\n    tls acme\n    proxy 127.0.0.1:9000\n}",
+        "tls://a.example.test:8443 {\n    tls acme\n    tls /a.crt /a.key\n    proxy 127.0.0.1:9000\n}",
+        "tls://a.example.test:8443 {\n    tls {\n        internal\n        acme\n    }\n    proxy 127.0.0.1:9000\n}",
+        "tls://a.example.test:8443 {\n    tls {\n        acme\n        on_demand\n    }\n    proxy 127.0.0.1:9000\n}",
+    ] {
+        assert!(
+            parse(invalid_caddyfile).is_err(),
+            "expected error for:\n{invalid_caddyfile}"
+        );
+    }
+
+    // IPv6 literal SNI and uncovered mixed route in JSON are rejected cleanly.
+    let ipv6_sni: Config = serde_json::from_str(
+        r#"{
+            "http_addr": "127.0.0.1:18080",
+            "streams": [{
+                "listen": "127.0.0.1:18443",
+                "type": "tls_terminate",
+                "acme": true,
+                "routes": [{"sni": "[2001:db8::1]", "upstreams": ["127.0.0.1:9000"]}]
+            }]
+        }"#,
+    )
+    .unwrap();
+    assert!(ipv6_sni.validate().is_err());
+
+    let uncovered_mixed: Config = serde_json::from_str(
+        r#"{
+            "http_addr": "127.0.0.1:18080",
+            "streams": [{
+                "listen": "127.0.0.1:18443",
+                "type": "tls_terminate",
+                "routes": [
+                    {"sni": "acme.example.test", "tls_acme": true, "upstreams": ["127.0.0.1:9001"]},
+                    {"sni": "orphan.example.test", "tls_acme": false, "upstreams": ["127.0.0.1:9002"]}
+                ]
+            }]
+        }"#,
+    )
+    .unwrap();
+    assert!(uncovered_mixed.validate().is_err());
+}

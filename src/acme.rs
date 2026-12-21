@@ -112,15 +112,38 @@ impl DnsResolvers {
         options.timeout = DNS_QUERY_TIMEOUT;
         options.attempts = 1;
         options.ndots = 0;
-        let cloudflare = Resolver::builder_with_config(
-            ResolverConfig::udp_and_tcp(&CLOUDFLARE),
-            TokioRuntimeProvider::default(),
-        )
-        .with_options(options.clone())
-        .build()?;
-        let system = Resolver::builder_tokio()
+        let has_custom = std::env::var("RADDY_ACME_DNS_RESOLVER")
             .ok()
-            .and_then(|builder| builder.with_options(options).build().ok());
+            .filter(|v| !v.trim().is_empty());
+        let primary_cfg = if let Some(raw) = &has_custom {
+            let trimmed = raw.trim();
+            let addr: std::net::SocketAddr = trimmed
+                .parse()
+                .or_else(|_| {
+                    trimmed
+                        .parse::<std::net::IpAddr>()
+                        .map(|ip| std::net::SocketAddr::new(ip, 53))
+                })
+                .with_context(|| format!("invalid RADDY_ACME_DNS_RESOLVER {raw:?}"))?;
+            let mut ns = NameServerConfig::udp_and_tcp(addr.ip());
+            for conn in &mut ns.connections {
+                conn.port = addr.port();
+            }
+            ResolverConfig::from_parts(None, Vec::new(), vec![ns])
+        } else {
+            ResolverConfig::udp_and_tcp(&CLOUDFLARE)
+        };
+        let cloudflare =
+            Resolver::builder_with_config(primary_cfg, TokioRuntimeProvider::default())
+                .with_options(options.clone())
+                .build()?;
+        let system = if has_custom.is_some() {
+            None
+        } else {
+            Resolver::builder_tokio()
+                .ok()
+                .and_then(|builder| builder.with_options(options).build().ok())
+        };
         Ok(Self { cloudflare, system })
     }
 
@@ -350,6 +373,7 @@ impl SiteCertificates {
 
 pub struct CertificateStore {
     certificates: Vec<RwLock<Option<SiteCertificates>>>,
+    stream_certificates: HashMap<String, RwLock<Option<Arc<CertifiedKey>>>>,
     extra_cert_expiries: RwLock<Vec<(String, i64)>>,
     config: Arc<Config>,
     local_pki: OnceCell<Arc<crate::local_pki::LocalPki>>,
@@ -392,6 +416,26 @@ impl CertificateStore {
         local_pki: Option<Arc<crate::local_pki::LocalPki>>,
     ) -> Arc<Self> {
         let certificates = (0..config.sites.len()).map(|_| RwLock::new(None)).collect();
+        let mut stream_certificates = HashMap::new();
+        for stream in config
+            .streams
+            .iter()
+            .filter(|s| s.mode == StreamMode::TlsTerminate)
+        {
+            for route in &stream.routes {
+                if !stream.route_uses_acme(route) {
+                    continue;
+                }
+                if let Some(sni) = route.sni.as_deref() {
+                    let normalized = normalize_host(sni);
+                    if !normalized.is_empty() && normalized != "*" {
+                        stream_certificates
+                            .entry(normalized)
+                            .or_insert_with(|| RwLock::new(None));
+                    }
+                }
+            }
+        }
         let injected_cloudflare = cloudflare.is_some();
         let injected_hostup = hostup.is_some();
         let local_pki_cell = match local_pki {
@@ -409,6 +453,7 @@ impl CertificateStore {
         Arc::new(Self {
             http_challenges,
             certificates,
+            stream_certificates,
             extra_cert_expiries: RwLock::new(Vec::new()),
             config,
             local_pki: local_pki_cell,
@@ -468,6 +513,32 @@ impl CertificateStore {
             return Some(DnsChallengeProvider::Hostup);
         }
         None
+    }
+
+    fn stream_route_dns_provider(
+        &self,
+        stream: &crate::config::StreamConfig,
+        route: &crate::config::StreamRouteConfig,
+    ) -> Option<DnsChallengeProvider> {
+        if !stream.route_uses_acme(route) {
+            return None;
+        }
+        if let Some(provider) = self.config.effective_stream_dns_provider(stream, route) {
+            return Some(provider);
+        }
+        if self.injected_cloudflare {
+            return Some(DnsChallengeProvider::Cloudflare);
+        }
+        if self.injected_hostup {
+            return Some(DnsChallengeProvider::Hostup);
+        }
+        None
+    }
+
+    pub(crate) fn resolve_stream_cert(&self, normalized_sni: &str) -> Option<Arc<CertifiedKey>> {
+        self.stream_certificates
+            .get(normalized_sni)
+            .and_then(|slot| read_lock(slot).clone())
     }
 
     async fn cloudflare_client(&self) -> Result<Option<Arc<Cloudflare>>> {
@@ -625,6 +696,17 @@ impl CertificateStore {
             .sites
             .iter()
             .any(|site| site.uses_acme() && self.site_dns_provider(site).is_none())
+            || self
+                .config
+                .streams
+                .iter()
+                .filter(|s| s.mode == StreamMode::TlsTerminate)
+                .any(|stream| {
+                    stream.routes.iter().any(|route| {
+                        stream.route_uses_acme(route)
+                            && self.stream_route_dns_provider(stream, route).is_none()
+                    })
+                })
     }
 
     pub(crate) fn has_pending_http01(&self) -> bool {
@@ -647,6 +729,32 @@ impl CertificateStore {
             };
             if validity.needs_renewal() {
                 return true;
+            }
+        }
+        for stream in self
+            .config
+            .streams
+            .iter()
+            .filter(|s| s.mode == StreamMode::TlsTerminate)
+        {
+            for route in &stream.routes {
+                if !stream.route_uses_acme(route)
+                    || self.stream_route_dns_provider(stream, route).is_some()
+                {
+                    continue;
+                }
+                let Some(sni) = route.sni.as_deref().map(normalize_host) else {
+                    continue;
+                };
+                let Some(cert) = self.resolve_stream_cert(&sni) else {
+                    return true;
+                };
+                let Ok(validity) = inspect_certificate_validity(&cert) else {
+                    return true;
+                };
+                if validity.needs_renewal() {
+                    return true;
+                }
             }
         }
         false
@@ -695,7 +803,8 @@ impl CertificateStore {
         }
 
         type CertGroupKey = (Vec<String>, Vec<(PathBuf, PathBuf)>, u8);
-        let mut groups: BTreeMap<CertGroupKey, (Vec<usize>, Vec<Vec<String>>)> = BTreeMap::new();
+        type CertGroupMembers = (Vec<usize>, Vec<String>, Vec<Vec<String>>);
+        let mut groups: BTreeMap<CertGroupKey, CertGroupMembers> = BTreeMap::new();
         for (index, site) in self.config.sites.iter().enumerate().filter(|(_, s)| {
             s.tls && !s.tls_internal && (!renewal || !s.has_configured_certificates())
         }) {
@@ -712,8 +821,41 @@ impl CertificateStore {
                 ))
                 .or_default();
             entry.0.push(index);
-            if !entry.1.contains(&site.hosts) {
-                entry.1.push(site.hosts.clone());
+            if !entry.2.contains(&site.hosts) {
+                entry.2.push(site.hosts.clone());
+            }
+        }
+        for stream in self
+            .config
+            .streams
+            .iter()
+            .filter(|s| s.mode == StreamMode::TlsTerminate)
+        {
+            for route in &stream.routes {
+                if !stream.route_uses_acme(route) {
+                    continue;
+                }
+                let Some(raw_sni) = route.sni.as_deref() else {
+                    continue;
+                };
+                let normalized = normalize_host(raw_sni);
+                if normalized.is_empty() || normalized == "*" {
+                    continue;
+                }
+                let raw_list = vec![raw_sni.to_owned()];
+                let entry = groups
+                    .entry((
+                        canonical_hosts(&raw_list),
+                        Vec::new(),
+                        provider_tag(self.stream_route_dns_provider(stream, route)),
+                    ))
+                    .or_default();
+                if !entry.1.contains(&normalized) {
+                    entry.1.push(normalized);
+                }
+                if !entry.2.contains(&raw_list) {
+                    entry.2.push(raw_list);
+                }
             }
         }
 
@@ -728,7 +870,7 @@ impl CertificateStore {
         let mut complete = true;
         let mut first_error: Option<anyhow::Error> = None;
         let mut results = stream::iter(groups.into_iter().map(
-            |((hosts, pairs, dns_tag), (sites, raw_host_lists))| async move {
+            |((hosts, pairs, dns_tag), (sites, stream_snis, raw_host_lists))| async move {
                 let dns_provider = provider_from_tag(dns_tag);
                 if group_stop.is_cancelled() {
                     return Ok::<_, anyhow::Error>((false, None));
@@ -744,7 +886,7 @@ impl CertificateStore {
                         .with_context(|| {
                             format!("could not provision certificate for {hosts:?}")
                         })?;
-                    return Ok((true, Some((sites, site_certs))));
+                    return Ok((true, Some((sites, stream_snis, site_certs))));
                 }
                 let result = if !renewal && dns_provider.is_none() {
                     // Load existing keys before publishing this listener generation; new HTTP-01 orders need a live HTTP endpoint.
@@ -796,7 +938,11 @@ impl CertificateStore {
                 };
                 Ok((
                     true,
-                    Some((sites, SiteCertificates::single(&hosts, certificate))),
+                    Some((
+                        sites,
+                        stream_snis,
+                        SiteCertificates::single(&hosts, certificate),
+                    )),
                 ))
             },
         ))
@@ -809,10 +955,16 @@ impl CertificateStore {
                     if !group_ok {
                         complete = false;
                     }
-                    if let Some((sites, site_certs)) = loaded {
+                    if let Some((sites, stream_snis, site_certs)) = loaded {
+                        let stream_cert = site_certs.fallback.clone();
                         for index in sites {
                             if let Some(slot) = self.certificates.get(index) {
                                 *write_lock(slot) = Some(site_certs.clone());
+                            }
+                        }
+                        for sni in stream_snis {
+                            if let Some(slot) = self.stream_certificates.get(&sni) {
+                                *write_lock(slot) = Some(stream_cert.clone());
                             }
                         }
                     }
@@ -898,6 +1050,17 @@ impl CertificateStore {
                 }
             }
         }
+        for (sni, slot) in &self.stream_certificates {
+            let Some(cert) = read_lock(slot).clone() else {
+                continue;
+            };
+            if let Ok(validity) = inspect_certificate_validity(&cert) {
+                expiries
+                    .entry(sni.clone())
+                    .and_modify(|existing| *existing = (*existing).min(validity.not_after_unix))
+                    .or_insert(validity.not_after_unix);
+            }
+        }
         for (host, not_after) in read_lock(&self.extra_cert_expiries).iter() {
             expiries
                 .entry(host.clone())
@@ -933,6 +1096,14 @@ impl CertificateStore {
                 return true;
             }
         }
+        for slot in self.stream_certificates.values() {
+            let Some(cert) = read_lock(slot).clone() else {
+                return true;
+            };
+            if inspect_certificate_validity(&cert).map_or(true, |v| v.needs_renewal()) {
+                return true;
+            }
+        }
         false
     }
 
@@ -953,6 +1124,17 @@ impl CertificateStore {
                 return INITIAL_RETRY_BACKOFF;
             };
             if let Ok(validity) = inspect_certificate_validity(&site_certs.fallback) {
+                let until_renewal = validity.time_until_renewal();
+                if until_renewal < delay {
+                    delay = until_renewal.max(MIN_RENEW_INTERVAL);
+                }
+            }
+        }
+        for slot in self.stream_certificates.values() {
+            let Some(cert) = read_lock(slot).clone() else {
+                return INITIAL_RETRY_BACKOFF;
+            };
+            if let Ok(validity) = inspect_certificate_validity(&cert) {
                 let until_renewal = validity.time_until_renewal();
                 if until_renewal < delay {
                     delay = until_renewal.max(MIN_RENEW_INTERVAL);
@@ -2021,10 +2203,120 @@ impl StaticCertResolver {
     }
 }
 
+impl StaticCertResolver {
+    pub(crate) fn has_exact_host(&self, normalized_host: &str) -> bool {
+        self.0.by_host.contains_key(normalized_host)
+            || self.0.by_exact_san.contains_key(normalized_host)
+    }
+}
+
 impl ResolvesServerCert for StaticCertResolver {
     fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let sni = client_hello.server_name().map(normalize_host);
         self.0.resolve(sni.as_deref(), None)
+    }
+}
+
+pub struct StreamCertResolver {
+    store: Arc<CertificateStore>,
+    acme_exact: std::collections::HashSet<String>,
+    acme_wildcards: HashMap<String, String>,
+    acme_sole_fallback: Option<String>,
+    static_certs: Option<Arc<StaticCertResolver>>,
+    internal_certs: Option<Arc<crate::local_pki::InternalStreamCertResolver>>,
+}
+
+impl StreamCertResolver {
+    pub fn new(
+        stream: &crate::config::StreamConfig,
+        store: Arc<CertificateStore>,
+        static_certs: Option<Arc<StaticCertResolver>>,
+        internal_certs: Option<Arc<crate::local_pki::InternalStreamCertResolver>>,
+    ) -> Self {
+        let mut acme_exact = std::collections::HashSet::new();
+        let mut acme_wildcards = HashMap::new();
+        for route in &stream.routes {
+            if !stream.route_uses_acme(route) {
+                continue;
+            }
+            if let Some(raw_sni) = route.sni.as_deref() {
+                let normalized = normalize_host(raw_sni);
+                if let Some(suffix) = normalized.strip_prefix("*.") {
+                    if !suffix.is_empty() {
+                        acme_wildcards
+                            .entry(suffix.to_owned())
+                            .or_insert(normalized);
+                    }
+                } else if !normalized.is_empty() && normalized != "*" {
+                    acme_exact.insert(normalized);
+                }
+            }
+        }
+        let acme_sole_fallback = (static_certs.is_none()
+            && internal_certs.is_none()
+            && acme_exact.len() == 1
+            && acme_wildcards.is_empty())
+        .then(|| acme_exact.iter().next().cloned())
+        .flatten();
+        Self {
+            store,
+            acme_exact,
+            acme_wildcards,
+            acme_sole_fallback,
+            static_certs,
+            internal_certs,
+        }
+    }
+}
+
+impl std::fmt::Debug for StreamCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamCertResolver")
+            .field("acme_exact", &self.acme_exact.len())
+            .field("acme_wildcards", &self.acme_wildcards.len())
+            .field("has_static", &self.static_certs.is_some())
+            .field("has_internal", &self.internal_certs.is_some())
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for StreamCertResolver {
+    fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let sni = client_hello.server_name().map(normalize_host);
+        if let Some(host) = sni.as_deref() {
+            if self.acme_exact.contains(host) {
+                return self.store.resolve_stream_cert(host);
+            }
+            if let Some(static_certs) = &self.static_certs
+                && static_certs.has_exact_host(host)
+            {
+                return static_certs.resolve_matching_sni(host);
+            }
+            if let Some(internal) = &self.internal_certs
+                && internal.has_exact_route(host)
+            {
+                return internal.resolve(client_hello);
+            }
+            if let Some((label, suffix)) = host.split_once('.')
+                && !label.is_empty()
+                && !label.contains('.')
+                && let Some(pattern) = self.acme_wildcards.get(suffix)
+            {
+                return self.store.resolve_stream_cert(pattern);
+            }
+        }
+        if let Some(internal) = &self.internal_certs {
+            return internal.resolve(client_hello);
+        }
+        if let Some(static_certs) = &self.static_certs {
+            return static_certs.resolve(client_hello);
+        }
+        if sni.is_none()
+            && let Some(sole) = &self.acme_sole_fallback
+        {
+            return self.store.resolve_stream_cert(sole);
+        }
+        None
     }
 }
 
@@ -2118,6 +2410,7 @@ pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
             stream
                 .routes
                 .iter()
+                .filter(|r| !stream.route_uses_acme(r))
                 .filter_map(|r| r.sni.clone())
                 .filter(|s| s != "*")
                 .collect()
@@ -4083,6 +4376,273 @@ mod tests {
             ]
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn l4_stream_acme_cache_load_hot_swap_wildcard_precedence_and_expiry_metrics() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-l4-stream-acme-unit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Static certificate for exact `special.wild.example.test` (must win over `*.wild.example.test` ACME wildcard!).
+        let (static_pem, static_key, static_exp) =
+            self_signed_with_days(&["special.wild.example.test"], 45);
+        let static_crt_path = dir.join("special.crt");
+        let static_key_path = dir.join("special.key");
+        std::fs::write(&static_crt_path, &static_pem).unwrap();
+        std::fs::write(&static_key_path, &static_key).unwrap();
+        let static_der = parse_certified_key(static_pem.as_bytes(), static_key.as_bytes())
+            .unwrap()
+            .end_entity_cert()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+
+        let cf_token = "0123456789abcdef0123456789abcdef01234567";
+        let mut cfg = crate::caddyfile::parse(&format!(
+            "tls://vless.example.test:18443 {{\n\
+             tls acme\n\
+             tls_alpn h2\n\
+             proxy 127.0.0.1:9001\n\
+             }}\n\
+             tls://*.wild.example.test:18443 {{\n\
+             tls {{\n\
+                 dns cloudflare {cf_token}\n\
+             }}\n\
+             proxy 127.0.0.1:9002\n\
+             }}\n\
+             tls://special.wild.example.test:18443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:9003\n\
+             }}",
+            static_crt_path.display(),
+            static_key_path.display(),
+        ))
+        .unwrap();
+        cfg.data_dir = dir.join("data");
+        cfg.validate().unwrap();
+        validate_configured_certificates(&cfg).await.unwrap();
+
+        // First verify pure HTTP-01 L4 stream (`needs_http01` + `has_pending_http01` before cache seed).
+        let mut http01_cfg = crate::caddyfile::parse(
+            "tls://http01-only.example.test:18442 {\n\
+             tls acme\n\
+             proxy 127.0.0.1:9001\n\
+             }",
+        )
+        .unwrap();
+        http01_cfg.data_dir = dir.join("data-http01");
+        let http01_store = CertificateStore::new(Arc::new(http01_cfg), None);
+        assert!(http01_store.needs_http01());
+        assert!(http01_store.has_pending_http01());
+        // Cold-boot `provision()` on HTTP-01 defers issuance to `spawn_renewals` until port 80 is live.
+        http01_store.provision(None).await.unwrap();
+        assert!(http01_store.has_pending_http01());
+
+        let cfg_arc = Arc::new(cfg.clone());
+        let store = CertificateStore::new(cfg_arc.clone(), None);
+        // With `cloudflare.api_token` configured, ACME routes promote to DNS-01 (no HTTP-01 needed).
+        assert!(!store.needs_http01());
+
+        // Pre-seed cached bundles on disk for `vless.example.test` (expiring in 60d) and `*.wild.example.test` (75d).
+        let seed_bundle = |store: &CertificateStore, host: &str, days: i64| -> (Vec<u8>, i64) {
+            let (cert_pem, key_pem, exp) = self_signed_with_days(&[host], days);
+            let parsed = parse_certified_key(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+            let der = parsed.end_entity_cert().unwrap().as_ref().to_vec();
+            let cert_dir = store.certificate_directory(&[host.to_owned()]);
+            std::fs::create_dir_all(&cert_dir).unwrap();
+            std::fs::write(
+                cert_dir.join("bundle.pem"),
+                format!("{cert_pem}\n{key_pem}"),
+            )
+            .unwrap();
+            (der, exp)
+        };
+        let (vless_der_v1, vless_exp_v1) = seed_bundle(&store, "vless.example.test", 60);
+        let (wild_der, wild_exp) = seed_bundle(&store, "*.wild.example.test", 75);
+
+        store.provision(None).await.unwrap();
+        assert!(!store.has_pending_http01());
+
+        let stream = &cfg.streams[0];
+        let static_hosts: Vec<String> = stream
+            .routes
+            .iter()
+            .filter(|r| !stream.route_uses_acme(r))
+            .filter_map(|r| r.sni.clone())
+            .collect();
+        assert_eq!(static_hosts, vec!["special.wild.example.test"]);
+        let static_resolver = load_static_cert_resolver(&stream.certificates, &static_hosts)
+            .await
+            .unwrap();
+        store.set_extra_cert_expiries(static_resolver.cert_expiry_entries());
+        store.publish_cert_expiries();
+
+        assert_eq!(
+            store.cert_expiry_snapshot(),
+            vec![
+                ("*.wild.example.test".to_owned(), wild_exp),
+                ("special.wild.example.test".to_owned(), static_exp),
+                ("vless.example.test".to_owned(), vless_exp_v1),
+            ]
+        );
+
+        let resolver = Arc::new(StreamCertResolver::new(
+            stream,
+            store.clone(),
+            Some(static_resolver),
+            None,
+        ));
+        let acceptor = build_stream_tls_acceptor_with_alpn(
+            resolver,
+            &cfg,
+            &["h2".to_owned(), "http/1.1".to_owned()],
+        )
+        .unwrap();
+
+        // Spin up a local TLS listener using `acceptor` to test real rustls handshakes AND
+        // verify hot renewal swaps the certificate on new handshakes while an existing TLS
+        // stream stays alive uninterrupted!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acc.accept(tcp).await {
+                        let mut buf = [0u8; 4];
+                        while tls.read_exact(&mut buf).await.is_ok() {
+                            if tls.write_all(&buf).await.is_err() {
+                                break;
+                            }
+                            let _ = tls.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        #[derive(Debug)]
+        struct AcceptAnyCert;
+        impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &rustls::pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+                _server_name: &rustls::pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+            {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &rustls::pki_types::CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &rustls::pki_types::CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let mut client_cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        client_cfg.resumption = rustls::client::Resumption::disabled();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+        let connect_sni = |sni: &'static str| {
+            let connector = connector.clone();
+            async move {
+                let tcp = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+                let sn = rustls::pki_types::ServerName::try_from(sni).unwrap();
+                connector.connect(sn, tcp).await.unwrap()
+            }
+        };
+
+        // 1) Open a persistent L4 TLS connection to `vless.example.test` (must get `vless_der_v1`).
+        let mut persistent_vless = connect_sni("VLESS.EXAMPLE.TEST").await;
+        assert_eq!(
+            persistent_vless.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+            vless_der_v1.as_slice()
+        );
+        assert_eq!(
+            persistent_vless.get_ref().1.alpn_protocol(),
+            Some(&b"h2"[..])
+        );
+        persistent_vless.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        persistent_vless.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+
+        // 2) Wildcard `app.wild.example.test` gets `wild_der`, while exact `special.wild.example.test`
+        // gets `static_der` (exact static SAN beats wildcard ACME!).
+        let wild_tls = connect_sni("app.wild.example.test").await;
+        assert_eq!(
+            wild_tls.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+            wild_der.as_slice()
+        );
+        let special_tls = connect_sni("special.wild.example.test").await;
+        assert_eq!(
+            special_tls.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+            static_der.as_slice()
+        );
+
+        // 3) Hot certificate rotation in `CertificateStore`: write renewed 90-day bundle for
+        // `vless.example.test` and run `store.refresh(true, None)`. New handshakes immediately
+        // serve `vless_der_v2` AND expiry metrics update, while `persistent_vless` keeps streaming!
+        let (vless_der_v2, vless_exp_v2) = seed_bundle(&store, "vless.example.test", 90);
+        assert_ne!(vless_der_v1, vless_der_v2);
+        assert!(vless_exp_v2 > vless_exp_v1);
+        store.refresh(true, None).await.unwrap();
+
+        let rotated_vless = connect_sni("vless.example.test").await;
+        assert_eq!(
+            rotated_vless.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+            vless_der_v2.as_slice()
+        );
+        assert!(
+            store
+                .cert_expiry_snapshot()
+                .contains(&("vless.example.test".to_owned(), vless_exp_v2))
+        );
+
+        // Persistent stream opened before renewal continues transferring bytes cleanly!
+        persistent_vless.write_all(b"pong").await.unwrap();
+        persistent_vless.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"pong");
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3129,6 +3129,8 @@ mod tests {
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         });
 
         let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();

@@ -47,14 +47,14 @@ two.example.com {
 
 ## Docker
 
-Готовые образы публикуются для `linux/amd64` и `linux/arm64` под тегом `ghcr.io/raddyserver/raddy:v0.6.0-rc.15` (тег `:latest` указывает на последний стабильный релиз). Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
+Готовые образы публикуются для `linux/amd64` и `linux/arm64` под тегом `ghcr.io/raddyserver/raddy:v0.6.0-rc.16` (тег `:latest` указывает на последний стабильный релиз). Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
 
 ```sh
 docker build -t raddy:local .
 docker run --rm --name raddy -p 80:80 -p 443:443 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
   --mount type=volume,src=raddy-data,dst=/data \
-  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.15
+  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.16
 ```
 
 Перед запуском адаптируйте `Raddyfile`: адреса upstream должны быть доступны из контейнера, а для статики нужно смонтировать каталог. Для дополнительных TCP listener публикуйте соответствующие порты отдельными `-p`. Сертификаты и ACME-аккаунт храните в `/data`; монтируемые конфиг и сертификаты должны быть доступны для чтения UID `10001`. `CF_API_TOKEN` нужен только при использовании Cloudflare и передаётся из окружения хоста.
@@ -72,7 +72,7 @@ docker run --rm --name raddy -p 80:80 -p 443:443 \
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.15
+    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.16
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -283,7 +283,7 @@ tcp://:5432 {
 
 Для TLS все блоки с одним портом объединяются в один listener. Имя до `:port` — только SNI, а не адрес bind. Для TCP `:port` означает `default_bind` (по умолчанию `0.0.0.0`); можно указать `tcp://127.0.0.1:5432`. Для TLS bind задаётся внутри блока: `bind 127.0.0.1`. На общем порту адрес bind должен совпадать, а заданные параметры TLS-инспекции должны совпадать между `tls://` блоками.
 
-`tls://` без вложенной директивы `tls` работает как **passthrough**: Raddy читает ClientHello, выбирает backend и передаёт исходные TLS-байты (подходит для Xray REALITY и других сквозных TLS-бэкендов). Если внутри `tcp://:port`, `tls://host:port` или маршрута `layer4` указать `tls internal` либо одну или несколько директив `tls <cert.pem> <key.pem>` (и опционально `tls_alpn <proto...>`, JSON: `"type": "tls_terminate"`, `"tls_internal": true` или `"certificates"`), включается **Layer 4 TLS-терминация** (аналог nginx `stream { listen 443 ssl; proxy_pass ...; }`) с выбором сертификата по SAN/wildcard (или on-demand выпуском по SNI для `tls internal`) и передачей расшифрованного TCP-потока (с опциональным `proxy_protocol v1|v2`) в TCP или Unix-сокет. Приоритет на общем порту: точный SNI, wildcard на одну DNS-метку, затем `tls://*:port`, затем `tcp://`. Внутри каждого уровня SNI маршруты с фильтром IP (`handle remote_ip` / `remote_ip_file`) проверяются в порядке объявления раньше безусловного маршрута. Одинаковый безусловный шаблон одновременно в `tls://` и HTTPS запрещён, но `tls://` маршрут с IP-фильтром может разделять SNI с HTTPS-сайтом: клиенты с несовпадающим IP переходят на HTTPS-терминацию (и используют быстрый путь `HttpsDirect` без `peek`, если ни один passthrough/TCP-маршрут не подходит для их IP). Обычный TCP или полноценный ClientHello без подходящего маршрута попадает в TCP fallback, если он настроен. Невалидный или незавершённый ClientHello не переключается на TCP. Если клиент ничего не отправляет, TCP fallback получает соединение после таймаута распознавания TLS (по умолчанию 10 с); для протоколов, где сервер говорит первым, лучше использовать отдельный порт.
+`tls://` без вложенной директивы `tls` работает как **passthrough**: Raddy читает ClientHello, выбирает backend и передаёт исходные TLS-байты (подходит для Xray REALITY и других сквозных TLS-бэкендов). Если внутри `tls://host:port`, `tcp://:port` или маршрута `layer4` указать **`tls acme`**, **`tls <email@domain>`**, **`tls { dns cloudflare [token] }`**, **`tls { dns hostup [token] }`**, `tls internal` либо одну или несколько директив `tls <cert.pem> <key.pem>` (и опционально `tls_alpn <proto...>`; в JSON: `"type": "tls_terminate"`, `"tls_acme": true` / `"acme": true`, `"dns_provider": "cloudflare" | "hostup"` на уровне stream или отдельных `"routes"`, `"tls_internal": true` или `"certificates"`), включается **Layer 4 TLS-терминация** (аналог nginx `stream { listen 443 ssl; proxy_pass ...; }`) с нативным выпуском и горячим автопродлением сертификатов ACME (HTTP-01 и DNS-01 без обрыва открытых L4-соединений и с экспортом `raddy_cert_expiry_seconds{host="<sni>"}`), выбором по SAN/wildcard или on-demand выпуском для `tls internal`, и передачей расшифрованного TCP-потока (с опциональным `proxy_protocol v1|v2`) в TCP или Unix-сокет. Для ACME на L4 требуется явное доменное имя SNI (`*` и IP-литералы отклоняются, а для `*.example.com` обязателен DNS-01). Если список HTTP `sites` пуст и маршрут L4 использует HTTP-01, Raddy автоматически поднимает `http_addr` (`:80`) только для `/.well-known/acme-challenge/<token>`; если используется только DNS-01 и `sites` пуст, порт `80` вообще не открывается. Приоритет на общем порту: точный SNI, wildcard на одну DNS-метку, затем `tls://*:port`, затем `tcp://`. Внутри каждого уровня SNI маршруты с фильтром IP (`handle remote_ip` / `remote_ip_file`) проверяются в порядке объявления раньше безусловного маршрута. Одинаковый безусловный шаблон одновременно в `tls://` и HTTPS запрещён, но `tls://` маршрут с IP-фильтром может разделять SNI с HTTPS-сайтом: клиенты с несовпадающим IP переходят на HTTPS-терминацию (и используют быстрый путь `HttpsDirect` без `peek`, если ни один passthrough/TCP-маршрут не подходит для их IP). Обычный TCP или полноценный ClientHello без подходящего маршрута попадает в TCP fallback, если он настроен. Невалидный или незавершённый ClientHello не переключается на TCP. Если клиент ничего не отправляет, TCP fallback получает соединение после таймаута распознавания TLS (по умолчанию 10 с); для протоколов, где сервер говорит первым, лучше использовать отдельный порт.
 
 Внутри `proxy` (в `tls://`, `tcp://` и `layer4`) можно перечислять несколько upstream в одной строке (`proxy addr1 addr2`) или внутри блока через `to` / `upstream` (`proxy { to addr1 addr2 }` или несколько строк `to`). Несколько upstream балансируются по round-robin с автоматическим failover на следующий backend при ошибке подключения. Для доменных upstream используется TTL-кэш DNS, а на клиентских и upstream-сокетах включается TCP `SO_KEEPALIVE` (`60s` idle / `15s` interval / `4` повтора на Linux/macOS).
 

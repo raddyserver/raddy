@@ -1059,13 +1059,16 @@ impl Runtime {
             metrics_addr,
             http,
             https_listeners,
+            has_stream_acme,
             addresses,
             trusted,
             global_trusted_proxies,
             mut stream_ports,
             terminate_streams,
             shaping_policy,
-            http_build,
+            http_server,
+            cloudflare,
+            store_config,
         ) = tokio::task::spawn_blocking(move || -> Result<_> {
             config.validate()?;
             let shaping_policy = config
@@ -1076,8 +1079,9 @@ impl Runtime {
             let max_connections = config.max_connections;
             let max_connections_per_ip = config.max_connections_per_ip;
             let metrics_addr = config.metrics_addr.clone();
-            let http = (!config.sites.is_empty()).then_some(config.http_addr);
+            let http = config.needs_http_listener().then_some(config.http_addr);
             let https_listeners = config.https_listeners();
+            let has_stream_acme = config.has_stream_acme();
             let mut addresses = BTreeMap::new();
             for address in config.streams.iter().map(|stream| stream.listen) {
                 addresses.insert(address, true);
@@ -1115,25 +1119,26 @@ impl Runtime {
                 }
             }
 
-            let (http_build, global_trusted_proxies) = if http.is_some() {
-                let cloudflare = (!config.cloudflare.api_token.is_empty()
-                    && config.sites.iter().any(|site| site.uses_acme()))
+            let cloudflare = (!config.cloudflare.api_token.is_empty() && config.has_any_acme())
                 .then(|| -> Result<_> {
                     Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?))
                 })
                 .transpose()?;
+            let (http_server, global_trusted_proxies, store_config) = if http.is_some() {
                 let server = Arc::new(Server::new(config)?);
                 let trusted_proxies = (max_connections_per_ip > 0)
                     .then(|| server.trusted_proxies())
                     .flatten();
-                (Some((server, cloudflare)), trusted_proxies)
+                let cfg_arc = server.config().clone();
+                (Some(server), trusted_proxies, Some(cfg_arc))
             } else {
                 let trusted_proxies = (max_connections_per_ip > 0)
                     .then(|| config.compile_trusted_proxies())
                     .transpose()?
                     .flatten()
                     .map(Arc::new);
-                (None, trusted_proxies)
+                let cfg_arc = has_stream_acme.then(|| Arc::new(config));
+                (None, trusted_proxies, cfg_arc)
             };
 
             Ok((
@@ -1142,13 +1147,16 @@ impl Runtime {
                 metrics_addr,
                 http,
                 https_listeners,
+                has_stream_acme,
                 addresses,
                 trusted,
                 global_trusted_proxies,
                 stream_ports,
                 terminate_streams,
                 shaping_policy,
-                http_build,
+                http_server,
+                cloudflare,
+                store_config,
             ))
         })
         .await??;
@@ -1177,39 +1185,69 @@ impl Runtime {
             None
         };
 
-        // Initialize L4 TlsTerminate certificates, acceptors, and proxies BEFORE pausing
-        // previous generation's ACME renewals so any L4 config/cert failure cannot leave
-        // HTTPS ACME renewals halted (H-02).
+        // Pre-load static PEM and local PKI L4 certificates BEFORE pausing previous
+        // generation's ACME renewals so any L4 static/internal cert failure cannot leave
+        // active ACME renewals halted (H-02).
         let mut l4_cert_expiries: BTreeMap<String, i64> = BTreeMap::new();
         let mut l4_static_expiries: Vec<(String, i64)> = Vec::new();
         let mut l4_internal_resolvers: Vec<Arc<crate::local_pki::InternalStreamCertResolver>> =
             Vec::new();
-        if let Some(tls_cfg) = &terminate_tls_config {
+        type PreparedTerminateStream = (
+            crate::config::StreamConfig,
+            Option<Arc<crate::acme::StaticCertResolver>>,
+            Option<Arc<crate::local_pki::InternalStreamCertResolver>>,
+        );
+        let mut prepared_terminate_streams: Vec<PreparedTerminateStream> =
+            Vec::with_capacity(terminate_streams.len());
+        if terminate_tls_config.is_some() {
             for stream in terminate_streams {
-                let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
-                    if stream.tls_internal {
-                        let pki = next_local_pki
-                            .clone()
-                            .context("local PKI was not initialized for tls_internal stream")?;
-                        let static_certs = if stream.certificates.is_empty() {
-                            None
-                        } else {
-                            Some(
-                            crate::acme::load_static_cert_resolver(&stream.certificates, &[])
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "failed to load TLS certificates for stream listener {}",
-                                        stream.listen
-                                    )
-                                })?,
-                        )
-                        };
-                        let route_snis: Vec<Option<String>> =
-                            stream.routes.iter().map(|r| r.sni.clone()).collect();
-                        let resolver = crate::local_pki::InternalStreamCertResolver::build(
+                let static_certs = if stream.certificates.is_empty() {
+                    None
+                } else {
+                    let hosts: Vec<String> = if stream.tls_internal {
+                        Vec::new()
+                    } else {
+                        stream
+                            .routes
+                            .iter()
+                            .filter(|r| !stream.route_uses_acme(r))
+                            .filter_map(|r| r.sni.clone())
+                            .filter(|s| s != "*")
+                            .collect()
+                    };
+                    let resolver =
+                        crate::acme::load_static_cert_resolver(&stream.certificates, &hosts)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "failed to load TLS certificates for stream listener {}",
+                                    stream.listen
+                                )
+                            })?;
+                    if !stream.tls_internal {
+                        for (host, not_after) in resolver.cert_expiry_entries() {
+                            l4_static_expiries.push((host.clone(), not_after));
+                            l4_cert_expiries
+                                .entry(host)
+                                .and_modify(|existing| *existing = (*existing).min(not_after))
+                                .or_insert(not_after);
+                        }
+                    }
+                    Some(resolver)
+                };
+                let internal_certs = if stream.tls_internal {
+                    let pki = next_local_pki
+                        .clone()
+                        .context("local PKI was not initialized for tls_internal stream")?;
+                    let route_snis: Vec<Option<String>> = stream
+                        .routes
+                        .iter()
+                        .filter(|r| !stream.route_uses_acme(r))
+                        .map(|r| r.sni.clone())
+                        .collect();
+                    let resolver = crate::local_pki::InternalStreamCertResolver::build(
                         pki,
-                        static_certs,
+                        static_certs.clone(),
                         stream.listen.ip(),
                         &route_snis,
                         stream.tls_on_demand,
@@ -1220,106 +1258,131 @@ impl Runtime {
                             stream.listen
                         )
                     })?;
-                        for (host, not_after) in resolver.cert_expiry_entries() {
-                            l4_cert_expiries
-                                .entry(host)
-                                .and_modify(|existing| *existing = (*existing).min(not_after))
-                                .or_insert(not_after);
-                        }
-                        l4_internal_resolvers.push(resolver.clone());
-                        resolver
-                    } else {
-                        let hosts: Vec<String> = stream
-                            .routes
-                            .iter()
-                            .filter_map(|r| r.sni.clone())
-                            .filter(|s| s != "*")
-                            .collect();
-                        let resolver =
-                            crate::acme::load_static_cert_resolver(&stream.certificates, &hosts)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "failed to load TLS certificates for stream listener {}",
-                                        stream.listen
-                                    )
-                                })?;
-                        for (host, not_after) in resolver.cert_expiry_entries() {
-                            l4_static_expiries.push((host.clone(), not_after));
-                            l4_cert_expiries
-                                .entry(host)
-                                .and_modify(|existing| *existing = (*existing).min(not_after))
-                                .or_insert(not_after);
-                        }
-                        resolver
-                    };
-                let default_acceptor = crate::acme::build_stream_tls_acceptor(
-                    tls_cfg,
-                    dyn_resolver.clone(),
-                    &stream.tls_alpn,
-                )?;
-                let mut alpn_cache: HashMap<Vec<String>, tokio_rustls::TlsAcceptor> =
-                    HashMap::new();
-                let mut route_acceptors = Vec::with_capacity(stream.routes.len());
-                let mut has_custom_route_alpn = false;
-                for route in &stream.routes {
-                    let alpn = stream.effective_route_alpn(route);
-                    if alpn == stream.tls_alpn.as_slice() {
-                        route_acceptors.push(None);
-                    } else {
-                        has_custom_route_alpn = true;
-                        let acceptor = if let Some(existing) = alpn_cache.get(alpn) {
-                            existing.clone()
-                        } else {
-                            let built = crate::acme::build_stream_tls_acceptor_with_alpn(
-                                dyn_resolver.clone(),
-                                tls_cfg,
-                                alpn,
-                            )?;
-                            alpn_cache.insert(alpn.to_vec(), built.clone());
-                            built
-                        };
-                        route_acceptors.push(Some(acceptor));
+                    for (host, not_after) in resolver.cert_expiry_entries() {
+                        l4_cert_expiries
+                            .entry(host)
+                            .and_modify(|existing| *existing = (*existing).min(not_after))
+                            .or_insert(not_after);
                     }
-                }
-                let listen = stream.listen;
-                let mut proxy = StreamProxy::try_new_with_keepalive(stream, tcp_keepalive)?
-                    .with_tls_acceptor(default_acceptor)
-                    .with_shaping_policy(shaping_policy.clone());
-                if has_custom_route_alpn {
-                    proxy = proxy.with_route_tls_acceptors(route_acceptors);
-                }
-                stream_ports.entry(listen).or_default().terminate = Some(Arc::new(proxy));
+                    l4_internal_resolvers.push(resolver.clone());
+                    Some(resolver)
+                } else {
+                    None
+                };
+                prepared_terminate_streams.push((stream, static_certs, internal_certs));
             }
         }
         let l4_cert_expiries: Vec<(String, i64)> = l4_cert_expiries.into_iter().collect();
 
-        if let (Some(http), Some((server, cloudflare))) = (http, http_build) {
-            if !https_listeners.is_empty() && self.cert_store.is_some() {
-                // Stop previous generation's ACME renewal loop before provisioning so we do
-                // not block on its `acme.lock` or race DNS-01 cleanup.
-                self.renewals.cancel();
-                renewals_paused = true;
+        if (!https_listeners.is_empty() || has_stream_acme) && self.cert_store.is_some() {
+            // Stop previous generation's ACME renewal loop before provisioning so we do
+            // not block on its `acme.lock` or race DNS-01 cleanup.
+            self.renewals.cancel();
+            renewals_paused = true;
+        }
+        if !https_listeners.is_empty() || has_stream_acme {
+            let store_cfg = store_config.expect("store config initialized for TLS/ACME");
+            let http_challenges = http_server
+                .as_ref()
+                .map(|s| s.http_challenges().clone())
+                .unwrap_or_default();
+            let store = crate::acme::CertificateStore::with_challenges_and_pki(
+                store_cfg,
+                cloudflare,
+                http_challenges,
+                next_local_pki.clone(),
+            );
+            if let Err(error) = store.provision(Some(&generation)).await {
+                self.restart_renewals_if_needed(renewals_paused);
+                return Err(error);
             }
-            let (tls_endpoints, cert_store) = match server
-                .prepare_tls_endpoints_with_pki(cloudflare, next_local_pki.clone(), &generation)
-                .await
+            if let Some(server) = &http_server
+                && !https_listeners.is_empty()
             {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    self.restart_renewals_if_needed(renewals_paused);
-                    return Err(error);
+                let tls_endpoints = match server.build_tls_endpoints_with_store(&store, &generation)
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.restart_renewals_if_needed(renewals_paused);
+                        return Err(error);
+                    }
+                };
+                for (https, view, acceptor) in tls_endpoints {
+                    stream_ports.entry(https).or_default().https = Some(HttpsEndpoint {
+                        server: view,
+                        acceptor,
+                    });
                 }
-            };
-            for (https, view, acceptor) in tls_endpoints {
-                stream_ports.entry(https).or_default().https = Some(HttpsEndpoint {
-                    server: view,
-                    acceptor,
-                });
             }
-            new_cert_store = cert_store;
+            new_cert_store = Some(store);
+        }
+        if let (Some(http), Some(server)) = (http, http_server) {
             health = Some(server.clone());
             endpoints.insert(http, Endpoint::Http(server));
+        }
+
+        if let Some(tls_cfg) = &terminate_tls_config {
+            let build_terminate_proxies = || -> Result<()> {
+                for (stream, static_certs, internal_certs) in prepared_terminate_streams {
+                    let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+                        if stream.uses_acme() {
+                            Arc::new(crate::acme::StreamCertResolver::new(
+                                &stream,
+                                new_cert_store
+                                    .clone()
+                                    .expect("cert_store initialized for stream ACME"),
+                                static_certs,
+                                internal_certs,
+                            ))
+                        } else if let Some(internal) = internal_certs {
+                            internal
+                        } else {
+                            static_certs.expect("validated TlsTerminate stream has static certs")
+                        };
+                    let default_acceptor = crate::acme::build_stream_tls_acceptor(
+                        tls_cfg,
+                        dyn_resolver.clone(),
+                        &stream.tls_alpn,
+                    )?;
+                    let mut alpn_cache: HashMap<Vec<String>, tokio_rustls::TlsAcceptor> =
+                        HashMap::new();
+                    let mut route_acceptors = Vec::with_capacity(stream.routes.len());
+                    let mut has_custom_route_alpn = false;
+                    for route in &stream.routes {
+                        let alpn = stream.effective_route_alpn(route);
+                        if alpn == stream.tls_alpn.as_slice() {
+                            route_acceptors.push(None);
+                        } else {
+                            has_custom_route_alpn = true;
+                            let acceptor = if let Some(existing) = alpn_cache.get(alpn) {
+                                existing.clone()
+                            } else {
+                                let built = crate::acme::build_stream_tls_acceptor_with_alpn(
+                                    dyn_resolver.clone(),
+                                    tls_cfg,
+                                    alpn,
+                                )?;
+                                alpn_cache.insert(alpn.to_vec(), built.clone());
+                                built
+                            };
+                            route_acceptors.push(Some(acceptor));
+                        }
+                    }
+                    let listen = stream.listen;
+                    let mut proxy = StreamProxy::try_new_with_keepalive(stream, tcp_keepalive)?
+                        .with_tls_acceptor(default_acceptor)
+                        .with_shaping_policy(shaping_policy.clone());
+                    if has_custom_route_alpn {
+                        proxy = proxy.with_route_tls_acceptors(route_acceptors);
+                    }
+                    stream_ports.entry(listen).or_default().terminate = Some(Arc::new(proxy));
+                }
+                Ok(())
+            };
+            if let Err(error) = build_terminate_proxies() {
+                self.restart_renewals_if_needed(renewals_paused);
+                return Err(error);
+            }
         }
 
         let mut stream_health = Vec::new();
@@ -2624,6 +2687,8 @@ mod tests {
             certificates: Vec::new(),
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
             tls_alpn: Vec::new(),
             routes: vec![StreamRouteConfig {
                 sni: None,
@@ -2990,6 +3055,8 @@ mod tests {
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             }],
             ..Default::default()
         };
@@ -3149,6 +3216,8 @@ mod tests {
                     max_handshake_bytes: 16384,
                     tls_internal: false,
                     tls_on_demand: false,
+                    tls_acme: false,
+                    dns_provider: None,
                 }],
                 ..Default::default()
             })
@@ -3220,6 +3289,8 @@ mod tests {
                     max_handshake_bytes: 16384,
                     tls_internal: false,
                     tls_on_demand: false,
+                    tls_acme: false,
+                    dns_provider: None,
                 })
                 .unwrap(),
             )),
@@ -3329,6 +3400,8 @@ mod tests {
                     max_handshake_bytes: 16384,
                     tls_internal: false,
                     tls_on_demand: false,
+                    tls_acme: false,
+                    dns_provider: None,
                 }],
                 ..Default::default()
             })
@@ -4172,6 +4245,8 @@ mod tests {
                         max_handshake_bytes: 16384,
                         tls_internal: false,
                         tls_on_demand: false,
+                        tls_acme: false,
+                        dns_provider: None,
                     },
                     StreamConfig {
                         listen,
@@ -4190,6 +4265,8 @@ mod tests {
                         max_handshake_bytes: 16384,
                         tls_internal: false,
                         tls_on_demand: false,
+                        tls_acme: false,
+                        dns_provider: None,
                     },
                 ],
                 ..Default::default()
@@ -4293,6 +4370,8 @@ mod tests {
                         max_handshake_bytes: 16384,
                         tls_internal: false,
                         tls_on_demand: false,
+                        tls_acme: false,
+                        dns_provider: None,
                     },
                     tcp_stream_config(shared_addr, backend_addr, 2),
                 ],
@@ -4794,6 +4873,8 @@ tls://raw.example.test:{p_shared} {{
             max_handshake_bytes: 16384,
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         });
 
         assert!(runtime.apply(broken_cfg).await.is_err());
@@ -4826,6 +4907,8 @@ tls://raw.example.test:{p_shared} {{
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap(),
         );
@@ -4847,6 +4930,8 @@ tls://raw.example.test:{p_shared} {{
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap(),
         );
@@ -4926,6 +5011,8 @@ tls://raw.example.test:{p_shared} {{
                 max_handshake_bytes: 512,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap(),
         );
@@ -4946,6 +5033,8 @@ tls://raw.example.test:{p_shared} {{
                 max_handshake_bytes: 16384,
                 tls_internal: false,
                 tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
             })
             .unwrap(),
         );
@@ -5086,6 +5175,8 @@ tls://raw.example.test:{p_shared} {{
                     max_handshake_bytes: 16384,
                     tls_internal: false,
                     tls_on_demand: false,
+                    tls_acme: false,
+                    dns_provider: None,
                 },
                 // Share the port with a passthrough stream so we also exercise Endpoint::Tls
                 // shared-port drain cancellation (M-03).
@@ -5105,6 +5196,8 @@ tls://raw.example.test:{p_shared} {{
                     max_handshake_bytes: 16384,
                     tls_internal: false,
                     tls_on_demand: false,
+                    tls_acme: false,
+                    dns_provider: None,
                 },
             ],
             ..Default::default()

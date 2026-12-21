@@ -823,6 +823,10 @@ pub struct StreamConfig {
         alias = "on_demand"
     )]
     pub tls_on_demand: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "acme")]
+    pub tls_acme: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_provider: Option<DnsChallengeProvider>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tls_alpn: Vec<String>,
     #[serde(default = "default_stream_connect_timeout")]
@@ -848,12 +852,31 @@ impl StreamConfig {
         }
     }
 
+    pub fn route_uses_acme(&self, route: &StreamRouteConfig) -> bool {
+        self.mode == StreamMode::TlsTerminate
+            && (route.tls_acme
+                || route.dns_provider.is_some()
+                || self.tls_acme
+                || self.dns_provider.is_some())
+    }
+
+    pub fn uses_acme(&self) -> bool {
+        self.mode == StreamMode::TlsTerminate
+            && (self.tls_acme
+                || self.dns_provider.is_some()
+                || self
+                    .routes
+                    .iter()
+                    .any(|r| r.tls_acme || r.dns_provider.is_some()))
+    }
+
     pub fn effective_tls_on_demand(&self) -> bool {
         self.tls_internal
             && (self.tls_on_demand
                 || self
                     .routes
                     .iter()
+                    .filter(|r| !self.route_uses_acme(r))
                     .any(|r| matches!(r.sni.as_deref(), None | Some("*"))))
     }
 }
@@ -916,6 +939,10 @@ pub struct StreamRouteConfig {
     pub health_expected_statuses: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tls_alpn: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "acme")]
+    pub tls_acme: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_provider: Option<DnsChallengeProvider>,
     #[serde(
         default,
         skip_serializing_if = "crate::bridge_probe::BridgeProbeConfig::is_disabled"
@@ -943,6 +970,8 @@ impl Default for StreamRouteConfig {
             health_fall: default_stream_health_threshold(),
             health_expected_statuses: Vec::new(),
             tls_alpn: Vec::new(),
+            tls_acme: false,
+            dns_provider: None,
             bridge_probe: crate::bridge_probe::BridgeProbeConfig::default(),
         }
     }
@@ -2441,10 +2470,29 @@ impl Config {
                     if stream.tls_on_demand && !stream.tls_internal {
                         bail!("streams[{index}] tls_on_demand requires tls_internal");
                     }
-                    if stream.certificates.is_empty() && !stream.tls_internal {
+                    if stream.tls_internal && (stream.tls_acme || stream.dns_provider.is_some()) {
                         bail!(
-                            "streams[{index}] with type \"tls_terminate\" requires at least one certificate/key pair or tls_internal"
+                            "streams[{index}] cannot combine tls_internal with tls_acme or dns_provider"
                         );
+                    }
+                    if !stream.certificates.is_empty()
+                        && (stream.tls_acme || stream.dns_provider.is_some())
+                    {
+                        bail!(
+                            "streams[{index}] cannot combine certificates with stream-level tls_acme or dns_provider; set tls_acme on individual routes when mixing static certificates and ACME"
+                        );
+                    }
+                    if stream.certificates.is_empty() && !stream.tls_internal {
+                        if !stream.uses_acme() {
+                            bail!(
+                                "streams[{index}] with type \"tls_terminate\" requires at least one certificate/key pair, tls_internal, or tls_acme"
+                            );
+                        }
+                        if stream.routes.iter().any(|r| !stream.route_uses_acme(r)) {
+                            bail!(
+                                "streams[{index}] with type \"tls_terminate\" has routes without tls_acme while stream has neither static certificates nor tls_internal"
+                            );
+                        }
                     }
                     for (cert_index, pair) in stream.certificates.iter().enumerate() {
                         if pair.certificate_file.as_os_str().is_empty()
@@ -2457,11 +2505,17 @@ impl Config {
                     }
                     validate_tls_alpn(&stream.tls_alpn, &format!("streams[{index}].tls_alpn"))?;
                     if stream.tls_internal {
-                        let stream_hosts: Vec<String> =
-                            stream.routes.iter().filter_map(|r| r.sni.clone()).collect();
-                        crate::local_pki::validate_internal_hosts(&stream_hosts).with_context(
-                            || format!("invalid streams[{index}] route sni for tls_internal"),
-                        )?;
+                        let stream_hosts: Vec<String> = stream
+                            .routes
+                            .iter()
+                            .filter(|r| !stream.route_uses_acme(r))
+                            .filter_map(|r| r.sni.clone())
+                            .collect();
+                        if !stream_hosts.is_empty() {
+                            crate::local_pki::validate_internal_hosts(&stream_hosts).with_context(
+                                || format!("invalid streams[{index}] route sni for tls_internal"),
+                            )?;
+                        }
                     }
                 }
                 StreamMode::Tcp | StreamMode::TlsPassthrough => {
@@ -2469,9 +2523,11 @@ impl Config {
                         || !stream.tls_alpn.is_empty()
                         || stream.tls_internal
                         || stream.tls_on_demand
+                        || stream.tls_acme
+                        || stream.dns_provider.is_some()
                     {
                         bail!(
-                            "streams[{index}] certificates, tls_internal, and tls_alpn are only valid for tls_terminate streams"
+                            "streams[{index}] certificates, tls_internal, tls_acme, dns_provider, and tls_alpn are only valid for tls_terminate streams"
                         );
                     }
                 }
@@ -2481,6 +2537,56 @@ impl Config {
             for (route_index, route) in stream.routes.iter().enumerate() {
                 if route.upstreams.is_empty() {
                     bail!("streams[{index}] route requires at least one upstream");
+                }
+                if (route.tls_acme || route.dns_provider.is_some())
+                    && stream.mode != StreamMode::TlsTerminate
+                {
+                    bail!(
+                        "streams[{index}].routes[{route_index}] tls_acme and dns_provider are only valid for tls_terminate streams"
+                    );
+                }
+                if stream.route_uses_acme(route) {
+                    let Some(raw_sni) = route.sni.as_deref() else {
+                        bail!(
+                            "streams[{index}].routes[{route_index}] automatic ACME issuance requires an explicit domain SNI, not a catchall route"
+                        );
+                    };
+                    let trimmed_sni = raw_sni.trim().trim_end_matches('.');
+                    if trimmed_sni.is_empty() || trimmed_sni == "*" {
+                        bail!(
+                            "streams[{index}].routes[{route_index}] automatic ACME issuance requires an explicit domain SNI, not \"*\""
+                        );
+                    }
+                    let dns_provider = self.effective_stream_dns_provider(stream, route);
+                    match dns_provider {
+                        Some(DnsChallengeProvider::Cloudflare) => {
+                            self.cloudflare_config()?.validate()?;
+                        }
+                        Some(DnsChallengeProvider::Hostup) => {
+                            self.hostup.validate()?;
+                            self.hostup_config()?.validate()?;
+                        }
+                        None => {}
+                    }
+                    if trimmed_sni
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok()
+                    {
+                        let challenge = if dns_provider.is_some() {
+                            "DNS-01"
+                        } else {
+                            "HTTP-01"
+                        };
+                        bail!(
+                            "streams[{index}].routes[{route_index}] automatic {challenge} issuance requires a DNS name, not {raw_sni}"
+                        );
+                    }
+                    if dns_provider.is_none() && trimmed_sni.contains('*') {
+                        bail!(
+                            "automatic wildcard certificate for {raw_sni} in streams[{index}].routes[{route_index}] requires DNS-01: configure a DNS provider (Cloudflare or HostUp) or provide a PEM certificate"
+                        );
+                    }
                 }
                 if !route.tls_alpn.is_empty() {
                     if stream.mode != StreamMode::TlsTerminate {
@@ -2595,6 +2701,30 @@ impl Config {
                 .any(|s| s.mode == StreamMode::TlsTerminate && s.tls_internal)
     }
 
+    pub fn has_stream_acme(&self) -> bool {
+        self.streams.iter().any(StreamConfig::uses_acme)
+    }
+
+    pub fn has_any_acme(&self) -> bool {
+        self.sites.iter().any(SiteConfig::uses_acme) || self.has_stream_acme()
+    }
+
+    pub fn needs_stream_http01(&self) -> bool {
+        self.streams
+            .iter()
+            .filter(|s| s.mode == StreamMode::TlsTerminate)
+            .any(|stream| {
+                stream.routes.iter().any(|route| {
+                    stream.route_uses_acme(route)
+                        && self.effective_stream_dns_provider(stream, route).is_none()
+                })
+            })
+    }
+
+    pub fn needs_http_listener(&self) -> bool {
+        !self.sites.is_empty() || self.needs_stream_http01()
+    }
+
     fn validate_listener_ports(&self) -> Result<()> {
         fn ips_overlap(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
             if a == b {
@@ -2639,9 +2769,10 @@ impl Config {
         }
         let mut streams: BTreeMap<u16, Vec<(SocketAddr, bool, bool, bool)>> = BTreeMap::new();
         let mut tls_stream_snis: BTreeMap<(SocketAddr, String), StreamMode> = BTreeMap::new();
+        let needs_http = self.needs_http_listener();
         for (index, stream) in self.streams.iter().enumerate() {
             let port = stream.listen.port();
-            if !self.sites.is_empty()
+            if needs_http
                 && port == self.http_addr.port()
                 && ips_overlap(stream.listen.ip(), self.http_addr.ip())
             {
@@ -2736,7 +2867,7 @@ impl Config {
                     if port == 0 {
                         bail!("metrics_addr port must be in 1..65535");
                     }
-                    if (!self.sites.is_empty()
+                    if (needs_http
                         && port == self.http_addr.port()
                         && ips_overlap(metrics_addr.ip(), self.http_addr.ip()))
                         || by_port.get(&port).is_some_and(|addrs| {
@@ -2791,7 +2922,7 @@ impl Config {
                         "proxy_protocol_accept requires a fixed port and trusted source addresses"
                     );
                 }
-                let has_listener = !self.sites.is_empty() && self.http_addr.port() == port
+                let has_listener = self.needs_http_listener() && self.http_addr.port() == port
                     || self.sites.iter().any(|site| {
                         site.tls && site.listen.unwrap_or(self.https_addr).port() == port
                     })
@@ -2845,6 +2976,30 @@ impl Config {
             return None;
         }
         if let Some(provider) = site.dns_provider.or(self.default_dns_provider) {
+            return Some(provider);
+        }
+        if !self.cloudflare.api_token.is_empty() || self.cloudflare.zone_token.is_some() {
+            return Some(DnsChallengeProvider::Cloudflare);
+        }
+        if !self.hostup.api_token.is_empty() {
+            return Some(DnsChallengeProvider::Hostup);
+        }
+        None
+    }
+
+    pub fn effective_stream_dns_provider(
+        &self,
+        stream: &StreamConfig,
+        route: &StreamRouteConfig,
+    ) -> Option<DnsChallengeProvider> {
+        if !stream.route_uses_acme(route) {
+            return None;
+        }
+        if let Some(provider) = route
+            .dns_provider
+            .or(stream.dns_provider)
+            .or(self.default_dns_provider)
+        {
             return Some(provider);
         }
         if !self.cloudflare.api_token.is_empty() || self.cloudflare.zone_token.is_some() {
@@ -3388,6 +3543,8 @@ mod tests {
             certificates: Vec::new(),
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
             tls_alpn: Vec::new(),
             routes: vec![StreamRouteConfig {
                 sni: None,
@@ -4763,6 +4920,8 @@ mod tests {
             max_handshake_bytes: default_stream_handshake_limit(),
             tls_internal: false,
             tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
         };
 
         // H-01 & M-01: JSON tls_terminate with omitted sni (None) and per-route tls_alpn validates
@@ -4904,6 +5063,8 @@ mod tests {
                     max_handshake_bytes: default_stream_handshake_limit(),
                     tls_internal: false,
                     tls_on_demand: false,
+                    tls_acme: false,
+                    dns_provider: None,
                 }],
                 ..Default::default()
             };
