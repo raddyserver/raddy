@@ -28,7 +28,7 @@ Raddy — высокопроизводительный обратный прок
 }
 ```
 
-Запустите контейнер (`ghcr.io/raddyserver/raddy:v0.6.0-rc.16` или `:latest` для последнего стабильного релиза):
+Запустите контейнер (`raddyserver/raddy:v0.6.0-rc.16` в Docker Hub или `ghcr.io/raddyserver/raddy:v0.6.0-rc.16` в GHCR, либо `:latest` для последнего стабильного релиза):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \

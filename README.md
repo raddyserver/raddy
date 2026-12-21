@@ -28,7 +28,7 @@ Create a `Raddyfile` in an empty directory:
 }
 ```
 
-Run it with Docker (`ghcr.io/raddyserver/raddy:v0.6.0-rc.16`, or `:latest` for the newest stable release):
+Run it with Docker (`raddyserver/raddy:v0.6.0-rc.16` on Docker Hub or `ghcr.io/raddyserver/raddy:v0.6.0-rc.16` on GHCR, or `:latest` for the newest stable release):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \

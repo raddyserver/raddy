@@ -47,7 +47,7 @@ two.example.com {
 
 ## Docker
 
-Готовые образы публикуются для `linux/amd64` и `linux/arm64` под тегом `ghcr.io/raddyserver/raddy:v0.6.0-rc.16` (тег `:latest` указывает на последний стабильный релиз). Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
+Готовые образы публикуются для `linux/amd64` и `linux/arm64` в Docker Hub (`raddyserver/raddy:v0.6.0-rc.16`) и GHCR (`ghcr.io/raddyserver/raddy:v0.6.0-rc.16`), а тег `:latest` указывает на последний стабильный релиз. Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
 
 ```sh
 docker build -t raddy:local .
