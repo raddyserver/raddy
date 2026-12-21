@@ -808,6 +808,7 @@ pub(crate) struct StreamRoute {
     health_fall: u32,
     health_expected_statuses: Vec<u16>,
     bridge_probe: crate::bridge_probe::BridgeProbeConfig,
+    pub(crate) metrics: Arc<crate::metrics::StreamRouteMetrics>,
 }
 
 impl StreamProxy {
@@ -819,15 +820,41 @@ impl StreamProxy {
         config: StreamConfig,
         tcp_keepalive: TcpKeepaliveConfig,
     ) -> Result<Self> {
+        let listener_label = config.listen.to_string();
+        let mode_label = match config.mode {
+            StreamMode::Tcp => "tcp",
+            StreamMode::TlsPassthrough => "tls_passthrough",
+            StreamMode::TlsTerminate => "tls_terminate",
+        };
+        let mut seen_route_metrics: Vec<Arc<crate::metrics::StreamRouteMetrics>> = Vec::new();
         let mut routes = Vec::with_capacity(config.routes.len());
         for route in &config.routes {
             let remote_ip = route.compile_remote_ip()?;
+            let sni = match (&config.mode, route.sni.as_deref()) {
+                (StreamMode::TlsTerminate, None) => Some("*".to_owned()),
+                (_, Some(name)) => Some(name.trim_end_matches('.').to_ascii_lowercase()),
+                (_, None) => None,
+            };
+            let sni_label = sni
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*")
+                .to_owned();
+            let route_metrics = if let Some(existing) = seen_route_metrics.iter().find(|m| {
+                m.listener == listener_label && m.sni == sni_label && m.mode == mode_label
+            }) {
+                Arc::clone(existing)
+            } else {
+                let created = crate::metrics::global().adopt_or_create_stream_route_metrics(
+                    listener_label.clone(),
+                    sni_label,
+                    mode_label.to_owned(),
+                );
+                seen_route_metrics.push(Arc::clone(&created));
+                created
+            };
             routes.push(StreamRoute {
-                sni: match (&config.mode, route.sni.as_deref()) {
-                    (StreamMode::TlsTerminate, None) => Some("*".to_owned()),
-                    (_, Some(name)) => Some(name.trim_end_matches('.').to_ascii_lowercase()),
-                    (_, None) => None,
-                },
+                sni,
                 remote_ip,
                 upstreams: route
                     .upstreams
@@ -851,6 +878,7 @@ impl StreamProxy {
                 health_fall: route.health_fall.max(1),
                 health_expected_statuses: route.health_expected_statuses.clone(),
                 bridge_probe: route.bridge_probe.clone(),
+                metrics: route_metrics,
             });
         }
         let needs_addresses = routes.iter().any(|route| route.proxy_protocol.is_some());
@@ -899,6 +927,10 @@ impl StreamProxy {
     #[inline]
     fn elapsed_ms(&self) -> u64 {
         self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub(crate) fn stream_route_metrics(&self) -> Vec<Arc<crate::metrics::StreamRouteMetrics>> {
+        self.routes.iter().map(|r| Arc::clone(&r.metrics)).collect()
     }
 
     /// Exports per-backend health, active connections, totals, errors, and EWMA latency
@@ -1774,6 +1806,8 @@ impl StreamProxy {
         let metrics = crate::metrics::global();
         metrics.total_stream_conns.fetch_add(1, Ordering::Relaxed);
         let _active_stream = metrics.track_stream_conn();
+        route.metrics.total_conns.fetch_add(1, Ordering::Relaxed);
+        let _route_active = route.metrics.track_active_conn();
 
         let (mut upstream, upstream_state) =
             Box::pin(self.connect_upstream(route, client_ip)).await?;
@@ -1806,10 +1840,12 @@ impl StreamProxy {
             && rule.needs_stream_shaping()
         {
             let mut shaped = crate::shaping::ShapedStream::new(tls_stream, &rule);
-            copy_bidirectional_tls_relay(&mut shaped, &mut upstream, idle).await?;
+            copy_bidirectional_tls_relay(&mut shaped, &mut upstream, idle, Some(&route.metrics))
+                .await?;
             return Ok(());
         }
-        copy_bidirectional_tls_relay(&mut tls_stream, &mut upstream, idle).await?;
+        copy_bidirectional_tls_relay(&mut tls_stream, &mut upstream, idle, Some(&route.metrics))
+            .await?;
         Ok(())
     }
 
@@ -1824,6 +1860,8 @@ impl StreamProxy {
         let metrics = crate::metrics::global();
         metrics.total_stream_conns.fetch_add(1, Ordering::Relaxed);
         let _active_stream = metrics.track_stream_conn();
+        route.metrics.total_conns.fetch_add(1, Ordering::Relaxed);
+        let _route_active = route.metrics.track_active_conn();
 
         configure_tcp_socket_with(&client, self.tcp_keepalive);
         let client_ip = addresses
@@ -1863,7 +1901,14 @@ impl StreamProxy {
             "stream connected"
         );
         drop(sni);
-        copy_bidirectional_relay(&mut client, &mut upstream, idle, prefix_len).await?;
+        copy_bidirectional_relay(
+            &mut client,
+            &mut upstream,
+            idle,
+            prefix_len,
+            Some(&route.metrics),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1958,6 +2003,7 @@ impl StreamProxy {
                         return Ok((stream, upstream));
                     }
                     Err(error) => {
+                        route.metrics.dial_errors.fetch_add(1, Ordering::Relaxed);
                         if count > 1 {
                             upstream.record_failure(
                                 route.max_fails,
@@ -2911,18 +2957,30 @@ mod linux_splice {
 }
 
 #[inline]
-fn flush_stream_bytes(bytes_in: &mut u64, bytes_out: &mut u64) {
+fn flush_stream_bytes(
+    bytes_in: &mut u64,
+    bytes_out: &mut u64,
+    route_metrics: Option<&crate::metrics::StreamRouteMetrics>,
+) {
     let metrics = crate::metrics::global();
     if *bytes_in > 0 {
+        let delta = *bytes_in;
         metrics
             .total_stream_bytes_in
-            .fetch_add(*bytes_in, Ordering::Relaxed);
+            .fetch_add(delta, Ordering::Relaxed);
+        if let Some(rm) = route_metrics {
+            rm.bytes_in.fetch_add(delta, Ordering::Relaxed);
+        }
         *bytes_in = 0;
     }
     if *bytes_out > 0 {
+        let delta = *bytes_out;
         metrics
             .total_stream_bytes_out
-            .fetch_add(*bytes_out, Ordering::Relaxed);
+            .fetch_add(delta, Ordering::Relaxed);
+        if let Some(rm) = route_metrics {
+            rm.bytes_out.fetch_add(delta, Ordering::Relaxed);
+        }
         *bytes_out = 0;
     }
 }
@@ -2934,6 +2992,7 @@ struct BiCopy<'a, A, B> {
     u2c: Direction,
     bytes_in: u64,
     bytes_out: u64,
+    route_metrics: Option<&'a crate::metrics::StreamRouteMetrics>,
     tick: Duration,
     max_quiet_ticks: u32,
     quiet_ticks: u32,
@@ -2943,7 +3002,7 @@ struct BiCopy<'a, A, B> {
 
 impl<A, B> Drop for BiCopy<'_, A, B> {
     fn drop(&mut self) {
-        flush_stream_bytes(&mut self.bytes_in, &mut self.bytes_out);
+        flush_stream_bytes(&mut self.bytes_in, &mut self.bytes_out, self.route_metrics);
     }
 }
 
@@ -2992,6 +3051,7 @@ where
             &mut this.u2c,
             &mut this.bytes_in,
             &mut this.bytes_out,
+            this.route_metrics,
             made_progress,
             &mut this.activity,
             &mut this.quiet_ticks,
@@ -3023,6 +3083,7 @@ struct BiCopyTcp<'a> {
     u2c: Direction,
     bytes_in: u64,
     bytes_out: u64,
+    route_metrics: Option<&'a crate::metrics::StreamRouteMetrics>,
     splice: SpliceState,
     tick: Duration,
     max_quiet_ticks: u32,
@@ -3034,7 +3095,7 @@ struct BiCopyTcp<'a> {
 #[cfg(target_os = "linux")]
 impl Drop for BiCopyTcp<'_> {
     fn drop(&mut self) {
-        flush_stream_bytes(&mut self.bytes_in, &mut self.bytes_out);
+        flush_stream_bytes(&mut self.bytes_in, &mut self.bytes_out, self.route_metrics);
     }
 }
 
@@ -3140,6 +3201,7 @@ impl Future for BiCopyTcp<'_> {
             &mut this.u2c,
             &mut this.bytes_in,
             &mut this.bytes_out,
+            this.route_metrics,
             made_progress,
             &mut this.activity,
             &mut this.quiet_ticks,
@@ -3160,6 +3222,7 @@ fn finish_bicopy_poll(
     u2c_dir: &mut Direction,
     bytes_in: &mut u64,
     bytes_out: &mut u64,
+    route_metrics: Option<&crate::metrics::StreamRouteMetrics>,
     made_progress: bool,
     activity: &mut bool,
     quiet_ticks: &mut u32,
@@ -3182,7 +3245,7 @@ fn finish_bicopy_poll(
     }
 
     while sleep.as_mut().poll(cx).is_ready() {
-        flush_stream_bytes(bytes_in, bytes_out);
+        flush_stream_bytes(bytes_in, bytes_out, route_metrics);
         if *activity {
             *activity = false;
             *quiet_ticks = 0;
@@ -3224,10 +3287,11 @@ fn idle_tick_schedule(idle: Option<Duration>) -> (Duration, u32) {
     }
 }
 
-async fn copy_bidirectional_tls_relay<C>(
-    client: &mut C,
-    upstream: &mut RelayStream,
+async fn copy_bidirectional_tls_relay<'a, C>(
+    client: &'a mut C,
+    upstream: &'a mut RelayStream,
     idle: Option<Duration>,
+    route_metrics: Option<&'a crate::metrics::StreamRouteMetrics>,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -3244,6 +3308,7 @@ where
                 u2c: Direction::new(),
                 bytes_in: 0,
                 bytes_out: 0,
+                route_metrics,
                 tick,
                 max_quiet_ticks,
                 quiet_ticks: 0,
@@ -3261,6 +3326,7 @@ where
                 u2c: Direction::new(),
                 bytes_in: 0,
                 bytes_out: 0,
+                route_metrics,
                 tick,
                 max_quiet_ticks,
                 quiet_ticks: 0,
@@ -3272,11 +3338,12 @@ where
     }
 }
 
-async fn copy_bidirectional_relay(
-    client: &mut TcpStream,
-    upstream: &mut RelayStream,
+async fn copy_bidirectional_relay<'a>(
+    client: &'a mut TcpStream,
+    upstream: &'a mut RelayStream,
     idle: Option<Duration>,
     initial_bytes_in: u64,
+    route_metrics: Option<&'a crate::metrics::StreamRouteMetrics>,
 ) -> Result<()> {
     let (tick, max_quiet_ticks) = idle_tick_schedule(idle);
     let sleep = tokio::time::sleep(tick);
@@ -3292,6 +3359,7 @@ async fn copy_bidirectional_relay(
                     u2c: Direction::new(),
                     bytes_in: initial_bytes_in,
                     bytes_out: 0,
+                    route_metrics,
                     splice: SpliceState::Userspace,
                     tick,
                     max_quiet_ticks,
@@ -3310,6 +3378,7 @@ async fn copy_bidirectional_relay(
                     u2c: Direction::new(),
                     bytes_in: initial_bytes_in,
                     bytes_out: 0,
+                    route_metrics,
                     tick,
                     max_quiet_ticks,
                     quiet_ticks: 0,
@@ -3328,6 +3397,7 @@ async fn copy_bidirectional_relay(
                 u2c: Direction::new(),
                 bytes_in: initial_bytes_in,
                 bytes_out: 0,
+                route_metrics,
                 tick,
                 max_quiet_ticks,
                 quiet_ticks: 0,
@@ -3357,6 +3427,7 @@ async fn copy_bidirectional_idle(
             u2c: Direction::new(),
             bytes_in: 0,
             bytes_out: 0,
+            route_metrics: None,
             splice: SpliceState::Userspace,
             tick,
             max_quiet_ticks,
@@ -3375,6 +3446,7 @@ async fn copy_bidirectional_idle(
             u2c: Direction::new(),
             bytes_in: 0,
             bytes_out: 0,
+            route_metrics: None,
             tick,
             max_quiet_ticks,
             quiet_ticks: 0,
@@ -4913,6 +4985,7 @@ mod tests {
                 u2c: Direction::new(),
                 bytes_in: 0,
                 bytes_out: 0,
+                route_metrics: None,
                 tick,
                 max_quiet_ticks: 0,
                 quiet_ticks: 0,
@@ -5442,9 +5515,14 @@ mod tests {
             let up_tcp = TcpStream::connect(upstream_addr).await.unwrap();
             let _ = up_tcp.set_nodelay(true);
             let mut up = RelayStream::Tcp(up_tcp);
-            copy_bidirectional_tls_relay(&mut tls_srv, &mut up, Some(Duration::from_secs(10)))
-                .await
-                .unwrap();
+            copy_bidirectional_tls_relay(
+                &mut tls_srv,
+                &mut up,
+                Some(Duration::from_secs(10)),
+                None,
+            )
+            .await
+            .unwrap();
         });
 
         let client_fut = async {

@@ -47,14 +47,14 @@ two.example.com {
 
 ## Docker
 
-Готовые образы публикуются для `linux/amd64` и `linux/arm64` под тегом `ghcr.io/raddyserver/raddy:v0.6.0-rc.14` (тег `:latest` указывает на последний стабильный релиз). Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
+Готовые образы публикуются для `linux/amd64` и `linux/arm64` под тегом `ghcr.io/raddyserver/raddy:v0.6.0-rc.15` (тег `:latest` указывает на последний стабильный релиз). Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
 
 ```sh
 docker build -t raddy:local .
 docker run --rm --name raddy -p 80:80 -p 443:443 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
   --mount type=volume,src=raddy-data,dst=/data \
-  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.14
+  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.15
 ```
 
 Перед запуском адаптируйте `Raddyfile`: адреса upstream должны быть доступны из контейнера, а для статики нужно смонтировать каталог. Для дополнительных TCP listener публикуйте соответствующие порты отдельными `-p`. Сертификаты и ACME-аккаунт храните в `/data`; монтируемые конфиг и сертификаты должны быть доступны для чтения UID `10001`. `CF_API_TOKEN` нужен только при использовании Cloudflare и передаётся из окружения хоста.
@@ -72,7 +72,7 @@ docker run --rm --name raddy -p 80:80 -p 443:443 \
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.14
+    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.15
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -530,8 +530,8 @@ app.example.com {
 ```
 
 - **Метрики Prometheus + JSON, `/healthz` и `/readyz` (`metrics_addr`):** по умолчанию (если `metrics_addr` не задан) Raddy поднимает Unix-сокет `$RUNTIME_DIRECTORY/metrics.sock` под systemd (либо `<каталог_конфига>/metrics.sock`, с автоматическим откатом на `/run/raddy/metrics.sock` при read-only каталоге конфига) с правами `0660`, чтобы локальный агент в группе `raddy` собирал метрики без открытия TCP-порта. Укажите `metrics_addr off` (или `none`) для отключения, `metrics_addr unix:///путь/metrics.sock` или `metrics_addr 127.0.0.1:9100`; флаг `--metrics-addr` и переменная `RADDY_METRICS_ADDR` переопределяют конфиг:
-  - `GET /metrics` — текстовый формат Prometheus (`version=0.0.4`): `raddy_build_info{version,commit}`, `raddy_uptime_seconds`, `raddy_uptime_since_reload_seconds`, `raddy_draining_connections`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_waf_blocked_total`, `raddy_waf_detected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_pool_waiters`, `raddy_pool_active_conns`, `raddy_pool_active_streams`, `raddy_pool_acquire_errors_total`, `raddy_pool_acquire_timeouts_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, `raddy_reloads_total{status="ok|error"}` и `raddy_cert_expiry_seconds{host="..."}` (обновляется при запуске, продлении и успешном `SIGUSR1`; очищается при удалении всех HTTPS-сайтов).
-  - `GET /metrics?format=json` — структурированный JSON-снимок тех же метрик (включая поля `"version"` и `"commit"`).
+  - `GET /metrics` — текстовый формат Prometheus (`version=0.0.4`): `raddy_build_info{version,commit}`, `raddy_uptime_seconds`, `raddy_uptime_since_reload_seconds`, `raddy_draining_connections`, `raddy_process_open_fds` (Linux), `raddy_active_connections{kind="http|https|stream|websocket"}`, `raddy_http_requests_total{class="2xx|3xx|4xx|5xx"}`, `raddy_http_bytes_in_total`, `raddy_http_bytes_out_total`, lock-free серии по сайтам (`raddy_site_active_requests{site,tls}`, `raddy_site_requests_total{site,tls,class}`, `raddy_site_bytes_{in,out}_total{site,tls}`, `raddy_site_upstream_errors_total{site,tls}`, `raddy_site_rate_limited_total{site,tls}`, `raddy_site_waf_blocked_total{site,tls}`, `raddy_site_request_duration_microseconds_sum{site,tls}`, `raddy_site_request_duration_milliseconds_bucket{site,tls,le}`, с защитой кардинальности `"_unmatched"` и сохранением при `SIGUSR1`), `raddy_rate_limited_total`, `raddy_per_ip_rejected_total`, `raddy_waf_blocked_total`, `raddy_waf_detected_total`, `raddy_upstream_errors_total`, `raddy_pool_hits_total`, `raddy_pool_dials_total`, `raddy_pool_waiters`, `raddy_pool_active_conns`, `raddy_pool_active_streams`, `raddy_pool_acquire_errors_total`, `raddy_pool_acquire_timeouts_total`, `raddy_static_cache_hits_total`, `raddy_static_cache_misses_total`, `raddy_stream_connections_total`, `raddy_stream_bytes_in_total`, `raddy_stream_bytes_out_total`, серии по Layer 4 маршрутам (`raddy_stream_route_{active_connections,connections_total,bytes_in_total,bytes_out_total,dial_errors_total}{listener,sni,mode}`), `raddy_l4_backend_*`, `raddy_reloads_total{status="ok|error"}` и `raddy_cert_expiry_seconds{host="..."}` (обновляется при запуске, продлении и успешном `SIGUSR1`; очищается при удалении всех HTTPS-сайтов).
+  - `GET /metrics?format=json` — структурированный JSON-снимок тех же метрик (включая поля `"version"`, `"commit"`, `"http_bytes_in_total"`, `"http_bytes_out_total"`, `"sites"`, `"streams"` и `"l4_backends"`).
   - `GET /healthz` — ответ `200 OK` (`ok\n`) для проверок живости процесса/контейнера.
   - `GET /readyz` — ответ `200 OK` (`ready\n`) в штатном режиме и `503 Service Unavailable` (`draining\n`) во время плавного завершения `SIGTERM` / `SIGUSR2`.
 - **Лимит соединений на IP (`max_connections_per_ip`):** глобальная опция `max_connections_per_ip <N>` (JSON: `"max_connections_per_ip"`, по умолчанию `0` — отключено с нулевыми накладными расходами) ограничивает число одновременных соединений с одного канонического клиентского IP для HTTP, HTTPS, активных WebSocket-туннелей и Layer 4 TCP/TLS-потоков. На портах с `proxy_protocol_accept` учёт ведётся по декодированному исходному IP, поэтому доверенный балансировщик не блокируется как один клиент; на HTTP/HTTPS-слушателях адреса из `trusted_proxies` (например, edge-узлы Cloudflare) автоматически освобождаются от `max_connections_per_ip`, а конечные клиенты продолжают ограничиваться индивидуально через HTTP `rate_limit`. Отказы увеличивают `raddy_per_ip_rejected_total`.

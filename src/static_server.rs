@@ -181,10 +181,14 @@ pub async fn serve_connection_with_drain(
             .await;
         };
 
+        let req_started = Instant::now();
+        let req_bytes_in = request.consumed as u64;
         let close = request.close || request.has_body || connections.drain.is_cancelled();
         if request.method == StaticMethod::Other {
+            let site_metrics = files.site_metrics.as_deref();
+            let _site_active = site_metrics.map(crate::metrics::SiteMetrics::track_active);
             buffer.advance(request.consumed);
-            write_error(
+            let bytes_out = write_error(
                 &mut stream,
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method not allowed\n",
@@ -193,6 +197,14 @@ pub async fn serve_connection_with_drain(
                 Some("Allow: GET, HEAD\r\n"),
             )
             .await?;
+            record_static_exchange(
+                site_metrics,
+                req_bytes_in,
+                bytes_out,
+                StatusCode::METHOD_NOT_ALLOWED.as_u16(),
+                req_started.elapsed(),
+            );
+            drop(_site_active);
             if close {
                 if request.has_body {
                     graceful_close_after_body(&mut stream, &mut buffer).await;
@@ -202,8 +214,10 @@ pub async fn serve_connection_with_drain(
             continue;
         }
         if request.has_body {
+            let site_metrics = files.site_metrics.as_deref();
+            let _site_active = site_metrics.map(crate::metrics::SiteMetrics::track_active);
             buffer.advance(request.consumed);
-            write_error(
+            let bytes_out = write_error(
                 &mut stream,
                 StatusCode::BAD_REQUEST,
                 "request body is not supported for static files\n",
@@ -212,6 +226,14 @@ pub async fn serve_connection_with_drain(
                 None,
             )
             .await?;
+            record_static_exchange(
+                site_metrics,
+                req_bytes_in,
+                bytes_out,
+                StatusCode::BAD_REQUEST.as_u16(),
+                req_started.elapsed(),
+            );
+            drop(_site_active);
             graceful_close_after_body(&mut stream, &mut buffer).await;
             return Ok(());
         }
@@ -222,6 +244,8 @@ pub async fn serve_connection_with_drain(
                 .total_static_hits
                 .fetch_add(1, Ordering::Relaxed);
             let (_, _, cf, cfile) = last_hit.as_ref().expect("conn_hit checked");
+            let site_metrics = cf.site_metrics.as_deref();
+            let _site_active = site_metrics.map(crate::metrics::SiteMetrics::track_active);
             let query = if cfile.redirect_location().is_some() {
                 request.query(&buffer).map(str::to_owned)
             } else {
@@ -229,8 +253,8 @@ pub async fn serve_connection_with_drain(
             };
             buffer.advance(request.consumed);
             let mut force_close = close;
-            if let Some(location) = cfile.redirect_location() {
-                send_redirect(
+            let (status_u16, bytes_out) = if let Some(location) = cfile.redirect_location() {
+                let written = send_redirect(
                     &mut stream,
                     location,
                     query.as_deref(),
@@ -238,18 +262,30 @@ pub async fn serve_connection_with_drain(
                     close,
                 )
                 .await?;
-            } else if send_file(
-                &mut stream,
-                cf,
-                cfile,
-                request.conditions.as_ref(),
-                head,
-                close,
-            )
-            .await?
-            {
-                force_close = true;
-            }
+                (StatusCode::MOVED_PERMANENTLY.as_u16(), written)
+            } else {
+                let (fc, status, written) = send_file(
+                    &mut stream,
+                    cf,
+                    cfile,
+                    request.conditions.as_ref(),
+                    head,
+                    close,
+                )
+                .await?;
+                if fc {
+                    force_close = true;
+                }
+                (status, written)
+            };
+            record_static_exchange(
+                site_metrics,
+                req_bytes_in,
+                bytes_out,
+                status_u16,
+                req_started.elapsed(),
+            );
+            drop(_site_active);
             if force_close {
                 return Ok(());
             }
@@ -261,6 +297,8 @@ pub async fn serve_connection_with_drain(
         }
 
         let files = Arc::clone(files);
+        let site_metrics = files.site_metrics.as_deref();
+        let _site_active = site_metrics.map(crate::metrics::SiteMetrics::track_active);
         let host_for_cache = request.host(&buffer);
         let path = request.path(&buffer);
         let resolved = if let Some(cached) = files.resolve_cached(path) {
@@ -292,8 +330,8 @@ pub async fn serve_connection_with_drain(
         let mut force_close = close;
         match resolved {
             Ok(file) => {
-                if let Some(location) = file.redirect_location() {
-                    send_redirect(
+                let (status_u16, bytes_out) = if let Some(location) = file.redirect_location() {
+                    let written = send_redirect(
                         &mut stream,
                         location,
                         query.as_deref(),
@@ -301,36 +339,56 @@ pub async fn serve_connection_with_drain(
                         close,
                     )
                     .await?;
-                } else if send_file(
-                    &mut stream,
-                    &files,
-                    &file,
-                    request.conditions.as_ref(),
-                    head,
-                    close,
-                )
-                .await?
-                {
-                    force_close = true;
-                }
+                    (StatusCode::MOVED_PERMANENTLY.as_u16(), written)
+                } else {
+                    let (fc, status, written) = send_file(
+                        &mut stream,
+                        &files,
+                        &file,
+                        request.conditions.as_ref(),
+                        head,
+                        close,
+                    )
+                    .await?;
+                    if fc {
+                        force_close = true;
+                    }
+                    (status, written)
+                };
+                record_static_exchange(
+                    site_metrics,
+                    req_bytes_in,
+                    bytes_out,
+                    status_u16,
+                    req_started.elapsed(),
+                );
             }
             Err(error) => {
                 let keep_open =
                     !close && matches!(error, StaticError::NotFound | StaticError::Forbidden);
-                write_error(
+                let err_status = error.status();
+                let bytes_out = write_error(
                     &mut stream,
-                    error.status(),
+                    err_status,
                     error.message(),
                     head,
                     !keep_open,
                     None,
                 )
                 .await?;
+                record_static_exchange(
+                    site_metrics,
+                    req_bytes_in,
+                    bytes_out,
+                    err_status.as_u16(),
+                    req_started.elapsed(),
+                );
                 if !keep_open {
                     return Ok(());
                 }
             }
         }
+        drop(_site_active);
         if force_close {
             return Ok(());
         }
@@ -435,7 +493,8 @@ async fn read_request_buffered(
             Ok(None) if buffer.len() < max_size => {}
             Err(_) => return Ok(ReadRequest::Delegate),
             Ok(Some(request)) => {
-                write_error(
+                let in_bytes = buffer.len() as u64;
+                let out_bytes = write_error(
                     stream,
                     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                     "request headers too large\n",
@@ -444,12 +503,17 @@ async fn read_request_buffered(
                     None,
                 )
                 .await?;
+                let g = crate::metrics::global();
+                g.total_http_bytes_in.fetch_add(in_bytes, Ordering::Relaxed);
+                g.total_http_bytes_out
+                    .fetch_add(out_bytes, Ordering::Relaxed);
                 graceful_close_after_body(stream, buffer).await;
                 return Ok(ReadRequest::Closed);
             }
             Ok(None) => {
+                let in_bytes = buffer.len() as u64;
                 let head = buffer.starts_with(b"HEAD ");
-                write_error(
+                let out_bytes = write_error(
                     stream,
                     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                     "request headers too large\n",
@@ -458,6 +522,10 @@ async fn read_request_buffered(
                     None,
                 )
                 .await?;
+                let g = crate::metrics::global();
+                g.total_http_bytes_in.fetch_add(in_bytes, Ordering::Relaxed);
+                g.total_http_bytes_out
+                    .fetch_add(out_bytes, Ordering::Relaxed);
                 graceful_close_after_body(stream, buffer).await;
                 return Ok(ReadRequest::Closed);
             }
@@ -468,7 +536,8 @@ async fn read_request_buffered(
             Ok(Ok(_)) => {}
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => {
-                let _ = write_error(
+                let in_bytes = buffer.len() as u64;
+                if let Ok(out_bytes) = write_error(
                     stream,
                     StatusCode::REQUEST_TIMEOUT,
                     "request timeout\n",
@@ -476,7 +545,13 @@ async fn read_request_buffered(
                     true,
                     None,
                 )
-                .await;
+                .await
+                {
+                    let g = crate::metrics::global();
+                    g.total_http_bytes_in.fetch_add(in_bytes, Ordering::Relaxed);
+                    g.total_http_bytes_out
+                        .fetch_add(out_bytes, Ordering::Relaxed);
+                }
                 return Ok(ReadRequest::Closed);
             }
         }
@@ -928,6 +1003,30 @@ async fn write_all_vectored(
     Ok(())
 }
 
+#[inline]
+fn record_static_exchange(
+    site_metrics: Option<&crate::metrics::SiteMetrics>,
+    bytes_in: u64,
+    bytes_out: u64,
+    status: u16,
+    elapsed: Duration,
+) {
+    if let Some(sm) = site_metrics {
+        sm.record_bytes_in(bytes_in);
+        sm.record_bytes_out(bytes_out);
+        sm.record_request_complete(status, elapsed);
+    } else {
+        let g = crate::metrics::global();
+        if bytes_in > 0 {
+            g.total_http_bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
+        }
+        if bytes_out > 0 {
+            g.total_http_bytes_out
+                .fetch_add(bytes_out, Ordering::Relaxed);
+        }
+    }
+}
+
 async fn write_error(
     stream: &mut TcpStream,
     status: StatusCode,
@@ -935,7 +1034,7 @@ async fn write_error(
     head: bool,
     close: bool,
     extra_line: Option<&str>,
-) -> Result<(), BoxError> {
+) -> Result<u64, BoxError> {
     let date = current_http_date();
     let header = response_header(
         status,
@@ -946,8 +1045,9 @@ async fn write_error(
         &date,
         extra_line,
     );
-    if head || message.is_empty() {
+    let written = if head || message.is_empty() {
         write_inline_buffered(stream, &[header.as_bytes()], WRITE_TIMEOUT).await?;
+        header.len() as u64
     } else {
         write_inline_buffered(
             stream,
@@ -955,9 +1055,10 @@ async fn write_error(
             WRITE_TIMEOUT,
         )
         .await?;
-    }
+        (header.len() + message.len()) as u64
+    };
     crate::metrics::global().record_http_status(status.as_u16());
-    Ok(())
+    Ok(written)
 }
 
 async fn send_redirect(
@@ -966,7 +1067,7 @@ async fn send_redirect(
     query: Option<&str>,
     extra: &HeaderMap,
     close: bool,
-) -> Result<(), BoxError> {
+) -> Result<u64, BoxError> {
     use std::fmt::Write;
     let date = current_http_date();
     let mut header = String::with_capacity(256);
@@ -1006,7 +1107,7 @@ async fn send_redirect(
     crate::metrics::global()
         .total_http_requests_3xx
         .fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    Ok(header.len() as u64)
 }
 
 async fn send_file(
@@ -1016,7 +1117,7 @@ async fn send_file(
     conditions: Option<&HeaderMap>,
     head: bool,
     close: bool,
-) -> Result<bool, BoxError> {
+) -> Result<(bool, u16, u64), BoxError> {
     // Ultra-fast unconditional inline path for in-memory cached bodies:
     // zero Arc::clone, single contiguous write(2) syscall.
     if conditions.is_none()
@@ -1028,6 +1129,7 @@ async fn send_file(
         } else {
             b"\r\n"
         };
+        let hdr_len = (file.response_header_prefix.len() + date.len() + suffix.len()) as u64;
         if head || body.is_empty() {
             write_inline_buffered(
                 stream,
@@ -1038,7 +1140,7 @@ async fn send_file(
             crate::metrics::global()
                 .total_http_requests_2xx
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
+            return Ok((false, StatusCode::OK.as_u16(), hdr_len));
         }
         write_inline_buffered(
             stream,
@@ -1054,7 +1156,7 @@ async fn send_file(
         crate::metrics::global()
             .total_http_requests_2xx
             .fetch_add(1, Ordering::Relaxed);
-        return Ok(false);
+        return Ok((false, StatusCode::OK.as_u16(), hdr_len + body.len() as u64));
     }
 
     let mut active_file = file.clone();
@@ -1088,16 +1190,11 @@ async fn send_file(
                 Err(error) => {
                     let keep_open =
                         !close && matches!(error, StaticError::NotFound | StaticError::Forbidden);
-                    write_error(
-                        stream,
-                        error.status(),
-                        error.message(),
-                        head,
-                        !keep_open,
-                        None,
-                    )
-                    .await?;
-                    return Ok(!keep_open);
+                    let err_status = error.status();
+                    let written =
+                        write_error(stream, err_status, error.message(), head, !keep_open, None)
+                            .await?;
+                    return Ok((!keep_open, err_status.as_u16(), written));
                 }
             }
         }
@@ -1111,6 +1208,7 @@ async fn send_file(
     };
 
     if matches!(reply, FileReply::Full) {
+        let hdr_len = (active_file.response_header_prefix.len() + date.len() + suffix.len()) as u64;
         if head || active_file.length == 0 {
             write_inline_buffered(
                 stream,
@@ -1121,7 +1219,7 @@ async fn send_file(
             crate::metrics::global()
                 .total_http_requests_2xx
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
+            return Ok((false, StatusCode::OK.as_u16(), hdr_len));
         }
         if let Some(body) = &active_file.body {
             write_inline_buffered(
@@ -1138,7 +1236,7 @@ async fn send_file(
             crate::metrics::global()
                 .total_http_requests_2xx
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
+            return Ok((false, StatusCode::OK.as_u16(), hdr_len + body.len() as u64));
         }
         let fd = active_fd.ok_or_else(|| io::Error::other("missing file descriptor"))?;
         sendfile(
@@ -1152,7 +1250,7 @@ async fn send_file(
         crate::metrics::global()
             .total_http_requests_2xx
             .fetch_add(1, Ordering::Relaxed);
-        return Ok(false);
+        return Ok((false, StatusCode::OK.as_u16(), hdr_len + active_file.length));
     }
 
     let headers = active_file.response_headers(&files.response_headers, &reply);
@@ -1175,6 +1273,7 @@ async fn send_file(
         header.push_str("Connection: close\r\n");
     }
     header.push_str("\r\n");
+    let hdr_len = header.len() as u64;
 
     match reply {
         FileReply::Partial(range) => {
@@ -1186,19 +1285,19 @@ async fn send_file(
                 crate::metrics::global()
                     .total_http_requests_2xx
                     .fetch_add(1, Ordering::Relaxed);
-                return Ok(false);
+                return Ok((false, status.as_u16(), hdr_len + len));
             }
             let fd = active_fd.ok_or_else(|| io::Error::other("missing file descriptor"))?;
             sendfile(stream, &fd, [header.as_bytes(), &[], &[]], range.start, len).await?;
             crate::metrics::global()
                 .total_http_requests_2xx
                 .fetch_add(1, Ordering::Relaxed);
-            Ok(false)
+            Ok((false, status.as_u16(), hdr_len + len))
         }
         FileReply::Status(_) => {
             write_inline_buffered(stream, &[header.as_bytes()], WRITE_TIMEOUT).await?;
             crate::metrics::global().record_http_status(status.as_u16());
-            Ok(false)
+            Ok((false, status.as_u16(), hdr_len))
         }
         FileReply::Full => unreachable!(),
     }

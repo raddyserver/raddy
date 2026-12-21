@@ -1670,14 +1670,17 @@ impl Runtime {
             server.spawn_b6_to_b15_tasks(&generation);
             server.register_runtime_metrics();
         } else {
+            metrics::global().set_active_sites(Vec::new());
             metrics::global().set_core_health_states(Vec::new());
             metrics::global().set_extra_prom_renderers(Vec::new());
         }
         let mut l4_collectors: Vec<
             Arc<dyn Fn() -> Vec<crate::metrics::L4BackendMetricsSnapshot> + Send + Sync>,
         > = Vec::with_capacity(stream_health.len());
+        let mut active_stream_routes: Vec<Arc<crate::metrics::StreamRouteMetrics>> = Vec::new();
         let mut active_bridge_probe_keys = std::collections::HashSet::new();
         for proxy in stream_health {
+            active_stream_routes.extend(proxy.stream_route_metrics());
             active_bridge_probe_keys.extend(proxy.active_bridge_probe_keys());
             proxy.spawn_health_checks(&generation);
             proxy.start_handshake_log(&generation);
@@ -1685,6 +1688,7 @@ impl Runtime {
         }
         crate::bridge_probe::BridgeProbeMetrics::global().prune_inactive(&active_bridge_probe_keys);
         metrics::global().set_l4_backend_collectors(l4_collectors);
+        metrics::global().set_active_stream_routes(active_stream_routes);
 
         // Drop any unused inherited FDs (e.g. listeners removed from the new config).
         self.inherited_listeners.clear();

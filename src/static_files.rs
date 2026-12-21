@@ -929,6 +929,7 @@ pub struct StaticFiles {
     protected: ProtectedPaths,
     indexes: Vec<PathBuf>,
     pub response_headers: Arc<HeaderMap>,
+    pub(crate) site_metrics: Option<Arc<crate::metrics::SiteMetrics>>,
     ttl: Duration,
     capacity: usize,
     fd_capacity: usize,
@@ -969,10 +970,25 @@ fn max_cached_fds(capacity: usize) -> usize {
 
 impl StaticFiles {
     pub fn new(config: &SiteConfig, global: &Config) -> Result<Option<Arc<Self>>, StaticError> {
+        Self::new_with_metrics(config, global, None)
+    }
+
+    pub(crate) fn new_with_metrics(
+        config: &SiteConfig,
+        global: &Config,
+        site_metrics: Option<Arc<crate::metrics::SiteMetrics>>,
+    ) -> Result<Option<Arc<Self>>, StaticError> {
         let Some(root) = &config.root else {
             return Ok(None);
         };
-        Self::with_root(root, &config.index, &config.response_headers, global).map(Some)
+        Self::with_root_and_metrics(
+            root,
+            &config.index,
+            &config.response_headers,
+            global,
+            site_metrics,
+        )
+        .map(Some)
     }
 
     pub(crate) fn with_root(
@@ -980,6 +996,16 @@ impl StaticFiles {
         index: &[String],
         headers: &std::collections::BTreeMap<String, String>,
         global: &Config,
+    ) -> Result<Arc<Self>, StaticError> {
+        Self::with_root_and_metrics(path, index, headers, global, None)
+    }
+
+    pub(crate) fn with_root_and_metrics(
+        path: &Path,
+        index: &[String],
+        headers: &std::collections::BTreeMap<String, String>,
+        global: &Config,
+        site_metrics: Option<Arc<crate::metrics::SiteMetrics>>,
     ) -> Result<Arc<Self>, StaticError> {
         let path = path.canonicalize()?;
         let protected = ProtectedPaths::new(&path, global)?;
@@ -1002,6 +1028,7 @@ impl StaticFiles {
                 index.iter().map(PathBuf::from).collect()
             },
             response_headers: Arc::new(response_headers),
+            site_metrics,
             ttl: Duration::from_secs(global.static_cache_ttl_secs),
             capacity,
             fd_capacity: max_cached_fds(capacity),

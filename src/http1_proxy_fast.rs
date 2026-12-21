@@ -608,12 +608,13 @@ where
                 if let Some(h) = held.take() {
                     h.release();
                 }
+                let in_bytes = down_read.len() as u64;
                 let msg = if status == StatusCode::URI_TOO_LONG {
                     "request URI too large\n"
                 } else {
                     "bad request\n"
                 };
-                let _ = write_error_response(
+                let out_bytes = write_error_response(
                     &mut stream,
                     status,
                     msg,
@@ -622,7 +623,17 @@ where
                     nginx_http1,
                     server_header,
                 )
-                .await;
+                .await
+                .unwrap_or(0);
+                let g = crate::metrics::global();
+                if in_bytes > 0 {
+                    g.total_http_bytes_in
+                        .fetch_add(in_bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                if out_bytes > 0 {
+                    g.total_http_bytes_out
+                        .fetch_add(out_bytes, std::sync::atomic::Ordering::Relaxed);
+                }
                 let _ = timeout(WRITE_TIMEOUT, stream.shutdown()).await;
                 return Ok(FastExit::Done);
             }
@@ -745,6 +756,12 @@ where
         let replayable = body_len == 0 && (method == b"GET" || is_head || method == b"OPTIONS");
         let client_close = parsed.client_close;
 
+        let req_started = Instant::now();
+        let req_wire_bytes = (parsed.header_len + body_len) as u64;
+        let site_metrics = site.metrics();
+        let _site_active = site_metrics.track_active();
+        site_metrics.record_bytes_in(req_wire_bytes);
+
         // Request bytes are now copied into `up_write`; release them from `down_read`.
         down_read.advance(parsed.header_len + body_len);
 
@@ -756,7 +773,7 @@ where
         {
             g.add_upload_bytes(body_len as u64);
         }
-        let (outcome, dl_bytes) = forward_exchange(
+        let (outcome, dl_bytes, resp_wire_bytes, resp_status) = forward_exchange(
             &mut stream,
             server,
             site,
@@ -771,8 +788,12 @@ where
             close_downstream,
             server_header_apply,
             telemetry_guard.as_mut(),
+            req_started,
         )
         .await?;
+        site_metrics.record_bytes_out(resp_wire_bytes);
+        site_metrics.record_request_complete(resp_status, req_started.elapsed());
+        drop(_site_active);
         if let Some(mut g) = telemetry_guard.take() {
             if dl_bytes > 0 {
                 g.defer_until_acked(dl_bytes);
@@ -1520,7 +1541,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     close_downstream: bool,
     server_header_apply: Option<&str>,
     mut telemetry_guard: Option<&mut crate::blocking_telemetry::StreamDropGuard>,
-) -> Result<(ExchangeOutcome, u64), BoxError> {
+    req_started: Instant,
+) -> Result<(ExchangeOutcome, u64, u64, u16), BoxError> {
     let settings = proxy.settings();
     let connect_timeout = Duration::from_secs(settings.connect_timeout_secs.unwrap_or(10));
     let header_timeout = settings.effective_response_header_timeout(server.request_timeout());
@@ -1581,8 +1603,9 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                     if fail_duration.is_some() {
                         upstream.clear_passive_unhealthy();
                     }
-                    crate::metrics::global().record_http_status(resp.status);
-                    return relay_response(
+                    let resp_status = resp.status;
+                    crate::metrics::global().record_http_status(resp_status);
+                    let (outcome, dl_bytes) = match relay_response(
                         downstream,
                         up_stream,
                         upstream_id,
@@ -1600,16 +1623,26 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         server_header_apply,
                         telemetry_guard.as_deref_mut(),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            site.metrics()
+                                .record_request_complete(resp_status, req_started.elapsed());
+                            return Err(err);
+                        }
+                    };
+                    return Ok((outcome, dl_bytes, dl_bytes, resp_status));
                 }
                 Err(SendError::Timeout) => {
                     crate::metrics::global()
                         .total_upstream_errors
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    site.metrics().record_upstream_error();
                     if let Some(dur) = fail_duration {
                         upstream.mark_passive_unhealthy(dur);
                     }
-                    write_error_response(
+                    let out_bytes = match write_error_response(
                         downstream,
                         StatusCode::GATEWAY_TIMEOUT,
                         "upstream request timed out\n",
@@ -1618,7 +1651,17 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         server.http1_profile() == crate::config::Http1Profile::Nginx,
                         server.server_header(),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(n) => n,
+                        Err(err) => {
+                            site.metrics().record_request_complete(
+                                StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                                req_started.elapsed(),
+                            );
+                            return Err(err.into());
+                        }
+                    };
                     return Ok((
                         if close_downstream {
                             ExchangeOutcome::CloseDownstream
@@ -1626,12 +1669,15 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                             ExchangeOutcome::KeepAlive
                         },
                         0,
+                        out_bytes,
+                        StatusCode::GATEWAY_TIMEOUT.as_u16(),
                     ));
                 }
                 Err(SendError::Io(err)) => {
                     crate::metrics::global()
                         .total_upstream_errors
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    site.metrics().record_upstream_error();
                     if let Some(dur) = fail_duration {
                         upstream.mark_passive_unhealthy(dur);
                     }
@@ -1650,9 +1696,9 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
 
     let nginx_http1 = server.http1_profile() == crate::config::Http1Profile::Nginx;
     let server_header = server.server_header();
-    if let Some((upstream, err)) = last_error {
+    let (err_status, err_wire_bytes) = if let Some((upstream, err)) = last_error {
         warn!(upstream = %upstream.authority_str(), error = %err, "upstream request failed");
-        write_error_response(
+        let n = match write_error_response(
             downstream,
             StatusCode::BAD_GATEWAY,
             "upstream request failed\n",
@@ -1661,12 +1707,24 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             nginx_http1,
             server_header,
         )
-        .await?;
+        .await
+        {
+            Ok(n) => n,
+            Err(io_err) => {
+                site.metrics().record_request_complete(
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    req_started.elapsed(),
+                );
+                return Err(io_err.into());
+            }
+        };
+        (StatusCode::BAD_GATEWAY.as_u16(), n)
     } else if !any_healthy {
         crate::metrics::global()
             .total_upstream_errors
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        write_error_response(
+        site.metrics().record_upstream_error();
+        let n = match write_error_response(
             downstream,
             StatusCode::SERVICE_UNAVAILABLE,
             "no healthy upstream available\n",
@@ -1675,8 +1733,21 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             nginx_http1,
             server_header,
         )
-        .await?;
-    }
+        .await
+        {
+            Ok(n) => n,
+            Err(io_err) => {
+                site.metrics().record_request_complete(
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    req_started.elapsed(),
+                );
+                return Err(io_err.into());
+            }
+        };
+        (StatusCode::SERVICE_UNAVAILABLE.as_u16(), n)
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE.as_u16(), 0)
+    };
     Ok((
         if close_downstream {
             ExchangeOutcome::CloseDownstream
@@ -1684,6 +1755,8 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             ExchangeOutcome::KeepAlive
         },
         0,
+        err_wire_bytes,
+        err_status,
     ))
 }
 
@@ -2925,13 +2998,15 @@ async fn write_error_response<S: AsyncWrite + Unpin>(
     close: bool,
     nginx_http1: bool,
     server_header: Option<&str>,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     crate::metrics::global().record_http_status(status.as_u16());
     if nginx_http1 {
         let label = server_header.unwrap_or("nginx");
         let msg =
             crate::nginx_parity::format_nginx_error_http1(status.as_u16(), label, is_head, close);
-        return write_all_flush(downstream, &msg).await;
+        let len = msg.len() as u64;
+        write_all_flush(downstream, &msg).await?;
+        return Ok(len);
     }
     let reason = status.canonical_reason().unwrap_or("");
     let conn = if close { "connection: close\r\n" } else { "" };
@@ -2944,7 +3019,9 @@ async fn write_error_response<S: AsyncWrite + Unpin>(
         conn,
         payload
     );
-    write_all_flush(downstream, msg.as_bytes()).await
+    let len = msg.len() as u64;
+    write_all_flush(downstream, msg.as_bytes()).await?;
+    Ok(len)
 }
 
 async fn write_all_timed<S: AsyncWrite + Unpin>(stream: &mut S, data: &[u8]) -> io::Result<()> {

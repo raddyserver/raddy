@@ -16,7 +16,7 @@ Raddy — высокопроизводительный обратный прок
 - **Автоматический HTTPS, локальный CA (`tls internal`) и мульти-сертификаты:** **ACME HTTP-01** без настройки и без DNS-токена, встроенные **Cloudflare DNS-01** и **HostUp API v2 DNS-01** (`acme_dns hostup` / `tls { dns hostup }`), двухъярусный локальный ECDSA P-256 CA **`tls internal`** в стиле Caddy (домены, wildcard, IP-адреса, catchall on-demand SNI и L4 `tls_terminate`), а также несколько директив `tls <cert> <key>` в одном сайте или Layer 4 listener с автоматическим выбором по SAN и wildcard.
 - **Общий порт Layer 4, проводная совместимость с nginx и маршрутизация по IP:** совмещайте HTTPS, Layer 4 TLS-терминацию (`tls_terminate` с `tls_alpn`), SNI TLS passthrough (Xray REALITY) и обычный TCP на порту `:443`; включайте полный профиль совместимости с nginx (`profile nginx-1.28-openssl-3`); фильтруйте подсети за `O(log N)` (`remote_ip` / `client_ip`), используйте `trusted_proxies` с защитой от спуфинга справа налево и PROXY protocol v1/v2 (`from_trusted`).
 - **Устойчивые туннели, защита от блокировок и обновление без простоя:** Unix domain socket upstream для HTTP/1.1, WebSocket, `h2c` и Layer 4; возобновляемые сессии XHTTP (`xhttp_resumption`), активные проверки мостов (`bridge_probe`), подписанный `h2c` транзит `mesh`, `s3_decoy`, `probe_detector`, `packet_shaping` и `TCP_INFO` `blocking_telemetry`; мгновенный pre-send failover потоковых `h2c`/HTTP-запросов; горячая перезагрузка `SIGUSR1`; интеграция с `systemd` (`Type=notify`) и обновление бинарника без обрыва соединений по `SIGUSR2`.
-- **Встроенная наблюдаемость, WAF и rate limiting:** Unix-сокет метрик Prometheus (`0.0.4`) + JSON `/metrics`, `/healthz` и `/readyz` по умолчанию (`$RUNTIME_DIRECTORY/metrics.sock` `0660`, `raddy_build_info`, `raddy_cert_expiry_seconds`, `raddy_waf_*_total`), нативный линейный Rust **WAF** (`waf` и `coraza_waf` с 22-правильным OWASP-пресетом и потоковой проверкой префикса тела `process_partial`), многозонный `rate_limit` за `O(1)` и `max_connections_per_ip`.
+- **Встроенная наблюдаемость, WAF и rate limiting:** Unix-сокет метрик Prometheus (`0.0.4`) + JSON `/metrics`, `/healthz` и `/readyz` по умолчанию (`$RUNTIME_DIRECTORY/metrics.sock` `0660`, lock-free телеметрия по каждому сайту и L4-потоку с гистограммами задержек, `raddy_http_bytes_{in,out}_total`, `raddy_build_info`, `raddy_cert_expiry_seconds`, `raddy_waf_*_total`), нативный линейный Rust **WAF** (`waf` и `coraza_waf` с 22-правильным OWASP-пресетом и потоковой проверкой префикса тела `process_partial`), многозонный `rate_limit` за `O(1)` и `max_connections_per_ip`.
 
 ## Быстрый старт
 
@@ -28,12 +28,12 @@ Raddy — высокопроизводительный обратный прок
 }
 ```
 
-Запустите контейнер (`ghcr.io/raddyserver/raddy:v0.6.0-rc.14` или `:latest` для последнего стабильного релиза):
+Запустите контейнер (`ghcr.io/raddyserver/raddy:v0.6.0-rc.15` или `:latest` для последнего стабильного релиза):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
-  ghcr.io/raddyserver/raddy:v0.6.0-rc.14
+  ghcr.io/raddyserver/raddy:v0.6.0-rc.15
 ```
 
 Откройте `http://127.0.0.1:8080/`. Для этого примера не нужны домен или DNS-токен. Для продакшн-развёртывания на Linux с сохранением сертификатов или через `systemd` (`deploy/raddy.service`) смотрите [пример Docker Compose (Linux, сеть хоста)](docs/CONFIGURATION.ru.md#docker-compose-linux-сеть-хоста).

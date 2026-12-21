@@ -65,6 +65,90 @@ pub enum Body {
     Upload(UploadBody),
     Upstream(UpstreamBody),
     Boxed(BoxBody<Bytes, BoxError>),
+    Metered(Box<MeteredResponseBody>),
+}
+
+pub struct MeteredResponseBody {
+    inner: Body,
+    site_metrics: Arc<crate::metrics::SiteMetrics>,
+    active_guard: Option<crate::metrics::OwnedSiteActiveGuard>,
+    status: u16,
+    started_at: Instant,
+}
+
+impl MeteredResponseBody {
+    #[inline]
+    fn new(
+        inner: Body,
+        site_metrics: Arc<crate::metrics::SiteMetrics>,
+        active_guard: crate::metrics::OwnedSiteActiveGuard,
+        status: u16,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            inner,
+            site_metrics,
+            active_guard: Some(active_guard),
+            status,
+            started_at,
+        }
+    }
+
+    #[inline]
+    fn finish(&mut self) {
+        if let Some(guard) = self.active_guard.take() {
+            self.site_metrics
+                .record_request_complete(self.status, self.started_at.elapsed());
+            drop(guard);
+        }
+    }
+}
+
+impl Drop for MeteredResponseBody {
+    #[inline]
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl hyper::body::Body for MeteredResponseBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.as_mut().get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    this.site_metrics.record_bytes_out(data.len() as u64);
+                }
+                if this.inner.is_end_stream() {
+                    this.finish();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.finish();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                this.finish();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 impl Body {
@@ -91,6 +175,7 @@ impl hyper::body::Body for Body {
             Self::Upload(upload) => Pin::new(upload).poll_frame(cx),
             Self::Upstream(upstream) => Pin::new(upstream).poll_frame(cx),
             Self::Boxed(boxed) => Pin::new(boxed).poll_frame(cx),
+            Self::Metered(metered) => Pin::new(metered).poll_frame(cx),
         }
     }
 
@@ -101,6 +186,7 @@ impl hyper::body::Body for Body {
             Self::Upload(upload) => upload.is_end_stream(),
             Self::Upstream(upstream) => upstream.is_end_stream(),
             Self::Boxed(boxed) => boxed.is_end_stream(),
+            Self::Metered(metered) => metered.is_end_stream(),
         }
     }
 
@@ -113,6 +199,7 @@ impl hyper::body::Body for Body {
             Self::Upload(upload) => upload.size_hint(),
             Self::Upstream(upstream) => upstream.size_hint(),
             Self::Boxed(boxed) => boxed.size_hint(),
+            Self::Metered(metered) => metered.size_hint(),
         }
     }
 }
@@ -1035,6 +1122,7 @@ impl HostRoutes {
 
 pub(crate) struct Site {
     config: SiteConfig,
+    pub(crate) metrics: Arc<crate::metrics::SiteMetrics>,
     proxy_response_headers: HeaderMap,
     proxy_response_headers_ordered: Vec<(String, String)>,
     static_files: Option<Arc<StaticFiles>>,
@@ -3733,6 +3821,11 @@ impl Respond {
 }
 
 impl Site {
+    #[inline]
+    pub(crate) fn metrics(&self) -> &crate::metrics::SiteMetrics {
+        &self.metrics
+    }
+
     pub(crate) fn proxy_response_headers_ordered(&self) -> &[(String, String)] {
         &self.proxy_response_headers_ordered
     }
@@ -3806,11 +3899,26 @@ impl Server {
         let h2_config = h2_config_from(&config);
         let trusted_proxies = config.compile_trusted_proxies()?.map(Arc::new);
         let client_ip_headers: Arc<[HeaderName]> = config.resolved_client_ip_headers()?.into();
+        let site_labels = canonical_site_labels(&config);
+        let mut seen_site_metrics: Vec<Arc<crate::metrics::SiteMetrics>> =
+            Vec::with_capacity(config.sites.len());
         let sites =
             config
                 .sites
                 .iter()
-                .map(|site| {
+                .zip(site_labels)
+                .map(|(site, site_label)| {
+                    let site_metrics = if let Some(existing) = seen_site_metrics
+                        .iter()
+                        .find(|m| m.site == site_label && m.tls == site.tls)
+                    {
+                        Arc::clone(existing)
+                    } else {
+                        let created = crate::metrics::global()
+                            .adopt_or_create_site_metrics(site_label, site.tls);
+                        seen_site_metrics.push(Arc::clone(&created));
+                        created
+                    };
                     let mut responses = site
                         .responses
                         .iter()
@@ -3847,7 +3955,12 @@ impl Server {
                                 )
                             })
                             .transpose()?,
-                        static_files: StaticFiles::new(site, &config)?,
+                        static_files: StaticFiles::new_with_metrics(
+                            site,
+                            &config,
+                            Some(Arc::clone(&site_metrics)),
+                        )?,
+                        metrics: site_metrics,
                         config: site.clone(),
                         responses,
                         xhttp_sessions: site.xhttp_resumption.as_ref().filter(|x| x.enabled).map(
@@ -4225,6 +4338,10 @@ impl Server {
     }
 
     pub(crate) fn register_runtime_metrics(&self) {
+        let active_sites: Vec<Arc<crate::metrics::SiteMetrics>> =
+            self.sites.iter().map(|s| Arc::clone(&s.metrics)).collect();
+        crate::metrics::global().set_active_sites(active_sites);
+
         let mut core_states = Vec::new();
         let mut proxies = Vec::new();
         for site in self.sites.iter() {
@@ -4301,6 +4418,7 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_mesh_forward(
         &self,
         mesh: &Arc<crate::mesh::MeshRouter>,
@@ -4309,6 +4427,7 @@ impl Server {
         peer: Option<&Peer>,
         connections: &crate::runtime::Connections,
         default_log: bool,
+        site_metrics: Arc<crate::metrics::SiteMetrics>,
     ) -> (Response<Body>, bool) {
         let client_addr = peer
             .map(|p| p.address)
@@ -4322,7 +4441,15 @@ impl Server {
             .map_or(0, |d| d.as_secs());
         let (parts, opt_body) = request.into_parts();
         let boxed_body: BoxBody<Bytes, BoxError> = match opt_body {
-            Some(inc) => BoxBody::new(inc.map_err(|e| Box::new(e) as BoxError)),
+            Some(inc) => BoxBody::new(
+                inc.map_frame(move |frame| {
+                    if let Some(data) = frame.data_ref() {
+                        site_metrics.record_bytes_in(data.len() as u64);
+                    }
+                    frame
+                })
+                .map_err(|e| Box::new(e) as BoxError),
+            ),
             None => http_body_util::Empty::<Bytes>::new()
                 .map_err(|never| match never {})
                 .boxed(),
@@ -4349,6 +4476,7 @@ impl Server {
         request: &mut Request<Option<Incoming>>,
         peer: Option<&Peer>,
         precomputed_ips: Option<Option<ClientIpInfo>>,
+        site_metrics: &crate::metrics::SiteMetrics,
     ) -> ClientReportOutcome {
         const CLIENT_REPORT_BODY_TIMEOUT: Duration = Duration::from_secs(5);
         let Some(ts_header) = request
@@ -4395,6 +4523,7 @@ impl Server {
                             if let Some(data) = frame.data_ref()
                                 && !data.is_empty()
                             {
+                                site_metrics.record_bytes_in(data.len() as u64);
                                 raw.extend_from_slice(data);
                                 if raw.len() > crate::client_reports::MAX_REPORT_BODY_BYTES {
                                     exceeded = true;
@@ -4768,6 +4897,7 @@ impl Server {
                         match timeout_at(deadline, body.frame()).await {
                             Ok(Some(Ok(frame))) => {
                                 if let Some(data) = frame.data_ref() {
+                                    site.metrics.record_bytes_in(data.len() as u64);
                                     if payload.len().saturating_add(data.len()) > max_pkt {
                                         return XhttpDispatch::Handled(text_response(
                                             StatusCode::PAYLOAD_TOO_LARGE,
@@ -4956,6 +5086,7 @@ impl Server {
                     match timeout(idle_timeout, body.frame()).await {
                         Ok(Some(Ok(frame))) => {
                             if let Some(data) = frame.data_ref() {
+                                site.metrics.record_bytes_in(data.len() as u64);
                                 match guard.write_chunk(data.clone()).await {
                                     Ok(true) => {}
                                     Ok(false) => {
@@ -6067,10 +6198,12 @@ impl Server {
         } else {
             false
         };
+        let req_started = Instant::now();
+        let req_header_bytes = estimate_http_request_header_bytes(&request);
         let log_meta = if skip_log_meta {
             None
         } else {
-            let start = Instant::now();
+            let start = req_started;
             let method = request.method().as_str().to_owned();
             let host = request_host_parts(&request)
                 .map(Cow::into_owned)
@@ -6144,8 +6277,15 @@ impl Server {
         } else {
             None
         };
-        let (mut response, should_log) = self
-            .handle_inner(request, peer, secure, connections, precomputed_ips)
+        let (mut response, should_log, site_metrics, site_active) = self
+            .handle_inner_with_metrics(
+                request,
+                peer,
+                secure,
+                connections,
+                precomputed_ips,
+                req_header_bytes,
+            )
             .await;
         if !response.headers().contains_key(header::SERVER)
             && response
@@ -6224,6 +6364,31 @@ impl Server {
         }
         let status = response.status().as_u16();
         crate::metrics::global().record_http_status(status);
+        let resp_header_bytes = estimate_http_response_header_bytes(&response, is_h2_req);
+        match response.body() {
+            Body::Empty => {
+                site_metrics.record_bytes_out(resp_header_bytes);
+                site_metrics.record_request_complete(status, req_started.elapsed());
+                drop(site_active);
+            }
+            Body::Full(opt) => {
+                let body_len = opt.as_ref().map_or(0, |b| b.len() as u64);
+                site_metrics.record_bytes_out(resp_header_bytes.saturating_add(body_len));
+                site_metrics.record_request_complete(status, req_started.elapsed());
+                drop(site_active);
+            }
+            Body::Upload(_) | Body::Upstream(_) | Body::Boxed(_) | Body::Metered(_) => {
+                site_metrics.record_bytes_out(resp_header_bytes);
+                let orig_body = std::mem::replace(response.body_mut(), Body::Empty);
+                *response.body_mut() = Body::Metered(Box::new(MeteredResponseBody::new(
+                    orig_body,
+                    site_metrics,
+                    site_active,
+                    status,
+                    req_started,
+                )));
+            }
+        }
         if should_log && let Some(meta) = log_meta {
             let (start, method, host, path, proto, client_ip, _) = *meta;
             let effective_mode = if log_mode == AccessLogMode::Off {
@@ -6250,14 +6415,44 @@ impl Server {
         Ok(response)
     }
 
+    #[allow(dead_code)]
     async fn handle_inner(
+        &self,
+        request: Request<Option<Incoming>>,
+        peer: Option<&Peer>,
+        secure: bool,
+        connections: &crate::runtime::Connections,
+        precomputed_ips: Option<Option<ClientIpInfo>>,
+    ) -> (Response<Body>, bool) {
+        let req_header_bytes = estimate_http_request_header_bytes(&request);
+        let (resp, should_log, _site_metrics, _site_active) = self
+            .handle_inner_with_metrics(
+                request,
+                peer,
+                secure,
+                connections,
+                precomputed_ips,
+                req_header_bytes,
+            )
+            .await;
+        (resp, should_log)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_inner_with_metrics(
         &self,
         mut request: Request<Option<Incoming>>,
         peer: Option<&Peer>,
         secure: bool,
         connections: &crate::runtime::Connections,
         precomputed_ips: Option<Option<ClientIpInfo>>,
-    ) -> (Response<Body>, bool) {
+        req_header_bytes: u64,
+    ) -> (
+        Response<Body>,
+        bool,
+        Arc<crate::metrics::SiteMetrics>,
+        crate::metrics::OwnedSiteActiveGuard,
+    ) {
         let default_log = self.config.access_log != AccessLogMode::Off;
         if let Some(limit) = self.config.effective_max_request_line_size() {
             let uri_len = request
@@ -6270,12 +6465,17 @@ impl Server {
                 request.method().as_str().len() + 1 + request.uri().to_string().len() + 1 + 8 + 2
             };
             if uri_len > limit || req_line_len > limit {
+                let sm = crate::metrics::global().unmatched_site_arc();
+                let active = sm.track_active_owned();
+                sm.record_bytes_in(req_header_bytes);
                 let close = request.version() != http::Version::HTTP_2;
                 if self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx {
                     let label = self.config.effective_server_header().unwrap_or("");
                     return (
                         crate::nginx_parity::nginx_error_http_response(414, label, close),
                         default_log,
+                        sm,
+                        active,
                     );
                 }
                 let mut resp = text_response(StatusCode::URI_TOO_LONG, "request URI too large\n");
@@ -6283,7 +6483,7 @@ impl Server {
                     resp.headers_mut()
                         .insert(CONNECTION, HeaderValue::from_static("close"));
                 }
-                return (resp, default_log);
+                return (resp, default_log, sm, active);
             }
         }
         // Validate Host / authority BEFORE mesh forwarding or client report handling
@@ -6295,6 +6495,9 @@ impl Server {
                 if let Some(site) = self.fallback_site(secure)
                     && !site.error_routes.is_empty()
                 {
+                    let sm = Arc::clone(&site.metrics);
+                    let active = sm.track_active_owned();
+                    sm.record_bytes_in(req_header_bytes);
                     let ips = precomputed_ips.unwrap_or_else(|| {
                         peer.map(|peer| {
                             resolve_client_ip_info(
@@ -6318,8 +6521,11 @@ impl Server {
                     ))
                     .await;
                     resp.extensions_mut().insert(MalformedHttpRequest);
-                    return (resp, should_log);
+                    return (resp, should_log, sm, active);
                 }
+                let sm = crate::metrics::global().unmatched_site_arc();
+                let active = sm.track_active_owned();
+                sm.record_bytes_in(req_header_bytes);
                 let close = request.version() != http::Version::HTTP_2;
                 let mut resp = if self.config.effective_http1_profile()
                     == crate::config::Http1Profile::Nginx
@@ -6330,7 +6536,7 @@ impl Server {
                     text_response(StatusCode::BAD_REQUEST, message)
                 };
                 resp.extensions_mut().insert(MalformedHttpRequest);
-                return (resp, default_log);
+                return (resp, default_log, sm, active);
             }
         };
         if let Some(mesh) = &self.mesh_router {
@@ -6340,17 +6546,32 @@ impl Server {
             if let crate::mesh::MeshRouteDecision::Forward { target_node_id } =
                 mesh.resolve_route(request.headers(), now_unix)
             {
-                return Box::pin(self.handle_mesh_forward(
+                let sm = self.site(&host, secure).map_or_else(
+                    || crate::metrics::global().unmatched_site_arc(),
+                    |s| Arc::clone(&s.metrics),
+                );
+                let active = sm.track_active_owned();
+                sm.record_bytes_in(req_header_bytes);
+                let (resp, should_log) = Box::pin(self.handle_mesh_forward(
                     mesh,
                     &target_node_id,
                     request,
                     peer,
                     connections,
                     default_log,
+                    Arc::clone(&sm),
                 ))
                 .await;
+                return (resp, should_log, sm, active);
             }
         }
+        let pre_matched_site = self.site(&host, secure);
+        let site_metrics = pre_matched_site.map_or_else(
+            || crate::metrics::global().unmatched_site_arc(),
+            |s| Arc::clone(&s.metrics),
+        );
+        let site_active = site_metrics.track_active_owned();
+        site_metrics.record_bytes_in(req_header_bytes);
         let mut initial_buffered_body: Option<BufferedRequestBody> = None;
         if crate::client_reports::is_enabled()
             && *request.method() == Method::POST
@@ -6362,9 +6583,17 @@ impl Server {
                 .headers()
                 .contains_key(crate::client_reports::HEADER_REPORT_SIG)
         {
-            match Box::pin(self.try_handle_client_report(&mut request, peer, precomputed_ips)).await
+            match Box::pin(self.try_handle_client_report(
+                &mut request,
+                peer,
+                precomputed_ips,
+                &site_metrics,
+            ))
+            .await
             {
-                ClientReportOutcome::Handled(resp) => return (resp, false),
+                ClientReportOutcome::Handled(resp) => {
+                    return (resp, false, site_metrics, site_active);
+                }
                 ClientReportOutcome::Fallthrough(buffered) => {
                     initial_buffered_body = buffered;
                 }
@@ -6378,14 +6607,21 @@ impl Server {
                 .strip_prefix(crate::acme::HTTP01_PREFIX)
             && let Some(value) = self.http_challenges.get(&host, token)
         {
-            return (text_response(StatusCode::OK, &value), default_log);
+            return (
+                text_response(StatusCode::OK, &value),
+                default_log,
+                site_metrics,
+                site_active,
+            );
         }
-        let Some(site) = self.site(&host, secure) else {
+        let Some(site) = pre_matched_site else {
             if self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx {
                 let label = self.config.effective_server_header().unwrap_or("");
                 return (
                     crate::nginx_parity::nginx_error_http_response(404, label, false),
                     default_log,
+                    site_metrics,
+                    site_active,
                 );
             }
             return (
@@ -6394,6 +6630,8 @@ impl Server {
                     "no site is configured for this host\n",
                 ),
                 default_log,
+                site_metrics,
+                site_active,
             );
         };
         let site_log = site.config.access_log.unwrap_or(default_log);
@@ -6409,7 +6647,7 @@ impl Server {
                     text_response(StatusCode::BAD_REQUEST, "missing Host\n")
                 };
                 resp.extensions_mut().insert(MalformedHttpRequest);
-                return (resp, site_log);
+                return (resp, site_log, site_metrics, site_active);
             }
             let target_port = site.config.listen.unwrap_or(self.config.https_addr).port();
             let mut target = if target_port == 443 {
@@ -6429,7 +6667,7 @@ impl Server {
             if let Ok(location) = HeaderValue::from_str(&target) {
                 response.headers_mut().insert(LOCATION, location);
             }
-            return (response, site_log);
+            return (response, site_log, site_metrics, site_active);
         }
         drop(host);
         let mut ips = precomputed_ips.unwrap_or_else(|| {
@@ -6473,10 +6711,15 @@ impl Server {
                     ..Default::default()
                 }
             };
-            return (s3_decoy_http_response(&request, &decoy_cfg), site_log);
+            return (
+                s3_decoy_http_response(&request, &decoy_cfg),
+                site_log,
+                site_metrics,
+                site_active,
+            );
         }
         if !site.routes.is_empty() || !site.error_routes.is_empty() {
-            return Box::pin(self.route_request(
+            let (resp, should_log) = Box::pin(self.route_request(
                 request,
                 initial_buffered_body,
                 site,
@@ -6487,12 +6730,15 @@ impl Server {
                 site_log,
             ))
             .await;
+            return (resp, should_log, site_metrics, site_active);
         }
         if let Some(rule) = site.respond(request.uri().path()) {
             let mut request_id = None;
             return (
                 rule.response(&request, None, None, ips, &mut request_id),
                 site_log,
+                site_metrics,
+                site_active,
             );
         }
         let response = if let Some(proxy) = &site.proxy {
@@ -6516,7 +6762,9 @@ impl Server {
                 ))
                 .await
                 {
-                    XhttpDispatch::Handled(resp) => return (resp, site_log),
+                    XhttpDispatch::Handled(resp) => {
+                        return (resp, site_log, site_metrics, site_active);
+                    }
                     XhttpDispatch::PassThrough(rem) => buffered = rem,
                 }
             }
@@ -6544,7 +6792,7 @@ impl Server {
         } else {
             route_empty_response()
         };
-        (response, site_log)
+        (response, site_log, site_metrics, site_active)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7075,6 +7323,7 @@ impl Server {
                             crate::metrics::global()
                                 .total_rate_limited
                                 .fetch_add(1, Ordering::Relaxed);
+                            context.site.metrics.record_rate_limited();
                             let adjusted = crate::rate_limit::apply_retry_after_jitter(
                                 retry_after,
                                 compiled.jitter,
@@ -7146,6 +7395,7 @@ impl Server {
                                 request,
                                 client_ip,
                                 decision.detected,
+                                &context.site.metrics,
                             )?;
                             // Skip or DetectionOnly: leave Incoming stream untouched!
                         } else {
@@ -7212,6 +7462,7 @@ impl Server {
                                             max_bytes,
                                             stop_at_limit,
                                             deadline,
+                                            &context.site.metrics,
                                         )
                                         .await
                                     }
@@ -7229,6 +7480,7 @@ impl Server {
                                         max_bytes,
                                         stop_at_limit,
                                         deadline,
+                                        &context.site.metrics,
                                     )
                                     .await
                                 }
@@ -7264,6 +7516,7 @@ impl Server {
                                         request,
                                         client_ip,
                                         decision.detected,
+                                        &context.site.metrics,
                                     )?;
                                 }
                                 WafBodyRead::AlreadyExceeded => {
@@ -7272,6 +7525,7 @@ impl Server {
                                         request,
                                         client_ip,
                                         decision.detected,
+                                        &context.site.metrics,
                                     )?;
                                 }
                                 WafBodyRead::Timeout => {
@@ -7293,6 +7547,7 @@ impl Server {
                         crate::metrics::global()
                             .total_waf_blocked
                             .fetch_add(1, Ordering::Relaxed);
+                        context.site.metrics.record_waf_blocked();
                         let (rule_ids, categories) = format_waf_matches(&decision.matched_rules);
                         let host = request_host(request).unwrap_or(Cow::Borrowed(""));
                         warn!(
@@ -7587,6 +7842,7 @@ impl Server {
                             prefix: (!prefix.is_empty()).then_some(prefix),
                             body,
                             progress: state,
+                            site_metrics: Arc::clone(&site.metrics),
                         }))
                     }
                     None => (!prefix.is_empty()).then(|| Body::from_bytes(prefix)),
@@ -7603,6 +7859,7 @@ impl Server {
                         prefix: None,
                         body,
                         progress: state,
+                        site_metrics: Arc::clone(&site.metrics),
                     })
                 }),
         };
@@ -7854,6 +8111,7 @@ impl Server {
                         crate::metrics::global()
                             .total_upstream_errors
                             .fetch_add(1, Ordering::Relaxed);
+                        site.metrics.record_upstream_error();
                         if let Some(dur) = fail_duration {
                             upstream.mark_passive_unhealthy(dur);
                             now_ms = monotonic_ms();
@@ -7893,6 +8151,7 @@ impl Server {
                 crate::metrics::global()
                     .total_upstream_errors
                     .fetch_add(1, Ordering::Relaxed);
+                site.metrics.record_upstream_error();
                 if let Some(mut g) = stream_telemetry_guard.take() {
                     g.mark_clean();
                 }
@@ -7913,12 +8172,14 @@ impl Server {
                 crate::metrics::global()
                     .total_upstream_errors
                     .fetch_add(1, Ordering::Relaxed);
+                site.metrics.record_upstream_error();
                 return Err("HTTP/1.1 WebSocket upgrade is not supported by h2c upstreams".into());
             }
             _ => {
                 crate::metrics::global()
                     .total_upstream_errors
                     .fetch_add(1, Ordering::Relaxed);
+                site.metrics.record_upstream_error();
                 return Err(NoHealthyUpstream.into());
             }
         };
@@ -7982,6 +8243,7 @@ impl Server {
             let force = connections.force.clone();
             let admission = connections.admission.clone();
             let per_ip = connections.per_ip.clone();
+            let ws_site_metrics = Arc::clone(&site.metrics);
             connections.tasks.spawn(async move {
                 let _admission = admission;
                 let _per_ip = per_ip;
@@ -7995,6 +8257,7 @@ impl Server {
                                 if let Err(error) = relay_websocket(
                                     TokioIo::new(downstream),
                                     TokioIo::new(upstream),
+                                    ws_site_metrics,
                                 )
                                 .await
                                 {
@@ -10000,12 +10263,20 @@ fn websocket_key(request: &Request<Option<Incoming>>) -> Option<&str> {
 struct WsDirState {
     pending: Vec<u8>,
     written: usize,
+    flushed_bytes: u64,
     needs_flush: bool,
     eof_read: bool,
     shutdown_done: bool,
 }
 
 impl WsDirState {
+    #[inline]
+    fn take_flushed_bytes(&mut self) -> u64 {
+        let bytes = self.flushed_bytes;
+        self.flushed_bytes = 0;
+        bytes
+    }
+
     fn step<R, W>(
         &mut self,
         src: &mut R,
@@ -10031,6 +10302,7 @@ impl WsDirState {
                     }
                     Poll::Ready(Ok(n)) => {
                         self.written += n;
+                        self.flushed_bytes = self.flushed_bytes.saturating_add(n as u64);
                         self.needs_flush = true;
                         if self.written >= self.pending.len() {
                             self.pending = Vec::new();
@@ -10063,6 +10335,8 @@ impl WsDirState {
                                     }
                                     Poll::Ready(Ok(n)) => {
                                         off += n;
+                                        self.flushed_bytes =
+                                            self.flushed_bytes.saturating_add(n as u64);
                                         self.needs_flush = true;
                                     }
                                     Poll::Ready(Err(err)) => return Err(err),
@@ -10133,7 +10407,17 @@ struct WsRelay<A, B> {
     b: B,
     a_to_b: WsDirState,
     b_to_a: WsDirState,
+    site_metrics: Arc<crate::metrics::SiteMetrics>,
     half_close: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<A, B> Drop for WsRelay<A, B> {
+    fn drop(&mut self) {
+        self.site_metrics
+            .record_bytes_in(self.a_to_b.take_flushed_bytes());
+        self.site_metrics
+            .record_bytes_out(self.b_to_a.take_flushed_bytes());
+    }
 }
 
 impl<A, B> Future for WsRelay<A, B>
@@ -10150,20 +10434,26 @@ where
         let mut scratch = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024];
         let mut half_close_armed = false;
 
-        let burst_a = this.a_to_b.step(
+        let res_a = this.a_to_b.step(
             &mut this.a,
             &mut this.b,
             cx,
             &mut scratch,
             &mut half_close_armed,
-        )?;
-        let burst_b = this.b_to_a.step(
+        );
+        this.site_metrics
+            .record_bytes_in(this.a_to_b.take_flushed_bytes());
+        let burst_a = res_a?;
+        let res_b = this.b_to_a.step(
             &mut this.b,
             &mut this.a,
             cx,
             &mut scratch,
             &mut half_close_armed,
-        )?;
+        );
+        this.site_metrics
+            .record_bytes_out(this.b_to_a.take_flushed_bytes());
+        let burst_b = res_b?;
 
         if this.a_to_b.shutdown_done && this.b_to_a.shutdown_done {
             return Poll::Ready(Ok(()));
@@ -10192,15 +10482,105 @@ where
 async fn relay_websocket(
     downstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     upstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    site_metrics: Arc<crate::metrics::SiteMetrics>,
 ) -> std::io::Result<()> {
     WsRelay {
         a: downstream,
         b: upstream,
         a_to_b: WsDirState::default(),
         b_to_a: WsDirState::default(),
+        site_metrics,
         half_close: None,
     }
     .await
+}
+
+fn canonical_site_labels(config: &Config) -> Vec<String> {
+    let base_entries: Vec<(String, bool, u16, bool)> = config
+        .sites
+        .iter()
+        .map(|site| {
+            let concrete: Vec<String> = site
+                .hosts
+                .iter()
+                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|h| !h.is_empty() && h != "*")
+                .collect();
+            let default_port = if site.tls {
+                config.https_addr.port()
+            } else {
+                config.http_addr.port()
+            };
+            let port = site.listen.map_or(default_port, |a| a.port());
+            let base = if concrete.is_empty() {
+                format!(":{port}")
+            } else {
+                concrete.join(", ")
+            };
+            (base, site.tls, port, site.listen.is_some())
+        })
+        .collect();
+    base_entries
+        .iter()
+        .enumerate()
+        .map(|(idx, (base, tls, port, has_custom_listen))| {
+            if *has_custom_listen
+                && !base.starts_with(':')
+                && base_entries.iter().enumerate().any(
+                    |(other_idx, (other_base, other_tls, _, _))| {
+                        other_idx != idx && other_base == base && other_tls == tls
+                    },
+                )
+            {
+                format!("{base}:{port}")
+            } else {
+                base.clone()
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn estimate_http_request_header_bytes(request: &Request<Option<Incoming>>) -> u64 {
+    let path_len = request
+        .uri()
+        .path_and_query()
+        .map_or(1, |pq| pq.as_str().len());
+    // Request-line (`METHOD SP TARGET SP HTTP/1.1\r\n`) + final `\r\n`.
+    let mut total = (request.method().as_str().len() + 1 + path_len + 11 + 2) as u64;
+    let mut saw_host = false;
+    for (name, value) in request.headers() {
+        if name == header::HOST {
+            saw_host = true;
+        }
+        total = total.saturating_add((name.as_str().len() + 2 + value.as_bytes().len() + 2) as u64);
+    }
+    if !saw_host && let Some(authority) = request.uri().authority() {
+        total = total.saturating_add((12 + authority.as_str().len() + 2) as u64);
+    }
+    total
+}
+
+#[inline]
+fn estimate_http_response_header_bytes(response: &Response<Body>, is_h2: bool) -> u64 {
+    let reason_len = if is_h2 {
+        0
+    } else {
+        response.status().canonical_reason().map_or(0, str::len) + 1
+    };
+    let mut total = (9 + 3 + reason_len + 2 + 2) as u64;
+    let mut has_date = false;
+    for (name, value) in response.headers() {
+        if name == header::DATE {
+            has_date = true;
+        }
+        total = total.saturating_add((name.as_str().len() + 2 + value.as_bytes().len() + 2) as u64);
+    }
+    if !has_date {
+        // Hyper automatically appends `date: <IMF-fixdate>\r\n` (37 bytes).
+        total = total.saturating_add(37);
+    }
+    total
 }
 
 fn websocket_accept(key: &str) -> String {
@@ -10246,6 +10626,7 @@ async fn read_waf_body(
     max_bytes: usize,
     stop_at_limit: bool,
     deadline: Option<Instant>,
+    site_metrics: &crate::metrics::SiteMetrics,
 ) -> WafBodyRead {
     let mut buf = match existing_prefix {
         Some(prefix) => {
@@ -10281,6 +10662,7 @@ async fn read_waf_body(
                 if let Ok(data) = frame.into_data()
                     && !data.is_empty()
                 {
+                    site_metrics.record_bytes_in(data.len() as u64);
                     if buf.is_empty() && incoming.is_end_stream() && data.len() <= max_bytes {
                         let _ = body_slot.take();
                         return WafBodyRead::Complete(data);
@@ -10308,6 +10690,7 @@ fn handle_waf_body_limit_exceeded(
     request: &Request<Option<Incoming>>,
     client_ip: Option<IpAddr>,
     already_detected: bool,
+    site_metrics: &crate::metrics::SiteMetrics,
 ) -> Result<(), RouteError> {
     if engine.body_limit_action() != crate::waf::WafBodyLimitAction::Reject {
         return Ok(());
@@ -10317,6 +10700,7 @@ fn handle_waf_body_limit_exceeded(
         crate::metrics::global()
             .total_waf_blocked
             .fetch_add(1, Ordering::Relaxed);
+        site_metrics.record_waf_blocked();
         warn!(
             action = "blocked",
             reason = "body_limit_exceeded",
@@ -10419,6 +10803,7 @@ pub struct UploadBody {
     prefix: Option<Bytes>,
     body: Incoming,
     progress: Arc<UploadProgress>,
+    site_metrics: Arc<crate::metrics::SiteMetrics>,
 }
 
 impl Drop for UploadBody {
@@ -10445,9 +10830,9 @@ impl hyper::body::Body for UploadBody {
             Poll::Ready(Some(Ok(frame))) => {
                 let ended = self.body.is_end_stream();
                 if let Some(data) = frame.data_ref() {
-                    self.progress
-                        .ul_bytes
-                        .fetch_add(data.len() as u64, Ordering::Relaxed);
+                    let len = data.len() as u64;
+                    self.progress.ul_bytes.fetch_add(len, Ordering::Relaxed);
+                    self.site_metrics.record_bytes_in(len);
                 }
                 if ended {
                     self.progress.eof_clean.store(true, Ordering::Release);

@@ -16,7 +16,7 @@ Raddy is a high-performance Rust reverse proxy, static file server, and Layer 4 
 - **Automatic HTTPS, `tls internal` local CA & multi-cert TLS:** Zero-config **ACME HTTP-01** (no DNS token needed), native **Cloudflare DNS-01** and **HostUp API v2 DNS-01** (`acme_dns hostup` / `tls { dns hostup }`), Caddy-style **`tls internal`** 2-tier ECDSA P-256 local CA (domains, wildcards, IP literals, catchall on-demand SNI, and L4 `tls_terminate`), and multiple `tls <cert> <key>` certificates per site or Layer 4 listener with exact/wildcard SAN selection.
 - **Shared-port Layer 4, nginx wire parity & source-IP routing:** Co-locate HTTPS, Layer 4 TLS termination (`tls_terminate` with `tls_alpn`), SNI TLS passthrough (Xray REALITY), and raw TCP on `:443`; enable full byte-level **nginx wire parity** (`profile nginx-1.28-openssl-3`); route by `O(log N)` CIDR sets (`remote_ip` / `client_ip`), right-to-left `trusted_proxies`, and PROXY protocol v1/v2 (`from_trusted`).
 - **Resilient tunnels, anti-censorship & zero-downtime ops:** Unix domain socket upstreams across HTTP/1.1, WebSocket, `h2c`, and Layer 4; resumable XHTTP sessions (`xhttp_resumption`), active RU bridge probes (`bridge_probe`), signed front-to-exit `h2c` `mesh`, stateless `s3_decoy`, `probe_detector`, `packet_shaping`, and `TCP_INFO` `blocking_telemetry`; pre-send streaming `h2c`/HTTP failover; `SIGUSR1` hot reload; and `Type=notify` `systemd` + `SIGUSR2` zero-downtime binary upgrades.
-- **Built-in observability, WAF & rate limiting:** Default Unix-socket Prometheus (`0.0.4`) + JSON `/metrics`, `/healthz`, and `/readyz` (`$RUNTIME_DIRECTORY/metrics.sock` `0660`, `raddy_build_info`, `raddy_cert_expiry_seconds`, `raddy_waf_*_total`), native linear-time Rust **WAF** (`waf` & `coraza_waf` SecLang shim with 22-rule OWASP preset and `process_partial` streaming body inspection), `O(1)` multi-zone `rate_limit`, and `max_connections_per_ip`.
+- **Built-in observability, WAF & rate limiting:** Default Unix-socket Prometheus (`0.0.4`) + JSON `/metrics`, `/healthz`, and `/readyz` (`$RUNTIME_DIRECTORY/metrics.sock` `0660`, lock-free per-site HTTP/HTTPS & per-L4-stream telemetry with latency histograms, `raddy_http_bytes_{in,out}_total`, `raddy_build_info`, `raddy_cert_expiry_seconds`, `raddy_waf_*_total`), native linear-time Rust **WAF** (`waf` & `coraza_waf` SecLang shim with 22-rule OWASP preset and `process_partial` streaming body inspection), `O(1)` multi-zone `rate_limit`, and `max_connections_per_ip`.
 
 ## Try it locally
 
@@ -28,12 +28,12 @@ Create a `Raddyfile` in an empty directory:
 }
 ```
 
-Run it with Docker (`ghcr.io/raddyserver/raddy:v0.6.0-rc.14`, or `:latest` for the newest stable release):
+Run it with Docker (`ghcr.io/raddyserver/raddy:v0.6.0-rc.15`, or `:latest` for the newest stable release):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
-  ghcr.io/raddyserver/raddy:v0.6.0-rc.14
+  ghcr.io/raddyserver/raddy:v0.6.0-rc.15
 ```
 
 Open `http://127.0.0.1:8080/`. No domain or DNS token is needed for this example. For production Linux deployments with persistent certificates or `systemd` (`deploy/raddy.service`), see [Docker Compose (Linux host networking)](docs/CONFIGURATION.md#docker-compose-linux-host-networking).

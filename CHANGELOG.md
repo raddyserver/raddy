@@ -4,6 +4,17 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.15] - 2026-12-21
+
+### Added
+
+- **Lock-free per-site, per-Layer-4-stream & HTTP bandwidth telemetry (`src/metrics.rs`, `src/server.rs`, `src/http1_proxy_fast.rs`, `src/static_files.rs`, `src/static_server.rs`, `src/stream.rs`, `src/runtime.rs`, `tests/phase8_telemetry.rs`)**:
+  - Added global HTTP/HTTPS wire bandwidth counters `raddy_http_bytes_in_total` and `raddy_http_bytes_out_total` (JSON: `"http_bytes_in_total"`, `"http_bytes_out_total"`).
+  - Pre-bound lock-free `Arc<SiteMetrics>` (`AtomicU64` / `AtomicI64`, `Ordering::Relaxed` — zero hot-path `Mutex`, `RwLock`, or `HashMap` lookups) onto every configured site block (`site`, `tls`, `active_requests`, status-class `requests` `2xx`/`3xx`/`4xx`/`5xx`, `bytes_in`, `bytes_out`, `upstream_errors`, `rate_limited`, `waf_blocked`, `duration_micros_sum`, `duration_count`, and 7-bucket `latency_buckets_ms` `<=1ms..>2000ms`), instrumented across Hyper HTTP/1.1 & HTTP/2, streaming request/response bodies (`UploadBody`, `MeteredResponseBody`), WebSocket relays (`WsRelay`), resumable XHTTP, fast-path HTTP/1.1 reverse proxy (`http1_proxy_fast`), and fast-path static file serving (`static_server`).
+  - Enforced strictly bounded cardinality by attributing unmatched `Host` headers to a single pre-allocated `"_unmatched"` bucket (emitted only when unmatched traffic is non-zero) so arbitrary scanner `Host` headers can never cause memory growth.
+  - Added per-Layer-4 route/SNI rule telemetry (`StreamRouteMetrics`: `listener`, `sni`, `mode` in `"tcp" | "tls_passthrough" | "tls_terminate"`, `active_conns`, `total_conns`, `bytes_in`, `bytes_out`, `dial_errors`) alongside `"l4_backends"` in `GET /metrics?format=json` and `raddy_site_*` / `raddy_stream_route_*` Prometheus series.
+  - Preserved per-site `(site, tls)` and per-stream `(listener, sni, mode)` counters monotonically across `SIGUSR1` configuration reloads while pruning removed sites and stream routes.
+
 ## [0.6.0-rc.14] - 2026-12-20
 
 ### Added
@@ -397,6 +408,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.0-rc.15]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.14...v0.6.0-rc.15
+[0.6.0-rc.14]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.13...v0.6.0-rc.14
+[0.6.0-rc.13]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.12...v0.6.0-rc.13
+[0.6.0-rc.12]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.11...v0.6.0-rc.12
+[0.6.0-rc.11]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.10...v0.6.0-rc.11
+[0.6.0-rc.10]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.9...v0.6.0-rc.10
+[0.6.0-rc.9]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.8...v0.6.0-rc.9
 [0.6.0-rc.8]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.7...v0.6.0-rc.8
 [0.6.0-rc.7]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.6...v0.6.0-rc.7
 [0.6.0-rc.6]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.5...v0.6.0-rc.6

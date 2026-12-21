@@ -59,6 +59,245 @@ pub struct L4BackendMetricsSnapshot {
     pub latency_ms: f64,
 }
 
+/// Mutually-exclusive per-site latency interval counts in milliseconds:
+/// `[0, 1ms]`, `(1, 5ms]`, `(5, 25ms]`, `(25, 100ms]`, `(100, 500ms]`, `(500, 2000ms]`, `>2000ms`.
+#[derive(Debug, Default)]
+pub struct SiteLatencyBuckets {
+    pub le_1: AtomicU64,
+    pub le_5: AtomicU64,
+    pub le_25: AtomicU64,
+    pub le_100: AtomicU64,
+    pub le_500: AtomicU64,
+    pub le_2000: AtomicU64,
+    pub gt_2000: AtomicU64,
+}
+
+/// Lock-free per-site HTTP/HTTPS telemetry counters pre-bound onto each `Site`.
+#[derive(Debug)]
+pub struct SiteMetrics {
+    pub site: String,
+    pub tls: bool,
+    pub active_requests: AtomicI64,
+    pub requests_2xx: AtomicU64,
+    pub requests_3xx: AtomicU64,
+    pub requests_4xx: AtomicU64,
+    pub requests_5xx: AtomicU64,
+    pub bytes_in: AtomicU64,
+    pub bytes_out: AtomicU64,
+    pub upstream_errors: AtomicU64,
+    pub rate_limited: AtomicU64,
+    pub waf_blocked: AtomicU64,
+    pub duration_micros_sum: AtomicU64,
+    pub duration_count: AtomicU64,
+    pub latency_buckets_ms: SiteLatencyBuckets,
+}
+
+/// Borrowed RAII guard for synchronous/fast-path per-site active request tracking.
+#[derive(Debug)]
+pub struct SiteActiveGuard<'a>(&'a SiteMetrics);
+
+impl Drop for SiteActiveGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Owned RAII guard for streaming per-site active request tracking across `Body` lifetimes.
+#[derive(Debug)]
+pub struct OwnedSiteActiveGuard(Arc<SiteMetrics>);
+
+impl OwnedSiteActiveGuard {
+    #[inline]
+    pub fn new(site: Arc<SiteMetrics>) -> Self {
+        site.active_requests.fetch_add(1, Ordering::Relaxed);
+        Self(site)
+    }
+}
+
+impl Drop for OwnedSiteActiveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl SiteMetrics {
+    pub fn new(site: String, tls: bool) -> Self {
+        Self {
+            site,
+            tls,
+            active_requests: AtomicI64::new(0),
+            requests_2xx: AtomicU64::new(0),
+            requests_3xx: AtomicU64::new(0),
+            requests_4xx: AtomicU64::new(0),
+            requests_5xx: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            upstream_errors: AtomicU64::new(0),
+            rate_limited: AtomicU64::new(0),
+            waf_blocked: AtomicU64::new(0),
+            duration_micros_sum: AtomicU64::new(0),
+            duration_count: AtomicU64::new(0),
+            latency_buckets_ms: SiteLatencyBuckets::default(),
+        }
+    }
+
+    #[inline]
+    pub fn track_active(&self) -> SiteActiveGuard<'_> {
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        SiteActiveGuard(self)
+    }
+
+    #[inline]
+    pub fn track_active_owned(self: &Arc<Self>) -> OwnedSiteActiveGuard {
+        OwnedSiteActiveGuard::new(Arc::clone(self))
+    }
+
+    /// Adds `bytes` to both this site's `bytes_in` and global `total_http_bytes_in`.
+    #[inline]
+    pub fn record_bytes_in(&self, bytes: u64) {
+        self.record_bytes_in_on(global(), bytes);
+    }
+
+    #[inline]
+    pub fn record_bytes_in_on(&self, global_metrics: &Metrics, bytes: u64) {
+        if bytes > 0 {
+            self.bytes_in.fetch_add(bytes, Ordering::Relaxed);
+            global_metrics
+                .total_http_bytes_in
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Adds `bytes` to both this site's `bytes_out` and global `total_http_bytes_out`.
+    #[inline]
+    pub fn record_bytes_out(&self, bytes: u64) {
+        self.record_bytes_out_on(global(), bytes);
+    }
+
+    #[inline]
+    pub fn record_bytes_out_on(&self, global_metrics: &Metrics, bytes: u64) {
+        if bytes > 0 {
+            self.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+            global_metrics
+                .total_http_bytes_out
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_upstream_error(&self) {
+        self.upstream_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_rate_limited(&self) {
+        self.rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_waf_blocked(&self) {
+        self.waf_blocked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records per-site HTTP status class, total duration in microseconds, and latency bucket.
+    #[inline]
+    pub fn record_request_complete(&self, status: u16, elapsed: Duration) {
+        match status {
+            200..=299 => {
+                self.requests_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.requests_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.requests_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            500..=599 => {
+                self.requests_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        let micros = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.duration_micros_sum
+            .fetch_add(micros, Ordering::Relaxed);
+        self.duration_count.fetch_add(1, Ordering::Relaxed);
+        let bucket = if micros <= 1_000 {
+            &self.latency_buckets_ms.le_1
+        } else if micros <= 5_000 {
+            &self.latency_buckets_ms.le_5
+        } else if micros <= 25_000 {
+            &self.latency_buckets_ms.le_25
+        } else if micros <= 100_000 {
+            &self.latency_buckets_ms.le_100
+        } else if micros <= 500_000 {
+            &self.latency_buckets_ms.le_500
+        } else if micros <= 2_000_000 {
+            &self.latency_buckets_ms.le_2000
+        } else {
+            &self.latency_buckets_ms.gt_2000
+        };
+        bucket.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn has_activity(&self) -> bool {
+        self.duration_count.load(Ordering::Relaxed) > 0
+            || self.active_requests.load(Ordering::Relaxed) > 0
+            || self.bytes_in.load(Ordering::Relaxed) > 0
+            || self.bytes_out.load(Ordering::Relaxed) > 0
+            || self.requests_2xx.load(Ordering::Relaxed) > 0
+            || self.requests_3xx.load(Ordering::Relaxed) > 0
+            || self.requests_4xx.load(Ordering::Relaxed) > 0
+            || self.requests_5xx.load(Ordering::Relaxed) > 0
+    }
+}
+
+/// Lock-free per-Layer-4 stream route / SNI rule telemetry counters.
+#[derive(Debug)]
+pub struct StreamRouteMetrics {
+    pub listener: String,
+    pub sni: String,
+    pub mode: String,
+    pub active_conns: AtomicI64,
+    pub total_conns: AtomicU64,
+    pub bytes_in: AtomicU64,
+    pub bytes_out: AtomicU64,
+    pub dial_errors: AtomicU64,
+}
+
+#[derive(Debug)]
+pub struct StreamRouteConnGuard<'a>(&'a StreamRouteMetrics);
+
+impl Drop for StreamRouteConnGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl StreamRouteMetrics {
+    pub fn new(listener: String, sni: String, mode: String) -> Self {
+        Self {
+            listener,
+            sni,
+            mode,
+            active_conns: AtomicI64::new(0),
+            total_conns: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            dial_errors: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn track_active_conn(&self) -> StreamRouteConnGuard<'_> {
+        self.active_conns.fetch_add(1, Ordering::Relaxed);
+        StreamRouteConnGuard(self)
+    }
+}
+
 pub type L4BackendCollector = Arc<dyn Fn() -> Vec<L4BackendMetricsSnapshot> + Send + Sync>;
 pub type ExtraMetricsRenderer = Arc<dyn Fn(&mut String) + Send + Sync>;
 
@@ -78,6 +317,8 @@ pub struct Metrics {
     pub total_http_requests_3xx: AtomicU64,
     pub total_http_requests_4xx: AtomicU64,
     pub total_http_requests_5xx: AtomicU64,
+    pub total_http_bytes_in: AtomicU64,
+    pub total_http_bytes_out: AtomicU64,
     pub total_rate_limited: AtomicU64,
     pub total_per_ip_rejected: AtomicU64,
     pub total_waf_blocked: AtomicU64,
@@ -96,6 +337,9 @@ pub struct Metrics {
     pub total_reloads_err: AtomicU64,
     pub core_down_decoy_responses: AtomicU64,
 
+    active_sites: RwLock<Vec<Arc<SiteMetrics>>>,
+    unmatched_site: Arc<SiteMetrics>,
+    active_stream_routes: RwLock<Vec<Arc<StreamRouteMetrics>>>,
     cert_expiries: RwLock<Vec<(String, i64)>>,
     l4_backend_collectors: RwLock<Vec<L4BackendCollector>>,
     core_health_states: RwLock<Vec<(String, Arc<std::sync::atomic::AtomicBool>)>>,
@@ -127,6 +371,8 @@ impl Metrics {
             total_http_requests_3xx: AtomicU64::new(0),
             total_http_requests_4xx: AtomicU64::new(0),
             total_http_requests_5xx: AtomicU64::new(0),
+            total_http_bytes_in: AtomicU64::new(0),
+            total_http_bytes_out: AtomicU64::new(0),
             total_rate_limited: AtomicU64::new(0),
             total_per_ip_rejected: AtomicU64::new(0),
             total_waf_blocked: AtomicU64::new(0),
@@ -144,6 +390,9 @@ impl Metrics {
             total_reloads_ok: AtomicU64::new(0),
             total_reloads_err: AtomicU64::new(0),
             core_down_decoy_responses: AtomicU64::new(0),
+            active_sites: RwLock::new(Vec::new()),
+            unmatched_site: Arc::new(SiteMetrics::new("_unmatched".to_owned(), false)),
+            active_stream_routes: RwLock::new(Vec::new()),
             cert_expiries: RwLock::new(Vec::new()),
             l4_backend_collectors: RwLock::new(Vec::new()),
             core_health_states: RwLock::new(Vec::new()),
@@ -249,6 +498,109 @@ impl Metrics {
             .clone()
     }
 
+    /// Returns the pre-allocated `_unmatched` site bucket (prevents arbitrary `Host` cardinality growth).
+    #[inline]
+    pub fn unmatched_site(&self) -> &Arc<SiteMetrics> {
+        &self.unmatched_site
+    }
+
+    #[inline]
+    pub fn unmatched_site_arc(&self) -> Arc<SiteMetrics> {
+        Arc::clone(&self.unmatched_site)
+    }
+
+    /// Reuses an existing `Arc<SiteMetrics>` across `SIGUSR1` reloads when `(site, tls)` matches,
+    /// or allocates a new `Arc<SiteMetrics>` for newly added sites (called only at config build time).
+    pub fn adopt_or_create_site_metrics(&self, site: String, tls: bool) -> Arc<SiteMetrics> {
+        let guard = self
+            .active_sites
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.iter().find(|s| s.site == site && s.tls == tls) {
+            return Arc::clone(existing);
+        }
+        drop(guard);
+        Arc::new(SiteMetrics::new(site, tls))
+    }
+
+    /// Commits the active generation's per-site metrics list (pruning removed sites on `SIGUSR1`).
+    pub fn set_active_sites(&self, sites: Vec<Arc<SiteMetrics>>) {
+        let mut deduped: Vec<Arc<SiteMetrics>> = Vec::with_capacity(sites.len());
+        for s in sites {
+            if !deduped.iter().any(|existing| {
+                Arc::ptr_eq(existing, &s) || (existing.site == s.site && existing.tls == s.tls)
+            }) {
+                deduped.push(s);
+            }
+        }
+        let mut guard = self
+            .active_sites
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = deduped;
+    }
+
+    /// Snapshot of currently configured sites (plus `_unmatched` when unmatched traffic > 0).
+    pub fn site_snapshots(&self) -> Vec<Arc<SiteMetrics>> {
+        let mut out = self
+            .active_sites
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if self.unmatched_site.has_activity() {
+            out.push(Arc::clone(&self.unmatched_site));
+        }
+        out
+    }
+
+    /// Reuses an existing `Arc<StreamRouteMetrics>` across `SIGUSR1` reloads when `(listener, sni, mode)` matches.
+    pub fn adopt_or_create_stream_route_metrics(
+        &self,
+        listener: String,
+        sni: String,
+        mode: String,
+    ) -> Arc<StreamRouteMetrics> {
+        let guard = self
+            .active_stream_routes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard
+            .iter()
+            .find(|r| r.listener == listener && r.sni == sni && r.mode == mode)
+        {
+            return Arc::clone(existing);
+        }
+        drop(guard);
+        Arc::new(StreamRouteMetrics::new(listener, sni, mode))
+    }
+
+    /// Commits the active generation's per-L4 stream route metrics list (pruning removed routes on `SIGUSR1`).
+    pub fn set_active_stream_routes(&self, routes: Vec<Arc<StreamRouteMetrics>>) {
+        let mut deduped: Vec<Arc<StreamRouteMetrics>> = Vec::with_capacity(routes.len());
+        for r in routes {
+            if !deduped.iter().any(|existing| {
+                Arc::ptr_eq(existing, &r)
+                    || (existing.listener == r.listener
+                        && existing.sni == r.sni
+                        && existing.mode == r.mode)
+            }) {
+                deduped.push(r);
+            }
+        }
+        let mut guard = self
+            .active_stream_routes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = deduped;
+    }
+
+    pub fn stream_route_snapshots(&self) -> Vec<Arc<StreamRouteMetrics>> {
+        self.active_stream_routes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Replaces registered Layer 4 backend metric collectors (called on startup/reload).
     pub fn set_l4_backend_collectors(&self, collectors: Vec<L4BackendCollector>) {
         let mut guard = self
@@ -330,6 +682,8 @@ impl Metrics {
         let r3xx = self.total_http_requests_3xx.load(Ordering::Relaxed);
         let r4xx = self.total_http_requests_4xx.load(Ordering::Relaxed);
         let r5xx = self.total_http_requests_5xx.load(Ordering::Relaxed);
+        let http_in = self.total_http_bytes_in.load(Ordering::Relaxed);
+        let http_out = self.total_http_bytes_out.load(Ordering::Relaxed);
         let rate_limited = self.total_rate_limited.load(Ordering::Relaxed);
         let per_ip_rejected = self.total_per_ip_rejected.load(Ordering::Relaxed);
         let waf_blocked = self.total_waf_blocked.load(Ordering::Relaxed);
@@ -416,6 +770,20 @@ impl Metrics {
         let _ = writeln!(out, "raddy_http_requests_total{{class=\"3xx\"}} {r3xx}");
         let _ = writeln!(out, "raddy_http_requests_total{{class=\"4xx\"}} {r4xx}");
         let _ = writeln!(out, "raddy_http_requests_total{{class=\"5xx\"}} {r5xx}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_http_bytes_in_total Total HTTP/HTTPS request bytes received."
+        );
+        let _ = writeln!(out, "# TYPE raddy_http_bytes_in_total counter");
+        let _ = writeln!(out, "raddy_http_bytes_in_total {http_in}");
+
+        let _ = writeln!(
+            out,
+            "# HELP raddy_http_bytes_out_total Total HTTP/HTTPS response bytes sent."
+        );
+        let _ = writeln!(out, "# TYPE raddy_http_bytes_out_total counter");
+        let _ = writeln!(out, "raddy_http_bytes_out_total {http_out}");
 
         let _ = writeln!(
             out,
@@ -573,6 +941,270 @@ impl Metrics {
             );
         }
 
+        let sites = self.site_snapshots();
+        if !sites.is_empty() {
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_active_requests Currently in-flight HTTP/HTTPS requests per site."
+            );
+            let _ = writeln!(out, "# TYPE raddy_site_active_requests gauge");
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let active = s.active_requests.load(Ordering::Relaxed).max(0);
+                let _ = writeln!(
+                    out,
+                    "raddy_site_active_requests{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {active}"
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_requests_total Total HTTP/HTTPS responses per site grouped by status class."
+            );
+            let _ = writeln!(out, "# TYPE raddy_site_requests_total counter");
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let _ = writeln!(
+                    out,
+                    "raddy_site_requests_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\",class=\"2xx\"}} {}",
+                    s.requests_2xx.load(Ordering::Relaxed)
+                );
+                let _ = writeln!(
+                    out,
+                    "raddy_site_requests_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\",class=\"3xx\"}} {}",
+                    s.requests_3xx.load(Ordering::Relaxed)
+                );
+                let _ = writeln!(
+                    out,
+                    "raddy_site_requests_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\",class=\"4xx\"}} {}",
+                    s.requests_4xx.load(Ordering::Relaxed)
+                );
+                let _ = writeln!(
+                    out,
+                    "raddy_site_requests_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\",class=\"5xx\"}} {}",
+                    s.requests_5xx.load(Ordering::Relaxed)
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_bytes_in_total Total HTTP/HTTPS request bytes received per site."
+            );
+            let _ = writeln!(out, "# TYPE raddy_site_bytes_in_total counter");
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let _ = writeln!(
+                    out,
+                    "raddy_site_bytes_in_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {}",
+                    s.bytes_in.load(Ordering::Relaxed)
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_bytes_out_total Total HTTP/HTTPS response bytes sent per site."
+            );
+            let _ = writeln!(out, "# TYPE raddy_site_bytes_out_total counter");
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let _ = writeln!(
+                    out,
+                    "raddy_site_bytes_out_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {}",
+                    s.bytes_out.load(Ordering::Relaxed)
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_upstream_errors_total Total upstream errors per site."
+            );
+            let _ = writeln!(out, "# TYPE raddy_site_upstream_errors_total counter");
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let _ = writeln!(
+                    out,
+                    "raddy_site_upstream_errors_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {}",
+                    s.upstream_errors.load(Ordering::Relaxed)
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_rate_limited_total Total rate-limited (429) requests per site."
+            );
+            let _ = writeln!(out, "# TYPE raddy_site_rate_limited_total counter");
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let _ = writeln!(
+                    out,
+                    "raddy_site_rate_limited_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {}",
+                    s.rate_limited.load(Ordering::Relaxed)
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_waf_blocked_total Total WAF-blocked requests per site."
+            );
+            let _ = writeln!(out, "# TYPE raddy_site_waf_blocked_total counter");
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let _ = writeln!(
+                    out,
+                    "raddy_site_waf_blocked_total{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {}",
+                    s.waf_blocked.load(Ordering::Relaxed)
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_request_duration_microseconds_sum Cumulative request duration in microseconds per site."
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE raddy_site_request_duration_microseconds_sum counter"
+            );
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let _ = writeln!(
+                    out,
+                    "raddy_site_request_duration_microseconds_sum{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {}",
+                    s.duration_micros_sum.load(Ordering::Relaxed)
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP raddy_site_request_duration_milliseconds Request latency histogram in milliseconds per site."
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE raddy_site_request_duration_milliseconds histogram"
+            );
+            for s in &sites {
+                let site_lbl = escape_prom_label(&s.site);
+                let tls_lbl = if s.tls { "true" } else { "false" };
+                let b1 = s.latency_buckets_ms.le_1.load(Ordering::Relaxed);
+                let b5 = b1 + s.latency_buckets_ms.le_5.load(Ordering::Relaxed);
+                let b25 = b5 + s.latency_buckets_ms.le_25.load(Ordering::Relaxed);
+                let b100 = b25 + s.latency_buckets_ms.le_100.load(Ordering::Relaxed);
+                let b500 = b100 + s.latency_buckets_ms.le_500.load(Ordering::Relaxed);
+                let b2000 = b500 + s.latency_buckets_ms.le_2000.load(Ordering::Relaxed);
+                let binf = b2000 + s.latency_buckets_ms.gt_2000.load(Ordering::Relaxed);
+                let sum_ms = s.duration_micros_sum.load(Ordering::Relaxed) as f64 / 1000.0;
+                let count = s.duration_count.load(Ordering::Relaxed).max(binf);
+                for (le, val) in [
+                    ("1", b1),
+                    ("5", b5),
+                    ("25", b25),
+                    ("100", b100),
+                    ("500", b500),
+                    ("2000", b2000),
+                    ("+Inf", binf),
+                ] {
+                    let _ = writeln!(
+                        out,
+                        "raddy_site_request_duration_milliseconds_bucket{{site=\"{site_lbl}\",tls=\"{tls_lbl}\",le=\"{le}\"}} {val}"
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "raddy_site_request_duration_milliseconds_sum{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {sum_ms:.3}"
+                );
+                let _ = writeln!(
+                    out,
+                    "raddy_site_request_duration_milliseconds_count{{site=\"{site_lbl}\",tls=\"{tls_lbl}\"}} {count}"
+                );
+            }
+        }
+
+        let stream_routes = self.stream_route_snapshots();
+        if !stream_routes.is_empty() {
+            let _ = writeln!(
+                out,
+                "# HELP raddy_stream_route_active_connections Currently active Layer 4 connections per route."
+            );
+            let _ = writeln!(out, "# TYPE raddy_stream_route_active_connections gauge");
+            for r in &stream_routes {
+                let _ = writeln!(
+                    out,
+                    "raddy_stream_route_active_connections{{listener=\"{}\",sni=\"{}\",mode=\"{}\"}} {}",
+                    escape_prom_label(&r.listener),
+                    escape_prom_label(&r.sni),
+                    escape_prom_label(&r.mode),
+                    r.active_conns.load(Ordering::Relaxed).max(0)
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP raddy_stream_route_connections_total Total Layer 4 connections handled per route."
+            );
+            let _ = writeln!(out, "# TYPE raddy_stream_route_connections_total counter");
+            for r in &stream_routes {
+                let _ = writeln!(
+                    out,
+                    "raddy_stream_route_connections_total{{listener=\"{}\",sni=\"{}\",mode=\"{}\"}} {}",
+                    escape_prom_label(&r.listener),
+                    escape_prom_label(&r.sni),
+                    escape_prom_label(&r.mode),
+                    r.total_conns.load(Ordering::Relaxed)
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP raddy_stream_route_bytes_in_total Total Layer 4 client-to-upstream bytes per route."
+            );
+            let _ = writeln!(out, "# TYPE raddy_stream_route_bytes_in_total counter");
+            for r in &stream_routes {
+                let _ = writeln!(
+                    out,
+                    "raddy_stream_route_bytes_in_total{{listener=\"{}\",sni=\"{}\",mode=\"{}\"}} {}",
+                    escape_prom_label(&r.listener),
+                    escape_prom_label(&r.sni),
+                    escape_prom_label(&r.mode),
+                    r.bytes_in.load(Ordering::Relaxed)
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP raddy_stream_route_bytes_out_total Total Layer 4 upstream-to-client bytes per route."
+            );
+            let _ = writeln!(out, "# TYPE raddy_stream_route_bytes_out_total counter");
+            for r in &stream_routes {
+                let _ = writeln!(
+                    out,
+                    "raddy_stream_route_bytes_out_total{{listener=\"{}\",sni=\"{}\",mode=\"{}\"}} {}",
+                    escape_prom_label(&r.listener),
+                    escape_prom_label(&r.sni),
+                    escape_prom_label(&r.mode),
+                    r.bytes_out.load(Ordering::Relaxed)
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP raddy_stream_route_dial_errors_total Total Layer 4 upstream dial errors per route."
+            );
+            let _ = writeln!(out, "# TYPE raddy_stream_route_dial_errors_total counter");
+            for r in &stream_routes {
+                let _ = writeln!(
+                    out,
+                    "raddy_stream_route_dial_errors_total{{listener=\"{}\",sni=\"{}\",mode=\"{}\"}} {}",
+                    escape_prom_label(&r.listener),
+                    escape_prom_label(&r.sni),
+                    escape_prom_label(&r.mode),
+                    r.dial_errors.load(Ordering::Relaxed)
+                );
+            }
+        }
+
         let l4_backends = self.l4_backend_snapshots();
         if !l4_backends.is_empty() {
             let _ = writeln!(
@@ -710,6 +1342,70 @@ impl Metrics {
                 )
             })
             .collect();
+        let sites: Vec<serde_json::Value> = self
+            .site_snapshots()
+            .into_iter()
+            .map(|s| {
+                serde_json::json!({
+                    "site": s.site,
+                    "tls": s.tls,
+                    "active_requests": s.active_requests.load(Ordering::Relaxed).max(0),
+                    "requests": {
+                        "2xx": s.requests_2xx.load(Ordering::Relaxed),
+                        "3xx": s.requests_3xx.load(Ordering::Relaxed),
+                        "4xx": s.requests_4xx.load(Ordering::Relaxed),
+                        "5xx": s.requests_5xx.load(Ordering::Relaxed),
+                    },
+                    "bytes_in": s.bytes_in.load(Ordering::Relaxed),
+                    "bytes_out": s.bytes_out.load(Ordering::Relaxed),
+                    "upstream_errors": s.upstream_errors.load(Ordering::Relaxed),
+                    "rate_limited": s.rate_limited.load(Ordering::Relaxed),
+                    "waf_blocked": s.waf_blocked.load(Ordering::Relaxed),
+                    "duration_micros_sum": s.duration_micros_sum.load(Ordering::Relaxed),
+                    "duration_count": s.duration_count.load(Ordering::Relaxed),
+                    "latency_buckets_ms": {
+                        "le_1": s.latency_buckets_ms.le_1.load(Ordering::Relaxed),
+                        "le_5": s.latency_buckets_ms.le_5.load(Ordering::Relaxed),
+                        "le_25": s.latency_buckets_ms.le_25.load(Ordering::Relaxed),
+                        "le_100": s.latency_buckets_ms.le_100.load(Ordering::Relaxed),
+                        "le_500": s.latency_buckets_ms.le_500.load(Ordering::Relaxed),
+                        "le_2000": s.latency_buckets_ms.le_2000.load(Ordering::Relaxed),
+                        "gt_2000": s.latency_buckets_ms.gt_2000.load(Ordering::Relaxed),
+                    },
+                })
+            })
+            .collect();
+        let streams: Vec<serde_json::Value> = self
+            .stream_route_snapshots()
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "listener": r.listener,
+                    "sni": r.sni,
+                    "mode": r.mode,
+                    "active_conns": r.active_conns.load(Ordering::Relaxed).max(0) as u64,
+                    "total_conns": r.total_conns.load(Ordering::Relaxed),
+                    "bytes_in": r.bytes_in.load(Ordering::Relaxed),
+                    "bytes_out": r.bytes_out.load(Ordering::Relaxed),
+                    "dial_errors": r.dial_errors.load(Ordering::Relaxed),
+                })
+            })
+            .collect();
+        let l4_backends: Vec<serde_json::Value> = self
+            .l4_backend_snapshots()
+            .into_iter()
+            .map(|b| {
+                serde_json::json!({
+                    "listener": b.listener,
+                    "upstream": b.upstream,
+                    "healthy": b.healthy,
+                    "active_conns": b.active_conns,
+                    "total_conns": b.total_conns,
+                    "dial_errors": b.dial_errors,
+                    "latency_ms": (b.latency_ms * 1000.0).round() / 1000.0,
+                })
+            })
+            .collect();
         let value = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "commit": env!("RADDY_GIT_COMMIT"),
@@ -733,6 +1429,8 @@ impl Metrics {
                 "4xx": self.total_http_requests_4xx.load(Ordering::Relaxed),
                 "5xx": self.total_http_requests_5xx.load(Ordering::Relaxed),
             },
+            "http_bytes_in_total": self.total_http_bytes_in.load(Ordering::Relaxed),
+            "http_bytes_out_total": self.total_http_bytes_out.load(Ordering::Relaxed),
             "rate_limited_total": self.total_rate_limited.load(Ordering::Relaxed),
             "per_ip_rejected_total": self.total_per_ip_rejected.load(Ordering::Relaxed),
             "waf_blocked_total": self.total_waf_blocked.load(Ordering::Relaxed),
@@ -763,6 +1461,9 @@ impl Metrics {
             "core_down_decoy_responses_total": self.core_down_decoy_responses.load(Ordering::Relaxed),
             "probe_masked_subnets": crate::probe_detector::ProbeDetector::global().masked_subnets_count(),
             "cert_expiry_seconds": certs,
+            "sites": sites,
+            "streams": streams,
+            "l4_backends": l4_backends,
         });
         value.to_string()
     }
@@ -1594,5 +2295,153 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&metrics.render_json()).unwrap();
         assert!(parsed["uptime_seconds"].as_u64().unwrap() >= 120);
         assert!(parsed["since_reload_seconds"].as_u64().unwrap() <= 1);
+    }
+
+    #[test]
+    fn site_and_stream_metrics_render_json_prometheus_and_preserve_across_reloads() {
+        let metrics = Metrics::new();
+
+        // Initially, `_unmatched` has zero activity and must not appear in snapshots.
+        assert!(metrics.site_snapshots().is_empty());
+
+        let site_a = metrics.adopt_or_create_site_metrics("alpha.example.com".to_owned(), true);
+        let site_b = metrics.adopt_or_create_site_metrics(":80".to_owned(), false);
+        metrics.set_active_sites(vec![Arc::clone(&site_a), Arc::clone(&site_b)]);
+
+        site_a.record_bytes_in_on(&metrics, 512);
+        site_a.record_bytes_out_on(&metrics, 4096);
+        site_a.record_upstream_error();
+        site_a.record_rate_limited();
+        site_a.record_waf_blocked();
+
+        // Exercise all 7 mutually-exclusive latency buckets.
+        for (status, micros) in [
+            (200, 500),
+            (200, 3_000),
+            (301, 20_000),
+            (403, 80_000),
+            (429, 400_000),
+            (502, 1_500_000),
+            (200, 2_500_000),
+        ] {
+            site_a.record_request_complete(status, Duration::from_micros(micros));
+        }
+
+        let stream_r1 = metrics.adopt_or_create_stream_route_metrics(
+            "0.0.0.0:9443".to_owned(),
+            "app.example.com".to_owned(),
+            "tls_passthrough".to_owned(),
+        );
+        stream_r1.total_conns.fetch_add(4, Ordering::Relaxed);
+        stream_r1.bytes_in.fetch_add(2048, Ordering::Relaxed);
+        stream_r1.bytes_out.fetch_add(8192, Ordering::Relaxed);
+        stream_r1.dial_errors.fetch_add(1, Ordering::Relaxed);
+        metrics.set_active_stream_routes(vec![Arc::clone(&stream_r1)]);
+        metrics.set_l4_backend_collectors(vec![Arc::new(|| {
+            vec![L4BackendMetricsSnapshot {
+                listener: "0.0.0.0:9443".to_owned(),
+                upstream: "10.0.0.10:443".to_owned(),
+                healthy: true,
+                active_conns: 0,
+                total_conns: 4,
+                dial_errors: 1,
+                latency_ms: 0.425,
+            }]
+        })]);
+
+        let json: serde_json::Value = serde_json::from_str(&metrics.render_json()).unwrap();
+        assert_eq!(json["http_bytes_in_total"], 512);
+        assert_eq!(json["http_bytes_out_total"], 4096);
+        let sites_arr = json["sites"].as_array().unwrap();
+        assert_eq!(
+            sites_arr.len(),
+            2,
+            "idle _unmatched must not be emitted: {sites_arr:?}"
+        );
+        let a_json = sites_arr
+            .iter()
+            .find(|s| s["site"] == "alpha.example.com")
+            .unwrap();
+        assert_eq!(a_json["tls"], true);
+        assert_eq!(a_json["requests"]["2xx"], 3);
+        assert_eq!(a_json["requests"]["3xx"], 1);
+        assert_eq!(a_json["requests"]["4xx"], 2);
+        assert_eq!(a_json["requests"]["5xx"], 1);
+        assert_eq!(a_json["bytes_in"], 512);
+        assert_eq!(a_json["bytes_out"], 4096);
+        assert_eq!(a_json["upstream_errors"], 1);
+        assert_eq!(a_json["rate_limited"], 1);
+        assert_eq!(a_json["waf_blocked"], 1);
+        assert_eq!(a_json["duration_count"], 7);
+        assert_eq!(
+            a_json["duration_micros_sum"],
+            500 + 3_000 + 20_000 + 80_000 + 400_000 + 1_500_000 + 2_500_000
+        );
+        for key in [
+            "le_1", "le_5", "le_25", "le_100", "le_500", "le_2000", "gt_2000",
+        ] {
+            assert_eq!(a_json["latency_buckets_ms"][key], 1, "bucket {key}");
+        }
+        assert_eq!(json["streams"][0]["listener"], "0.0.0.0:9443");
+        assert_eq!(json["streams"][0]["sni"], "app.example.com");
+        assert_eq!(json["streams"][0]["mode"], "tls_passthrough");
+        assert_eq!(json["streams"][0]["total_conns"], 4);
+        assert_eq!(json["streams"][0]["bytes_in"], 2048);
+        assert_eq!(json["streams"][0]["bytes_out"], 8192);
+        assert_eq!(json["streams"][0]["dial_errors"], 1);
+        assert_eq!(json["l4_backends"][0]["upstream"], "10.0.0.10:443");
+        assert_eq!(json["l4_backends"][0]["healthy"], true);
+
+        // Simulate SIGUSR1 reload: keep `alpha.example.com`, drop `:80`, add `beta.example.com`,
+        // and record an unmatched-host 404.
+        let adopted_a = metrics.adopt_or_create_site_metrics("alpha.example.com".to_owned(), true);
+        assert!(Arc::ptr_eq(&site_a, &adopted_a));
+        let site_c = metrics.adopt_or_create_site_metrics("beta.example.com".to_owned(), false);
+        metrics.set_active_sites(vec![adopted_a, site_c]);
+
+        let adopted_r1 = metrics.adopt_or_create_stream_route_metrics(
+            "0.0.0.0:9443".to_owned(),
+            "app.example.com".to_owned(),
+            "tls_passthrough".to_owned(),
+        );
+        assert!(Arc::ptr_eq(&stream_r1, &adopted_r1));
+        metrics.set_active_stream_routes(vec![adopted_r1]);
+
+        metrics.unmatched_site().record_bytes_in_on(&metrics, 64);
+        metrics
+            .unmatched_site()
+            .record_request_complete(404, Duration::from_micros(200));
+
+        let reloaded: serde_json::Value = serde_json::from_str(&metrics.render_json()).unwrap();
+        let reloaded_sites = reloaded["sites"].as_array().unwrap();
+        assert_eq!(reloaded_sites.len(), 3);
+        assert!(reloaded_sites.iter().all(|s| s["site"] != ":80"));
+        let reloaded_a = reloaded_sites
+            .iter()
+            .find(|s| s["site"] == "alpha.example.com")
+            .unwrap();
+        assert_eq!(reloaded_a["duration_count"], 7);
+        let unmatched = reloaded_sites
+            .iter()
+            .find(|s| s["site"] == "_unmatched")
+            .unwrap();
+        assert_eq!(unmatched["tls"], false);
+        assert_eq!(unmatched["requests"]["4xx"], 1);
+
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("raddy_http_bytes_in_total 576\n"));
+        assert!(prom.contains("raddy_http_bytes_out_total 4096\n"));
+        assert!(prom.contains(
+            "raddy_site_requests_total{site=\"alpha.example.com\",tls=\"true\",class=\"2xx\"} 3\n"
+        ));
+        assert!(prom.contains(
+            "raddy_site_request_duration_milliseconds_bucket{site=\"alpha.example.com\",tls=\"true\",le=\"25\"} 3\n"
+        ));
+        assert!(prom.contains(
+            "raddy_site_request_duration_milliseconds_bucket{site=\"alpha.example.com\",tls=\"true\",le=\"+Inf\"} 7\n"
+        ));
+        assert!(prom.contains(
+            "raddy_stream_route_bytes_out_total{listener=\"0.0.0.0:9443\",sni=\"app.example.com\",mode=\"tls_passthrough\"} 8192\n"
+        ));
     }
 }
