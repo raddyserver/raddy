@@ -8,6 +8,10 @@ on:
         description: Existing release tag to build and publish (empty runs checks only)
         type: string
         required: false
+      mirror_tag:
+        description: Existing GHCR release tag to mirror to Docker Hub without rebuilding
+        type: string
+        required: false
 
 permissions: {}
 
@@ -17,6 +21,7 @@ defaults:
 
 jobs:
   build:
+    if: inputs.mirror_tag == ''
     permissions:
       contents: read
     strategy:
@@ -115,7 +120,7 @@ jobs:
           retention-days: 7
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    if: inputs.mirror_tag == '' && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '')
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -136,6 +141,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           version="$RELEASE_TAG"
@@ -148,8 +155,8 @@ jobs:
           else
             image_tags+=(--tag "$image:latest")
           fi
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; docker logout docker.io >/dev/null 2>&1 || true' EXIT
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          trap 'docker logout ghcr.io' EXIT
           for arch in amd64 arm64; do
             docker load --input "dist/raddy-image-linux-$arch.tar.gz"
             docker tag "raddy-build:$arch" "$image:$version-$arch"
@@ -159,20 +166,75 @@ jobs:
             "${image_tags[@]}" \
             "$image:$version-amd64" "$image:$version-arm64"
           docker buildx imagetools inspect "$image:$version"
+          dh_published_image=""
+          if [[ -n "${DOCKERHUB_USERNAME:-}" && -n "${DOCKERHUB_TOKEN:-}" ]]; then
+            dh_user="${DOCKERHUB_USERNAME,,}"
+            dh_image="docker.io/${dh_user}/raddy"
+            dh_tags=(--tag "$dh_image:$version" --tag "$dh_image:$bare_version")
+            if [[ "$version" != *-rc.* ]]; then
+              dh_tags+=(--tag "$dh_image:latest")
+            fi
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+            docker buildx imagetools create \
+              "${dh_tags[@]}" \
+              "$image:$version"
+            docker buildx imagetools inspect "$dh_image:$version"
+            dh_published_image="${dh_user}/raddy:${version}"
+          fi
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
-          python3 - "$bare_version" "$image:$version" > release-notes.md <<'PY'
+          python3 - "$bare_version" "$image:$version" "$dh_published_image" > release-notes.md <<'PY'
           import re, sys
-          ver, img = sys.argv[1], sys.argv[2]
+          ver, img, dh_img = sys.argv[1], sys.argv[2], sys.argv[3]
           text = open("CHANGELOG.md", encoding="utf-8").read()
           m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
           section = m.group(1).strip() if m else ""
           if section:
               print(section)
               print()
+          imgs = f"`{img}` and `{dh_img}`" if dh_img else f"`{img}`"
           print("---")
-          print(f"**Artifacts:** Linux `amd64` and `arm64` binaries (`SHA256SUMS` included) and Docker images (`{img}`).")
+          print(f"**Artifacts:** Linux `amd64` and `arm64` binaries (`SHA256SUMS` included) and Docker images ({imgs}).")
           PY
           gh release create "$version" --repo "$GITHUB_REPOSITORY" --verify-tag \
             "${flags[@]}" --title "Raddy $version" \
             --notes-file release-notes.md \
             dist/*.tar.gz dist/SHA256SUMS
+
+  mirror-dockerhub:
+    if: github.event_name == 'workflow_dispatch' && inputs.mirror_tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: read
+    steps:
+      - name: Mirror multi-arch GHCR image to Docker Hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIRROR_TAG: ${{ inputs.mirror_tag }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          version="$MIRROR_TAG"
+          bare_version="${version#v}"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "Invalid mirror_tag '$version' (expected vX.Y.Z or vX.Y.Z-rc.N)" >&2
+            exit 1
+          fi
+          if [[ -z "${DOCKERHUB_USERNAME:-}" || -z "${DOCKERHUB_TOKEN:-}" ]]; then
+            echo "DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets must be configured for this repository" >&2
+            exit 1
+          fi
+          src_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          dh_user="${DOCKERHUB_USERNAME,,}"
+          dh_image="docker.io/${dh_user}/raddy"
+          dh_tags=(--tag "$dh_image:$version" --tag "$dh_image:$bare_version")
+          if [[ "$version" != *-rc.* ]]; then
+            dh_tags+=(--tag "$dh_image:latest")
+          fi
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; docker logout docker.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          docker buildx imagetools create \
+            "${dh_tags[@]}" \
+            "$src_image:$version"
+          docker buildx imagetools inspect "$dh_image:$version"
