@@ -4,6 +4,30 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-23
+
+Stable release consolidating `v0.6.0-rc.1` through `v0.6.0-rc.17` — expanding Raddy into a full-featured HTTP/HTTPS reverse proxy, Layer 4 TCP/TLS/UDP/QUIC router, automatic ACME & local PKI manager, native WAF/rate limiter, and zero-downtime edge proxy.
+
+### Highlights
+
+- **Layer 4 TCP, TLS (`tls_terminate` & SNI passthrough), UDP (`udp://`), QUIC (`quic://`) & port ranges**:
+  - Co-locate HTTPS, Layer 4 TLS termination (`tls_terminate` with multi-cert SAN/wildcard selection, `tls_alpn`, native ACME HTTP-01/DNS-01 with live hot renewal, and `tls internal`), SNI TLS passthrough (Xray REALITY), raw TCP, RFC 9000/9369 QUIC v1/v2 SNI passthrough (including bounded sparse out-of-order post-quantum ML-KEM `CRYPTO` reassembly and early `0-RTT` buffering), and raw `udp://` proxying (Linux `IP_PKTINFO`/`IPV6_RECVPKTINFO` VIP source-IP preservation, `GLOBAL_MAX_UDP_SESSIONS = 32,768`, `SIGUSR1` session preservation).
+  - Bind `:start-end` listener and upstream port ranges (`<= 1,024` ports per range) with 1:1 port offset mapping and `{port}` substitution across `tcp://`, `tls://`, `udp://`, `quic://`, `layer4`, and JSON `streams`.
+  - Adaptive zero-copy Linux `splice(2)` relay, real-time `tls://`/`tcp://` up/down byte counter flushing, active `tcp`/`tls`/`xhttp` health probes, EWMA `lowest_latency` / `least_conn` / `ip_hash` / `round_robin` load balancing, and Unix domain socket upstreams across HTTP/1.1, WebSocket, `h2c`, and Layer 4.
+- **Automatic HTTPS, Layer 4 ACME, `tls internal` 2-tier Local PKI & Multi-Cert TLS**:
+  - Zero-config ACME HTTP-01 plus Cloudflare DNS-01 and native HostUp API v2 DNS-01 (`acme_dns hostup` / `tls { dns hostup }`) across both HTTPS sites and Layer 4 `tls_terminate` streams, with automatic wildcard DNS-01 SAN deduplication (`*.example.com` + single-label subdomains).
+  - Caddy-style `tls internal` 2-tier ECDSA P-256 local CA (10-year Root + auto-renewed 60-day Intermediate, domains, wildcards, IPv4/IPv6 literals, catchall on-demand SNI, and L4 `tls_terminate`) and multiple `tls <cert> <key>` certificates per site or L4 listener.
+- **Full nginx wire parity (`profile nginx-1.28-openssl-3`) & probe/censorship resilience**:
+  - Byte-level HTTP/1.1 header/order/error-page parity, HTTP/2 wire preface parity (`SETTINGS → WINDOW_UPDATE → SETTINGS ACK`), OpenSSL 3 / nginx TLS 1.2/1.3 cipher ordering (`tls_ciphers`, `tls_prefer_server_ciphers`), `tls_min_version`, `tls_session_tickets`, `tls_alpn_mode`, catchall `https://*`, and upstream `tls_server_name` / `tls_trusted_ca_certs` / `tls_insecure_skip_verify`.
+  - Resumable XHTTP sessions (`xhttp_resumption`), `TCP_INFO` `blocking_telemetry` with offline MaxMind ASN lookup, active probe detector (`probe_detector`), RU bridge active probes (`bridge_probe`), signed front-to-exit `h2c` `mesh`, stateless `s3_decoy`, `packet_shaping`, and Deficit Round Robin (`drr`) fair sharing.
+- **Native WAF, multi-zone `rate_limit`, CIDR routing & observability**:
+  - Linear-time Rust WAF engine (`waf` & `coraza_waf` SecLang shim with 22-rule OWASP preset, `process_partial` streaming body inspection, zero overhead when unused), `O(1)` 64-shard multi-zone sliding-window `rate_limit`, `max_connections_per_ip`, `O(log N)` `IpSet` CIDR routing (`remote_ip` / `client_ip` / `*_file`), right-to-left anti-spoofing `trusted_proxies`, and opt-in JSON `access_log`.
+  - Default Unix-socket Prometheus (`0.0.4`) + JSON `/metrics`, `/healthz`, and `/readyz` (`$RUNTIME_DIRECTORY/metrics.sock` `0660`) with lock-free per-site HTTP/HTTPS & per-L4-stream telemetry, latency histograms, `raddy_http_bytes_{in,out}_total`, `raddy_build_info`, `raddy_cert_expiry_seconds`, `since_reload_seconds`, and `reloads.in_progress` / `reloads.last_error`.
+- **Zero-downtime operations & performance**:
+  - `SIGUSR2` zero-downtime binary upgrades with FD handoff (including `RADDY_INHERITED_FDS_FD` pipe manifest for wide port ranges), `Type=notify` `systemd` integration (`deploy/raddy.service`, `LimitNOFILE=524288`), pre-send streaming `h2c`/HTTP failover, isolated `h2c` streams by default (`max_streams_per_conn = 1`) with automatic scale-out, `64 KiB` full-record TLS 1.3 proxy framing, semaphore-bounded `256 KiB` `pread` large static serving, and multi-arch GHCR + Docker Hub image publishing.
+
+See the `0.6.0-rc.1` – `0.6.0-rc.17` entries below for complete commit-level details.
+
 ## [0.6.0-rc.17] - 2026-12-23
 
 ### Added
@@ -438,6 +462,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.0]: https://github.com/raddyserver/raddy/compare/v0.5.3...v0.6.0
+[0.6.0-rc.17]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.16...v0.6.0-rc.17
 [0.6.0-rc.16]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.15...v0.6.0-rc.16
 [0.6.0-rc.15]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.14...v0.6.0-rc.15
 [0.6.0-rc.14]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.13...v0.6.0-rc.14

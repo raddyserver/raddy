@@ -47,14 +47,14 @@ two.example.com {
 
 ## Docker
 
-Готовые образы публикуются для `linux/amd64` и `linux/arm64` в Docker Hub (`raddyserver/raddy:v0.6.0-rc.17`) и GHCR (`ghcr.io/raddyserver/raddy:v0.6.0-rc.17`), а тег `:latest` указывает на последний стабильный релиз. Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
+Готовые образы публикуются для `linux/amd64` и `linux/arm64` в Docker Hub (`raddyserver/raddy:v0.6.0`) и GHCR (`ghcr.io/raddyserver/raddy:v0.6.0`), а тег `:latest` указывает на последний стабильный релиз. Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
 
 ```sh
 docker build -t raddy:local .
 docker run --rm --name raddy -p 80:80 -p 443:443 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
   --mount type=volume,src=raddy-data,dst=/data \
-  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.17
+  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0
 ```
 
 Перед запуском адаптируйте `Raddyfile`: адреса upstream должны быть доступны из контейнера, а для статики нужно смонтировать каталог. Для дополнительных TCP listener публикуйте соответствующие порты отдельными `-p`. Сертификаты и ACME-аккаунт храните в `/data`; монтируемые конфиг и сертификаты должны быть доступны для чтения UID `10001`. `CF_API_TOKEN` нужен только при использовании Cloudflare и передаётся из окружения хоста.
@@ -72,7 +72,7 @@ docker run --rm --name raddy -p 80:80 -p 443:443 \
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.17
+    image: ghcr.io/raddyserver/raddy:v0.6.0
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s

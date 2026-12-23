@@ -35,7 +35,7 @@ Save `compose.yaml` next to your `Raddyfile`:
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.17
+    image: ghcr.io/raddyserver/raddy:v0.6.0
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -55,7 +55,7 @@ volumes:
   raddy-data:
 ```
 
-Prebuilt images are published for `linux/amd64` and `linux/arm64` on both Docker Hub (`raddyserver/raddy:v0.6.0-rc.17`) and GHCR (`ghcr.io/raddyserver/raddy:v0.6.0-rc.17`), with `:latest` tracking the newest stable release. Images can also be loaded from the release archives with `docker load`. To build from a checkout instead, replace `image:` with `build: .` and run `docker compose build`.
+Prebuilt images are published for `linux/amd64` and `linux/arm64` on both Docker Hub (`raddyserver/raddy:v0.6.0`) and GHCR (`ghcr.io/raddyserver/raddy:v0.6.0`), with `:latest` tracking the newest stable release. Images can also be loaded from the release archives with `docker load`. To build from a checkout instead, replace `image:` with `build: .` and run `docker compose build`.
 
 With host networking, omit `ports:`. Raddy binds directly on the host: make sure the ports are free and restrict access to internal listeners with `bind` or a firewall. An upstream such as `127.0.0.1:10001` reaches a service (such as Xray) running on the same Linux host. The mounted configuration and any mounted certificates must be readable by UID `10001`.
 

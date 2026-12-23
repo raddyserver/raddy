@@ -28,12 +28,12 @@ Raddy — высокопроизводительный обратный прок
 }
 ```
 
-Запустите контейнер (`raddyserver/raddy:v0.6.0-rc.17` в Docker Hub или `ghcr.io/raddyserver/raddy:v0.6.0-rc.17` в GHCR, либо `:latest` для последнего стабильного релиза):
+Запустите контейнер (`raddyserver/raddy:v0.6.0` в Docker Hub или `ghcr.io/raddyserver/raddy:v0.6.0` в GHCR, либо `:latest` для последнего стабильного релиза):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
-  ghcr.io/raddyserver/raddy:v0.6.0-rc.17
+  ghcr.io/raddyserver/raddy:v0.6.0
 ```
 
 Откройте `http://127.0.0.1:8080/`. Для этого примера не нужны домен или DNS-токен. Для продакшн-развёртывания на Linux с сохранением сертификатов или через `systemd` (`deploy/raddy.service`) смотрите [пример Docker Compose (Linux, сеть хоста)](docs/CONFIGURATION.ru.md#docker-compose-linux-сеть-хоста).

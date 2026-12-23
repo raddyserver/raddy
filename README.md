@@ -28,12 +28,12 @@ Create a `Raddyfile` in an empty directory:
 }
 ```
 
-Run it with Docker (`raddyserver/raddy:v0.6.0-rc.17` on Docker Hub or `ghcr.io/raddyserver/raddy:v0.6.0-rc.17` on GHCR, or `:latest` for the newest stable release):
+Run it with Docker (`raddyserver/raddy:v0.6.0` on Docker Hub or `ghcr.io/raddyserver/raddy:v0.6.0` on GHCR, or `:latest` for the newest stable release):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
-  ghcr.io/raddyserver/raddy:v0.6.0-rc.17
+  ghcr.io/raddyserver/raddy:v0.6.0
 ```
 
 Open `http://127.0.0.1:8080/`. No domain or DNS token is needed for this example. For production Linux deployments with persistent certificates or `systemd` (`deploy/raddy.service`), see [Docker Compose (Linux host networking)](docs/CONFIGURATION.md#docker-compose-linux-host-networking).
