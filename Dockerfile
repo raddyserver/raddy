@@ -1,8 +1,26 @@
 # syntax=docker/dockerfile:1
+FROM rust:1.94.0-bookworm AS planner
+WORKDIR /plan
+COPY Cargo.toml Cargo.lock ./
+RUN awk 'NR<=10 && /^version = "/ { print "version = \"0.0.0\""; next } { print }' Cargo.toml > Cargo.toml.norm \
+    && awk '/^\[\[package\]\]/ { in_pkg=1; target_pkg=0 } in_pkg && $0 == "name = \"raddy\"" { target_pkg=1 } in_pkg && target_pkg && /^version = "/ { print "version = \"0.0.0\""; target_pkg=0; next } { print }' Cargo.lock > Cargo.lock.norm \
+    && mv Cargo.toml.norm Cargo.toml \
+    && mv Cargo.lock.norm Cargo.lock
+
 FROM rust:1.94.0-bookworm AS build
+WORKDIR /build
+COPY --from=planner /plan/Cargo.toml /plan/Cargo.lock ./
+RUN mkdir -p src \
+    && printf 'pub fn _deps() {}\n' > src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src \
+       target/release/raddy target/release/raddy.d \
+       target/release/libraddy* \
+       target/release/deps/raddy-* target/release/deps/libraddy-* \
+       target/release/.fingerprint/raddy-*
 ARG GIT_COMMIT=unknown
 ENV GIT_COMMIT=${GIT_COMMIT}
-WORKDIR /build
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 RUN cargo build --release --locked

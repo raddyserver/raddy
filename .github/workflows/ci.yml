@@ -21,28 +21,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@8fb61af69707f5f85ec8c197f40cb6180e027d91 # 1.94.0
+        with:
+          toolchain: 1.94.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-all-crates: true
       - name: Format, lint, and test
         run: |
-          mkdir -p target
-          docker run --rm -v "$PWD:/build" -w /build rust:1.94.0-bookworm bash -ec '
-            rustup component add rustfmt clippy
-            cargo fmt --all -- --check
-            cargo clippy --locked --all-targets -- -D warnings
-            cargo test --locked --all-targets
-          '
-      - name: Compare HTTP routing with Caddy
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+          cargo build --locked
+      - name: Compare HTTP routing with Caddy and run E2E suites
         run: |
-          export PATH="$PWD/target/ci-caddy:$PATH"
-          mkdir -p target/ci-caddy
+          export PATH="/tmp/ci-caddy:$PATH"
+          mkdir -p /tmp/ci-caddy
           base=https://github.com/caddyserver/caddy/releases/download/v2.10.2
           archive=caddy_2.10.2_linux_amd64.tar.gz
-          curl -fsSL -o "target/ci-caddy/$archive" "$base/$archive"
-          curl -fsSL "$base/caddy_2.10.2_checksums.txt" | awk -v name="$archive" '$2==name' | (cd target/ci-caddy && sha512sum -c -)
-          tar -C target/ci-caddy -xzf "target/ci-caddy/$archive" caddy
-          docker run --rm -v "$PWD:/build" -w /build rust:1.94.0-bookworm cargo build --locked
+          curl -fsSL -o "/tmp/ci-caddy/$archive" "$base/$archive"
+          curl -fsSL "$base/caddy_2.10.2_checksums.txt" | awk -v name="$archive" '$2==name' | (cd /tmp/ci-caddy && sha512sum -c -)
+          tar -C /tmp/ci-caddy -xzf "/tmp/ci-caddy/$archive" caddy
           python3 tests/caddy_parity.py target/debug/raddy
           python3 tests/network.py target/debug/raddy
           python3 -B tests/http_proxy.py target/debug/raddy

@@ -378,6 +378,18 @@ def wait_ready(metrics_port: int, proc: subprocess.Popen, timeout_s: float = 10.
     raise TimeoutError("timed out waiting for raddy /readyz")
 
 
+_RETAINED_CLIENT_SOCKETS: list[socket.socket] = []
+
+
+def _close_retained_client_sockets() -> None:
+    while _RETAINED_CLIENT_SOCKETS:
+        s = _RETAINED_CLIENT_SOCKETS.pop()
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def udp_send_recv(
     target_port: int,
     payload: bytes,
@@ -387,16 +399,15 @@ def udp_send_recv(
 ) -> bytes:
     own = sock is None
     s = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        if own:
-            s.bind((bind_ip, 0))
-        s.settimeout(timeout_s)
-        s.sendto(payload, ("127.0.0.1", target_port))
-        data, _ = s.recvfrom(65535)
-        return data
-    finally:
-        if own:
-            s.close()
+    if own:
+        s.bind((bind_ip, 0))
+        # Retain ephemeral client sockets until the test finishes so the kernel never recycles an
+        # ephemeral UDP client port while Raddy's NAT table still holds that 127.0.0.x:port flow.
+        _RETAINED_CLIENT_SOCKETS.append(s)
+    s.settimeout(timeout_s)
+    s.sendto(payload, ("127.0.0.1", target_port))
+    data, _ = s.recvfrom(65535)
+    return data
 
 
 def verify_negative_validations(raddy_bin: str, tmp_dir: str) -> None:
@@ -859,6 +870,7 @@ udp://127.0.0.1:{cap_listen_port} {{
         assert fetch_metrics_json(metrics_port)["reloads"]["error"] > reloads_err_before
         assert udp_send_recv(shared_port, pkt_beta_v2).startswith(b"Q_BETA_RELOADED:")
     finally:
+        _close_retained_client_sockets()
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
