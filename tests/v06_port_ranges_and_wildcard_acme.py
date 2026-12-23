@@ -41,16 +41,17 @@ class _ReusableHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+_NEXT_PORT_BASE = 19000
+
+
 def _reserve_contiguous_ports(count: int) -> list[int]:
-    """Find and reserve `count` contiguous localhost ephemeral TCP ports, then release for binding."""
-    for _ in range(64):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            base = probe.getsockname()[1]
-        if base + count > 65000:
-            continue
-        socks = [probe_s := None]
-        socks.clear()
+    """Find and reserve `count` non-overlapping contiguous localhost TCP ports below the OS
+    ephemeral client range (`32768..60999`), then release for server binding."""
+    global _NEXT_PORT_BASE
+    while _NEXT_PORT_BASE + count < 31500:
+        base = _NEXT_PORT_BASE
+        _NEXT_PORT_BASE += count + 7
+        socks = []
         ok = True
         try:
             for p in range(base, base + count):
@@ -65,7 +66,7 @@ def _reserve_contiguous_ports(count: int) -> list[int]:
                 s.close()
         if ok:
             return list(range(base, base + count))
-    raise RuntimeError(f"could not find {count} contiguous ephemeral ports")
+    raise RuntimeError(f"could not find {count} contiguous free ports")
 
 
 def _start_http_responder(stack: ExitStack, port: int, body: bytes):
