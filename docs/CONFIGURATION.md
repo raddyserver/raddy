@@ -35,7 +35,7 @@ Save `compose.yaml` next to your `Raddyfile`:
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.16
+    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.17
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -55,7 +55,7 @@ volumes:
   raddy-data:
 ```
 
-Prebuilt images are published for `linux/amd64` and `linux/arm64` on both Docker Hub (`raddyserver/raddy:v0.6.0-rc.16`) and GHCR (`ghcr.io/raddyserver/raddy:v0.6.0-rc.16`), with `:latest` tracking the newest stable release. Images can also be loaded from the release archives with `docker load`. To build from a checkout instead, replace `image:` with `build: .` and run `docker compose build`.
+Prebuilt images are published for `linux/amd64` and `linux/arm64` on both Docker Hub (`raddyserver/raddy:v0.6.0-rc.17`) and GHCR (`ghcr.io/raddyserver/raddy:v0.6.0-rc.17`), with `:latest` tracking the newest stable release. Images can also be loaded from the release archives with `docker load`. To build from a checkout instead, replace `image:` with `build: .` and run `docker compose build`.
 
 With host networking, omit `ports:`. Raddy binds directly on the host: make sure the ports are free and restrict access to internal listeners with `bind` or a firewall. An upstream such as `127.0.0.1:10001` reaches a service (such as Xray) running on the same Linux host. The mounted configuration and any mounted certificates must be readable by UID `10001`.
 
@@ -114,7 +114,7 @@ docker compose up -d
 
 Validation compiles the HTTP handlers, checks their filesystem roots, and validates configured PEM files. It neither binds ports nor contacts the certificate authority. Before deploying, test issuance against ACME staging (`acme_ca https://acme-staging-v02.api.letsencrypt.org/directory`) and keep a backup of `data_dir` outside the source tree. To use existing PEM files instead of ACME, set `tls /path/to/cert.pem /path/to/key.pem` in the site block.
 
-Automatic DNS-01 issuance creates all required TXT records in two phases before waiting for propagation—avoiding recursive-cache collisions on combined apex + wildcard orders—and verifies visibility directly against authoritative nameservers before notifying the CA. Certificates renew automatically when remaining lifetime drops below `min(30 days, validity / 3)` (supporting both 90-day and short-lived ACME profiles). Pending DNS-01 TXT cleanup is journaled to `data_dir` (stored with `0700` directories and `0600` secret bundles) and retried on start and renewal when DNS provider credentials are configured. Certificate caches are isolated by ACME directory URL.
+Automatic DNS-01 issuance creates all required TXT records in two phases before waiting for propagation—avoiding recursive-cache collisions on combined apex + wildcard orders—and verifies visibility directly against authoritative nameservers before notifying the CA. If a site lists both a wildcard (such as `*.example.com`) and single-label subdomains already covered by that wildcard (such as `test.example.com`), Raddy automatically deduplicates the redundant single-label subdomains out of the ACME order (avoiding Let's Encrypt `urn:ietf:params:acme:error:malformed` wildcard-redundancy rejections and sharing cached `*.example.com` certificates) while keeping apex (`example.com`) and deeper multi-label (`a.b.example.com`) SANs intact. Certificates renew automatically when remaining lifetime drops below `min(30 days, validity / 3)` (supporting both 90-day and short-lived ACME profiles). Pending DNS-01 TXT cleanup is journaled to `data_dir` (stored with `0700` directories and `0600` secret bundles) and retried on start and renewal when DNS provider credentials are configured. Certificate caches are isolated by ACME directory URL.
 
 ### HostUp DNS-01
 
@@ -239,6 +239,65 @@ tls://*.edge.example.com:443 {
 In JSON, set `"type": "tls_terminate"` with `"tls_acme": true` (alias `"acme": true`) and optional `"dns_provider": "cloudflare" | "hostup"` on the stream entry or on individual entries in `"routes"` (allowing ACME routes, static `"certificates"` routes, and `"tls_internal": true` routes to share one port, alongside `https://` sites and `tls://` passthrough routes). ACME L4 routes require an explicit DNS SNI (catchall `*` and IP literals are rejected; `*.example.com` wildcards require DNS-01). When L4 HTTP-01 is active and `"sites"` is empty, Raddy automatically opens `http_addr` (`:80`) solely to serve `/.well-known/acme-challenge/<token>`; when `"sites"` is empty and only DNS-01 is used, port `80` is not bound. Renewed certificates swap atomically in memory without restarting listeners or dropping active L4 streams and update `raddy_cert_expiry_seconds{host="<sni>"}` automatically.
 
 Inside `proxy` (in `tls://`, `tcp://`, and `layer4`), multiple upstreams can be listed inline (`proxy addr1 addr2`) or inside a block with `to` / `upstream` directives (`proxy { to addr1 addr2 }` or repeated `to` lines). L4 upstreams use round-robin balancing with automatic failover to the next backend on connect error, a TTL-respecting DNS cache for hostname upstreams, and TCP `SO_KEEPALIVE` (`60s` idle / `15s` interval / `4` retries on Linux/macOS) on client and upstream sockets. `idle_timeout` defaults to `300s` (`5m`) and accepts `off` / `0s` (`idle_timeout_secs: 0` in JSON, also accepted by global `stream_idle_timeout`) to disable the L4 idle timer for long-lived quiet tunnels while relying on TCP keepalive to clean up half-open peers. `max_handshake_bytes` defaults to `16384` and can be raised up to `65536` for large post-quantum ClientHello handshakes.
+
+**Upstream & 1-to-1 listener port ranges (`host:start-end` & `{port}`, up to `1,024` ports per range):**
+
+- **Upstream load-balancer pool ranges:** Both HTTP `reverse_proxy` / `to` / `upstream` (`http://`, `https://`, `h2c://`, or bare `host:start-end`, including IPv6 `[::1]:10000-10009` and domains `backend.local:10000-10009`, in Raddyfile and JSON `upstreams`) and single-port Layer 4 `proxy` (`tcp://`, `tls://`, `udp://`, `quic://`, `layer4`) expand `host:start-end` into individual load-balanced backends (`1..=65535`, `start <= end`, max `1,024` ports). Hyphenated hostnames (`my-app-1.local:8080`) and Unix socket paths (`unix//dev/shm/xray-1.sock`) are unaffected.
+- **1-to-1 Layer 4 listener port ranges:** `tcp://:10000-10009`, `tcp://127.0.0.1:10000-10009`, `tcp://[::]:10000-10009`, `tls://app.example.com:10000-10009`, `udp://:20000-20099`, `quic://hy2.example.com:20000-20009`, `layer4 { :10000-10009 { ... } udp/:20000-20009 { ... } }`, and JSON `"listen": "0.0.0.0:10000-10009"` bind every port in the range (`<= 1,024` ports, checked for listener overlaps within each protocol namespace) and map route upstreams per port:
+  - **Equal-length upstream range** (`proxy 127.0.0.1:10000-10009` or offset `proxy 127.0.0.1:20000-20009`, including multiple equal-length range backends): **1-to-1** (`listen_start + i` → `up_start + i`; mismatched range lengths are rejected at validation time).
+  - **`{port}` placeholder** (`proxy 127.0.0.1:{port}` / `[::1]:{port}` / `backend.local:{port}`): **1-to-1** (`listen_port` → `host:listen_port`; rejected on HTTP `reverse_proxy`).
+  - **Single fixed upstream** (`proxy 127.0.0.1:9000`, or `unix//...` on TCP/TLS): **all-to-one** across every port in the listener range (e.g. Hysteria2 UDP port hopping `udp://:20000-20099 { proxy 127.0.0.1:10010 }`).
+
+### Layer 4 UDP proxy (`udp://`) and QUIC SNI passthrough (`quic://`)
+
+TCP and UDP port namespaces are completely independent: `quic://...:443` and `udp://:443` coexist on the same port number `443` alongside HTTPS sites, `tls://` passthrough/termination, and `tcp://` streams (and `udp://:80` coexists with `http_addr` `:80`).
+
+```caddyfile
+# Multiple QUIC upstreams (Hysteria2, TUIC, Xray XHTTP/H3, HTTP/3) multiplexed by SNI on UDP :443
+quic://hy2.example.com:443 {
+    idle_timeout 60s
+    max_sessions 4096
+    handle remote_ip 10.0.0.0/8 {
+        proxy 127.0.0.1:10011
+    }
+    proxy {
+        to 127.0.0.1:10010 127.0.0.1:10012
+        lb_policy ip_hash
+        fail_duration 10s
+        max_fails 2
+    }
+}
+
+quic://*.tuic.example.com:443 {
+    proxy 127.0.0.1:10020
+}
+
+# Optional fallback for QUIC Initial packets with any other SNI (or no SNI)
+quic://*:443 {
+    proxy 127.0.0.1:10030
+}
+
+# Optional non-QUIC UDP fallback on the SAME UDP :443 port (e.g. WireGuard / Salamander)
+udp://:443 {
+    proxy 127.0.0.1:51820
+}
+
+# Hysteria2 UDP port hopping (all-to-one range) & 1-to-1 UDP port range forwarding
+udp://:20000-20099 {
+    proxy 127.0.0.1:10010
+}
+
+udp://:21000-21009 {
+    proxy 127.0.0.1:{port}
+}
+```
+
+- **QUIC Initial decryption & SNI routing (`quic://`, JSON `"type": "quic_passthrough"`):** Raddy decrypts QUIC v1 (`0x00000001`, RFC 9000 / RFC 9001) and QUIC v2 (`0x6b3343cf`, RFC 9369) Initial packets in memory (supporting coalesced packets and bounded multi-packet `CRYPTO` reassembly up to `16 KiB` / `8` packets / `2s` TTL for fragmented Post-Quantum `X25519MLKEM768` `ClientHello`s), matches `exact SNI > *.wildcard > *` (with `handle remote_ip` / `remote_ip_file` evaluated ahead of unconditional routes in each tier), and forwards the **original untouched UDP datagrams** end-to-end over a dedicated per-client ephemeral upstream UDP socket. Non-QUIC datagrams (or unmatched QUIC SNIs when no `quic://*` catch-all is configured) fall through to `udp://` on the same UDP port if present, or are dropped.
+- **Session lifecycle, flood protection & options:**
+  - `idle_timeout <duration>` (JSON: `"idle_timeout_secs"`, default `60s` for UDP/QUIC): closes idle per-client UDP sessions and releases ephemeral sockets when no packets flow in either direction. Because UDP has no `FIN`/`RST`, `idle_timeout off` / `0s` is rejected on UDP and QUIC streams.
+  - `max_sessions <N>` (JSON: `"max_sessions"`, default `4096`, range `1..=1000000`): bounds concurrent active sessions per UDP listener port; when full, Raddy sweeps expired sessions first and drops excess new sessions while incrementing `raddy_udp_sessions_dropped_total`.
+  - `proxy` supports `to` / `upstream` (including port ranges and `{port}`), `lb_policy round_robin|least_conn|lowest_latency|ip_hash`, passive `fail_duration` / `max_fails` (tripped on DNS failures or ICMP `ECONNREFUSED`), and `bind <ip>`. TCP-only options (`proxy_protocol`, `tls` termination, `unix//` upstreams, `connect_timeout`, `handshake_timeout`, `max_handshake_bytes`, and active TCP/TLS/XHTTP health checks) are rejected on UDP/QUIC streams.
+  - In `{ layer4 { ... } }`, use `udp/:443 { ... }` or `udp://:443 { ... }` (and port ranges) with `@name { quic sni ...; remote_ip ... }`. Prometheus `/metrics` and `/metrics?format=json` export per-route `mode="udp"` and `mode="quic_passthrough"` counters automatically, and `SIGUSR1` reloads routes without dropping unchanged active sessions.
 
 For multi-backend Layer 4 routes (TCP or Unix upstreams), `proxy` also supports passive circuit-breaker cooldown and optional active connect health checks:
 
@@ -516,4 +575,4 @@ python3 tests/caddy_parity.py target/release/raddy
 
 ## Compatibility
 
-Raddy supports common Caddyfile directives including `respond`, `reverse_proxy`, `root`, `file_server`, `handle`, `handle_path`, `route`, `rewrite`, `try_files`, `header`, `handle_errors`, `rate_limit`, `waf`, `coraza_waf`, and `import`, as well as `tls://`, `tcp://`, and `layer4` blocks, and native Cloudflare and HostUp DNS-01 providers, but full Caddy parity is not guaranteed. Unsupported directives are rejected at configuration time. There is no Caddy admin API, plugin loading, HTTP/3, UDP proxying, `file_server browse`, internal or on-demand TLS, or ACME TLS-ALPN-01. WebSocket upgrades use HTTP/1.1; extended `CONNECT` over HTTP/2 (RFC 8441) is not supported. See the [detailed compatibility notes (Russian)](CONFIGURATION.ru.md#границы-совместимости).
+Raddy supports common Caddyfile directives including `respond`, `reverse_proxy`, `root`, `file_server`, `handle`, `handle_path`, `route`, `rewrite`, `try_files`, `header`, `handle_errors`, `rate_limit`, `waf`, `coraza_waf`, `tls internal`, and `import`, as well as `tls://`, `tcp://`, `udp://`, `quic://`, and `layer4` blocks, and native Cloudflare and HostUp DNS-01 providers, but full Caddy parity is not guaranteed. Unsupported directives are rejected at configuration time. There is no Caddy admin API, plugin loading, HTTP/3 termination (Layer 4 `quic://` SNI passthrough is supported), `file_server browse`, or ACME TLS-ALPN-01. WebSocket upgrades use HTTP/1.1; extended `CONNECT` over HTTP/2 (RFC 8441) is not supported. See the [detailed compatibility notes (Russian)](CONFIGURATION.ru.md#границы-совместимости).

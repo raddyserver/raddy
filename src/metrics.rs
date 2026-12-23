@@ -277,6 +277,16 @@ impl Drop for StreamRouteConnGuard<'_> {
     }
 }
 
+#[derive(Debug)]
+pub struct OwnedStreamRouteConnGuard(Arc<StreamRouteMetrics>);
+
+impl Drop for OwnedStreamRouteConnGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl StreamRouteMetrics {
     pub fn new(listener: String, sni: String, mode: String) -> Self {
         Self {
@@ -295,6 +305,12 @@ impl StreamRouteMetrics {
     pub fn track_active_conn(&self) -> StreamRouteConnGuard<'_> {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         StreamRouteConnGuard(self)
+    }
+
+    #[inline]
+    pub fn track_active_conn_owned(self: &Arc<Self>) -> OwnedStreamRouteConnGuard {
+        self.active_conns.fetch_add(1, Ordering::Relaxed);
+        OwnedStreamRouteConnGuard(Arc::clone(self))
     }
 }
 
@@ -333,10 +349,13 @@ pub struct Metrics {
     pub total_stream_conns: AtomicU64,
     pub total_stream_bytes_in: AtomicU64,
     pub total_stream_bytes_out: AtomicU64,
+    pub total_udp_sessions_dropped: AtomicU64,
     pub total_reloads_ok: AtomicU64,
     pub total_reloads_err: AtomicU64,
     pub core_down_decoy_responses: AtomicU64,
 
+    reload_in_progress: AtomicBool,
+    last_reload_error: RwLock<Option<String>>,
     active_sites: RwLock<Vec<Arc<SiteMetrics>>>,
     unmatched_site: Arc<SiteMetrics>,
     active_stream_routes: RwLock<Vec<Arc<StreamRouteMetrics>>>,
@@ -387,9 +406,12 @@ impl Metrics {
             total_stream_conns: AtomicU64::new(0),
             total_stream_bytes_in: AtomicU64::new(0),
             total_stream_bytes_out: AtomicU64::new(0),
+            total_udp_sessions_dropped: AtomicU64::new(0),
             total_reloads_ok: AtomicU64::new(0),
             total_reloads_err: AtomicU64::new(0),
             core_down_decoy_responses: AtomicU64::new(0),
+            reload_in_progress: AtomicBool::new(false),
+            last_reload_error: RwLock::new(None),
             active_sites: RwLock::new(Vec::new()),
             unmatched_site: Arc::new(SiteMetrics::new("_unmatched".to_owned(), false)),
             active_stream_routes: RwLock::new(Vec::new()),
@@ -576,14 +598,10 @@ impl Metrics {
 
     /// Commits the active generation's per-L4 stream route metrics list (pruning removed routes on `SIGUSR1`).
     pub fn set_active_stream_routes(&self, routes: Vec<Arc<StreamRouteMetrics>>) {
+        let mut seen_keys = std::collections::HashSet::with_capacity(routes.len());
         let mut deduped: Vec<Arc<StreamRouteMetrics>> = Vec::with_capacity(routes.len());
         for r in routes {
-            if !deduped.iter().any(|existing| {
-                Arc::ptr_eq(existing, &r)
-                    || (existing.listener == r.listener
-                        && existing.sni == r.sni
-                        && existing.mode == r.mode)
-            }) {
+            if seen_keys.insert((r.listener.clone(), r.sni.clone(), r.mode.clone())) {
                 deduped.push(r);
             }
         }
@@ -648,12 +666,39 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records a successful config reload and resets the time-since-reload counter.
+    /// Marks whether a `SIGUSR1` configuration reload is currently running.
+    #[inline]
+    pub fn set_reload_in_progress(&self, in_progress: bool) {
+        self.reload_in_progress
+            .store(in_progress, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_reload_in_progress(&self) -> bool {
+        self.reload_in_progress.load(Ordering::Acquire)
+    }
+
+    /// Records a successful config reload, clears any prior reload error, and resets time-since-reload.
     #[inline]
     pub fn record_reload_ok(&self) {
+        self.reload_in_progress.store(false, Ordering::Release);
+        *self
+            .last_reload_error
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.total_reloads_ok.fetch_add(1, Ordering::Relaxed);
         self.last_reload_offset_secs
             .store(self.started_at.elapsed().as_secs(), Ordering::Relaxed);
+    }
+
+    /// Records a rejected config reload and retains the human-readable rejection reason for `/metrics`.
+    pub fn record_reload_err(&self, message: impl Into<String>) {
+        self.reload_in_progress.store(false, Ordering::Release);
+        *self
+            .last_reload_error
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.into());
+        self.total_reloads_err.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Seconds elapsed since this metrics instance was created.
@@ -906,6 +951,14 @@ impl Metrics {
         );
         let _ = writeln!(out, "# TYPE raddy_stream_bytes_out_total counter");
         let _ = writeln!(out, "raddy_stream_bytes_out_total {stream_out}");
+
+        let udp_dropped = self.total_udp_sessions_dropped.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "# HELP raddy_udp_sessions_dropped_total Total Layer 4 UDP/QUIC sessions dropped due to max_sessions cap."
+        );
+        let _ = writeln!(out, "# TYPE raddy_udp_sessions_dropped_total counter");
+        let _ = writeln!(out, "raddy_udp_sessions_dropped_total {udp_dropped}");
 
         let _ = writeln!(
             out,
@@ -1453,10 +1506,18 @@ impl Metrics {
                 "connections": self.total_stream_conns.load(Ordering::Relaxed),
                 "bytes_in": self.total_stream_bytes_in.load(Ordering::Relaxed),
                 "bytes_out": self.total_stream_bytes_out.load(Ordering::Relaxed),
+                "udp_sessions_dropped": self.total_udp_sessions_dropped.load(Ordering::Relaxed),
             },
+            "udp_sessions_dropped_total": self.total_udp_sessions_dropped.load(Ordering::Relaxed),
             "reloads": {
                 "ok": self.total_reloads_ok.load(Ordering::Relaxed),
                 "error": self.total_reloads_err.load(Ordering::Relaxed),
+                "in_progress": self.is_reload_in_progress(),
+                "last_error": self
+                    .last_reload_error
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
             },
             "core_down_decoy_responses_total": self.core_down_decoy_responses.load(Ordering::Relaxed),
             "probe_masked_subnets": crate::probe_detector::ProbeDetector::global().masked_subnets_count(),

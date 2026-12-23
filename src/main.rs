@@ -123,8 +123,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static JEMALLOC_CONF: Option<&'static u8> =
     Some(&b"background_thread:true,narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0\0"[0]);
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     use tracing_subscriber::prelude::*;
 
     let (filter_layer, filter_handle) = reload::Layer::new(build_log_filter(None));
@@ -141,7 +140,18 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let cli = Cli::parse();
-    match run(cli, filter_handle).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(128)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("failed to initialize Tokio runtime: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(run(cli, filter_handle)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error:#}");
@@ -339,6 +349,7 @@ async fn run_server(
                     result = runtime.wait() => break result,
                     _ = reload.recv() => {
                         let mono_usec = raddy::runtime::monotonic_usec();
+                        raddy::metrics::global().set_reload_in_progress(true);
                         raddy::runtime::sd_notify(&format!("RELOADING=1\nMONOTONIC_USEC={mono_usec}"));
                         let result = async {
                             let mut new_config = Config::load(path).await?;
@@ -364,10 +375,9 @@ async fn run_server(
                                 tracing::info!(config = %path.display(), "configuration reloaded");
                             }
                             Err(error) => {
-                                raddy::metrics::global()
-                                    .total_reloads_err
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                tracing::warn!(config = %path.display(), error = %format_args!("{error:#}"), "reload rejected; keeping active configuration");
+                                let err_msg = format!("{error:#}");
+                                raddy::metrics::global().record_reload_err(err_msg.clone());
+                                tracing::warn!(config = %path.display(), error = %err_msg, "reload rejected; keeping active configuration");
                             }
                         }
                     }

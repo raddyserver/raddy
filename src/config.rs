@@ -773,9 +773,9 @@ pub struct Config {
     pub trusted_proxies_file: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_ip_headers: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_sites")]
     pub sites: Vec<SiteConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_streams")]
     pub streams: Vec<StreamConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub proxy_protocol_accept: BTreeMap<u16, ProxyAccept>,
@@ -793,13 +793,25 @@ pub(crate) struct ProxyTrust {
     pub direct_tls: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub const DEFAULT_UDP_IDLE_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_UDP_MAX_SESSIONS: usize = 4096;
+pub const MAX_UDP_MAX_SESSIONS: usize = 1_000_000;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamMode {
     #[default]
     Tcp,
     TlsPassthrough,
     TlsTerminate,
+    Udp,
+    QuicPassthrough,
+}
+
+impl StreamMode {
+    pub fn is_udp(&self) -> bool {
+        matches!(self, Self::Udp | Self::QuicPassthrough)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -837,6 +849,32 @@ pub struct StreamConfig {
     pub handshake_timeout_secs: u64,
     #[serde(default = "default_stream_handshake_limit")]
     pub max_handshake_bytes: usize,
+    #[serde(
+        default = "default_stream_max_sessions",
+        skip_serializing_if = "is_default_stream_max_sessions"
+    )]
+    pub max_sessions: usize,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+            mode: StreamMode::Tcp,
+            routes: Vec::new(),
+            certificates: Vec::new(),
+            tls_internal: false,
+            tls_on_demand: false,
+            tls_acme: false,
+            dns_provider: None,
+            tls_alpn: Vec::new(),
+            connect_timeout_secs: default_stream_connect_timeout(),
+            idle_timeout_secs: default_stream_idle_timeout(),
+            handshake_timeout_secs: default_stream_handshake_timeout(),
+            max_handshake_bytes: default_stream_handshake_limit(),
+            max_sessions: default_stream_max_sessions(),
+        }
+    }
 }
 
 impl StreamConfig {
@@ -1820,6 +1858,17 @@ impl Config {
                 *path = base_dir.join(&*path);
             }
         }
+        fn resolve_root_one(path: &mut PathBuf, base_dir: &Path) {
+            if !path.as_os_str().is_empty()
+                && !path.is_absolute()
+                && path.as_path() != Path::new(".")
+            {
+                let joined = base_dir.join(&*path);
+                if joined.exists() || !path.exists() {
+                    *path = joined;
+                }
+            }
+        }
         fn resolve_list(paths: &mut [PathBuf], base_dir: &Path) {
             for path in paths {
                 resolve_one(path, base_dir);
@@ -1850,12 +1899,18 @@ impl Config {
                             resolve_one(ca, base_dir);
                         }
                     }
+                    crate::routes::HttpAction::FileServer { root, .. } => {
+                        resolve_root_one(root, base_dir);
+                    }
                     _ => {}
                 }
             }
         }
         resolve_list(&mut self.trusted_proxies_file, base_dir);
         for site in &mut self.sites {
+            if let Some(root) = &mut site.root {
+                resolve_root_one(root, base_dir);
+            }
             if let Some(cert) = &mut site.certificate_file {
                 resolve_one(cert, base_dir);
             }
@@ -2465,6 +2520,9 @@ impl Config {
             if stream.routes.is_empty() {
                 bail!("streams[{index}].routes must not be empty");
             }
+            if !(1..=MAX_UDP_MAX_SESSIONS).contains(&stream.max_sessions) {
+                bail!("streams[{index}].max_sessions must be between 1 and {MAX_UDP_MAX_SESSIONS}");
+            }
             match stream.mode {
                 StreamMode::TlsTerminate => {
                     if stream.tls_on_demand && !stream.tls_internal {
@@ -2528,6 +2586,24 @@ impl Config {
                     {
                         bail!(
                             "streams[{index}] certificates, tls_internal, tls_acme, dns_provider, and tls_alpn are only valid for tls_terminate streams"
+                        );
+                    }
+                }
+                StreamMode::Udp | StreamMode::QuicPassthrough => {
+                    if stream.idle_timeout_secs == 0 {
+                        bail!(
+                            "streams[{index}] idle_timeout cannot be off or 0s on UDP and QUIC streams"
+                        );
+                    }
+                    if !stream.certificates.is_empty()
+                        || !stream.tls_alpn.is_empty()
+                        || stream.tls_internal
+                        || stream.tls_on_demand
+                        || stream.tls_acme
+                        || stream.dns_provider.is_some()
+                    {
+                        bail!(
+                            "streams[{index}] TLS termination options (certificates, tls_internal, tls_acme, dns_provider, tls_alpn) are not supported on UDP or QUIC streams"
                         );
                     }
                 }
@@ -2637,6 +2713,24 @@ impl Config {
                 if route.health_timeout_secs.is_some() && route.health_interval_secs.is_none() {
                     bail!("streams[{index}] route health_timeout requires health_interval");
                 }
+                if stream.mode.is_udp() {
+                    if route.proxy_protocol.is_some() {
+                        bail!(
+                            "streams[{index}].routes[{route_index}] proxy_protocol is not supported on UDP or QUIC streams"
+                        );
+                    }
+                    if route.health_interval_secs.is_some()
+                        || route.health_timeout_secs.is_some()
+                        || route.health_tls_sni.is_some()
+                        || route.health_http_path.is_some()
+                        || !route.health_expected_statuses.is_empty()
+                        || route.bridge_probe.enabled
+                    {
+                        bail!(
+                            "streams[{index}].routes[{route_index}] active health checks and bridge_probe are not supported on UDP or QUIC streams"
+                        );
+                    }
+                }
                 route
                     .compile_remote_ip()
                     .with_context(|| format!("invalid streams[{index}] route"))?;
@@ -2650,10 +2744,24 @@ impl Config {
                         }
                     }
                     (StreamMode::Tcp, Some(_)) => bail!("TCP route cannot use SNI"),
+                    (StreamMode::Udp, None | Some("*")) => {
+                        if !route.has_ip_filter() && std::mem::replace(&mut tcp_unconditional, true)
+                        {
+                            bail!(
+                                "UDP streams[{index}] can have at most one unconditional default route"
+                            );
+                        }
+                    }
+                    (StreamMode::Udp, Some(_)) => {
+                        bail!("UDP route cannot use SNI; use quic:// or type \"quic_passthrough\"")
+                    }
                     (StreamMode::TlsPassthrough, None) => {
                         bail!("TLS passthrough route requires sni; use \"*\" for fallback")
                     }
-                    (StreamMode::TlsPassthrough, Some(name)) => {
+                    (StreamMode::QuicPassthrough, None) => {
+                        bail!("QUIC passthrough route requires sni; use \"*\" for fallback")
+                    }
+                    (StreamMode::TlsPassthrough | StreamMode::QuicPassthrough, Some(name)) => {
                         validate_sni_pattern(name)?;
                         let normalized = name.trim_end_matches('.').to_ascii_lowercase();
                         if !route.has_ip_filter() && !unconditional_sni.insert(normalized.clone()) {
@@ -2674,7 +2782,11 @@ impl Config {
                     }
                 }
                 for upstream in &route.upstreams {
-                    validate_tcp_upstream(upstream)?;
+                    if stream.mode.is_udp() {
+                        validate_udp_upstream(upstream)?;
+                    } else {
+                        validate_tcp_upstream(upstream)?;
+                    }
                 }
                 route
                     .bridge_probe
@@ -2768,10 +2880,42 @@ impl Config {
             }
         }
         let mut streams: BTreeMap<u16, Vec<(SocketAddr, bool, bool, bool)>> = BTreeMap::new();
+        let mut udp_streams: BTreeMap<u16, Vec<(SocketAddr, bool, bool)>> = BTreeMap::new();
         let mut tls_stream_snis: BTreeMap<(SocketAddr, String), StreamMode> = BTreeMap::new();
         let needs_http = self.needs_http_listener();
         for (index, stream) in self.streams.iter().enumerate() {
             let port = stream.listen.port();
+            if stream.mode.is_udp() {
+                let port_udp = udp_streams.entry(port).or_default();
+                for &(prev_addr, prev_udp, prev_quic) in port_udp.iter() {
+                    if !ips_overlap(stream.listen.ip(), prev_addr.ip()) {
+                        continue;
+                    }
+                    if stream.listen != prev_addr {
+                        bail!(
+                            "UDP/QUIC stream blocks must use the same bind address to share UDP port {port}: {} != {}",
+                            stream.listen.ip(),
+                            prev_addr.ip()
+                        );
+                    }
+                    let same_mode = match stream.mode {
+                        StreamMode::Udp => prev_udp,
+                        StreamMode::QuicPassthrough => prev_quic,
+                        _ => false,
+                    };
+                    if same_mode {
+                        bail!(
+                            "streams[{index}] conflicts with another stream listener of the same mode on UDP port {port}"
+                        );
+                    }
+                }
+                port_udp.push((
+                    stream.listen,
+                    stream.mode == StreamMode::Udp,
+                    stream.mode == StreamMode::QuicPassthrough,
+                ));
+                continue;
+            }
             if needs_http
                 && port == self.http_addr.port()
                 && ips_overlap(stream.listen.ip(), self.http_addr.ip())
@@ -2846,6 +2990,7 @@ impl Config {
                     StreamMode::Tcp => prev_tcp,
                     StreamMode::TlsPassthrough => prev_passthrough,
                     StreamMode::TlsTerminate => prev_terminate,
+                    StreamMode::Udp | StreamMode::QuicPassthrough => unreachable!("handled above"),
                 };
                 if same_mode {
                     bail!(
@@ -2929,7 +3074,7 @@ impl Config {
                     || self
                         .streams
                         .iter()
-                        .any(|stream| stream.listen.port() == port);
+                        .any(|stream| !stream.mode.is_udp() && stream.listen.port() == port);
                 if !has_listener {
                     bail!("proxy_protocol_accept port {port} has no listener");
                 }
@@ -3245,8 +3390,405 @@ fn validate_unix_socket_path_for(path: &str, raw: &str, kind: &str) -> Result<()
     }
 }
 
+pub const MAX_PORT_RANGE_LEN: u16 = 1024;
+
+pub(crate) fn split_authority_host_port(authority: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..=close + 1];
+        let after = &rest[close + 1..];
+        let port_spec = after.strip_prefix(':')?;
+        Some((host, port_spec))
+    } else {
+        let (host, port_spec) = authority.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        Some((host, port_spec))
+    }
+}
+
+pub(crate) fn parse_port_or_range(port_spec: &str, context: &str) -> Result<(u16, u16)> {
+    if let Some((start_str, end_str)) = port_spec.split_once('-') {
+        if start_str.is_empty()
+            || end_str.is_empty()
+            || !start_str.bytes().all(|b| b.is_ascii_digit())
+            || !end_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            bail!(
+                "invalid port range {port_spec:?} in {context}; expected start-end with ports in 1..=65535"
+            );
+        }
+        let start: u16 = start_str.parse().with_context(|| {
+            format!("invalid start port in port range {port_spec:?} ({context})")
+        })?;
+        let end: u16 = end_str
+            .parse()
+            .with_context(|| format!("invalid end port in port range {port_spec:?} ({context})"))?;
+        if start == 0 || end == 0 {
+            bail!("port range {port_spec:?} in {context} must use ports in 1..=65535");
+        }
+        if start > end {
+            bail!(
+                "invalid port range {port_spec:?} in {context}; start port {start} must be <= end port {end}"
+            );
+        }
+        let count = u32::from(end) - u32::from(start) + 1;
+        if count > u32::from(MAX_PORT_RANGE_LEN) {
+            bail!(
+                "port range {port_spec:?} in {context} spans {count} ports, exceeding maximum of {MAX_PORT_RANGE_LEN}"
+            );
+        }
+        Ok((start, end))
+    } else {
+        if port_spec.is_empty() || !port_spec.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid port {port_spec:?} in {context}; expected port in 1..=65535");
+        }
+        let port: u16 = port_spec
+            .parse()
+            .with_context(|| format!("invalid port {port_spec:?} in {context}"))?;
+        if port == 0 {
+            bail!("port must be in 1..=65535 in {context}");
+        }
+        Ok((port, port))
+    }
+}
+
+pub(crate) fn parse_socket_addr_or_range(raw: &str) -> Result<(std::net::IpAddr, u16, u16)> {
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        return Ok((addr.ip(), addr.port(), addr.port()));
+    }
+    let (host, port_spec) = split_authority_host_port(raw)
+        .ok_or_else(|| anyhow!("invalid socket address or port range {raw:?}"))?;
+    let ip_str = if host.starts_with('[') && host.ends_with(']') {
+        &host[1..host.len() - 1]
+    } else {
+        if host.contains(':') {
+            bail!("IPv6 address must be enclosed in brackets in {raw:?}");
+        }
+        host
+    };
+    let ip: std::net::IpAddr = ip_str
+        .parse()
+        .with_context(|| format!("invalid IP address in {raw:?}"))?;
+    let (start, end) = parse_port_or_range(port_spec, &format!("listener {raw:?}"))?;
+    Ok((ip, start, end))
+}
+
+pub(crate) fn expand_http_upstream_spec(
+    raw: &str,
+    default_http_scheme: bool,
+) -> Result<Vec<String>> {
+    if parse_http_unix_upstream(raw).is_some() {
+        return Ok(vec![raw.to_owned()]);
+    }
+    if raw.starts_with("unix/")
+        || raw.starts_with("unix://")
+        || raw.starts_with("unix:")
+        || raw.starts_with("h2c+unix")
+    {
+        if default_http_scheme {
+            bail!("invalid Unix socket upstream {raw:?}");
+        }
+        return Ok(vec![raw.to_owned()]);
+    }
+    let (scheme, rest, had_scheme) = if let Some((s, r)) = raw.split_once("://") {
+        if !matches!(s, "http" | "https" | "h2c") {
+            return Ok(vec![raw.to_owned()]);
+        }
+        (s, r, true)
+    } else {
+        ("http", raw, false)
+    };
+    let (authority, suffix) = if let Some(stripped) = rest.strip_suffix('/')
+        && !stripped.contains(['/', '?', '#', '@'])
+    {
+        (stripped, "/")
+    } else if !rest.contains(['/', '?', '#', '@']) {
+        (rest, "")
+    } else {
+        return Ok(vec![if had_scheme || !default_http_scheme {
+            raw.to_owned()
+        } else {
+            format!("http://{raw}")
+        }]);
+    };
+    if let Some((host, port_spec)) = split_authority_host_port(authority)
+        && !host.is_empty()
+    {
+        if port_spec == "{port}" {
+            bail!(
+                "{{port}} upstream placeholder is only supported on Layer 4 stream routes, not HTTP reverse_proxy: {raw}"
+            );
+        }
+        if port_spec.contains('-') {
+            let (start, end) = parse_port_or_range(port_spec, &format!("HTTP upstream {raw:?}"))?;
+            let sample = format!("{scheme}://{host}:{start}{suffix}");
+            validate_http_upstreams(std::slice::from_ref(&sample))?;
+            let mut expanded = Vec::with_capacity(usize::from(end - start) + 1);
+            for port in start..=end {
+                expanded.push(format!("{scheme}://{host}:{port}{suffix}"));
+            }
+            return Ok(expanded);
+        }
+    } else if authority.contains("{port}") {
+        bail!(
+            "{{port}} upstream placeholder is only supported on Layer 4 stream routes, not HTTP reverse_proxy: {raw}"
+        );
+    }
+    if had_scheme || !default_http_scheme {
+        Ok(vec![raw.to_owned()])
+    } else {
+        Ok(vec![format!("http://{raw}")])
+    }
+}
+
+fn expand_http_upstreams_list(upstreams: &mut Vec<String>) -> Result<()> {
+    let needs_expansion = upstreams.iter().any(|u| {
+        parse_http_unix_upstream(u).is_none()
+            && !u.starts_with("unix")
+            && !u.starts_with("h2c+unix")
+            && (u.contains("{port}") || u.contains('-'))
+    });
+    if !needs_expansion {
+        return Ok(());
+    }
+    let old = std::mem::take(upstreams);
+    for entry in old {
+        upstreams.extend(expand_http_upstream_spec(&entry, false)?);
+    }
+    Ok(())
+}
+
+fn expand_http_routes_upstreams(routes: &mut [crate::routes::HttpRoute]) -> Result<()> {
+    for route in routes {
+        match &mut route.action {
+            crate::routes::HttpAction::ReverseProxy { upstreams, .. } => {
+                expand_http_upstreams_list(upstreams)?;
+            }
+            crate::routes::HttpAction::Handle { routes, .. }
+            | crate::routes::HttpAction::Route { routes } => {
+                expand_http_routes_upstreams(routes)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum TcpUpstreamPattern {
+    Fixed(String),
+    ListenPortPlaceholder { host: String },
+    Range { host: String, start: u16, end: u16 },
+}
+
+fn parse_tcp_upstream_pattern(raw: &str) -> Result<TcpUpstreamPattern> {
+    if parse_unix_socket_path(raw).is_some() || raw.starts_with("unix/") || raw.starts_with("unix:")
+    {
+        return Ok(TcpUpstreamPattern::Fixed(raw.to_owned()));
+    }
+    if let Some((host, port_spec)) = split_authority_host_port(raw)
+        && !host.is_empty()
+    {
+        if port_spec == "{port}" {
+            validate_tcp_upstream(&format!("{host}:1"))
+                .with_context(|| format!("invalid TCP upstream {raw:?}"))?;
+            return Ok(TcpUpstreamPattern::ListenPortPlaceholder {
+                host: host.to_owned(),
+            });
+        }
+        if port_spec.contains('-') {
+            let (start, end) = parse_port_or_range(port_spec, &format!("TCP upstream {raw:?}"))?;
+            validate_tcp_upstream(&format!("{host}:{start}"))
+                .with_context(|| format!("invalid TCP upstream {raw:?}"))?;
+            if start == end {
+                return Ok(TcpUpstreamPattern::Fixed(format!("{host}:{start}")));
+            }
+            return Ok(TcpUpstreamPattern::Range {
+                host: host.to_owned(),
+                start,
+                end,
+            });
+        }
+        return Ok(TcpUpstreamPattern::Fixed(raw.to_owned()));
+    }
+    if raw.contains("{port}") {
+        bail!("invalid {{port}} TCP upstream {raw:?}; expected host:{{port}}");
+    }
+    Ok(TcpUpstreamPattern::Fixed(raw.to_owned()))
+}
+
+pub(crate) fn expand_stream_with_port_range(
+    mut base: StreamConfig,
+    listen_ip: std::net::IpAddr,
+    listen_start: u16,
+    listen_end: u16,
+) -> Result<Vec<StreamConfig>> {
+    let listen_len = usize::from(listen_end.saturating_sub(listen_start)) + 1;
+    let mut route_patterns: Vec<Vec<(String, TcpUpstreamPattern)>> =
+        Vec::with_capacity(base.routes.len());
+    for route in &base.routes {
+        let mut pats = Vec::with_capacity(route.upstreams.len());
+        for raw in &route.upstreams {
+            let pat = parse_tcp_upstream_pattern(raw)?;
+            if listen_len > 1
+                && let TcpUpstreamPattern::Range { start, end, .. } = &pat
+            {
+                let up_len = usize::from(end - start) + 1;
+                if up_len != listen_len {
+                    bail!(
+                        "upstream port range {raw:?} ({up_len} ports) does not match listener port range {listen_start}-{listen_end} ({listen_len} ports); ranges must have equal length for 1-to-1 forwarding"
+                    );
+                }
+            }
+            pats.push((raw.clone(), pat));
+        }
+        route_patterns.push(pats);
+    }
+
+    if listen_len == 1 {
+        let listen_port = listen_start;
+        base.listen = SocketAddr::new(listen_ip, listen_port);
+        for (route, pats) in base.routes.iter_mut().zip(route_patterns) {
+            let mut expanded = Vec::new();
+            for (_raw, pat) in pats {
+                match pat {
+                    TcpUpstreamPattern::Fixed(u) => expanded.push(u),
+                    TcpUpstreamPattern::ListenPortPlaceholder { host } => {
+                        expanded.push(format!("{host}:{listen_port}"));
+                    }
+                    TcpUpstreamPattern::Range { host, start, end } => {
+                        expanded.reserve(usize::from(end - start) + 1);
+                        for p in start..=end {
+                            expanded.push(format!("{host}:{p}"));
+                        }
+                    }
+                }
+            }
+            route.upstreams = expanded;
+        }
+        return Ok(vec![base]);
+    }
+
+    let mut out = Vec::with_capacity(listen_len);
+    for offset in 0..listen_len {
+        let listen_port = listen_start + offset as u16;
+        let mut stream = base.clone();
+        stream.listen = SocketAddr::new(listen_ip, listen_port);
+        for (route, pats) in stream.routes.iter_mut().zip(&route_patterns) {
+            let mut expanded = Vec::with_capacity(pats.len());
+            for (_raw, pat) in pats {
+                match pat {
+                    TcpUpstreamPattern::Fixed(u) => expanded.push(u.clone()),
+                    TcpUpstreamPattern::ListenPortPlaceholder { host } => {
+                        expanded.push(format!("{host}:{listen_port}"));
+                    }
+                    TcpUpstreamPattern::Range { host, start, .. } => {
+                        expanded.push(format!("{host}:{}", start + offset as u16));
+                    }
+                }
+            }
+            route.upstreams = expanded;
+        }
+        out.push(stream);
+    }
+    Ok(out)
+}
+
+fn deserialize_sites<'de, D>(deserializer: D) -> std::result::Result<Vec<SiteConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut sites = Vec::<SiteConfig>::deserialize(deserializer)?;
+    for site in &mut sites {
+        expand_http_upstreams_list(&mut site.upstreams).map_err(serde::de::Error::custom)?;
+        expand_http_routes_upstreams(&mut site.routes).map_err(serde::de::Error::custom)?;
+        for err_route in &mut site.error_routes {
+            expand_http_routes_upstreams(&mut err_route.routes)
+                .map_err(serde::de::Error::custom)?;
+        }
+    }
+    Ok(sites)
+}
+
+fn deserialize_streams<'de, D>(deserializer: D) -> std::result::Result<Vec<StreamConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawStreamConfig {
+        listen: String,
+        #[serde(rename = "type", default)]
+        mode: StreamMode,
+        routes: Vec<StreamRouteConfig>,
+        #[serde(default)]
+        certificates: Vec<CertificateFilePair>,
+        #[serde(default, alias = "internal")]
+        tls_internal: bool,
+        #[serde(default, alias = "on_demand")]
+        tls_on_demand: bool,
+        #[serde(default, alias = "acme")]
+        tls_acme: bool,
+        #[serde(default)]
+        dns_provider: Option<DnsChallengeProvider>,
+        #[serde(default)]
+        tls_alpn: Vec<String>,
+        #[serde(default = "default_stream_connect_timeout")]
+        connect_timeout_secs: u64,
+        #[serde(default)]
+        idle_timeout_secs: Option<u64>,
+        #[serde(default = "default_stream_handshake_timeout")]
+        handshake_timeout_secs: u64,
+        #[serde(default = "default_stream_handshake_limit")]
+        max_handshake_bytes: usize,
+        #[serde(default = "default_stream_max_sessions")]
+        max_sessions: usize,
+    }
+
+    let raw_streams = Vec::<RawStreamConfig>::deserialize(deserializer)?;
+    let mut streams = Vec::with_capacity(raw_streams.len());
+    for raw in raw_streams {
+        let (ip, port_start, port_end) =
+            parse_socket_addr_or_range(&raw.listen).map_err(serde::de::Error::custom)?;
+        let idle_timeout_secs = raw.idle_timeout_secs.unwrap_or_else(|| {
+            if raw.mode.is_udp() {
+                DEFAULT_UDP_IDLE_TIMEOUT_SECS
+            } else {
+                default_stream_idle_timeout()
+            }
+        });
+        let base = StreamConfig {
+            listen: SocketAddr::new(ip, port_start),
+            mode: raw.mode,
+            routes: raw.routes,
+            certificates: raw.certificates,
+            tls_internal: raw.tls_internal,
+            tls_on_demand: raw.tls_on_demand,
+            tls_acme: raw.tls_acme,
+            dns_provider: raw.dns_provider,
+            tls_alpn: raw.tls_alpn,
+            connect_timeout_secs: raw.connect_timeout_secs,
+            idle_timeout_secs,
+            handshake_timeout_secs: raw.handshake_timeout_secs,
+            max_handshake_bytes: raw.max_handshake_bytes,
+            max_sessions: raw.max_sessions,
+        };
+        let expanded = expand_stream_with_port_range(base, ip, port_start, port_end)
+            .map_err(serde::de::Error::custom)?;
+        streams.extend(expanded);
+    }
+    Ok(streams)
+}
+
 pub(crate) fn validate_http_upstreams(upstreams: &[String]) -> Result<()> {
     for upstream in upstreams {
+        if upstream.ends_with(":{port}") || upstream.contains(":{port}/") {
+            bail!(
+                "{{port}} upstream placeholder is only supported on Layer 4 stream routes, not HTTP reverse_proxy: {upstream}"
+            );
+        }
         if let Some((_, path)) = parse_http_unix_upstream(upstream) {
             validate_unix_socket_path(path, upstream)?;
             continue;
@@ -3340,6 +3882,19 @@ fn validate_sni_pattern(pattern: &str) -> Result<()> {
         bail!("invalid SNI pattern {pattern:?}");
     }
     Ok(())
+}
+
+fn validate_udp_upstream(upstream: &str) -> Result<()> {
+    if parse_unix_socket_path(upstream).is_some()
+        || upstream.starts_with("unix/")
+        || upstream.starts_with("unix:")
+    {
+        bail!(
+            "Unix domain socket upstreams are not supported on UDP or QUIC streams: {upstream:?}"
+        );
+    }
+    validate_tcp_upstream(upstream)
+        .with_context(|| format!("invalid UDP/QUIC upstream {upstream:?}"))
 }
 
 fn validate_tcp_upstream(upstream: &str) -> Result<()> {
@@ -3501,6 +4056,12 @@ fn default_stream_handshake_timeout() -> u64 {
 fn default_stream_handshake_limit() -> usize {
     16384
 }
+fn default_stream_max_sessions() -> usize {
+    DEFAULT_UDP_MAX_SESSIONS
+}
+fn is_default_stream_max_sessions(value: &usize) -> bool {
+    *value == DEFAULT_UDP_MAX_SESSIONS
+}
 fn default_stream_max_fails() -> u32 {
     1
 }
@@ -3556,6 +4117,7 @@ mod tests {
             idle_timeout_secs: 300,
             handshake_timeout_secs: 10,
             max_handshake_bytes: 16384,
+            max_sessions: DEFAULT_UDP_MAX_SESSIONS,
         }
     }
 
@@ -4922,6 +5484,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: DEFAULT_UDP_MAX_SESSIONS,
         };
 
         // H-01 & M-01: JSON tls_terminate with omitted sni (None) and per-route tls_alpn validates
@@ -5065,6 +5628,7 @@ mod tests {
                     tls_on_demand: false,
                     tls_acme: false,
                     dns_provider: None,
+                    max_sessions: DEFAULT_UDP_MAX_SESSIONS,
                 }],
                 ..Default::default()
             };

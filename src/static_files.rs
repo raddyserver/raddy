@@ -3131,6 +3131,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         });
 
         let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();

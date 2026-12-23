@@ -1260,6 +1260,13 @@ impl CertificateStore {
         let canonical_dir = self.certificate_directory(&canonical);
         let mut candidates = vec![canonical_dir.clone()];
         for raw_hosts in legacy_host_lists {
+            let unpruned = unpruned_canonical_hosts(raw_hosts);
+            if unpruned != canonical {
+                let unpruned_dir = self.certificate_directory_exact(&unpruned);
+                if unpruned_dir != canonical_dir && !candidates.contains(&unpruned_dir) {
+                    candidates.push(unpruned_dir);
+                }
+            }
             let legacy_dir = self.legacy_certificate_directory(raw_hosts);
             if legacy_dir != canonical_dir && !candidates.contains(&legacy_dir) {
                 candidates.push(legacy_dir);
@@ -1312,6 +1319,10 @@ impl CertificateStore {
 
     fn certificate_directory(&self, hosts: &[String]) -> PathBuf {
         let canonical = canonical_hosts(hosts);
+        self.certificate_directory_exact(&canonical)
+    }
+
+    fn certificate_directory_exact(&self, canonical: &[String]) -> PathBuf {
         let raw_name = canonical
             .first()
             .map(|host| host.replace('*', "_wildcard_"))
@@ -2728,11 +2739,32 @@ fn next_retry_backoff(current: Duration) -> Duration {
     (current * 2).min(MAX_RETRY_BACKOFF)
 }
 
-fn canonical_hosts(hosts: &[String]) -> Vec<String> {
+fn unpruned_canonical_hosts(hosts: &[String]) -> Vec<String> {
     let mut normalized: Vec<String> = hosts.iter().map(|host| normalize_host(host)).collect();
     normalized.sort();
     normalized.dedup();
     normalized
+}
+
+fn canonical_hosts(hosts: &[String]) -> Vec<String> {
+    let normalized = unpruned_canonical_hosts(hosts);
+    let wildcards: Vec<String> = normalized
+        .iter()
+        .filter(|host| host.starts_with("*."))
+        .cloned()
+        .collect();
+    if wildcards.is_empty() {
+        return normalized;
+    }
+    normalized
+        .into_iter()
+        .filter(|host| {
+            host.starts_with("*.")
+                || !wildcards
+                    .iter()
+                    .any(|wildcard| dns_pattern_matches(wildcard, host))
+        })
+        .collect()
 }
 
 async fn create_secret_dir_all(base: &Path, path: &Path) -> Result<()> {
@@ -4643,6 +4675,146 @@ mod tests {
         assert_eq!(&echo, b"pong");
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acme_wildcard_redundant_subdomain_deduplication_cache_reuse_and_san_coverage() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1. Single-label subdomains covered by `*.eu4.flow.gripe` are pruned from ACME order hosts,
+        // while apex `eu4.flow.gripe` and multi-label `a.b.eu4.flow.gripe` remain intact!
+        assert_eq!(
+            canonical_hosts(&[
+                "*.eu4.flow.gripe".to_owned(),
+                "test.eu4.flow.gripe".to_owned(),
+                "API.EU4.FLOW.GRIPE.".to_owned(),
+            ]),
+            vec!["*.eu4.flow.gripe".to_owned()]
+        );
+        assert_eq!(
+            canonical_hosts(&[
+                "test.eu4.flow.gripe".to_owned(),
+                "*.eu4.flow.gripe".to_owned(),
+                "eu4.flow.gripe".to_owned(),
+                "a.b.eu4.flow.gripe".to_owned(),
+            ]),
+            vec![
+                "*.eu4.flow.gripe".to_owned(),
+                "a.b.eu4.flow.gripe".to_owned(),
+                "eu4.flow.gripe".to_owned(),
+            ]
+        );
+        // Nested wildcards (`*.eu4.flow.gripe` + `*.sub.eu4.flow.gripe`) preserve both wildcards
+        // while pruning single-label children of each.
+        assert_eq!(
+            canonical_hosts(&[
+                "*.eu4.flow.gripe".to_owned(),
+                "*.sub.eu4.flow.gripe".to_owned(),
+                "x.sub.eu4.flow.gripe".to_owned(),
+                "sub.eu4.flow.gripe".to_owned(),
+            ]),
+            vec![
+                "*.eu4.flow.gripe".to_owned(),
+                "*.sub.eu4.flow.gripe".to_owned(),
+            ]
+        );
+
+        // 2. Config::validate() still requires DNS-01 whenever the host list includes a wildcard.
+        let missing_dns = crate::caddyfile::parse(
+            "https://*.eu4.flow.gripe:9443, https://test.eu4.flow.gripe:9443 {\n    respond ok\n}",
+        );
+        assert!(
+            missing_dns.is_err(),
+            "wildcard + redundant subdomain without DNS-01 provider must still fail validation"
+        );
+
+        // 3. Cached `["*.eu4.flow.gripe"]` certificate on disk is reused by a site listing
+        // `["*.eu4.flow.gripe", "test.eu4.flow.gripe"]`, SAN verification passes, and
+        // `ListenerCertificates` resolves SNI `test.eu4.flow.gripe` & `other.eu4.flow.gripe`!
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-wildcard-dedup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cf_token = "0123456789abcdef0123456789abcdef01234567";
+        let mut cfg = crate::caddyfile::parse(&format!(
+            "{{\n    cloudflare {cf_token}\n}}\n\
+             https://*.eu4.flow.gripe:19443, https://test.eu4.flow.gripe:19443 {{\n\
+                 respond \"ok\"\n\
+             }}\n\
+             *.eu4.flow.gripe {{\n\
+                 respond \"main\"\n\
+             }}"
+        ))
+        .unwrap();
+        cfg.data_dir = dir.join("data");
+        cfg.validate().unwrap();
+
+        let store = CertificateStore::new(Arc::new(cfg), None);
+        let wild_only_dir = store.certificate_directory(&["*.eu4.flow.gripe".to_owned()]);
+        let combined_dir = store.certificate_directory(&[
+            "*.eu4.flow.gripe".to_owned(),
+            "test.eu4.flow.gripe".to_owned(),
+        ]);
+        assert_eq!(
+            wild_only_dir, combined_dir,
+            "wildcard + redundant subdomain must map to the exact same cache directory as wildcard alone"
+        );
+
+        let (cert_pem, key_pem, _exp) = self_signed_with_days(&["*.eu4.flow.gripe"], 75);
+        let parsed_wild = parse_certified_key(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+        validate_and_inspect_certificate(
+            &parsed_wild,
+            &[
+                "*.eu4.flow.gripe".to_owned(),
+                "test.eu4.flow.gripe".to_owned(),
+            ],
+        )
+        .expect("wildcard SAN cert must cover [*.eu4.flow.gripe, test.eu4.flow.gripe]");
+
+        std::fs::create_dir_all(&wild_only_dir).unwrap();
+        std::fs::write(
+            wild_only_dir.join("bundle.pem"),
+            format!("{cert_pem}\n{key_pem}"),
+        )
+        .unwrap();
+
+        // `provision` succeeds completely offline by reusing the cached `*.eu4.flow.gripe` bundle
+        // for BOTH `sites[0]` (`*.eu4.flow.gripe, test.eu4.flow.gripe`) and `sites[1]` (`*.eu4.flow.gripe`)!
+        store.provision(None).await.unwrap();
+        assert!(!store.any_automatic_cert_needs_renewal());
+
+        let listener_19443 = store.listener_certificates("0.0.0.0:19443".parse().unwrap());
+        assert_eq!(
+            listener_19443.resolve_index(Some("test.eu4.flow.gripe")),
+            Some(0)
+        );
+        assert_eq!(
+            listener_19443.resolve_index(Some("other.eu4.flow.gripe")),
+            Some(0)
+        );
+        assert_eq!(listener_19443.resolve_index(Some("eu4.flow.gripe")), None);
+
+        let site0_certs = read_lock(&store.certificates[0]).clone().unwrap();
+        assert!(
+            site0_certs
+                .resolve(Some("test.eu4.flow.gripe"), Some("test.eu4.flow.gripe"))
+                .is_some()
+        );
+        assert!(
+            site0_certs
+                .resolve(Some("other.eu4.flow.gripe"), Some("*.eu4.flow.gripe"))
+                .is_some()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

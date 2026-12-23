@@ -833,6 +833,7 @@ fn intermediate_ca_params(
     let effective_secs = (max_end_unix - now_unix).max(60) as u64;
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.use_authority_key_identifier_extension = true;
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.not_before = (now - Duration::from_secs(CLOCK_SKEW_BACKDATE_SECS)).into();
     params.not_after = (now + Duration::from_secs(effective_secs)).into();
@@ -893,6 +894,15 @@ fn verify_cert_matches_key_and_issuer(
             .map_err(|e| anyhow!("invalid parent CA X.509 certificate: {e}"))?;
         if cert.issuer() != parent.subject() {
             bail!("intermediate CA issuer DN does not match root CA subject DN");
+        }
+        let has_aki = cert.extensions().iter().any(|ext| {
+            matches!(
+                ext.parsed_extension(),
+                x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(_)
+            )
+        });
+        if !has_aki {
+            bail!("intermediate CA lacks RFC 5280 AuthorityKeyIdentifier extension");
         }
         let pubkey = ring::signature::UnparsedPublicKey::new(
             &ring::signature::ECDSA_P256_SHA256_ASN1,
@@ -1114,6 +1124,7 @@ fn mint_leaf_certified_key(
 
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     params.is_ca = IsCa::ExplicitNoCa;
+    params.use_authority_key_identifier_extension = true;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.not_before = (now - Duration::from_secs(CLOCK_SKEW_BACKDATE_SECS)).into();
@@ -1400,20 +1411,56 @@ mod tests {
         let mut saw_wild = false;
         let mut saw_v4 = false;
         let mut saw_v6 = false;
+        let mut leaf_aki = None;
         for ext in parsed_leaf.extensions() {
-            if let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() {
-                for gn in &san.general_names {
-                    match gn {
-                        GeneralName::DNSName(d) if *d == "example.local" => saw_dns = true,
-                        GeneralName::DNSName(d) if *d == "*.example.local" => saw_wild = true,
-                        GeneralName::IPAddress(b) if *b == [127, 0, 0, 1] => saw_v4 = true,
-                        GeneralName::IPAddress(b) if b.len() == 16 && b[15] == 1 => saw_v6 = true,
-                        _ => {}
+            match ext.parsed_extension() {
+                ParsedExtension::SubjectAlternativeName(san) => {
+                    for gn in &san.general_names {
+                        match gn {
+                            GeneralName::DNSName(d) if *d == "example.local" => saw_dns = true,
+                            GeneralName::DNSName(d) if *d == "*.example.local" => saw_wild = true,
+                            GeneralName::IPAddress(b) if *b == [127, 0, 0, 1] => saw_v4 = true,
+                            GeneralName::IPAddress(b) if b.len() == 16 && b[15] == 1 => {
+                                saw_v6 = true
+                            }
+                            _ => {}
+                        }
                     }
                 }
+                ParsedExtension::AuthorityKeyIdentifier(aki) => {
+                    leaf_aki = aki.key_identifier.as_ref().map(|id| id.0.to_vec());
+                }
+                _ => {}
             }
         }
         assert!(saw_dns && saw_wild && saw_v4 && saw_v6);
+        let (_, parsed_inter) = x509_parser::parse_x509_certificate(leaf.cert[1].as_ref()).unwrap();
+        let inter_ski =
+            parsed_inter
+                .extensions()
+                .iter()
+                .find_map(|ext| match ext.parsed_extension() {
+                    ParsedExtension::SubjectKeyIdentifier(ski) => Some(ski.0.to_vec()),
+                    _ => None,
+                });
+        let inter_aki =
+            parsed_inter
+                .extensions()
+                .iter()
+                .find_map(|ext| match ext.parsed_extension() {
+                    ParsedExtension::AuthorityKeyIdentifier(aki) => {
+                        aki.key_identifier.as_ref().map(|id| id.0.to_vec())
+                    }
+                    _ => None,
+                });
+        assert!(
+            leaf_aki.is_some() && leaf_aki == inter_ski,
+            "leaf AKI must match intermediate SKI for RFC 5280 / X509_STRICT compliance"
+        );
+        assert!(
+            inter_aki.is_some(),
+            "intermediate CA must carry RFC 5280 AuthorityKeyIdentifier"
+        );
 
         // Reloading from the same directory preserves both Root CA and Intermediate CA.
         let pki2 = LocalPki::load_or_init_sync(dir.clone()).unwrap();

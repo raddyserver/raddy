@@ -4089,3 +4089,566 @@ https://web.example.test:18443 {{
     .unwrap();
     assert!(uncovered_mixed.validate().is_err());
 }
+
+#[test]
+fn upstream_and_listener_port_ranges_caddyfile_and_json() {
+    use crate::config::{Config, StreamMode};
+    use crate::routes::HttpAction;
+
+    // 1. Feature A: HTTP upstream port-range expansion across schemes, IPv4, IPv6, domains,
+    // `transport http { versions h2c }`, `to` / `upstream`, single-port range `N-N`,
+    // hyphenated hostnames without ranges, and Unix sockets containing hyphens.
+    let http_cfg = parse(
+        r#"
+http://a.example.test {
+    reverse_proxy http://127.0.0.1:10000-10003 https://[::1]:10010-10011 h2c://my-app-1.local:10020-10021
+}
+
+http://b.example.test {
+    handle /bare/* {
+        reverse_proxy 127.0.0.1:11000-11002 [::1]:11010-11011 backend-pool.internal:11020-11020 {
+            to unix//dev/shm/xray-1.sock my-hyphen-host.internal:8080
+        }
+    }
+    handle /h2c/* {
+        reverse_proxy 127.0.0.1:12000-12002 {
+            transport http {
+                versions h2c
+            }
+        }
+    }
+}
+"#,
+    )
+    .expect("HTTP port-range Caddyfile should parse and validate");
+
+    assert_eq!(
+        http_cfg.sites[0].upstreams,
+        vec![
+            "http://127.0.0.1:10000",
+            "http://127.0.0.1:10001",
+            "http://127.0.0.1:10002",
+            "http://127.0.0.1:10003",
+            "https://[::1]:10010",
+            "https://[::1]:10011",
+            "h2c://my-app-1.local:10020",
+            "h2c://my-app-1.local:10021",
+        ]
+    );
+
+    let HttpAction::Handle {
+        routes: ref bare_inner,
+        ..
+    } = http_cfg.sites[1].routes[0].action
+    else {
+        panic!("expected handle route 0");
+    };
+    let HttpAction::ReverseProxy {
+        upstreams: ref bare_ups,
+        ..
+    } = bare_inner[0].action
+    else {
+        panic!("expected reverse_proxy in /bare/*");
+    };
+    assert_eq!(
+        bare_ups,
+        &vec![
+            "http://127.0.0.1:11000".to_owned(),
+            "http://127.0.0.1:11001".to_owned(),
+            "http://127.0.0.1:11002".to_owned(),
+            "http://[::1]:11010".to_owned(),
+            "http://[::1]:11011".to_owned(),
+            "http://backend-pool.internal:11020".to_owned(),
+            "unix//dev/shm/xray-1.sock".to_owned(),
+            "http://my-hyphen-host.internal:8080".to_owned(),
+        ]
+    );
+
+    let HttpAction::Handle {
+        routes: ref h2c_inner,
+        ..
+    } = http_cfg.sites[1].routes[1].action
+    else {
+        panic!("expected handle route 1");
+    };
+    let HttpAction::ReverseProxy {
+        upstreams: ref h2c_ups,
+        ..
+    } = h2c_inner[0].action
+    else {
+        panic!("expected reverse_proxy in /h2c/*");
+    };
+    assert_eq!(
+        h2c_ups,
+        &vec![
+            "h2c://127.0.0.1:12000".to_owned(),
+            "h2c://127.0.0.1:12001".to_owned(),
+            "h2c://127.0.0.1:12002".to_owned(),
+        ]
+    );
+
+    // Max 1024-port upstream range is accepted (`10001-11024` == 1024 ports).
+    let max_ok = parse("http://max.example.test {\n    reverse_proxy 127.0.0.1:10001-11024\n}")
+        .expect("1024-port range must succeed");
+    assert_eq!(max_ok.sites[0].upstreams.len(), 1024);
+
+    // 2. Feature A + Feature B: Layer 4 single-port LB expansion + 1-to-1 listener port ranges
+    // (`tcp://`, `tls://`, `layer4`, `bind`, offset ranges, multi-range LB, `{port}`, all-to-one,
+    // and overlapping SNI merging across overlapping TLS port ranges).
+    let l4_cfg = parse(
+        r#"
+{
+    layer4 {
+        127.0.0.1:26000-26002 {
+            route {
+                proxy 127.0.0.1:36000-36002
+            }
+        }
+    }
+}
+
+# Single-port listener with upstream range -> 4 LB upstreams + `{port}` on single-port listener
+tcp://127.0.0.1:20000 {
+    proxy 127.0.0.1:30000-30003
+}
+
+tcp://127.0.0.1:20001 {
+    proxy 127.0.0.1:{port}
+}
+
+# 1-to-1 listener range with `bind`, offset multi-backend ranges, `{port}`, and fixed Unix fallback
+tcp://:21000-21002 {
+    bind 127.0.0.1
+    proxy 10.0.0.1:31000-31002 10.0.0.2:41000-41002 unix//dev/shm/xray-fallback-1.sock
+}
+
+# IPv6 `{port}` 1-to-1 listener range
+tcp://[::1]:22000-22002 {
+    proxy [::1]:{port}
+}
+
+# Overlapping TLS SNI port ranges merge cleanly on shared ports 23001..=23002!
+tls://a.example.test:23000-23002 {
+    proxy backend-a.local:33000-33002
+}
+
+tls://b.example.test:23001-23003 {
+    proxy backend-b.local:{port}
+}
+"#,
+    )
+    .expect("L4 port-range Caddyfile should parse and validate");
+
+    let find_stream = |addr: &str, mode: StreamMode| {
+        let sock: std::net::SocketAddr = addr.parse().unwrap();
+        l4_cfg
+            .streams
+            .iter()
+            .find(|s| s.listen == sock && s.mode == mode)
+            .unwrap_or_else(|| panic!("missing stream {addr} {mode:?}"))
+    };
+
+    assert_eq!(
+        find_stream("127.0.0.1:20000", StreamMode::Tcp).routes[0].upstreams,
+        vec![
+            "127.0.0.1:30000",
+            "127.0.0.1:30001",
+            "127.0.0.1:30002",
+            "127.0.0.1:30003"
+        ]
+    );
+    assert_eq!(
+        find_stream("127.0.0.1:20001", StreamMode::Tcp).routes[0].upstreams,
+        vec!["127.0.0.1:20001"]
+    );
+
+    for i in 0..3u16 {
+        assert_eq!(
+            find_stream(&format!("127.0.0.1:{}", 26000 + i), StreamMode::Tcp).routes[0].upstreams,
+            vec![format!("127.0.0.1:{}", 36000 + i)]
+        );
+        assert_eq!(
+            find_stream(&format!("127.0.0.1:{}", 21000 + i), StreamMode::Tcp).routes[0].upstreams,
+            vec![
+                format!("10.0.0.1:{}", 31000 + i),
+                format!("10.0.0.2:{}", 41000 + i),
+                "unix//dev/shm/xray-fallback-1.sock".to_owned(),
+            ]
+        );
+        assert_eq!(
+            find_stream(&format!("[::1]:{}", 22000 + i), StreamMode::Tcp).routes[0].upstreams,
+            vec![format!("[::1]:{}", 22000 + i)]
+        );
+    }
+
+    // Port 23000 has only `a`; ports 23001 & 23002 merged `a` + `b`; port 23003 has only `b`.
+    assert_eq!(
+        find_stream("0.0.0.0:23000", StreamMode::TlsPassthrough)
+            .routes
+            .len(),
+        1
+    );
+    let merged_23002 = find_stream("0.0.0.0:23002", StreamMode::TlsPassthrough);
+    assert_eq!(merged_23002.routes.len(), 2);
+    assert_eq!(
+        merged_23002.routes[0].sni.as_deref(),
+        Some("a.example.test")
+    );
+    assert_eq!(
+        merged_23002.routes[0].upstreams,
+        vec!["backend-a.local:33002"]
+    );
+    assert_eq!(
+        merged_23002.routes[1].sni.as_deref(),
+        Some("b.example.test")
+    );
+    assert_eq!(
+        merged_23002.routes[1].upstreams,
+        vec!["backend-b.local:23002"]
+    );
+    assert_eq!(
+        find_stream("0.0.0.0:23003", StreamMode::TlsPassthrough).routes[0].upstreams,
+        vec!["backend-b.local:23003"]
+    );
+
+    // 3. JSON deserialization parity: `sites[].upstreams`, nested route `upstreams`, and
+    // `streams[].listen` ranges (`0.0.0.0:start-end`, `[::]:start-end`) + roundtrip!
+    let json_cfg: Config = serde_json::from_str(
+        r#"{
+            "http_addr": "127.0.0.1:18080",
+            "sites": [
+                {
+                    "hosts": ["json-site.example.test"],
+                    "tls": false,
+                    "upstreams": ["http://127.0.0.1:14000-14002", "127.0.0.1:14010-14011", "[::1]:14020-14021", "h2c://app-1.local:14030-14031"]
+                },
+                {
+                    "hosts": ["json-route.example.test"],
+                    "tls": false,
+                    "routes": [{
+                        "matcher": {"paths": ["/api/*"]},
+                        "type": "reverse_proxy",
+                        "upstreams": ["https://backend-1.local:15000-15001"]
+                    }]
+                }
+            ],
+            "streams": [
+                {
+                    "listen": "0.0.0.0:24000-24002",
+                    "type": "tcp",
+                    "routes": [{"upstreams": ["127.0.0.1:34000-34002"]}]
+                },
+                {
+                    "listen": "[::]:25000-25001",
+                    "type": "tls_passthrough",
+                    "routes": [{"sni": "v6.example.test", "upstreams": ["[::1]:{port}"]}]
+                }
+            ]
+        }"#,
+    )
+    .expect("JSON port-range config should deserialize");
+    json_cfg
+        .validate()
+        .expect("JSON port-range config should validate");
+    assert_eq!(json_cfg.sites[0].upstreams.len(), 9);
+    assert_eq!(json_cfg.sites[0].upstreams[3], "http://127.0.0.1:14010");
+    assert_eq!(json_cfg.sites[0].upstreams[5], "http://[::1]:14020");
+    assert_eq!(json_cfg.sites[0].upstreams[7], "h2c://app-1.local:14030");
+    assert_eq!(json_cfg.streams.len(), 5);
+    assert_eq!(
+        json_cfg.streams[2].listen,
+        "0.0.0.0:24002".parse::<std::net::SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        json_cfg.streams[2].routes[0].upstreams,
+        vec!["127.0.0.1:34002"]
+    );
+    assert_eq!(
+        json_cfg.streams[4].listen,
+        "[::]:25001".parse::<std::net::SocketAddr>().unwrap()
+    );
+    assert_eq!(json_cfg.streams[4].routes[0].upstreams, vec!["[::1]:25001"]);
+
+    let serialized = serde_json::to_string(&json_cfg).unwrap();
+    let roundtrip: Config = serde_json::from_str(&serialized).unwrap();
+    roundtrip.validate().unwrap();
+    assert_eq!(roundtrip.streams.len(), 5);
+
+    // 4. Negative checks: >1024 cap, start > end, port 0, `{port}` in HTTP reverse_proxy,
+    // mismatched listener vs upstream range length, and overlapping TCP listener ranges.
+    for bad_caddyfile in [
+        "http://bad.test {\n    reverse_proxy 127.0.0.1:0-10\n}",
+        "http://bad.test {\n    reverse_proxy 127.0.0.1:10005-10000\n}",
+        "http://bad.test {\n    reverse_proxy 127.0.0.1:10000-11024\n}", // 1025 ports > 1024
+        "http://bad.test {\n    reverse_proxy 127.0.0.1:{port}\n}",
+        "http://bad.test {\n    reverse_proxy http://127.0.0.1:{port}\n}",
+        "tcp://:0-5 {\n    proxy 127.0.0.1:9000\n}",
+        "tcp://:10005-10000 {\n    proxy 127.0.0.1:9000\n}",
+        "tcp://:10000-11024 {\n    proxy 127.0.0.1:9000\n}", // 1025 ports > 1024
+        "tcp://:10000-10009 {\n    proxy 127.0.0.1:20000-20008\n}", // 10 != 9 mismatch
+        "tcp://:10000-10005 {\n    proxy 127.0.0.1:20000-20005\n}\ntcp://:10005-10009 {\n    proxy 127.0.0.1:30005-30009\n}", // overlap on 10005
+    ] {
+        assert!(
+            parse(bad_caddyfile).is_err(),
+            "expected error for:\n{bad_caddyfile}"
+        );
+    }
+
+    // JSON overlapping TCP ranges and mismatched range length also fail cleanly.
+    assert!(
+        serde_json::from_str::<Config>(
+            r#"{"streams":[{"listen":"127.0.0.1:10000-10009","type":"tcp","routes":[{"upstreams":["127.0.0.1:20000-20008"]}]}]}"#
+        )
+        .is_err()
+    );
+    let overlap_json: Config = serde_json::from_str(
+        r#"{
+            "streams": [
+                {"listen": "127.0.0.1:10000-10005", "type": "tcp", "routes": [{"upstreams": ["127.0.0.1:9000"]}]},
+                {"listen": "127.0.0.1:10005-10009", "type": "tcp", "routes": [{"upstreams": ["127.0.0.1:9001"]}]}
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert!(overlap_json.validate().is_err());
+}
+
+#[test]
+fn udp_and_quic_passthrough_caddyfile_layer4_json_and_validation() {
+    use crate::config::{
+        Config, DEFAULT_UDP_IDLE_TIMEOUT_SECS, DEFAULT_UDP_MAX_SESSIONS, StreamLbPolicy, StreamMode,
+    };
+
+    // 1. Coexistence of HTTPS :443, tls://:443, tcp://:443, HTTP :80, udp://:80,
+    // multiple quic:// SNI blocks on UDP :443, AND udp://:443 fallback + Hysteria2 port hopping
+    // + 1-to-1 UDP/QUIC port ranges + layer4 udp/:... with @quic matcher!
+    let cfg = parse(
+        r#"
+{
+    http_addr 0.0.0.0:80
+    https_addr 0.0.0.0:443
+    layer4 {
+        udp/:5443 {
+            idle_timeout 45s
+            max_sessions 2048
+            @hy2 {
+                quic {
+                    sni hy2-l4.example.test *.wild-l4.example.test
+                }
+                remote_ip 10.0.0.0/8
+            }
+            @quic_any quic
+            route @hy2 {
+                proxy 127.0.0.1:15443
+            }
+            route @quic_any {
+                proxy 127.0.0.1:15444
+            }
+            route {
+                proxy 127.0.0.1:15445
+            }
+        }
+        udp://127.0.0.1:28000-28002 {
+            route {
+                proxy 127.0.0.1:38000-38002
+            }
+        }
+    }
+}
+
+web.example.test {
+    tls internal
+    respond "https-443"
+}
+
+tls://reality.example.test:443 {
+    proxy 127.0.0.1:10443
+}
+
+tcp://:443 {
+    proxy 127.0.0.1:10444
+}
+
+quic://hy2.example.test:443 {
+    max_sessions 8192
+    handle remote_ip 192.168.0.0/16 {
+        proxy 127.0.0.1:20441
+    }
+    proxy {
+        to 127.0.0.1:20442 127.0.0.1:20443
+        lb_policy ip_hash
+        fail_duration 15s
+        max_fails 2
+    }
+}
+
+quic://*.edge.example.test:443 {
+    proxy 127.0.0.1:20444
+}
+
+quic://*:443 {
+    proxy 127.0.0.1:20445
+}
+
+udp://:443 {
+    proxy 127.0.0.1:51820
+}
+
+udp://:80 {
+    proxy 127.0.0.1:10053
+}
+
+# Hysteria2 all-to-one port hopping range
+udp://:29000-29004 {
+    idle_timeout 90s
+    proxy 127.0.0.1:10010
+}
+
+# 1-to-1 QUIC range with {port} and bind
+quic://hop.example.test:29100-29102 {
+    bind 127.0.0.1
+    proxy 127.0.0.1:{port}
+}
+"#,
+    )
+    .expect("valid UDP + QUIC Raddyfile should parse and validate");
+
+    let find_stream = |addr: &str, mode: StreamMode| {
+        let sa: std::net::SocketAddr = addr.parse().unwrap();
+        cfg.streams
+            .iter()
+            .find(|s| s.listen == sa && s.mode == mode)
+            .unwrap_or_else(|| panic!("missing stream {addr} ({mode:?})"))
+    };
+
+    let quic_443 = find_stream("0.0.0.0:443", StreamMode::QuicPassthrough);
+    assert_eq!(quic_443.idle_timeout_secs, DEFAULT_UDP_IDLE_TIMEOUT_SECS);
+    assert_eq!(quic_443.max_sessions, 8192);
+    assert_eq!(quic_443.routes.len(), 4);
+    assert_eq!(quic_443.routes[0].sni.as_deref(), Some("hy2.example.test"));
+    assert!(quic_443.routes[0].has_ip_filter());
+    assert_eq!(quic_443.routes[1].lb_policy, StreamLbPolicy::IpHash);
+    assert_eq!(quic_443.routes[1].fail_duration_secs, Some(15));
+    assert_eq!(quic_443.routes[1].max_fails, 2);
+    assert_eq!(
+        quic_443.routes[2].sni.as_deref(),
+        Some("*.edge.example.test")
+    );
+    assert_eq!(quic_443.routes[3].sni.as_deref(), Some("*"));
+
+    let udp_443 = find_stream("0.0.0.0:443", StreamMode::Udp);
+    assert_eq!(udp_443.idle_timeout_secs, DEFAULT_UDP_IDLE_TIMEOUT_SECS);
+    assert_eq!(udp_443.max_sessions, DEFAULT_UDP_MAX_SESSIONS);
+    assert_eq!(udp_443.routes[0].upstreams, vec!["127.0.0.1:51820"]);
+
+    let l4_quic = find_stream("0.0.0.0:5443", StreamMode::QuicPassthrough);
+    assert_eq!(l4_quic.idle_timeout_secs, 45);
+    assert_eq!(l4_quic.max_sessions, 2048);
+    assert_eq!(l4_quic.routes.len(), 3);
+    let l4_udp_fb = find_stream("0.0.0.0:5443", StreamMode::Udp);
+    assert_eq!(l4_udp_fb.idle_timeout_secs, 45);
+    assert_eq!(l4_udp_fb.max_sessions, 2048);
+    assert_eq!(l4_udp_fb.routes[0].upstreams, vec!["127.0.0.1:15445"]);
+
+    for i in 0..5u16 {
+        let hop = find_stream(&format!("0.0.0.0:{}", 29000 + i), StreamMode::Udp);
+        assert_eq!(hop.idle_timeout_secs, 90);
+        assert_eq!(hop.routes[0].upstreams, vec!["127.0.0.1:10010"]);
+    }
+    for i in 0..3u16 {
+        let qhop = find_stream(
+            &format!("127.0.0.1:{}", 29100 + i),
+            StreamMode::QuicPassthrough,
+        );
+        assert_eq!(
+            qhop.routes[0].upstreams,
+            vec![format!("127.0.0.1:{}", 29100 + i)]
+        );
+        let l4_range = find_stream(&format!("127.0.0.1:{}", 28000 + i), StreamMode::Udp);
+        assert_eq!(
+            l4_range.routes[0].upstreams,
+            vec![format!("127.0.0.1:{}", 38000 + i)]
+        );
+    }
+
+    // 2. JSON parity (`type: "udp"` & `"quic_passthrough"`, default idle_timeout_secs=60, listen ranges)
+    let json_cfg: Config = serde_json::from_str(
+        r#"{
+            "http_addr": "127.0.0.1:8080",
+            "sites": [{"hosts": ["example.test"], "tls": false, "upstreams": ["http://127.0.0.1:9000"]}],
+            "streams": [
+                {
+                    "listen": "127.0.0.1:8080",
+                    "type": "udp",
+                    "routes": [{"upstreams": ["127.0.0.1:15353-15354"]}]
+                },
+                {
+                    "listen": "0.0.0.0:27000-27001",
+                    "type": "quic_passthrough",
+                    "max_sessions": 1024,
+                    "routes": [
+                        {"sni": "hy2.example.test", "upstreams": ["127.0.0.1:{port}"]},
+                        {"sni": "*", "upstreams": ["127.0.0.1:19999"]}
+                    ]
+                }
+            ]
+        }"#,
+    )
+    .expect("JSON UDP/QUIC config should deserialize");
+    json_cfg
+        .validate()
+        .expect("JSON UDP/QUIC config should validate");
+    assert_eq!(json_cfg.streams.len(), 3);
+    assert_eq!(json_cfg.streams[0].idle_timeout_secs, 60);
+    assert_eq!(json_cfg.streams[0].max_sessions, 4096);
+    assert_eq!(
+        json_cfg.streams[0].routes[0].upstreams,
+        vec!["127.0.0.1:15353", "127.0.0.1:15354"]
+    );
+    assert_eq!(json_cfg.streams[1].max_sessions, 1024);
+    assert_eq!(
+        json_cfg.streams[2].routes[0].upstreams,
+        vec!["127.0.0.1:27001"]
+    );
+
+    // 3. Negative checks: idle_timeout off/0, max_sessions out of bounds, TCP-only directives on UDP/QUIC,
+    // Unix sockets, proxy_protocol, active health checks, duplicate UDP ports, bind mismatch on shared UDP port.
+    for bad in [
+        "udp://:5353 {\n    idle_timeout off\n    proxy 127.0.0.1:9000\n}",
+        "udp://:5353 {\n    idle_timeout 0s\n    proxy 127.0.0.1:9000\n}",
+        "quic://hy2.test:443 {\n    idle_timeout off\n    proxy 127.0.0.1:9000\n}",
+        "udp://:5353 {\n    max_sessions 0\n    proxy 127.0.0.1:9000\n}",
+        "udp://:5353 {\n    max_sessions 1000001\n    proxy 127.0.0.1:9000\n}",
+        "tcp://:5353 {\n    max_sessions 100\n    proxy 127.0.0.1:9000\n}",
+        "udp://:5353 {\n    connect_timeout 5s\n    proxy 127.0.0.1:9000\n}",
+        "quic://hy2.test:443 {\n    handshake_timeout 5s\n    proxy 127.0.0.1:9000\n}",
+        "quic://hy2.test:443 {\n    max_handshake_bytes 8192\n    proxy 127.0.0.1:9000\n}",
+        "quic://hy2.test:443 {\n    tls internal\n    proxy 127.0.0.1:9000\n}",
+        "quic://hy2.test:443 {\n    tls_alpn h3\n    proxy 127.0.0.1:9000\n}",
+        "udp://:5353 {\n    proxy unix//tmp/udp.sock\n}",
+        "udp://:5353 {\n    proxy 127.0.0.1:9000 {\n        proxy_protocol v2\n    }\n}",
+        "udp://:5353 {\n    proxy 127.0.0.1:9000 {\n        health_interval 5s\n    }\n}",
+        "udp://:5353 {\n    proxy 127.0.0.1:9000\n}\nudp://:5353 {\n    proxy 127.0.0.1:9001\n}",
+        "quic://a.test:443 {\n    bind 127.0.0.1\n    proxy 127.0.0.1:9000\n}\nudP://:443 {\n    proxy 127.0.0.1:9001\n}",
+        "quic://a.test:443 {\n    bind 127.0.0.1\n    proxy 127.0.0.1:9000\n}\nudp://0.0.0.0:443 {\n    proxy 127.0.0.1:9001\n}",
+        "{\n    layer4 {\n        :443 {\n            @q quic sni hy2.test\n            route @q {\n                proxy 127.0.0.1:9000\n            }\n        }\n    }\n}",
+        "{\n    layer4 {\n        udp/:443 {\n            @t tls sni tcp.test\n            route @t {\n                proxy 127.0.0.1:9000\n            }\n        }\n    }\n}",
+    ] {
+        assert!(parse(bad).is_err(), "expected error for:\n{bad}");
+    }
+
+    for bad_json in [
+        r#"{"streams":[{"listen":"127.0.0.1:5353","type":"udp","idle_timeout_secs":0,"routes":[{"upstreams":["127.0.0.1:9000"]}]}]}"#,
+        r#"{"streams":[{"listen":"127.0.0.1:5353","type":"udp","max_sessions":0,"routes":[{"upstreams":["127.0.0.1:9000"]}]}]}"#,
+        r#"{"streams":[{"listen":"127.0.0.1:5353","type":"udp","routes":[{"upstreams":["unix//tmp/x.sock"]}]}]}"#,
+        r#"{"streams":[{"listen":"127.0.0.1:5353","type":"udp","routes":[{"upstreams":["127.0.0.1:9000"],"proxy_protocol":"v2"}]}]}"#,
+        r#"{"streams":[{"listen":"127.0.0.1:5353","type":"udp","routes":[{"upstreams":["127.0.0.1:9000"],"health_interval_secs":5}]}]}"#,
+        r#"{"streams":[{"listen":"127.0.0.1:5353","type":"quic_passthrough","tls_internal":true,"routes":[{"sni":"a.test","upstreams":["127.0.0.1:9000"]}]}]}"#,
+    ] {
+        let parsed: Config = serde_json::from_str(bad_json).unwrap();
+        assert!(
+            parsed.validate().is_err(),
+            "expected JSON validation error for: {bad_json}"
+        );
+    }
+}

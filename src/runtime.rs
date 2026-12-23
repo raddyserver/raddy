@@ -54,7 +54,7 @@ pub(crate) struct PerIpAdmission {
 }
 
 #[derive(Default)]
-struct ConnectionLimit {
+pub(crate) struct ConnectionLimit {
     active: AtomicUsize,
 }
 
@@ -72,7 +72,7 @@ pub(crate) struct Admission {
 }
 
 impl ConnectionLimit {
-    fn admit(self: &Arc<Self>, max: usize) -> Option<Admission> {
+    pub(crate) fn admit(self: &Arc<Self>, max: usize) -> Option<Admission> {
         let mut active = self.active.load(Ordering::Relaxed);
         loop {
             if active >= max {
@@ -367,6 +367,14 @@ struct ListenerGroup {
     listeners: Vec<Arc<TcpListener>>,
 }
 
+struct UdpListenerGroup {
+    stop: CancellationToken,
+    tracker: TaskTracker,
+    socket: Arc<tokio::net::UdpSocket>,
+    endpoint_tx: watch::Sender<Arc<crate::udp_proxy::UdpPortEndpoint>>,
+    last_endpoint: Arc<crate::udp_proxy::UdpPortEndpoint>,
+}
+
 fn metrics_addrs_equivalent(a: &MetricsAddr, b: &MetricsAddr) -> bool {
     match (a, b) {
         (MetricsAddr::Tcp(x), MetricsAddr::Tcp(y)) => x == y,
@@ -609,8 +617,10 @@ impl MetricsListenerGroup {
 pub struct Runtime {
     endpoints: watch::Sender<Endpoints>,
     listeners: HashMap<SocketAddr, ListenerGroup>,
+    udp_listeners: HashMap<SocketAddr, UdpListenerGroup>,
     metrics_listener: Option<MetricsListenerGroup>,
     inherited_listeners: HashMap<SocketAddr, Vec<std::net::TcpListener>>,
+    inherited_udp_listeners: HashMap<SocketAddr, std::net::UdpSocket>,
     inherited_metrics: Option<InheritedMetricsListener>,
     workers: JoinSet<Result<()>>,
     generation: CancellationToken,
@@ -621,6 +631,8 @@ pub struct Runtime {
     connections: Connections,
     limit: Arc<ConnectionLimit>,
     per_ip_limit: Arc<PerIpLimit>,
+    udp_dns_cache: Arc<crate::stream::DnsCache>,
+    last_max_stream_workers: usize,
     upgrade_binary: Option<PathBuf>,
     freebind: bool,
     #[cfg(unix)]
@@ -732,13 +744,16 @@ fn resolve_upgrade_executable(configured: Option<&Path>) -> Result<PathBuf> {
 
 impl Runtime {
     pub fn new() -> Self {
-        let (inherited_listeners, inherited_metrics) = adopt_inherited_fds_from_env();
+        let (inherited_listeners, inherited_udp_listeners, inherited_metrics) =
+            adopt_inherited_fds_from_env();
         start_drain_status_reader_from_env();
         Self {
             endpoints: watch::channel(HashMap::new()).0,
             listeners: HashMap::new(),
+            udp_listeners: HashMap::new(),
             metrics_listener: None,
             inherited_listeners,
+            inherited_udp_listeners,
             inherited_metrics,
             workers: JoinSet::new(),
             generation: CancellationToken::new(),
@@ -749,6 +764,8 @@ impl Runtime {
             connections: Connections::default(),
             limit: Arc::default(),
             per_ip_limit: Arc::new(PerIpLimit::new()),
+            udp_dns_cache: Arc::default(),
+            last_max_stream_workers: usize::MAX,
             upgrade_binary: None,
             freebind: false,
             #[cfg(unix)]
@@ -809,6 +826,12 @@ impl Runtime {
                 dup_fds.push(dup_fd);
             }
         }
+        for (&addr, group) in &self.udp_listeners {
+            let dup_fd = dup_cloexec(group.socket.as_raw_fd())
+                .with_context(|| format!("dup failed for UDP listener {addr}"))?;
+            fd_specs.push(format!("udp:{addr}={}", dup_fd.as_raw_fd()));
+            dup_fds.push(dup_fd);
+        }
         if let Some(metrics_group) = &self.metrics_listener {
             match (&metrics_group.address, &metrics_group.listener) {
                 (MetricsAddr::Tcp(addr), BoundMetricsListener::Tcp(listener)) => {
@@ -842,17 +865,37 @@ impl Runtime {
 
         let write_fd = write_owned.as_raw_fd();
         let drain_read_fd = drain_read_owned.as_raw_fd();
-        let mut inherit_fds: Vec<libc::c_int> = Vec::with_capacity(dup_fds.len() + 2);
+        let joined_specs = fd_specs.join(",");
+        let manifest_pipe = if joined_specs.len() > 32 * 1024 {
+            Some(
+                create_cloexec_pipe()
+                    .context("failed to create inherited FD manifest pipe for SIGUSR2 upgrade")?,
+            )
+        } else {
+            None
+        };
+        let mut inherit_fds: Vec<libc::c_int> = Vec::with_capacity(dup_fds.len() + 3);
         inherit_fds.extend(dup_fds.iter().map(AsRawFd::as_raw_fd));
         inherit_fds.push(write_fd);
         inherit_fds.push(drain_read_fd);
+        if let Some((ref m_read, _)) = manifest_pipe {
+            inherit_fds.push(m_read.as_raw_fd());
+        }
 
         let mut std_cmd = std::process::Command::new(&exe);
         std_cmd
             .args(&args)
-            .env("RADDY_INHERITED_FDS", fd_specs.join(","))
             .env("RADDY_UPGRADE_READY_FD", write_fd.to_string())
             .env("RADDY_DRAIN_STATUS_FD", drain_read_fd.to_string());
+        if let Some((ref m_read, _)) = manifest_pipe {
+            std_cmd
+                .env_remove("RADDY_INHERITED_FDS")
+                .env("RADDY_INHERITED_FDS_FD", m_read.as_raw_fd().to_string());
+        } else {
+            std_cmd
+                .env_remove("RADDY_INHERITED_FDS_FD")
+                .env("RADDY_INHERITED_FDS", &joined_specs);
+        }
         // SAFETY: runs between fork and exec in the child process and invokes only
         // async-signal-safe `libc::fcntl` on pre-allocated `inherit_fds`.
         unsafe {
@@ -872,6 +915,17 @@ impl Runtime {
         drop(dup_fds);
         drop(write_owned);
         drop(drain_read_owned);
+        if let Some((m_read, m_write)) = manifest_pipe {
+            drop(m_read);
+            if child_res.is_ok() {
+                let bytes = joined_specs.into_bytes();
+                std::thread::spawn(move || {
+                    use std::io::Write as _;
+                    let mut f = std::fs::File::from(m_write);
+                    let _ = f.write_all(&bytes);
+                });
+            }
+        }
 
         let child = child_res
             .with_context(|| format!("failed to spawn replacement binary {}", exe.display()))?;
@@ -932,6 +986,9 @@ impl Runtime {
         for group in self.listeners.values() {
             group.stop.cancel();
         }
+        for group in self.udp_listeners.values() {
+            group.stop.cancel();
+        }
         if let Some(metrics_group) = self.metrics_listener.take() {
             // Do NOT unlink a Unix metrics socket during SIGUSR2 upgrade drain:
             // the replacement process inherited the listening FD on that path.
@@ -950,6 +1007,7 @@ impl Runtime {
         }
         // Release all listening socket FDs held in this process so only the child holds them.
         self.listeners.clear();
+        self.udp_listeners.clear();
         self.connections.tasks.close();
 
         let remaining = self.connections.tasks.len();
@@ -1064,6 +1122,7 @@ impl Runtime {
             trusted,
             global_trusted_proxies,
             mut stream_ports,
+            udp_ports,
             terminate_streams,
             shaping_policy,
             http_server,
@@ -1083,7 +1142,12 @@ impl Runtime {
             let https_listeners = config.https_listeners();
             let has_stream_acme = config.has_stream_acme();
             let mut addresses = BTreeMap::new();
-            for address in config.streams.iter().map(|stream| stream.listen) {
+            for address in config
+                .streams
+                .iter()
+                .filter(|stream| !stream.mode.is_udp())
+                .map(|stream| stream.listen)
+            {
                 addresses.insert(address, true);
             }
             for address in http.into_iter().chain(https_listeners.iter().copied()) {
@@ -1096,6 +1160,8 @@ impl Runtime {
                 .map(|(port, policy)| (port, Arc::new(policy)))
                 .collect();
             let mut stream_ports: HashMap<SocketAddr, TlsEndpoint> = HashMap::new();
+            let mut raw_udp_ports: BTreeMap<SocketAddr, crate::udp_proxy::UdpPortEndpoint> =
+                BTreeMap::new();
             let mut terminate_streams = Vec::new();
             for stream in &config.streams {
                 match stream.mode {
@@ -1116,8 +1182,27 @@ impl Runtime {
                     StreamMode::TlsTerminate => {
                         terminate_streams.push(stream.clone());
                     }
+                    StreamMode::Udp => {
+                        let table =
+                            Arc::new(crate::udp_proxy::UdpRouteTable::try_new(stream.clone())?);
+                        raw_udp_ports.entry(stream.listen).or_default().udp = Some(table);
+                    }
+                    StreamMode::QuicPassthrough => {
+                        let table =
+                            Arc::new(crate::udp_proxy::UdpRouteTable::try_new(stream.clone())?);
+                        raw_udp_ports.entry(stream.listen).or_default().quic = Some(table);
+                    }
                 }
             }
+            let udp_ports: BTreeMap<SocketAddr, Arc<crate::udp_proxy::UdpPortEndpoint>> =
+                raw_udp_ports
+                    .into_iter()
+                    .map(|(addr, mut ep)| {
+                        ep.max_connections = max_connections;
+                        ep.max_connections_per_ip = max_connections_per_ip;
+                        (addr, Arc::new(ep))
+                    })
+                    .collect();
 
             let cloudflare = (!config.cloudflare.api_token.is_empty() && config.has_any_acme())
                 .then(|| -> Result<_> {
@@ -1152,6 +1237,7 @@ impl Runtime {
                 trusted,
                 global_trusted_proxies,
                 stream_ports,
+                udp_ports,
                 terminate_streams,
                 shaping_policy,
                 http_server,
@@ -1437,6 +1523,14 @@ impl Runtime {
             .filter(|addr| addr.port() != 0 && !addresses.contains_key(addr))
             .collect();
 
+        let stream_port_count = addresses.values().filter(|&&is_stream| is_stream).count();
+        let max_stream_workers = if stream_port_count > 64 {
+            1
+        } else if stream_port_count > 16 {
+            2
+        } else {
+            usize::MAX
+        };
         let mut bound_non_conflicting = Vec::new();
         let mut conflicting_to_bind = Vec::new();
         for (&address, &stream) in &addresses {
@@ -1474,8 +1568,52 @@ impl Runtime {
                 tracing::info!(%address, sockets = inherited.len(), "adopted inherited listener socket(s) from parent process");
                 bound_non_conflicting.push((address, stream, inherited));
             } else {
-                match bind_sockets(address, stream, freebind).await {
+                match bind_sockets(address, stream, freebind, max_stream_workers).await {
                     Ok(sockets) => bound_non_conflicting.push((address, stream, sockets)),
+                    Err(error) => {
+                        self.restart_renewals_if_needed(renewals_paused);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        let removed_udp_addrs: Vec<SocketAddr> = self
+            .udp_listeners
+            .keys()
+            .copied()
+            .filter(|addr| addr.port() != 0 && !udp_ports.contains_key(addr))
+            .collect();
+        let mut bound_udp_non_conflicting = Vec::new();
+        let mut conflicting_udp_to_bind = Vec::new();
+        for (&address, endpoint) in &udp_ports {
+            if self.udp_listeners.contains_key(&address) {
+                continue;
+            }
+            if address.port() != 0
+                && removed_udp_addrs
+                    .iter()
+                    .any(|&old| addrs_conflict(old, address))
+            {
+                conflicting_udp_to_bind.push((address, Arc::clone(endpoint)));
+            } else if let Some(inherited_std) = self.inherited_udp_listeners.remove(&address) {
+                match tokio::net::UdpSocket::from_std(inherited_std)
+                    .with_context(|| format!("failed to adopt inherited UDP listener on {address}"))
+                {
+                    Ok(sock) => {
+                        tracing::info!(%address, "adopted inherited UDP listener socket from parent process");
+                        bound_udp_non_conflicting.push((address, sock, Arc::clone(endpoint)));
+                    }
+                    Err(error) => {
+                        self.restart_renewals_if_needed(renewals_paused);
+                        return Err(error);
+                    }
+                }
+            } else {
+                match crate::udp_proxy::bind_udp_socket_with_freebind(address, freebind).await {
+                    Ok(sock) => {
+                        bound_udp_non_conflicting.push((address, sock, Arc::clone(endpoint)));
+                    }
                     Err(error) => {
                         self.restart_renewals_if_needed(renewals_paused);
                         return Err(error);
@@ -1590,14 +1728,21 @@ impl Runtime {
                     stopped_conflicting_metrics = Some(addr);
                 }
             }
-            match bind_sockets(new_addr, new_stream, freebind).await {
+            match bind_sockets(new_addr, new_stream, freebind, max_stream_workers).await {
                 Ok(sockets) => bound_conflicting.push((new_addr, new_stream, sockets)),
                 Err(error) => {
                     drop(bound_metrics);
                     drop(bound_conflicting);
                     drop(bound_non_conflicting);
                     for (old_addr, old_stream) in stopped_conflicting {
-                        match bind_sockets(old_addr, old_stream, self.freebind).await {
+                        match bind_sockets(
+                            old_addr,
+                            old_stream,
+                            self.freebind,
+                            self.last_max_stream_workers,
+                        )
+                        .await
+                        {
                             Ok(sockets) => self.spawn_listener(old_addr, old_stream, sockets),
                             Err(rebind_error) => tracing::error!(
                                 address = %old_addr,
@@ -1657,7 +1802,84 @@ impl Runtime {
                     drop(bound_conflicting);
                     drop(bound_non_conflicting);
                     for (old_addr, old_stream) in stopped_conflicting {
-                        match bind_sockets(old_addr, old_stream, self.freebind).await {
+                        match bind_sockets(
+                            old_addr,
+                            old_stream,
+                            self.freebind,
+                            self.last_max_stream_workers,
+                        )
+                        .await
+                        {
+                            Ok(sockets) => self.spawn_listener(old_addr, old_stream, sockets),
+                            Err(rebind_error) => tracing::error!(
+                                address = %old_addr,
+                                error = %format_args!("{rebind_error:#}"),
+                                "failed to restore previous listener after reload bind error"
+                            ),
+                        }
+                    }
+                    if let Some(old_metrics_addr) = stopped_conflicting_metrics {
+                        let restore_addr = MetricsAddr::Tcp(old_metrics_addr);
+                        match bind_metrics_listener(&restore_addr, self.freebind).await {
+                            Ok(pending) => self.spawn_metrics_listener(pending),
+                            Err(rebind_error) => tracing::error!(
+                                address = %old_metrics_addr,
+                                error = %format_args!("{rebind_error:#}"),
+                                "failed to restore previous metrics listener after reload bind error"
+                            ),
+                        }
+                    }
+                    self.reap_finished_workers();
+                    self.restart_renewals_if_needed(renewals_paused);
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut stopped_conflicting_udp = Vec::new();
+        let mut bound_udp_conflicting = Vec::new();
+        for (new_addr, new_endpoint) in conflicting_udp_to_bind {
+            for &old_addr in &removed_udp_addrs {
+                if addrs_conflict(old_addr, new_addr)
+                    && let Some(group) = self.udp_listeners.remove(&old_addr)
+                {
+                    group.stop.cancel();
+                    group.tracker.wait().await;
+                    stopped_conflicting_udp.push((old_addr, group.last_endpoint));
+                }
+            }
+            match crate::udp_proxy::bind_udp_socket_with_freebind(new_addr, freebind).await {
+                Ok(sock) => bound_udp_conflicting.push((new_addr, sock, new_endpoint)),
+                Err(error) => {
+                    drop(bound_udp_conflicting);
+                    drop(bound_udp_non_conflicting);
+                    drop(bound_metrics);
+                    drop(bound_conflicting);
+                    drop(bound_non_conflicting);
+                    for (old_addr, old_ep) in stopped_conflicting_udp {
+                        match crate::udp_proxy::bind_udp_socket_with_freebind(
+                            old_addr,
+                            self.freebind,
+                        )
+                        .await
+                        {
+                            Ok(sock) => self.spawn_udp_listener(old_addr, sock, old_ep),
+                            Err(rebind_error) => tracing::error!(
+                                address = %old_addr,
+                                error = %format_args!("{rebind_error:#}"),
+                                "failed to restore previous UDP listener after reload bind error"
+                            ),
+                        }
+                    }
+                    for (old_addr, old_stream) in stopped_conflicting {
+                        match bind_sockets(
+                            old_addr,
+                            old_stream,
+                            self.freebind,
+                            self.last_max_stream_workers,
+                        )
+                        .await
+                        {
                             Ok(sockets) => self.spawn_listener(old_addr, old_stream, sockets),
                             Err(rebind_error) => tracing::error!(
                                 address = %old_addr,
@@ -1696,6 +1918,17 @@ impl Runtime {
         for group in removed_groups {
             group.tracker.wait().await;
         }
+        let removed_udp_groups: Vec<UdpListenerGroup> = self
+            .udp_listeners
+            .extract_if(|address, _| !udp_ports.contains_key(address))
+            .map(|(_, group)| group)
+            .collect();
+        for group in &removed_udp_groups {
+            group.stop.cancel();
+        }
+        for group in removed_udp_groups {
+            group.tracker.wait().await;
+        }
         if !keep_metrics && let Some(old_metrics) = self.metrics_listener.take() {
             old_metrics.stop_and_cleanup().await;
         }
@@ -1724,6 +1957,19 @@ impl Runtime {
             self.spawn_listener(address, stream, sockets);
         }
 
+        for (address, group) in &mut self.udp_listeners {
+            if let Some(next_ep) = udp_ports.get(address) {
+                group.last_endpoint = Arc::clone(next_ep);
+                group.endpoint_tx.send_replace(Arc::clone(next_ep));
+            }
+        }
+        for (address, sock, endpoint) in bound_udp_non_conflicting
+            .into_iter()
+            .chain(bound_udp_conflicting)
+        {
+            self.spawn_udp_listener(address, sock, endpoint);
+        }
+
         if let Some(pending) = bound_metrics {
             self.spawn_metrics_listener(pending);
         }
@@ -1749,12 +1995,18 @@ impl Runtime {
             proxy.start_handshake_log(&generation);
             l4_collectors.push(Arc::new(move || proxy.metrics_snapshots()));
         }
+        for udp_ep in udp_ports.values() {
+            active_stream_routes.extend(udp_ep.stream_route_metrics());
+            let ep = Arc::clone(udp_ep);
+            l4_collectors.push(Arc::new(move || ep.metrics_snapshots()));
+        }
         crate::bridge_probe::BridgeProbeMetrics::global().prune_inactive(&active_bridge_probe_keys);
         metrics::global().set_l4_backend_collectors(l4_collectors);
         metrics::global().set_active_stream_routes(active_stream_routes);
 
         // Drop any unused inherited FDs (e.g. listeners removed from the new config).
         self.inherited_listeners.clear();
+        self.inherited_udp_listeners.clear();
         #[cfg(unix)]
         if let Some(InheritedMetricsListener::Unix(path, std_listener)) =
             self.inherited_metrics.take()
@@ -1778,6 +2030,7 @@ impl Runtime {
         crate::probe_detector::ProbeDetector::global().configure(probe_detector_cfg);
         self.upgrade_binary = upgrade_binary;
         self.freebind = freebind;
+        self.last_max_stream_workers = max_stream_workers;
 
         // Cancel old generation background tasks only (NOT active client connections).
         generation_guard.disarm();
@@ -1922,6 +2175,49 @@ impl Runtime {
         );
     }
 
+    fn spawn_udp_listener(
+        &mut self,
+        address: SocketAddr,
+        socket: tokio::net::UdpSocket,
+        endpoint: Arc<crate::udp_proxy::UdpPortEndpoint>,
+    ) {
+        let stop = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let socket = Arc::new(socket);
+        let (endpoint_tx, endpoint_rx) = watch::channel(Arc::clone(&endpoint));
+        tracing::info!(%address, "UDP listener ready");
+        let task_socket = Arc::clone(&socket);
+        let task_stop = stop.clone();
+        let task_dns = Arc::clone(&self.udp_dns_cache);
+        let task_limit = Arc::clone(&self.limit);
+        let task_per_ip = Arc::clone(&self.per_ip_limit);
+        let token = tracker.token();
+        self.workers.spawn(async move {
+            let _token = token;
+            crate::udp_proxy::serve_udp_listener_with_runtime(
+                address,
+                task_socket,
+                endpoint_rx,
+                task_dns,
+                task_limit,
+                task_per_ip,
+                task_stop,
+            )
+            .await
+        });
+        tracker.close();
+        self.udp_listeners.insert(
+            address,
+            UdpListenerGroup {
+                stop,
+                tracker,
+                socket,
+                endpoint_tx,
+                last_endpoint: endpoint,
+            },
+        );
+    }
+
     fn reap_finished_workers(&mut self) {
         while let Some(result) = self.workers.try_join_next() {
             match result {
@@ -1958,6 +2254,9 @@ impl Runtime {
         force_signal: impl std::future::Future<Output = ()>,
     ) {
         for group in self.listeners.values() {
+            group.stop.cancel();
+        }
+        for group in self.udp_listeners.values() {
             group.stop.cancel();
         }
         self.renewals.cancel();
@@ -2088,6 +2387,7 @@ fn create_cloexec_pipe() -> std::io::Result<(std::os::unix::io::OwnedFd, std::os
 
 type InheritedFds = (
     HashMap<SocketAddr, Vec<std::net::TcpListener>>,
+    HashMap<SocketAddr, std::net::UdpSocket>,
     Option<InheritedMetricsListener>,
 );
 
@@ -2098,6 +2398,7 @@ fn adopt_inherited_fds_spec(
 ) -> InheritedFds {
     use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
     let mut listeners: HashMap<SocketAddr, Vec<std::net::TcpListener>> = HashMap::new();
+    let mut udp_listeners: HashMap<SocketAddr, std::net::UdpSocket> = HashMap::new();
     let mut metrics_listener: Option<InheritedMetricsListener> = None;
     let mut seen_fds = std::collections::HashSet::new();
     for item in raw.split(',').filter(|s| !s.trim().is_empty()) {
@@ -2160,6 +2461,23 @@ fn adopt_inherited_fds_spec(
             ));
             continue;
         }
+        if let Some(addr_str) = key.strip_prefix("udp:") {
+            let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+                tracing::warn!(
+                    addr = addr_str,
+                    fd,
+                    "invalid UDP address in RADDY_INHERITED_FDS; closing FD"
+                );
+                continue;
+            };
+            let std_udp = unsafe { std::net::UdpSocket::from_raw_fd(owned_fd.into_raw_fd()) };
+            if let Err(error) = std_udp.set_nonblocking(true) {
+                tracing::warn!(%addr, fd, %error, "failed to set nonblocking on inherited UDP listener");
+                continue;
+            };
+            udp_listeners.insert(addr, std_udp);
+            continue;
+        }
         let (is_metrics, addr_str) = match key.strip_prefix("metrics:") {
             Some(rest) => (true, rest),
             None => (false, key),
@@ -2183,24 +2501,28 @@ fn adopt_inherited_fds_spec(
             listeners.entry(addr).or_default().push(std_listener);
         }
     }
-    (listeners, metrics_listener)
+    (listeners, udp_listeners, metrics_listener)
 }
 
 fn adopt_inherited_fds_from_env() -> InheritedFds {
     #[cfg(not(unix))]
     {
-        (HashMap::new(), None)
+        (HashMap::new(), HashMap::new(), None)
     }
     #[cfg(unix)]
     {
+        use std::io::Read as _;
+        use std::os::unix::io::FromRawFd;
+
         if INHERITED_FDS_CONSUMED.swap(true, Ordering::AcqRel) {
-            return (HashMap::new(), None);
+            return (HashMap::new(), HashMap::new(), None);
         }
-        let Ok(raw) = std::env::var("RADDY_INHERITED_FDS") else {
-            return (HashMap::new(), None);
-        };
         let mut reserved = std::collections::HashSet::new();
-        for env_key in ["RADDY_UPGRADE_READY_FD", "RADDY_DRAIN_STATUS_FD"] {
+        for env_key in [
+            "RADDY_UPGRADE_READY_FD",
+            "RADDY_DRAIN_STATUS_FD",
+            "RADDY_INHERITED_FDS_FD",
+        ] {
             if let Ok(val) = std::env::var(env_key)
                 && let Ok(fd) = val.trim().parse::<libc::c_int>()
                 && fd > 2
@@ -2208,6 +2530,30 @@ fn adopt_inherited_fds_from_env() -> InheritedFds {
                 reserved.insert(fd);
             }
         }
+        let raw = if let Ok(fd_str) = std::env::var("RADDY_INHERITED_FDS_FD") {
+            let Ok(fd) = fd_str.trim().parse::<libc::c_int>() else {
+                return (HashMap::new(), HashMap::new(), None);
+            };
+            if fd <= 2 {
+                return (HashMap::new(), HashMap::new(), None);
+            }
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let mut buf = Vec::new();
+            if file.take(16 * 1024 * 1024).read_to_end(&mut buf).is_err() {
+                return (HashMap::new(), HashMap::new(), None);
+            }
+            let Ok(s) = String::from_utf8(buf) else {
+                return (HashMap::new(), HashMap::new(), None);
+            };
+            s
+        } else if let Ok(s) = std::env::var("RADDY_INHERITED_FDS") {
+            s
+        } else {
+            return (HashMap::new(), HashMap::new(), None);
+        };
         adopt_inherited_fds_spec(&raw, &reserved)
     }
 }
@@ -2274,9 +2620,12 @@ async fn bind_sockets(
     address: SocketAddr,
     stream: bool,
     freebind: bool,
+    max_stream_workers: usize,
 ) -> Result<Vec<TcpListener>> {
     let workers = if stream {
         crate::stream::listener_workers_for(address)
+            .min(max_stream_workers)
+            .max(1)
     } else {
         1
     };
@@ -2700,6 +3049,7 @@ mod tests {
             idle_timeout_secs: 5,
             handshake_timeout_secs,
             max_handshake_bytes: 16384,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         }
     }
 
@@ -3057,6 +3407,7 @@ mod tests {
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             }],
             ..Default::default()
         };
@@ -3218,6 +3569,7 @@ mod tests {
                     tls_on_demand: false,
                     tls_acme: false,
                     dns_provider: None,
+                    max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
                 }],
                 ..Default::default()
             })
@@ -3291,6 +3643,7 @@ mod tests {
                     tls_on_demand: false,
                     tls_acme: false,
                     dns_provider: None,
+                    max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
                 })
                 .unwrap(),
             )),
@@ -3402,6 +3755,7 @@ mod tests {
                     tls_on_demand: false,
                     tls_acme: false,
                     dns_provider: None,
+                    max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
                 }],
                 ..Default::default()
             })
@@ -4247,6 +4601,7 @@ mod tests {
                         tls_on_demand: false,
                         tls_acme: false,
                         dns_provider: None,
+                        max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
                     },
                     StreamConfig {
                         listen,
@@ -4267,6 +4622,7 @@ mod tests {
                         tls_on_demand: false,
                         tls_acme: false,
                         dns_provider: None,
+                        max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
                     },
                 ],
                 ..Default::default()
@@ -4372,6 +4728,7 @@ mod tests {
                         tls_on_demand: false,
                         tls_acme: false,
                         dns_provider: None,
+                        max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
                     },
                     tcp_stream_config(shared_addr, backend_addr, 2),
                 ],
@@ -4601,7 +4958,8 @@ mod tests {
             "{addr}={dup_good},{addr}={dup_good},{addr}={reserved_raw},not-an-addr={dup_bad_addr}"
         );
 
-        let (listeners, metrics) = adopt_inherited_fds_spec(&spec, &reserved);
+        let (listeners, udp_listeners, metrics) = adopt_inherited_fds_spec(&spec, &reserved);
+        assert!(udp_listeners.is_empty());
         assert!(metrics.is_none());
         assert_eq!(listeners.get(&addr).map(Vec::len), Some(1));
         // Invalid-address FD must have been closed instead of leaked.
@@ -4875,6 +5233,7 @@ tls://raw.example.test:{p_shared} {{
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         });
 
         assert!(runtime.apply(broken_cfg).await.is_err());
@@ -4909,6 +5268,7 @@ tls://raw.example.test:{p_shared} {{
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap(),
         );
@@ -4932,6 +5292,7 @@ tls://raw.example.test:{p_shared} {{
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap(),
         );
@@ -5013,6 +5374,7 @@ tls://raw.example.test:{p_shared} {{
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap(),
         );
@@ -5035,6 +5397,7 @@ tls://raw.example.test:{p_shared} {{
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap(),
         );
@@ -5177,6 +5540,7 @@ tls://raw.example.test:{p_shared} {{
                     tls_on_demand: false,
                     tls_acme: false,
                     dns_provider: None,
+                    max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
                 },
                 // Share the port with a passthrough stream so we also exercise Endpoint::Tls
                 // shared-port drain cancellation (M-03).
@@ -5198,6 +5562,7 @@ tls://raw.example.test:{p_shared} {{
                     tls_on_demand: false,
                     tls_acme: false,
                     dns_provider: None,
+                    max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
                 },
             ],
             ..Default::default()

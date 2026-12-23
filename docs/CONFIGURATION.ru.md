@@ -47,14 +47,14 @@ two.example.com {
 
 ## Docker
 
-Готовые образы публикуются для `linux/amd64` и `linux/arm64` в Docker Hub (`raddyserver/raddy:v0.6.0-rc.16`) и GHCR (`ghcr.io/raddyserver/raddy:v0.6.0-rc.16`), а тег `:latest` указывает на последний стабильный релиз. Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
+Готовые образы публикуются для `linux/amd64` и `linux/arm64` в Docker Hub (`raddyserver/raddy:v0.6.0-rc.17`) и GHCR (`ghcr.io/raddyserver/raddy:v0.6.0-rc.17`), а тег `:latest` указывает на последний стабильный релиз. Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
 
 ```sh
 docker build -t raddy:local .
 docker run --rm --name raddy -p 80:80 -p 443:443 \
   --mount type=bind,src="$PWD/Raddyfile",dst=/etc/raddy/Raddyfile,readonly \
   --mount type=volume,src=raddy-data,dst=/data \
-  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.16
+  --env CF_API_TOKEN ghcr.io/raddyserver/raddy:v0.6.0-rc.17
 ```
 
 Перед запуском адаптируйте `Raddyfile`: адреса upstream должны быть доступны из контейнера, а для статики нужно смонтировать каталог. Для дополнительных TCP listener публикуйте соответствующие порты отдельными `-p`. Сертификаты и ACME-аккаунт храните в `/data`; монтируемые конфиг и сертификаты должны быть доступны для чтения UID `10001`. `CF_API_TOKEN` нужен только при использовании Cloudflare и передаётся из окружения хоста.
@@ -72,7 +72,7 @@ docker run --rm --name raddy -p 80:80 -p 443:443 \
 ```yaml
 services:
   raddy:
-    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.16
+    image: ghcr.io/raddyserver/raddy:v0.6.0-rc.17
     container_name: raddy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -125,7 +125,7 @@ CF_API_TOKEN=ваш_токен_Cloudflare
 
 Не коммитьте `.env`. Если переменная уже экспортирована в оболочке, её значение имеет приоритет. В `Raddyfile` укажите `api_token {env.CF_API_TOKEN}` в блоке `cloudflare` и храните данные под `/data` (например, `data_dir /data/raddy-data`). Без Cloudflare токен не нужен. Если образ из GHCR недоступен, в клоне репозитория замените `image:` на `build: .` и выполните `docker compose build`.
 
-При выпуске через DNS-01 Raddy сначала создаёт все нужные TXT-записи (устраняя коллизии кэша для совместных заказов `example.com` + `*.example.com`), затем проверяет их распространение напрямую на авторитетных NS-серверах зоны и только после этого запускает проверку у CA. Продление выполняется автоматически при остатке срока меньше `min(30 дней, срок действия / 3)` (работает и с обычными 90-дневными, и с короткоживущими сертификатами).
+При выпуске через DNS-01 Raddy сначала создаёт все нужные TXT-записи (устраняя коллизии кэша для совместных заказов `example.com` + `*.example.com`), затем проверяет их распространение напрямую на авторитетных NS-серверах зоны и только после этого запускает проверку у CA. Если в одном сайте одновременно перечислены wildcard (`*.example.com`) и покрываемые им одноуровневые поддомены (`test.example.com`), Raddy автоматически исключает избыточные одноуровневые поддомены из ACME-заказа (предотвращая ошибку Let's Encrypt `urn:ietf:params:acme:error:malformed` и переиспользуя кэшированный сертификат `*.example.com`), сохраняя при этом корневой домен (`example.com`) и многоуровневые поддомены (`a.b.example.com`). Продление выполняется автоматически при остатке срока меньше `min(30 дней, срок действия / 3)` (работает и с обычными 90-дневными, и с короткоживущими сертификатами).
 
 ### HostUp DNS-01
 
@@ -286,6 +286,65 @@ tcp://:5432 {
 `tls://` без вложенной директивы `tls` работает как **passthrough**: Raddy читает ClientHello, выбирает backend и передаёт исходные TLS-байты (подходит для Xray REALITY и других сквозных TLS-бэкендов). Если внутри `tls://host:port`, `tcp://:port` или маршрута `layer4` указать **`tls acme`**, **`tls <email@domain>`**, **`tls { dns cloudflare [token] }`**, **`tls { dns hostup [token] }`**, `tls internal` либо одну или несколько директив `tls <cert.pem> <key.pem>` (и опционально `tls_alpn <proto...>`; в JSON: `"type": "tls_terminate"`, `"tls_acme": true` / `"acme": true`, `"dns_provider": "cloudflare" | "hostup"` на уровне stream или отдельных `"routes"`, `"tls_internal": true` или `"certificates"`), включается **Layer 4 TLS-терминация** (аналог nginx `stream { listen 443 ssl; proxy_pass ...; }`) с нативным выпуском и горячим автопродлением сертификатов ACME (HTTP-01 и DNS-01 без обрыва открытых L4-соединений и с экспортом `raddy_cert_expiry_seconds{host="<sni>"}`), выбором по SAN/wildcard или on-demand выпуском для `tls internal`, и передачей расшифрованного TCP-потока (с опциональным `proxy_protocol v1|v2`) в TCP или Unix-сокет. Для ACME на L4 требуется явное доменное имя SNI (`*` и IP-литералы отклоняются, а для `*.example.com` обязателен DNS-01). Если список HTTP `sites` пуст и маршрут L4 использует HTTP-01, Raddy автоматически поднимает `http_addr` (`:80`) только для `/.well-known/acme-challenge/<token>`; если используется только DNS-01 и `sites` пуст, порт `80` вообще не открывается. Приоритет на общем порту: точный SNI, wildcard на одну DNS-метку, затем `tls://*:port`, затем `tcp://`. Внутри каждого уровня SNI маршруты с фильтром IP (`handle remote_ip` / `remote_ip_file`) проверяются в порядке объявления раньше безусловного маршрута. Одинаковый безусловный шаблон одновременно в `tls://` и HTTPS запрещён, но `tls://` маршрут с IP-фильтром может разделять SNI с HTTPS-сайтом: клиенты с несовпадающим IP переходят на HTTPS-терминацию (и используют быстрый путь `HttpsDirect` без `peek`, если ни один passthrough/TCP-маршрут не подходит для их IP). Обычный TCP или полноценный ClientHello без подходящего маршрута попадает в TCP fallback, если он настроен. Невалидный или незавершённый ClientHello не переключается на TCP. Если клиент ничего не отправляет, TCP fallback получает соединение после таймаута распознавания TLS (по умолчанию 10 с); для протоколов, где сервер говорит первым, лучше использовать отдельный порт.
 
 Внутри `proxy` (в `tls://`, `tcp://` и `layer4`) можно перечислять несколько upstream в одной строке (`proxy addr1 addr2`) или внутри блока через `to` / `upstream` (`proxy { to addr1 addr2 }` или несколько строк `to`). Несколько upstream балансируются по round-robin с автоматическим failover на следующий backend при ошибке подключения. Для доменных upstream используется TTL-кэш DNS, а на клиентских и upstream-сокетах включается TCP `SO_KEEPALIVE` (`60s` idle / `15s` interval / `4` повтора на Linux/macOS).
+
+**Диапазоны портов в upstream и 1-к-1 перенаправление диапазонов listener (`host:start-end` и `{port}`, до `1024` портов в диапазоне):**
+
+- **Диапазоны портов пула балансировки upstream:** в HTTP `reverse_proxy` / `to` / `upstream` (`http://`, `https://`, `h2c://` или `host:start-end`, включая IPv6 `[::1]:10000-10009` и домены `backend.local:10000-10009`, как в Raddyfile, так и в JSON `upstreams`) и в однопортовых Layer 4 `proxy` (`tcp://`, `tls://`, `udp://`, `quic://`, `layer4`) запись `host:start-end` автоматически разворачивается в пул отдельных backend (`1..=65535`, `start <= end`, не более `1024` портов). Доменные имена с дефисом (`my-app-1.local:8080`) и пути Unix-сокетов (`unix//dev/shm/xray-1.sock`) работают без изменений.
+- **1-к-1 диапазоны портов на Layer 4 listener:** `tcp://:10000-10009`, `tcp://127.0.0.1:10000-10009`, `tcp://[::]:10000-10009`, `tls://app.example.com:10000-10009`, `udp://:20000-20099`, `quic://hy2.example.com:20000-20009`, `layer4 { :10000-10009 { ... } udp/:20000-20009 { ... } }` и JSON `"listen": "0.0.0.0:10000-10009"` открывают каждый порт диапазона (до `1024` портов с проверкой пересечений отдельно для TCP и UDP) и сопоставляют upstream по правилам:
+  - **Диапазон upstream той же длины** (`proxy 127.0.0.1:10000-10009` или со смещением `proxy 127.0.0.1:20000-20009`, в том числе несколько таких диапазонов для балансировки): **1-к-1** (`listen_start + i` → `up_start + i`; несовпадение длины диапазонов отклоняется при валидации).
+  - **Плейсхолдер `{port}`** (`proxy 127.0.0.1:{port}` / `[::1]:{port}` / `backend.local:{port}`): **1-к-1** (`listen_port` → `host:listen_port`; в HTTP `reverse_proxy` отклоняется).
+  - **Одиночный фиксированный upstream** (`proxy 127.0.0.1:9000`, или `unix//...` для TCP/TLS): **все-к-одному** для всех портов диапазона (например, Hysteria2 UDP port hopping `udp://:20000-20099 { proxy 127.0.0.1:10010 }`).
+
+### Layer 4 UDP-прокси (`udp://`) и QUIC SNI passthrough (`quic://`)
+
+Пространства портов TCP и UDP полностью независимы: `quic://...:443` и `udp://:443` могут работать на порту `443` одновременно с HTTPS-сайтами, `tls://` и `tcp://` (а `udp://:80` — одновременно с `http_addr` `:80`).
+
+```caddyfile
+# Мультиплексирование нескольких QUIC-бэкендов (Hysteria2, TUIC, Xray XHTTP/H3, HTTP/3) по SNI на UDP :443
+quic://hy2.example.com:443 {
+    idle_timeout 60s
+    max_sessions 4096
+    handle remote_ip 10.0.0.0/8 {
+        proxy 127.0.0.1:10011
+    }
+    proxy {
+        to 127.0.0.1:10010 127.0.0.1:10012
+        lb_policy ip_hash
+        fail_duration 10s
+        max_fails 2
+    }
+}
+
+quic://*.tuic.example.com:443 {
+    proxy 127.0.0.1:10020
+}
+
+# Необязательный fallback для QUIC Initial с любым другим SNI (или без SNI)
+quic://*:443 {
+    proxy 127.0.0.1:10030
+}
+
+# Необязательный fallback для не-QUIC UDP на ТОМ ЖЕ порту UDP :443 (например, WireGuard / Salamander)
+udp://:443 {
+    proxy 127.0.0.1:51820
+}
+
+# Hysteria2 port hopping (все-к-одному) и 1-к-1 проброс диапазона UDP-портов
+udp://:20000-20099 {
+    proxy 127.0.0.1:10010
+}
+
+udp://:21000-21009 {
+    proxy 127.0.0.1:{port}
+}
+```
+
+- **Расшифровка QUIC Initial и маршрутизация по SNI (`quic://`, JSON `"type": "quic_passthrough"`):** Raddy расшифровывает пакеты QUIC v1 (`0x00000001`, RFC 9000 / RFC 9001) и QUIC v2 (`0x6b3343cf`, RFC 9369) Initial в памяти (включая coalesced-датаграммы и ограниченную сборку фрагментов `CRYPTO` до `16 КиБ` / `8` пакетов / `2 с` TTL для крупных постквантовых `X25519MLKEM768` `ClientHello`), выбирает маршрут по приоритету `точный SNI > *.wildcard > *` (с проверкой `handle remote_ip` / `remote_ip_file` перед безусловным маршрутом внутри каждого уровня) и пересылает **исходные нетронутые UDP-датаграммы** на выделенный эфемерный upstream UDP-сокет для каждой клиентской сессии. Не-QUIC пакеты (или QUIC-пакеты без совпавшего маршрута и без `quic://*`) передаются в `udp://` fallback на том же порту (если он задан) либо отбрасываются.
+- **Таймауты сессий, защита от флуда и параметры:**
+  - `idle_timeout <duration>` (JSON: `"idle_timeout_secs"`, по умолчанию `60s` для UDP/QUIC): закрывает неактивные UDP-сессии и освобождает эфемерные сокеты. Так как в UDP нет `FIN`/`RST`, значение `idle_timeout off` / `0s` для UDP и QUIC отклоняется.
+  - `max_sessions <N>` (JSON: `"max_sessions"`, по умолчанию `4096`, диапазон `1..=1000000`): лимит активных сессий на UDP-порт; при заполнении таблицы сначала удаляются просроченные сессии, а лишние новые отбрасываются с инкрементом `raddy_udp_sessions_dropped_total`.
+  - В `proxy` поддерживаются `to` / `upstream` (включая диапазоны портов и `{port}`), `lb_policy round_robin|least_conn|lowest_latency|ip_hash`, пассивный `fail_duration` / `max_fails` (срабатывает при ошибках DNS и ICMP `ECONNREFUSED`) и `bind <ip>`. TCP-специфичные опции (`proxy_protocol`, терминация `tls`, `unix//` upstream, `connect_timeout`, `handshake_timeout`, `max_handshake_bytes` и активные TCP/TLS/XHTTP health checks) для UDP/QUIC отклоняются.
+  - В блоке `{ layer4 { ... } }` доступны `udp/:443 { ... }` и `udp://:443 { ... }` (в том числе с диапазонами портов) и матчер `@name { quic sni ...; remote_ip ... }`. В `/metrics` и `/metrics?format=json` экспортируются маршруты с `mode="udp"` и `mode="quic_passthrough"`, а `SIGUSR1` перезагружает маршруты без разрыва неизменившихся активных сессий.
 
 Для Layer 4 маршрутов с несколькими backend (TCP или Unix) внутри блока `proxy` поддерживаются пассивный circuit breaker и активные проверки подключения:
 
@@ -699,7 +758,7 @@ http://localhost:8080 {
 
 `import` подключает файл или glob относительно файла, в котором записана директива. Внутри сайта можно подключать именованные snippets `(name) { ... }`, объявленные ранее. Аргументы доступны как `{args[0]}`, списки — отдельным токеном `{args[:]}` или `{args[1:]}`. `{$VAR:default}` подставляется до разбора конфига; `{env.NAME}` остаётся доступным. При `SIGUSR1` перечитываются и подключённые файлы. Рекурсивные импорты отклоняются; `import` с блоком и glob `**` пока не поддерживаются.
 
-Это не бинарная замена `caddy`: нет admin API, Caddy plugins и полной поддержки матчеров и директив Caddy. `file_server browse`, TLS internal/on-demand, HTTP/3, ACME TLS-ALPN-01 и UDP не реализованы. Для автоматического выпуска поддерживаются HTTP-01, Cloudflare DNS-01 и HostUp DNS-01.
+Это не бинарная замена `caddy`: нет admin API, Caddy plugins и полной поддержки матчеров и директив Caddy. `file_server browse`, терминация HTTP/3 (при этом Layer 4 `quic://` SNI passthrough и `udp://` проксирование поддерживаются) и ACME TLS-ALPN-01 не реализованы. Для локального CA поддерживается `tls internal` (включая `on_demand`), а для автоматического выпуска ACME — HTTP-01, Cloudflare DNS-01 и HostUp DNS-01.
 
 `file_server` возвращает `ETag`, `Last-Modified` и `Accept-Ranges: bytes`. Поддерживаются условные `GET`/`HEAD`, один диапазон в `GET`, `If-Range`, `206` и `416`. Запрос с несколькими диапазонами получает полный ответ. Запросы с одним диапазоном используют тот же обработчик, что и полная отдача. На быстром пути HTTP/1.x большие файлы передаются через `sendfile` и целиком, и по диапазону.
 

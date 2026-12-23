@@ -4,6 +4,26 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.17] - 2026-12-23
+
+### Added
+
+- **Layer 4 UDP datagram proxy (`udp://`) & RFC 9000/9369 QUIC SNI passthrough (`quic://`) (`src/quic.rs`, `src/udp_proxy.rs`, `src/config.rs`, `src/caddyfile/builder.rs`, `src/runtime.rs`, `src/metrics.rs`, `tests/v06_udp_quic.py`)**:
+  - Added `udp://:port` / `udp://host:port` datagram proxying and `quic://sni:port` RFC 9000 QUIC v1 & RFC 9369 QUIC v2 Client Initial header-unprotection + AEAD decryption & TLS 1.3 ClientHello SNI routing (`idle_timeout`, `max_sessions`, CIDR `remote_ip` / `remote_ip_file` matchers, passive upstream health checks, and shared UDP port coexistence with `https://` HTTP/3 or `udp://` fallback).
+  - Hardened `QuicCryptoReassembler` against memory-amplification and cross-connection splicing floods: enforced RFC 9000 §14.1 `1200`-byte minimum Client Initial datagram size, pinned `(version, dcid)` on the first decrypted Initial packet, replaced eager buffer resizing with bounded sparse out-of-order CRYPTO chunk tracking (`<= 16 KiB`, `<= 32` chunks) supporting multi-packet post-quantum ML-KEM ClientHello handshakes, and buffered early reordered `0-RTT` datagrams (`<= 4` packets/client, `512`-client LRU cap) without misrouting stray QUIC Long Header packets to `udp://` fallbacks.
+  - Hardened `serve_udp_listener` for Linux production multi-IP edge hosts: preserved secondary/VIP local source IPs on wildcard `0.0.0.0` / `[::]` UDP sockets via `IP_PKTINFO` / `IPV6_RECVPKTINFO` `recvmsg`/`sendmsg` (`set_only_v6(false)` on dual-stack `[::]`), eliminated head-of-line blocking with synchronous `socket2` non-blocking sends and bounded background cold-DNS resolution, enforced process-wide `GLOBAL_MAX_UDP_SESSIONS = 32,768` alongside `max_connections` and `max_connections_per_ip`, added `10s` embryonic unreplied session timeouts with oldest-unreplied eviction, isolated local socket exhaustion (`EMFILE`/`ENOBUFS`) from upstream circuit breakers, and preserved live UDP sessions across `SIGUSR1` reloads.
+- **Listener & upstream port ranges (`:start-end`, `{port}`) across TCP, TLS, UDP, and QUIC (`src/config.rs`, `src/caddyfile/builder.rs`, `src/runtime.rs`, `src/stream.rs`, `tests/v06_port_ranges_and_wildcard_acme.py`)**:
+  - Supported `:start-end` listener and upstream port ranges (`<= 1,024` ports per range) across `tcp://`, `tls://`, `udp://`, `quic://`, `layer4`, and JSON `streams`, with automatic 1:1 port offset mapping and `{port}` upstream target substitution.
+  - Added `RADDY_INHERITED_FDS_FD` anonymous pipe manifest fallback when inherited FD specs exceed `32 KiB` during `SIGUSR2` zero-downtime binary upgrades (preventing Linux `MAX_ARG_STRLEN` `E2BIG` on wide port ranges), adaptive `SO_REUSEPORT` worker capping on multi-port stream configs, and `LimitNOFILE=524288` in `deploy/raddy.service`.
+- **Automatic wildcard ACME DNS-01 SAN deduplication & reload telemetry (`src/acme.rs`, `src/metrics.rs`, `src/caddyfile/builder.rs`)**:
+  - Automatically prunes single-label subdomains (`a.example.com`) already covered by a sibling wildcard (`*.example.com`) in ACME DNS-01 orders while preserving apex (`example.com`) and multi-level subdomains (`a.b.example.com`).
+  - Added `reloads.in_progress` and `reloads.last_error` to JSON `/metrics?format=json` (`raddy_reload_in_progress` in Prometheus), resolved relative `root` / `file_server` paths against the config file's parent directory, and propagated `default_bind` to `layer4` listeners.
+
+### Fixed
+
+- **Real-time Layer 4 `tls://` & `tcp://` upload/download byte flushing (`src/stream.rs`)**:
+  - `BiCopy` (`tls_terminate` & Unix upstreams) and `BiCopyTcp` (`tls_passthrough` & `tcp://`, including zero-copy Linux `splice(2)`) now flush `total_stream_bytes_in`, `total_stream_bytes_out`, and per-route `bytes_in` / `bytes_out` immediately whenever a socket drains (`Poll::Pending`) and every `64 KiB` across continuous yield loops, instead of batching counters until the quarter-`idle_timeout` (`75s`) maintenance timer or connection close.
+
 ## [0.6.0-rc.16] - 2026-12-21
 
 ### Added

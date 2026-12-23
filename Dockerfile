@@ -25,8 +25,8 @@ RUN apt-get update \
     && setcap cap_net_bind_service=+ep /usr/local/bin/raddy \
     && apt-get purge -y --auto-remove libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
-LABEL org.opencontainers.image.description="Raddy high-performance HTTPS reverse proxy, static file server, and Layer 4 TLS/TCP proxy"
-EXPOSE 80/tcp 443/tcp
+LABEL org.opencontainers.image.description="Raddy high-performance HTTPS reverse proxy, static file server, and Layer 4 TLS/TCP/UDP/QUIC proxy"
+EXPOSE 80/tcp 443/tcp 443/udp
 USER 10001:10001
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/raddy", "--config", "/etc/raddy/Raddyfile"]

@@ -111,7 +111,7 @@ struct CachedIps {
 }
 
 #[derive(Default)]
-struct DnsCache {
+pub(crate) struct DnsCache {
     resolver: OnceLock<Option<TokioResolver>>,
     entries: RwLock<HashMap<String, CachedIps>>,
 }
@@ -247,6 +247,50 @@ impl DnsCache {
         }
         connect_any_ip(&ips, port, remaining).await
     }
+
+    pub(crate) fn try_get_udp_addr(
+        &self,
+        host: &str,
+        port: u16,
+        rr_hint: usize,
+    ) -> Option<SocketAddr> {
+        let (ips, _) = self.get_cached(host)?;
+        if ips.is_empty() {
+            return None;
+        }
+        Some(SocketAddr::new(ips[rr_hint % ips.len()], port))
+    }
+
+    pub(crate) async fn resolve_udp_addr_with_hint(
+        &self,
+        host: &str,
+        port: u16,
+        budget: Duration,
+        rr_hint: usize,
+    ) -> io::Result<SocketAddr> {
+        if let Some(addr) = self.try_get_udp_addr(host, port, rr_hint) {
+            return Ok(addr);
+        }
+        let ips = timeout(budget, Box::pin(self.resolve_fresh(host, port)))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("DNS lookup timed out for {host}"),
+                )
+            })??;
+        if ips.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("DNS lookup returned no addresses for {host}"),
+            ));
+        }
+        Ok(SocketAddr::new(ips[rr_hint % ips.len()], port))
+    }
+
+    pub(crate) fn invalidate_host(&self, host: &str) {
+        self.invalidate(host, None);
+    }
 }
 
 async fn connect_any_ip(ips: &[IpAddr], port: u16, budget: Duration) -> io::Result<TcpStream> {
@@ -372,7 +416,7 @@ impl AsyncWrite for RelayStream {
     }
 }
 
-enum UpstreamTarget {
+pub(crate) enum UpstreamTarget {
     Addr(SocketAddr),
     Host(String, u16),
     #[cfg(unix)]
@@ -381,7 +425,7 @@ enum UpstreamTarget {
 }
 
 impl UpstreamTarget {
-    fn parse(raw: &str) -> Self {
+    pub(crate) fn parse(raw: &str) -> Self {
         #[cfg(unix)]
         if let Some(path) = crate::config::parse_unix_socket_path(raw) {
             return Self::Unix(PathBuf::from(path));
@@ -419,6 +463,61 @@ impl UpstreamTarget {
                 .map(RelayStream::Tcp),
         }
     }
+
+    pub(crate) fn try_resolve_udp_addr_cached(
+        &self,
+        dns_cache: &DnsCache,
+        rr_hint: usize,
+    ) -> Option<io::Result<SocketAddr>> {
+        match self {
+            Self::Addr(addr) => Some(Ok(*addr)),
+            Self::Host(host, port) => dns_cache.try_get_udp_addr(host, *port, rr_hint).map(Ok),
+            #[cfg(unix)]
+            Self::Unix(path) => Some(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "Unix socket upstream {} is not supported for UDP",
+                    path.display()
+                ),
+            ))),
+            Self::Raw(_) => None,
+        }
+    }
+
+    pub(crate) async fn resolve_udp_addr_with_hint(
+        &self,
+        dns_cache: &DnsCache,
+        budget: Duration,
+        rr_hint: usize,
+    ) -> io::Result<SocketAddr> {
+        match self {
+            Self::Addr(addr) => Ok(*addr),
+            Self::Host(host, port) => {
+                dns_cache
+                    .resolve_udp_addr_with_hint(host, *port, budget, rr_hint)
+                    .await
+            }
+            #[cfg(unix)]
+            Self::Unix(path) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "Unix socket upstream {} is not supported for UDP",
+                    path.display()
+                ),
+            )),
+            Self::Raw(raw) => timeout(budget, tokio::net::lookup_host(raw.as_str()))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??
+                .next()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)),
+        }
+    }
+
+    pub(crate) fn invalidate_dns(&self, dns_cache: &DnsCache) {
+        if let Self::Host(host, _) = self {
+            dns_cache.invalidate_host(host);
+        }
+    }
 }
 
 impl fmt::Display for UpstreamTarget {
@@ -433,7 +532,7 @@ impl fmt::Display for UpstreamTarget {
     }
 }
 
-fn hash_ip(ip: IpAddr) -> u64 {
+pub(crate) fn hash_ip(ip: IpAddr) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -647,22 +746,22 @@ fn xhttp_status_acceptable(head: &[u8], expected_statuses: &[u16]) -> bool {
     }
 }
 
-struct UpstreamState {
-    target: UpstreamTarget,
+pub(crate) struct UpstreamState {
+    pub(crate) target: UpstreamTarget,
     consecutive_fails: AtomicU32,
     unhealthy_until_ms: AtomicU64,
     active_healthy: Arc<AtomicBool>,
     bridge_probe_healthy: Arc<AtomicBool>,
     consecutive_health_passes: AtomicU32,
     consecutive_health_fails: AtomicU32,
-    active_conns: AtomicU64,
-    total_conns: AtomicU64,
-    dial_errors: AtomicU64,
-    ewma_latency_us: AtomicU64,
+    pub(crate) active_conns: AtomicU64,
+    pub(crate) total_conns: AtomicU64,
+    pub(crate) dial_errors: AtomicU64,
+    pub(crate) ewma_latency_us: AtomicU64,
 }
 
 impl UpstreamState {
-    fn new(target: UpstreamTarget) -> Self {
+    pub(crate) fn new(target: UpstreamTarget) -> Self {
         Self {
             target,
             consecutive_fails: AtomicU32::new(0),
@@ -679,14 +778,14 @@ impl UpstreamState {
     }
 
     #[inline]
-    fn is_healthy(&self, now_ms: u64) -> bool {
+    pub(crate) fn is_healthy(&self, now_ms: u64) -> bool {
         self.active_healthy.load(Ordering::Relaxed)
             && self.bridge_probe_healthy.load(Ordering::Relaxed)
             && self.unhealthy_until_ms.load(Ordering::Relaxed) <= now_ms
     }
 
     #[inline]
-    fn record_latency(&self, elapsed: Duration) {
+    pub(crate) fn record_latency(&self, elapsed: Duration) {
         let sample = elapsed.as_micros().clamp(1, u64::MAX as u128) as u64;
         let mut prev = self.ewma_latency_us.load(Ordering::Relaxed);
         loop {
@@ -708,7 +807,7 @@ impl UpstreamState {
     }
 
     #[inline]
-    fn record_success(&self, active_probe_controlled: bool) {
+    pub(crate) fn record_success(&self, active_probe_controlled: bool) {
         self.consecutive_fails.store(0, Ordering::Relaxed);
         self.unhealthy_until_ms.store(0, Ordering::Relaxed);
         if !active_probe_controlled {
@@ -717,7 +816,12 @@ impl UpstreamState {
     }
 
     #[inline]
-    fn record_failure(&self, max_fails: u32, fail_duration: Option<Duration>, now_ms: u64) {
+    pub(crate) fn record_failure(
+        &self,
+        max_fails: u32,
+        fail_duration: Option<Duration>,
+        now_ms: u64,
+    ) {
         self.dial_errors.fetch_add(1, Ordering::Relaxed);
         if let Some(fail_dur) = fail_duration {
             let fails = self.consecutive_fails.fetch_add(1, Ordering::Relaxed) + 1;
@@ -825,6 +929,9 @@ impl StreamProxy {
             StreamMode::Tcp => "tcp",
             StreamMode::TlsPassthrough => "tls_passthrough",
             StreamMode::TlsTerminate => "tls_terminate",
+            StreamMode::Udp | StreamMode::QuicPassthrough => {
+                bail!("UDP and QUIC streams must be served via UdpListener")
+            }
         };
         let mut seen_route_metrics: Vec<Arc<crate::metrics::StreamRouteMetrics>> = Vec::new();
         let mut routes = Vec::with_capacity(config.routes.len());
@@ -1186,6 +1293,9 @@ pub(crate) async fn bind_listener_with_freebind(
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )?;
+    if address.is_ipv6() && address.ip().is_unspecified() {
+        let _ = socket.set_only_v6(false);
+    }
     socket.set_reuse_address(true)?;
     #[cfg(target_os = "linux")]
     if reuse_port && address.port() != 0 {
@@ -1421,6 +1531,9 @@ impl StreamProxy {
                 (sni, prefix)
             }
             StreamMode::TlsTerminate => unreachable!("handled above"),
+            StreamMode::Udp | StreamMode::QuicPassthrough => {
+                bail!("UDP and QUIC streams cannot be served on a TCP socket")
+            }
         };
         let route = self.route(sni.as_deref(), resolved_ip).ok_or_else(|| {
             anyhow!(
@@ -2073,8 +2186,8 @@ impl StreamProxy {
     ) -> Option<usize> {
         let client_ip = client_ip.map(|ip| ip.to_canonical());
         match self.listener.mode {
-            StreamMode::Tcp => self.find_route_index(client_ip, |_| true),
-            StreamMode::TlsPassthrough | StreamMode::TlsTerminate => {
+            StreamMode::Tcp | StreamMode::Udp => self.find_route_index(client_ip, |_| true),
+            StreamMode::TlsPassthrough | StreamMode::TlsTerminate | StreamMode::QuicPassthrough => {
                 let fallback = || {
                     self.find_route_index(client_ip, |route| {
                         matches!(route.sni.as_deref(), None | Some("*"))
@@ -2271,7 +2384,7 @@ fn client_hello_length(header: &[u8], limit: usize) -> Result<usize> {
     Ok(length)
 }
 
-fn parse_client_hello(data: &[u8]) -> Result<Option<String>> {
+pub(crate) fn parse_client_hello(data: &[u8]) -> Result<Option<String>> {
     if data.len() < 39 || data[0] != 1 {
         bail!("truncated or invalid ClientHello");
     }
@@ -2962,6 +3075,9 @@ fn flush_stream_bytes(
     bytes_out: &mut u64,
     route_metrics: Option<&crate::metrics::StreamRouteMetrics>,
 ) {
+    if *bytes_in == 0 && *bytes_out == 0 {
+        return;
+    }
     let metrics = crate::metrics::global();
     if *bytes_in > 0 {
         let delta = *bytes_in;
@@ -3213,6 +3329,8 @@ impl Future for BiCopyTcp<'_> {
     }
 }
 
+const STREAM_METRICS_YIELD_FLUSH_BYTES: u64 = 64 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn finish_bicopy_poll(
@@ -3232,6 +3350,7 @@ fn finish_bicopy_poll(
     cx: &mut TaskContext<'_>,
 ) -> Poll<Result<()>> {
     if matches!(c2u, DirOutcome::Done) && matches!(u2c, DirOutcome::Done) {
+        flush_stream_bytes(bytes_in, bytes_out, route_metrics);
         return Poll::Ready(Ok(()));
     }
 
@@ -3240,9 +3359,19 @@ fn finish_bicopy_poll(
     }
 
     if matches!(c2u, DirOutcome::Yielded) || matches!(u2c, DirOutcome::Yielded) {
+        if *bytes_in >= STREAM_METRICS_YIELD_FLUSH_BYTES
+            || *bytes_out >= STREAM_METRICS_YIELD_FLUSH_BYTES
+        {
+            flush_stream_bytes(bytes_in, bytes_out, route_metrics);
+        }
         cx.waker().wake_by_ref();
         return Poll::Pending;
     }
+
+    // Both directions have drained currently ready socket buffers (`Poll::Pending`): flush
+    // accumulated bytes immediately so live `tls://` / `tcp://` up/down speed telemetry never
+    // waits for the quarter-`idle_timeout` (75s) maintenance timer.
+    flush_stream_bytes(bytes_in, bytes_out, route_metrics);
 
     while sleep.as_mut().poll(cx).is_ready() {
         flush_stream_bytes(bytes_in, bytes_out, route_metrics);
@@ -3538,6 +3667,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         };
         let proxy = StreamProxy::new(config);
         for (sni, pattern) in [
@@ -3706,6 +3836,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         });
 
         let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3767,6 +3898,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         };
         let result = timeout(
             Duration::from_secs(2),
@@ -4107,6 +4239,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
         assert!(ip_filtered.may_match_ip("198.51.100.5".parse().unwrap()));
@@ -4139,6 +4272,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
         assert!(with_catchall.may_match_ip("203.0.113.5".parse().unwrap()));
@@ -4345,6 +4479,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -4425,6 +4560,7 @@ mod tests {
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap(),
         );
@@ -4497,6 +4633,7 @@ mod tests {
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap(),
         );
@@ -4585,6 +4722,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4673,6 +4811,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -4750,6 +4889,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
         assert_eq!(
@@ -4779,6 +4919,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
         assert_eq!(
@@ -4868,6 +5009,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -4947,6 +5089,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -5086,6 +5229,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -5129,6 +5273,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -5223,6 +5368,7 @@ mod tests {
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap(),
         );
@@ -5344,6 +5490,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -5396,6 +5543,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -5441,6 +5589,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
         let xroute = &xhttp_proxy.routes[0];
@@ -5631,6 +5780,7 @@ mod tests {
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap()
             .with_tls_acceptor(acceptor),
@@ -5709,6 +5859,7 @@ mod tests {
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap(),
         );
@@ -5783,6 +5934,7 @@ mod tests {
             tls_on_demand: false,
             tls_acme: false,
             dns_provider: None,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         })
         .unwrap();
 
@@ -5842,6 +5994,7 @@ mod tests {
                 tls_on_demand: false,
                 tls_acme: false,
                 dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
             })
             .unwrap()
             .with_tls_acceptor(acceptor),
@@ -5875,5 +6028,167 @@ mod tests {
             "L-01 regression: expected single 1s handshake budget, elapsed {elapsed:?}"
         );
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn live_open_tls_passthrough_and_tls_terminate_flush_up_down_bytes_in_real_time() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let certified = rcgen::generate_simple_self_signed(vec!["speed.example.test".to_owned()])
+            .expect("generate test cert");
+        let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
+        );
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .expect("server tls config"),
+        );
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+
+        // 1. Test `tls://` `TlsPassthrough` with default 300s `idle_timeout` (`tick = 75s`)
+        //    and asymmetric payload sizes (> 256 KiB to exercise `linux_splice` promotion too).
+        let tls_backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_backend_addr = tls_backend_listener.local_addr().unwrap();
+        let backend_acceptor = tokio_rustls::TlsAcceptor::from(server_cfg.clone());
+
+        let up_len: usize = 192 * 1024;
+        let down_len: usize = 384 * 1024;
+
+        let backend_task = tokio::spawn(async move {
+            let (sock, _) = tls_backend_listener.accept().await.unwrap();
+            let mut tls_srv = backend_acceptor.accept(sock).await.unwrap();
+            let mut up_buf = vec![0u8; up_len];
+            tls_srv.read_exact(&mut up_buf).await.unwrap();
+            assert!(up_buf.iter().all(|&b| b == 0xA5));
+            let down_payload = vec![0x5A; down_len];
+            tls_srv.write_all(&down_payload).await.unwrap();
+            tls_srv.flush().await.unwrap();
+            // Keep backend connection open until test finishes!
+            sleep(Duration::from_secs(5)).await;
+        });
+
+        let pass_proxy = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen: "127.0.0.1:9443".parse().unwrap(),
+                mode: StreamMode::TlsPassthrough,
+                routes: vec![crate::config::StreamRouteConfig {
+                    sni: Some("speed.example.test".to_owned()),
+                    upstreams: vec![tls_backend_addr.to_string()],
+                    ..Default::default()
+                }],
+                idle_timeout_secs: 300,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let pass_route_metrics = Arc::clone(&pass_proxy.routes[0].metrics);
+
+        let pass_front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pass_front_addr = pass_front.local_addr().unwrap();
+        let pass_proxy_clone = Arc::clone(&pass_proxy);
+        let pass_serve = tokio::spawn(async move {
+            let (sock, _) = pass_front.accept().await.unwrap();
+            let _ = pass_proxy_clone.serve_socket(sock).await;
+        });
+
+        let tcp_cli = TcpStream::connect(pass_front_addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_cfg.clone());
+        let server_name = rustls::pki_types::ServerName::try_from("speed.example.test").unwrap();
+        let mut tls_cli = connector
+            .connect(server_name.clone(), tcp_cli)
+            .await
+            .unwrap();
+        tls_cli.write_all(&vec![0xA5; up_len]).await.unwrap();
+        tls_cli.flush().await.unwrap();
+        let mut rx_down = vec![0u8; down_len];
+        tls_cli.read_exact(&mut rx_down).await.unwrap();
+        assert!(rx_down.iter().all(|&b| b == 0x5A));
+
+        // Give relay task a brief scheduling turn while keeping the tunnel OPEN.
+        sleep(Duration::from_millis(25)).await;
+        let pass_in = pass_route_metrics.bytes_in.load(Ordering::Relaxed);
+        let pass_out = pass_route_metrics.bytes_out.load(Ordering::Relaxed);
+        assert!(
+            pass_in >= up_len as u64,
+            "open tls:// passthrough must flush upload bytes immediately (got {pass_in}, expected >= {up_len})"
+        );
+        assert!(
+            pass_out >= down_len as u64,
+            "open tls:// passthrough must flush download bytes immediately (got {pass_out}, expected >= {down_len})"
+        );
+
+        drop(tls_cli);
+        backend_task.abort();
+        pass_serve.abort();
+
+        // 2. Test `tls://` `TlsTerminate` while connection stays OPEN with `idle_timeout = 300s`.
+        let raw_backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_backend_addr = raw_backend_listener.local_addr().unwrap();
+        let raw_backend_task = tokio::spawn(async move {
+            let (mut sock, _) = raw_backend_listener.accept().await.unwrap();
+            let mut up_buf = vec![0u8; up_len];
+            sock.read_exact(&mut up_buf).await.unwrap();
+            sock.write_all(&vec![0x3C; down_len]).await.unwrap();
+            sock.flush().await.unwrap();
+            sleep(Duration::from_secs(5)).await;
+        });
+
+        let term_proxy = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen: "127.0.0.1:9444".parse().unwrap(),
+                mode: StreamMode::TlsTerminate,
+                routes: vec![crate::config::StreamRouteConfig {
+                    sni: Some("speed.example.test".to_owned()),
+                    upstreams: vec![raw_backend_addr.to_string()],
+                    ..Default::default()
+                }],
+                idle_timeout_secs: 300,
+                ..Default::default()
+            })
+            .unwrap()
+            .with_tls_acceptor(tokio_rustls::TlsAcceptor::from(server_cfg)),
+        );
+        let term_route_metrics = Arc::clone(&term_proxy.routes[0].metrics);
+
+        let term_front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let term_front_addr = term_front.local_addr().unwrap();
+        let term_proxy_clone = Arc::clone(&term_proxy);
+        let term_serve = tokio::spawn(async move {
+            let (sock, _) = term_front.accept().await.unwrap();
+            let _ = term_proxy_clone.serve_socket(sock).await;
+        });
+
+        let tcp_cli2 = TcpStream::connect(term_front_addr).await.unwrap();
+        let connector2 = tokio_rustls::TlsConnector::from(client_cfg);
+        let mut tls_cli2 = connector2.connect(server_name, tcp_cli2).await.unwrap();
+        tls_cli2.write_all(&vec![0x11; up_len]).await.unwrap();
+        tls_cli2.flush().await.unwrap();
+        let mut rx_down2 = vec![0u8; down_len];
+        tls_cli2.read_exact(&mut rx_down2).await.unwrap();
+        assert!(rx_down2.iter().all(|&b| b == 0x3C));
+
+        sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            term_route_metrics.bytes_in.load(Ordering::Relaxed),
+            up_len as u64,
+            "open tls:// terminate must flush exact upload bytes immediately"
+        );
+        assert_eq!(
+            term_route_metrics.bytes_out.load(Ordering::Relaxed),
+            down_len as u64,
+            "open tls:// terminate must flush exact download bytes immediately"
+        );
+
+        drop(tls_cli2);
+        raw_backend_task.abort();
+        term_serve.abort();
     }
 }

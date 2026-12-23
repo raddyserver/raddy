@@ -30,7 +30,8 @@ struct Builder {
     config: Config,
     cloudflare_explicit: CloudflareExplicit,
     hostup_explicit: HostupExplicit,
-    stream_settings: BTreeMap<(SocketAddr, bool), StreamSettings>,
+    stream_settings: BTreeMap<(SocketAddr, StreamMode), StreamSettings>,
+    implicit_layer4_binds: Vec<usize>,
     automatic_https: bool,
     default_bind: IpAddr,
     http_bind: Option<IpAddr>,
@@ -71,6 +72,7 @@ impl Builder {
             cloudflare_explicit: CloudflareExplicit::default(),
             hostup_explicit: HostupExplicit::default(),
             stream_settings: BTreeMap::new(),
+            implicit_layer4_binds: Vec::new(),
             automatic_https: true,
             default_bind: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             http_bind: None,
@@ -140,6 +142,18 @@ impl Builder {
                 }
                 if self.global_https_bind.is_none() {
                     self.config.https_addr.set_ip(ip);
+                }
+                for &idx in &self.implicit_layer4_binds {
+                    if let Some(st) = self.config.streams.get_mut(idx) {
+                        let old_addr = st.listen;
+                        st.listen.set_ip(ip);
+                        if let Some(prev) =
+                            self.stream_settings.remove(&(old_addr, st.mode.clone()))
+                        {
+                            self.stream_settings
+                                .insert((st.listen, st.mode.clone()), prev);
+                        }
+                    }
                 }
             }
             "http_port" | "https_port" => {
@@ -1143,15 +1157,16 @@ impl Builder {
         if !directive.args.is_empty() {
             return Err(at(
                 &directive.name,
-                "tcp:// and tls:// accept one listener address, not multiple addresses",
+                "tcp://, tls://, udp://, and quic:// accept one listener address, not multiple addresses",
             ));
         }
         let address = stream_address(&directive.name)?;
+        let is_udp = address.mode.is_udp();
         let listen_ip = address.listen.unwrap_or(self.default_bind);
         let mut handled_routes = Vec::new();
         let mut default_route: Option<StreamRouteConfig> = None;
         let mut settings = StreamConfig {
-            listen: SocketAddr::new(listen_ip, address.port),
+            listen: SocketAddr::new(listen_ip, address.port_start),
             mode: address.mode.clone(),
             routes: Vec::new(),
             certificates: Vec::new(),
@@ -1161,9 +1176,14 @@ impl Builder {
             dns_provider: None,
             tls_alpn: Vec::new(),
             connect_timeout_secs: self.connect_timeout_secs,
-            idle_timeout_secs: self.idle_timeout_secs,
+            idle_timeout_secs: if is_udp {
+                crate::config::DEFAULT_UDP_IDLE_TIMEOUT_SECS
+            } else {
+                self.idle_timeout_secs
+            },
             handshake_timeout_secs: self.handshake_timeout_secs,
             max_handshake_bytes: self.max_handshake_bytes,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         };
         let mut specified = StreamSettings::default();
         let mut handshake_token: Option<&Token> = None;
@@ -1179,7 +1199,7 @@ impl Builder {
                             "only one proxy is allowed per stream block",
                         ));
                     }
-                    let parsed = layer4_upstreams(child)?;
+                    let parsed = layer4_upstreams_for(child, is_udp)?;
                     default_route = Some(StreamRouteConfig {
                         sni: address.sni.clone(),
                         upstreams: parsed.upstreams,
@@ -1200,7 +1220,7 @@ impl Builder {
                     });
                 }
                 "handle" => {
-                    handled_routes.push(stream_handle_route(child, address.sni.clone())?);
+                    handled_routes.push(stream_handle_route(child, address.sni.clone(), is_udp)?);
                 }
                 "bind" => {
                     no_children(child)?;
@@ -1209,23 +1229,63 @@ impl Builder {
                     if address.listen.is_some_and(|configured| configured != ip) {
                         return Err(at(
                             &child.name,
-                            "bind address conflicts with the IP in tcp:// listener address",
+                            "bind address conflicts with the IP in stream listener address",
                         ));
                     }
                     settings.listen.set_ip(ip);
                 }
                 "connect_timeout" => {
                     no_children(child)?;
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "connect_timeout is not supported on UDP or QUIC streams",
+                        ));
+                    }
                     settings.connect_timeout_secs = duration_arg(child)?;
                     specified.connect_timeout = true;
                 }
                 "idle_timeout" => {
                     no_children(child)?;
                     settings.idle_timeout_secs = duration_or_off_arg(child)?;
+                    if is_udp && settings.idle_timeout_secs == 0 {
+                        return Err(at(
+                            &child.args[0],
+                            "idle_timeout cannot be 'off' or 0s on UDP and QUIC streams",
+                        ));
+                    }
                     specified.idle_timeout = true;
+                }
+                "max_sessions" => {
+                    no_children(child)?;
+                    one_arg(child)?;
+                    if !is_udp {
+                        return Err(at(
+                            &child.name,
+                            "max_sessions is only supported on UDP and QUIC streams",
+                        ));
+                    }
+                    let count: usize = parse_number(args[0], &child.args[0])?;
+                    if !(1..=crate::config::MAX_UDP_MAX_SESSIONS).contains(&count) {
+                        return Err(at(
+                            &child.args[0],
+                            format!(
+                                "max_sessions must be between 1 and {}",
+                                crate::config::MAX_UDP_MAX_SESSIONS
+                            ),
+                        ));
+                    }
+                    settings.max_sessions = count;
+                    specified.max_sessions = true;
                 }
                 "handshake_timeout" => {
                     no_children(child)?;
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "handshake_timeout is not supported on UDP or QUIC streams",
+                        ));
+                    }
                     settings.handshake_timeout_secs = duration_arg(child)?;
                     specified.handshake_timeout = true;
                     handshake_token = Some(&child.name);
@@ -1233,14 +1293,32 @@ impl Builder {
                 "max_handshake_bytes" => {
                     no_children(child)?;
                     one_arg(child)?;
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "max_handshake_bytes is not supported on UDP or QUIC streams",
+                        ));
+                    }
                     settings.max_handshake_bytes = parse_number(args[0], &child.args[0])?;
                     specified.max_handshake_bytes = true;
                     handshake_token = Some(&child.name);
                 }
                 "tls" => {
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "tls termination is not supported on UDP or QUIC streams",
+                        ));
+                    }
                     self.parse_stream_tls_directive(child, &mut settings, "stream")?;
                 }
                 "tls_alpn" => {
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "tls_alpn is not supported on UDP or QUIC streams",
+                        ));
+                    }
                     parse_tls_alpn_args(child, &mut block_tls_alpn)?;
                     tls_alpn_token = Some(&child.name);
                 }
@@ -1288,60 +1366,86 @@ impl Builder {
                 }
             }
         }
-        if let Some(index) = self
-            .config
-            .streams
-            .iter()
-            .position(|stream| stream.listen == settings.listen && stream.mode == settings.mode)
-        {
-            let stream = &mut self.config.streams[index];
-            if settings.mode == StreamMode::Tcp {
-                return Err(at(
+        settings.routes = routes;
+        let bind_ip = settings.listen.ip();
+        let expanded = crate::config::expand_stream_with_port_range(
+            settings,
+            bind_ip,
+            address.port_start,
+            address.port_end,
+        )
+        .map_err(|e| at(&directive.name, e))?;
+        for mut port_settings in expanded {
+            let port_num = port_settings.listen.port();
+            if let Some(index) = self.config.streams.iter().position(|stream| {
+                stream.listen == port_settings.listen && stream.mode == port_settings.mode
+            }) {
+                let stream = &mut self.config.streams[index];
+                if port_settings.mode == StreamMode::Tcp {
+                    return Err(at(
+                        &directive.name,
+                        format!("TCP port {port_num} is already configured; use one tcp:// block"),
+                    ));
+                }
+                if port_settings.mode == StreamMode::Udp {
+                    return Err(at(
+                        &directive.name,
+                        format!("UDP port {port_num} is already configured; use one udp:// block"),
+                    ));
+                }
+                let key = (port_settings.listen, port_settings.mode.clone());
+                let previous = self.stream_settings.entry(key).or_default();
+                merge_stream_settings(
+                    stream,
+                    &port_settings,
+                    previous,
+                    &specified,
                     &directive.name,
-                    format!(
-                        "TCP port {} is already configured; use one tcp:// block",
-                        address.port
-                    ),
-                ));
-            }
-            let key = (settings.listen, settings.mode == StreamMode::TlsTerminate);
-            let previous = self.stream_settings.entry(key).or_default();
-            merge_stream_settings(stream, &settings, previous, &specified, &directive.name)?;
-            merge_stream_tls_options(stream, &settings, &mut routes);
-            for route in &routes {
-                if !route.has_ip_filter()
-                    && let Some(sni) = &route.sni
-                {
-                    let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
-                    if stream.routes.iter().any(|existing| {
-                        !existing.has_ip_filter()
-                            && existing.sni.as_deref().is_some_and(|current| {
-                                current
-                                    .trim_end_matches('.')
-                                    .eq_ignore_ascii_case(&normalized)
-                            })
-                    }) {
-                        return Err(at(
-                            &directive.name,
-                            format!(
-                                "duplicate TLS SNI route {normalized} on port {}; use one block per SNI",
-                                address.port
-                            ),
-                        ));
+                )?;
+                let mut port_routes = std::mem::take(&mut port_settings.routes);
+                if !port_settings.mode.is_udp() {
+                    merge_stream_tls_options(stream, &port_settings, &mut port_routes);
+                }
+                let proto_label = if port_settings.mode == StreamMode::QuicPassthrough {
+                    "QUIC"
+                } else {
+                    "TLS"
+                };
+                for route in &port_routes {
+                    if !route.has_ip_filter()
+                        && let Some(sni) = &route.sni
+                    {
+                        let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
+                        if stream.routes.iter().any(|existing| {
+                            !existing.has_ip_filter()
+                                && existing.sni.as_deref().is_some_and(|current| {
+                                    current
+                                        .trim_end_matches('.')
+                                        .eq_ignore_ascii_case(&normalized)
+                                })
+                        }) {
+                            return Err(at(
+                                &directive.name,
+                                format!(
+                                    "duplicate {proto_label} SNI route {normalized} on port {port_num}; use one block per SNI"
+                                ),
+                            ));
+                        }
                     }
                 }
+                stream.routes.extend(port_routes);
+            } else {
+                if matches!(
+                    port_settings.mode,
+                    StreamMode::TlsPassthrough
+                        | StreamMode::TlsTerminate
+                        | StreamMode::QuicPassthrough
+                ) {
+                    let key = (port_settings.listen, port_settings.mode.clone());
+                    self.stream_settings.insert(key, specified);
+                }
+                self.config.streams.push(port_settings);
             }
-            stream.routes.extend(routes);
-        } else {
-            settings.routes = routes;
-            if matches!(
-                settings.mode,
-                StreamMode::TlsPassthrough | StreamMode::TlsTerminate
-            ) {
-                let key = (settings.listen, settings.mode == StreamMode::TlsTerminate);
-                self.stream_settings.insert(key, specified);
-            }
-            self.config.streams.push(settings);
         }
         Ok(())
     }
@@ -1680,9 +1784,9 @@ impl Builder {
         match directive.name.text.as_str() {
             "root" => {
                 no_children(directive)?;
-                let path = match args.as_slice() {
-                    [path] => *path,
-                    ["*", path] => *path,
+                let path_tok = match args.as_slice() {
+                    [_] => &directive.args[0],
+                    ["*", _] => &directive.args[1],
                     _ => {
                         return Err(at(
                             &directive.name,
@@ -1690,7 +1794,7 @@ impl Builder {
                         ));
                     }
                 };
-                set_root(site, PathBuf::from(path), &directive.name)?;
+                set_root(site, resolve_root_path(path_tok), &directive.name)?;
             }
             "file_server" => {
                 if !args.is_empty() && args != ["*"] {
@@ -1705,7 +1809,7 @@ impl Builder {
                     match child.name.text.as_str() {
                         "root" => {
                             one_arg(child)?;
-                            set_root(site, PathBuf::from(child_args[0]), &child.name)?;
+                            set_root(site, resolve_root_path(&child.args[0]), &child.name)?;
                         }
                         "index" => {
                             if child_args.is_empty() || !child.children.is_empty() {
@@ -1739,7 +1843,7 @@ impl Builder {
                             "reverse_proxy request matchers are not supported",
                         ));
                     }
-                    upstreams.push(http_upstream(upstream, &directive.name)?);
+                    upstreams.extend(http_upstreams(upstream, &directive.name)?);
                 }
                 for child in &directive.children {
                     let child_args = strings(&child.args);
@@ -1752,7 +1856,7 @@ impl Builder {
                                 ));
                             }
                             for upstream in child_args {
-                                upstreams.push(http_upstream(upstream, &child.name)?);
+                                upstreams.extend(http_upstreams(upstream, &child.name)?);
                             }
                         }
                         "transport" => {
@@ -2292,9 +2396,15 @@ impl Builder {
         if !directive.args.is_empty() {
             return Err(at(&directive.name, "layer4 listener takes one address"));
         }
+        let (is_udp, explicit_ip, listen_ip, port_start, port_end) =
+            parse_layer4_listen_range(&directive.name.text, self.default_bind, &directive.name)?;
         let mut stream = StreamConfig {
-            listen: parse_listen(&directive.name.text, &directive.name)?,
-            mode: StreamMode::Tcp,
+            listen: SocketAddr::new(listen_ip, port_start),
+            mode: if is_udp {
+                StreamMode::Udp
+            } else {
+                StreamMode::Tcp
+            },
             routes: Vec::new(),
             certificates: Vec::new(),
             tls_internal: false,
@@ -2303,9 +2413,14 @@ impl Builder {
             dns_provider: None,
             tls_alpn: Vec::new(),
             connect_timeout_secs: self.connect_timeout_secs,
-            idle_timeout_secs: self.idle_timeout_secs,
+            idle_timeout_secs: if is_udp {
+                crate::config::DEFAULT_UDP_IDLE_TIMEOUT_SECS
+            } else {
+                self.idle_timeout_secs
+            },
             handshake_timeout_secs: self.handshake_timeout_secs,
             max_handshake_bytes: self.max_handshake_bytes,
+            max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
         };
         let mut matchers: BTreeMap<String, Layer4Matcher> = BTreeMap::new();
         let mut specified = StreamSettings::default();
@@ -2336,7 +2451,7 @@ impl Builder {
                             ));
                         }
                     };
-                    let proxy_cfg = layer4_upstreams(proxy)?;
+                    let proxy_cfg = layer4_upstreams_for(proxy, is_udp)?;
                     if let Some(matcher_name) = matcher {
                         let parsed = matchers.get(matcher_name).ok_or_else(|| {
                             anyhow!(
@@ -2346,10 +2461,50 @@ impl Builder {
                             )
                         })?;
                         if !parsed.sni.is_empty() {
+                            if is_udp {
+                                return Err(at(
+                                    &child.name,
+                                    "tls matcher cannot be used on a UDP layer4 listener; use quic",
+                                ));
+                            }
                             if stream.mode != StreamMode::TlsTerminate {
                                 stream.mode = StreamMode::TlsPassthrough;
                             }
                             for pattern in &parsed.sni {
+                                stream.routes.push(StreamRouteConfig {
+                                    sni: Some(pattern.clone()),
+                                    upstreams: proxy_cfg.upstreams.clone(),
+                                    proxy_protocol: proxy_cfg.proxy_protocol,
+                                    remote_ip: parsed.remote_ip.clone(),
+                                    remote_ip_file: parsed.remote_ip_file.clone(),
+                                    lb_policy: proxy_cfg.lb_policy,
+                                    fail_duration_secs: proxy_cfg.fail_duration_secs,
+                                    max_fails: proxy_cfg.max_fails,
+                                    health_interval_secs: proxy_cfg.health_interval_secs,
+                                    health_timeout_secs: proxy_cfg.health_timeout_secs,
+                                    health_check_type: proxy_cfg.health_check_type,
+                                    health_tls_sni: proxy_cfg.health_tls_sni.clone(),
+                                    health_http_path: proxy_cfg.health_http_path.clone(),
+                                    health_rise: proxy_cfg.health_rise,
+                                    health_fall: proxy_cfg.health_fall,
+                                    health_expected_statuses: proxy_cfg
+                                        .health_expected_statuses
+                                        .clone(),
+                                    tls_alpn: Vec::new(),
+                                    bridge_probe: proxy_cfg.bridge_probe.clone(),
+                                    ..StreamRouteConfig::default()
+                                });
+                                route_tokens.push(&child.name);
+                            }
+                        } else if !parsed.quic_sni.is_empty() {
+                            if !is_udp {
+                                return Err(at(
+                                    &child.name,
+                                    "quic matcher requires a udp/ or udp:// layer4 listener",
+                                ));
+                            }
+                            stream.mode = StreamMode::QuicPassthrough;
+                            for pattern in &parsed.quic_sni {
                                 stream.routes.push(StreamRouteConfig {
                                     sni: Some(pattern.clone()),
                                     upstreams: proxy_cfg.upstreams.clone(),
@@ -2423,16 +2578,56 @@ impl Builder {
                 }
                 "connect_timeout" => {
                     no_children(child)?;
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "connect_timeout is not supported on a UDP layer4 listener",
+                        ));
+                    }
                     stream.connect_timeout_secs = duration_arg(child)?;
                     specified.connect_timeout = true;
                 }
                 "idle_timeout" => {
                     no_children(child)?;
                     stream.idle_timeout_secs = duration_or_off_arg(child)?;
+                    if is_udp && stream.idle_timeout_secs == 0 {
+                        return Err(at(
+                            &child.args[0],
+                            "idle_timeout cannot be 'off' or 0s on UDP and QUIC streams",
+                        ));
+                    }
                     specified.idle_timeout = true;
+                }
+                "max_sessions" => {
+                    no_children(child)?;
+                    one_arg(child)?;
+                    if !is_udp {
+                        return Err(at(
+                            &child.name,
+                            "max_sessions is only supported on UDP and QUIC listeners",
+                        ));
+                    }
+                    let count: usize = parse_number(args[0], &child.args[0])?;
+                    if !(1..=crate::config::MAX_UDP_MAX_SESSIONS).contains(&count) {
+                        return Err(at(
+                            &child.args[0],
+                            format!(
+                                "max_sessions must be between 1 and {}",
+                                crate::config::MAX_UDP_MAX_SESSIONS
+                            ),
+                        ));
+                    }
+                    stream.max_sessions = count;
+                    specified.max_sessions = true;
                 }
                 "handshake_timeout" => {
                     no_children(child)?;
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "handshake_timeout is not supported on a UDP layer4 listener",
+                        ));
+                    }
                     stream.handshake_timeout_secs = duration_arg(child)?;
                     specified.handshake_timeout = true;
                     handshake_token = Some(&child.name);
@@ -2440,14 +2635,32 @@ impl Builder {
                 "max_handshake_bytes" => {
                     no_children(child)?;
                     one_arg(child)?;
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "max_handshake_bytes is not supported on a UDP layer4 listener",
+                        ));
+                    }
                     stream.max_handshake_bytes = parse_number(args[0], &child.args[0])?;
                     specified.max_handshake_bytes = true;
                     handshake_token = Some(&child.name);
                 }
                 "tls" => {
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "tls termination is not supported on a UDP layer4 listener",
+                        ));
+                    }
                     self.parse_stream_tls_directive(child, &mut stream, "layer4")?;
                 }
                 "tls_alpn" => {
+                    if is_udp {
+                        return Err(at(
+                            &child.name,
+                            "tls_alpn is not supported on a UDP layer4 listener",
+                        ));
+                    }
                     parse_tls_alpn_args(child, &mut stream.tls_alpn)?;
                     tls_alpn_token = Some(&child.name);
                 }
@@ -2478,10 +2691,35 @@ impl Builder {
                 "tls_alpn requires tls <cert_file> <key_file>, tls internal, or tls acme on a layer4 listener",
             ));
         }
+        let mut udp_fallback_stream: Option<StreamConfig> = None;
+        if stream.mode == StreamMode::QuicPassthrough {
+            let old_routes = std::mem::take(&mut stream.routes);
+            let old_tokens = std::mem::take(&mut route_tokens);
+            let mut fallback_routes = Vec::new();
+            for (route, tok) in old_routes.into_iter().zip(old_tokens) {
+                if route.sni.is_some() {
+                    stream.routes.push(route);
+                    route_tokens.push(tok);
+                } else {
+                    fallback_routes.push(route);
+                }
+            }
+            if !fallback_routes.is_empty() {
+                let mut fb = stream.clone();
+                fb.mode = StreamMode::Udp;
+                fb.routes = fallback_routes;
+                udp_fallback_stream = Some(fb);
+            }
+        }
         if matches!(
             stream.mode,
-            StreamMode::TlsPassthrough | StreamMode::TlsTerminate
+            StreamMode::TlsPassthrough | StreamMode::TlsTerminate | StreamMode::QuicPassthrough
         ) {
+            let proto_label = if stream.mode == StreamMode::QuicPassthrough {
+                "QUIC"
+            } else {
+                "TLS"
+            };
             let mut seen_unconditional_sni = std::collections::BTreeSet::new();
             for (route, tok) in stream.routes.iter_mut().zip(route_tokens.iter().copied()) {
                 if route.sni.is_none() {
@@ -2494,60 +2732,99 @@ impl Builder {
                     if !seen_unconditional_sni.insert(normalized.clone()) {
                         return Err(at(
                             tok,
-                            format!("duplicate TLS SNI route {normalized} in layer4 listener"),
+                            format!(
+                                "duplicate {proto_label} SNI route {normalized} in layer4 listener"
+                            ),
                         ));
                     }
                 }
             }
         }
-        if let Some(index) = self
-            .config
-            .streams
-            .iter()
-            .position(|current| current.listen == stream.listen && current.mode == stream.mode)
-        {
-            let current = &mut self.config.streams[index];
-            if current.mode == StreamMode::Tcp {
-                return Err(at(
-                    &directive.name,
-                    "TCP listener is already configured on this port",
-                ));
-            }
-            let key = (stream.listen, stream.mode == StreamMode::TlsTerminate);
-            let previous = self.stream_settings.entry(key).or_default();
-            merge_stream_settings(current, &stream, previous, &specified, &directive.name)?;
-            for (route, tok) in stream.routes.iter().zip(route_tokens.iter().copied()) {
-                if !route.has_ip_filter()
-                    && let Some(sni) = &route.sni
-                {
-                    let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
-                    if current.routes.iter().any(|existing| {
-                        !existing.has_ip_filter()
-                            && existing.sni.as_deref().is_some_and(|existing_sni| {
-                                existing_sni
-                                    .trim_end_matches('.')
-                                    .eq_ignore_ascii_case(&normalized)
-                            })
-                    }) {
+        let mut streams_to_add = vec![stream];
+        if let Some(fb) = udp_fallback_stream {
+            streams_to_add.push(fb);
+        }
+        for candidate in streams_to_add {
+            let expanded = crate::config::expand_stream_with_port_range(
+                candidate, listen_ip, port_start, port_end,
+            )
+            .map_err(|e| at(&directive.name, e))?;
+            for mut port_stream in expanded {
+                if let Some(index) = self.config.streams.iter().position(|current| {
+                    current.listen == port_stream.listen && current.mode == port_stream.mode
+                }) {
+                    let current = &mut self.config.streams[index];
+                    if current.mode == StreamMode::Tcp {
                         return Err(at(
-                            tok,
-                            format!("duplicate TLS SNI route {normalized} in layer4 listener"),
+                            &directive.name,
+                            "TCP listener is already configured on this port",
                         ));
+                    }
+                    if current.mode == StreamMode::Udp {
+                        return Err(at(
+                            &directive.name,
+                            "UDP listener is already configured on this port",
+                        ));
+                    }
+                    let key = (port_stream.listen, port_stream.mode.clone());
+                    let previous = self.stream_settings.entry(key).or_default();
+                    merge_stream_settings(
+                        current,
+                        &port_stream,
+                        previous,
+                        &specified,
+                        &directive.name,
+                    )?;
+                    let proto_label = if port_stream.mode == StreamMode::QuicPassthrough {
+                        "QUIC"
+                    } else {
+                        "TLS"
+                    };
+                    for (route, tok) in port_stream.routes.iter().zip(route_tokens.iter().copied())
+                    {
+                        if !route.has_ip_filter()
+                            && let Some(sni) = &route.sni
+                        {
+                            let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
+                            if current.routes.iter().any(|existing| {
+                                !existing.has_ip_filter()
+                                    && existing.sni.as_deref().is_some_and(|existing_sni| {
+                                        existing_sni
+                                            .trim_end_matches('.')
+                                            .eq_ignore_ascii_case(&normalized)
+                                    })
+                            }) {
+                                return Err(at(
+                                    tok,
+                                    format!(
+                                        "duplicate {proto_label} SNI route {normalized} in layer4 listener"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    let mut routes = std::mem::take(&mut port_stream.routes);
+                    if !port_stream.mode.is_udp() {
+                        merge_stream_tls_options(current, &port_stream, &mut routes);
+                    }
+                    current.routes.extend(routes);
+                } else {
+                    if matches!(
+                        port_stream.mode,
+                        StreamMode::TlsPassthrough
+                            | StreamMode::TlsTerminate
+                            | StreamMode::QuicPassthrough
+                    ) {
+                        let key = (port_stream.listen, port_stream.mode.clone());
+                        self.stream_settings.insert(key, specified);
+                    }
+                    let new_idx = self.config.streams.len();
+                    self.config.streams.push(port_stream);
+                    if !explicit_ip {
+                        self.implicit_layer4_binds.push(new_idx);
                     }
                 }
             }
-            let mut routes = std::mem::take(&mut stream.routes);
-            merge_stream_tls_options(current, &stream, &mut routes);
-            current.routes.extend(routes);
-        } else {
-            if matches!(
-                stream.mode,
-                StreamMode::TlsPassthrough | StreamMode::TlsTerminate
-            ) {
-                let key = (stream.listen, stream.mode == StreamMode::TlsTerminate);
-                self.stream_settings.insert(key, specified);
-            }
-            self.config.streams.push(stream);
         }
         Ok(())
     }
@@ -2717,11 +2994,16 @@ impl Builder {
 #[derive(Clone, Debug, Default)]
 struct Layer4Matcher {
     sni: Vec<String>,
+    quic_sni: Vec<String>,
     remote_ip: Vec<String>,
     remote_ip_file: Vec<PathBuf>,
 }
 
-fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<StreamRouteConfig> {
+fn stream_handle_route(
+    directive: &Directive,
+    sni: Option<String>,
+    is_udp: bool,
+) -> Result<StreamRouteConfig> {
     if !directive.has_block {
         return Err(at(&directive.name, "stream handle requires a block"));
     }
@@ -2769,7 +3051,7 @@ fn stream_handle_route(directive: &Directive, sni: Option<String>) -> Result<Str
                         "only one proxy is allowed per stream handle block",
                     ));
                 }
-                parsed_proxy = Some(layer4_upstreams(child)?);
+                parsed_proxy = Some(layer4_upstreams_for(child, is_udp)?);
             }
             option => {
                 return Err(at(
@@ -2819,9 +3101,26 @@ fn layer4_matcher(directive: &Directive) -> Result<Layer4Matcher> {
     if !args.is_empty() {
         return match args[0] {
             "tls" => {
-                let sni = parse_tls_matcher_rule(&directive.name, &args[1..], &directive.children)?;
+                let sni = parse_sni_matcher_rule(
+                    &directive.name,
+                    "tls",
+                    &args[1..],
+                    &directive.children,
+                )?;
                 Ok(Layer4Matcher {
                     sni,
+                    ..Layer4Matcher::default()
+                })
+            }
+            "quic" => {
+                let quic_sni = parse_sni_matcher_rule(
+                    &directive.name,
+                    "quic",
+                    &args[1..],
+                    &directive.children,
+                )?;
+                Ok(Layer4Matcher {
+                    quic_sni,
                     ..Layer4Matcher::default()
                 })
             }
@@ -2853,7 +3152,7 @@ fn layer4_matcher(directive: &Directive) -> Result<Layer4Matcher> {
             }
             _ => Err(at(
                 &directive.name,
-                "unsupported layer4 matcher; expected tls, remote_ip, or remote_ip_file",
+                "unsupported layer4 matcher; expected tls, quic, remote_ip, or remote_ip_file",
             )),
         };
     }
@@ -2868,8 +3167,29 @@ fn layer4_matcher(directive: &Directive) -> Result<Layer4Matcher> {
         let child_args = strings(&child.args);
         match child.name.text.as_str() {
             "tls" => {
-                matcher.sni.extend(parse_tls_matcher_rule(
+                if !matcher.quic_sni.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "layer4 matcher cannot combine tls and quic rules",
+                    ));
+                }
+                matcher.sni.extend(parse_sni_matcher_rule(
                     &child.name,
+                    "tls",
+                    &child_args,
+                    &child.children,
+                )?);
+            }
+            "quic" => {
+                if !matcher.sni.is_empty() {
+                    return Err(at(
+                        &child.name,
+                        "layer4 matcher cannot combine tls and quic rules",
+                    ));
+                }
+                matcher.quic_sni.extend(parse_sni_matcher_rule(
+                    &child.name,
+                    "quic",
                     &child_args,
                     &child.children,
                 )?);
@@ -2897,7 +3217,7 @@ fn layer4_matcher(directive: &Directive) -> Result<Layer4Matcher> {
                 return Err(at(
                     &child.name,
                     format!(
-                        "unsupported layer4 matcher rule {other:?}; expected tls, remote_ip, or remote_ip_file"
+                        "unsupported layer4 matcher rule {other:?}; expected tls, quic, remote_ip, or remote_ip_file"
                     ),
                 ));
             }
@@ -2906,8 +3226,9 @@ fn layer4_matcher(directive: &Directive) -> Result<Layer4Matcher> {
     Ok(matcher)
 }
 
-fn parse_tls_matcher_rule(
+fn parse_sni_matcher_rule(
     token: &Token,
+    kind: &str,
     args: &[&str],
     children: &[Directive],
 ) -> Result<Vec<String>> {
@@ -2919,14 +3240,17 @@ fn parse_tls_matcher_rule(
             names.extend(patterns.iter().map(|name| (*name).to_owned()));
         }
         _ => {
-            return Err(at(token, "tls matcher supports only sni <names...>"));
+            return Err(at(
+                token,
+                format!("{kind} matcher supports only sni <names...>"),
+            ));
         }
     }
     for child in children {
         if child.name.text != "sni" || child.args.is_empty() || !child.children.is_empty() {
             return Err(at(
                 &child.name,
-                "tls matcher block supports only sni <names...>",
+                format!("{kind} matcher block supports only sni <names...>"),
             ));
         }
         names.extend(strings(&child.args).iter().map(|name| (*name).to_owned()));
@@ -2951,16 +3275,23 @@ struct ParsedLayer4Proxy {
     bridge_probe: crate::bridge_probe::BridgeProbeConfig,
 }
 
-fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
+fn layer4_upstreams_for(directive: &Directive, is_udp: bool) -> Result<ParsedLayer4Proxy> {
     if directive.name.text != "proxy" {
         return Err(at(
             &directive.name,
             "layer4 route requires proxy; TLS termination is not supported here",
         ));
     }
+    let parse_up = |raw: &str, tok: &Token| -> Result<String> {
+        if is_udp {
+            udp_upstream(raw, tok)
+        } else {
+            tcp_upstream(raw, tok)
+        }
+    };
     let mut upstreams = strings(&directive.args)
         .iter()
-        .map(|upstream| tcp_upstream(upstream, &directive.name))
+        .map(|upstream| parse_up(upstream, &directive.name))
         .collect::<Result<Vec<_>>>()?;
     let mut proxy_protocol = None;
     let mut lb_policy = StreamLbPolicy::RoundRobin;
@@ -2984,12 +3315,12 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
                     return Err(at(&child.name, "proxy to requires at least one upstream"));
                 }
                 for upstream in args {
-                    upstreams.push(tcp_upstream(upstream, &child.name)?);
+                    upstreams.push(parse_up(upstream, &child.name)?);
                 }
             }
             "upstream" => {
                 for upstream in args {
-                    upstreams.push(tcp_upstream(upstream, &child.name)?);
+                    upstreams.push(parse_up(upstream, &child.name)?);
                 }
                 for option in &child.children {
                     if option.name.text != "dial"
@@ -3002,11 +3333,19 @@ fn layer4_upstreams(directive: &Directive) -> Result<ParsedLayer4Proxy> {
                         ));
                     }
                     for upstream in strings(&option.args) {
-                        upstreams.push(tcp_upstream(upstream, &option.name)?);
+                        upstreams.push(parse_up(upstream, &option.name)?);
                     }
                 }
             }
-            "proxy_protocol" => set_proxy_protocol(child, &mut proxy_protocol)?,
+            "proxy_protocol" => {
+                if is_udp {
+                    return Err(at(
+                        &child.name,
+                        "proxy_protocol is not supported on UDP or QUIC streams",
+                    ));
+                }
+                set_proxy_protocol(child, &mut proxy_protocol)?;
+            }
             "fail_duration" => {
                 no_children(child)?;
                 let secs = duration_or_off_arg(child)?;
@@ -4615,12 +4954,13 @@ fn parse_coraza_waf_block(directive: &Directive) -> Result<crate::waf::WafConfig
     Ok(cfg)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct StreamSettings {
     connect_timeout: bool,
     idle_timeout: bool,
     handshake_timeout: bool,
     max_handshake_bytes: bool,
+    max_sessions: bool,
 }
 
 fn merge_stream_settings(
@@ -4686,10 +5026,24 @@ fn merge_stream_settings(
     if specified.max_handshake_bytes {
         target.max_handshake_bytes = source.max_handshake_bytes;
     }
+    if previous.max_sessions && specified.max_sessions && target.max_sessions != source.max_sessions
+    {
+        return Err(at(
+            token,
+            format!(
+                "conflicting max_sessions for stream port {}",
+                target.listen.port()
+            ),
+        ));
+    }
+    if specified.max_sessions {
+        target.max_sessions = source.max_sessions;
+    }
     previous.connect_timeout |= specified.connect_timeout;
     previous.idle_timeout |= specified.idle_timeout;
     previous.handshake_timeout |= specified.handshake_timeout;
     previous.max_handshake_bytes |= specified.max_handshake_bytes;
+    previous.max_sessions |= specified.max_sessions;
     Ok(())
 }
 
@@ -4814,7 +5168,8 @@ fn merge_stream_tls_options(
 struct StreamAddress {
     mode: StreamMode,
     sni: Option<String>,
-    port: u16,
+    port_start: u16,
+    port_end: u16,
     listen: Option<IpAddr>,
 }
 
@@ -4827,35 +5182,55 @@ fn stream_address(token: &Token) -> Result<StreamAddress> {
             token.column
         )
     })?;
-    let (host, port) = rest.rsplit_once(':').ok_or_else(|| {
-        anyhow!(
-            "{}:{}: {address:?} requires an explicit listener port",
-            token.line,
-            token.column
-        )
-    })?;
-    if port.is_empty()
-        || !port.bytes().all(|byte| byte.is_ascii_digit())
+    let (host, port_spec) = if let Some(p) = rest.strip_prefix(':') {
+        ("", p)
+    } else if rest.starts_with('[') {
+        crate::config::split_authority_host_port(rest).ok_or_else(|| {
+            anyhow!(
+                "{}:{}: {address:?} requires a bracketed IPv6 host and explicit listener port",
+                token.line,
+                token.column
+            )
+        })?
+    } else {
+        rest.rsplit_once(':').ok_or_else(|| {
+            anyhow!(
+                "{}:{}: {address:?} requires an explicit listener port",
+                token.line,
+                token.column
+            )
+        })?
+    };
+    if port_spec.is_empty()
         || host.is_empty() && !rest.starts_with(':')
-        || matches!(scheme, "tls" if host.is_empty())
+        || matches!(scheme, "tls" | "quic" if host.is_empty())
     {
         return Err(at(token, format!("invalid stream address {address:?}")));
     }
-    if matches!(scheme, "tcp" if host.is_empty()) {
-        return Ok(StreamAddress {
-            mode: StreamMode::Tcp,
-            sni: None,
-            port: parse_port(port, token)?,
-            listen: None,
-        });
-    }
-    if !host.starts_with('[') && host.matches(':').count() != 0 {
+    if !host.is_empty() && !host.starts_with('[') && host.matches(':').count() != 0 {
         return Err(at(
             token,
             "IPv6 listener addresses must be written in brackets, for example tcp://[::1]:5432",
         ));
     }
-    let url = url::Url::parse(address).map_err(|error| {
+    let (port_start, port_end) =
+        crate::config::parse_port_or_range(port_spec, &format!("stream address {address:?}"))
+            .map_err(|e| at(token, e))?;
+    if matches!(scheme, "tcp" | "udp" if host.is_empty()) {
+        return Ok(StreamAddress {
+            mode: if scheme == "udp" {
+                StreamMode::Udp
+            } else {
+                StreamMode::Tcp
+            },
+            sni: None,
+            port_start,
+            port_end,
+            listen: None,
+        });
+    }
+    let single_port_url = format!("{scheme}://{host}:{port_start}");
+    let url = url::Url::parse(&single_port_url).map_err(|error| {
         anyhow!(
             "{}:{}: invalid stream address {address:?}: {error}",
             token.line,
@@ -4867,7 +5242,7 @@ fn stream_address(token: &Token) -> Result<StreamAddress> {
         || url.fragment().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.port() != Some(parse_port(port, token)?)
+        || url.port() != Some(port_start)
     {
         return Err(at(
             token,
@@ -4875,22 +5250,27 @@ fn stream_address(token: &Token) -> Result<StreamAddress> {
         ));
     }
     match scheme {
-        "tls" => {
+        "tls" | "quic" => {
             let host = url.host_str().ok_or_else(|| {
                 anyhow!(
-                    "{}:{}: tls:// requires an SNI name or * for fallback",
+                    "{}:{}: {scheme}:// requires an SNI name or * for fallback",
                     token.line,
                     token.column
                 )
             })?;
             Ok(StreamAddress {
-                mode: StreamMode::TlsPassthrough,
+                mode: if scheme == "quic" {
+                    StreamMode::QuicPassthrough
+                } else {
+                    StreamMode::TlsPassthrough
+                },
                 sni: Some(host.trim_end_matches('.').to_ascii_lowercase()),
-                port: parse_port(port, token)?,
+                port_start,
+                port_end,
                 listen: None,
             })
         }
-        "tcp" => {
+        "tcp" | "udp" => {
             let listen = url
                 .host_str()
                 .map(|host| {
@@ -4899,7 +5279,7 @@ fn stream_address(token: &Token) -> Result<StreamAddress> {
                         .parse()
                         .map_err(|_| {
                             anyhow!(
-                                "{}:{}: tcp:// listener must be :port or an IP:port, not a hostname",
+                                "{}:{}: {scheme}:// listener must be :port or an IP:port, not a hostname",
                                 token.line,
                                 token.column
                             )
@@ -4907,9 +5287,14 @@ fn stream_address(token: &Token) -> Result<StreamAddress> {
                 })
                 .transpose()?;
             Ok(StreamAddress {
-                mode: StreamMode::Tcp,
+                mode: if scheme == "udp" {
+                    StreamMode::Udp
+                } else {
+                    StreamMode::Tcp
+                },
                 sni: None,
-                port: parse_port(port, token)?,
+                port_start,
+                port_end,
                 listen,
             })
         }
@@ -5660,25 +6045,8 @@ fn response_header(site: &mut SiteConfig, token: &Token, values: &[&str]) -> Res
     ))
 }
 
-fn http_upstream(upstream: &str, token: &Token) -> Result<String> {
-    if crate::config::parse_http_unix_upstream(upstream).is_some() {
-        return Ok(upstream.to_owned());
-    }
-    if upstream.starts_with("unix/")
-        || upstream.starts_with("unix://")
-        || upstream.starts_with("unix:")
-        || upstream.starts_with("h2c+unix")
-    {
-        return Err(at(
-            token,
-            format!("invalid Unix socket upstream {upstream:?}"),
-        ));
-    }
-    if upstream.contains("://") {
-        Ok(upstream.to_owned())
-    } else {
-        Ok(format!("http://{upstream}"))
-    }
+fn http_upstreams(upstream: &str, token: &Token) -> Result<Vec<String>> {
+    crate::config::expand_http_upstream_spec(upstream, true).map_err(|e| at(token, e))
 }
 
 fn convert_upstream_to_h2c(upstream: &str, allow_https_h2: bool, token: &Token) -> Result<String> {
@@ -5703,6 +6071,25 @@ fn convert_upstream_to_h2c(upstream: &str, allow_https_h2: bool, token: &Token) 
     ))
 }
 
+fn udp_upstream(upstream: &str, token: &Token) -> Result<String> {
+    if crate::config::parse_unix_socket_path(upstream).is_some()
+        || upstream.starts_with("unix/")
+        || upstream.starts_with("unix:")
+    {
+        return Err(at(
+            token,
+            format!(
+                "Unix domain socket upstreams are not supported on UDP or QUIC streams: {upstream:?}"
+            ),
+        ));
+    }
+    let upstream = upstream.strip_prefix("udp/").unwrap_or(upstream);
+    if upstream.contains("://") || upstream.starts_with("tcp/") {
+        return Err(at(token, format!("unsupported UDP upstream {upstream:?}")));
+    }
+    Ok(upstream.to_owned())
+}
+
 fn tcp_upstream(upstream: &str, token: &Token) -> Result<String> {
     if crate::config::parse_unix_socket_path(upstream).is_some() {
         return Ok(upstream.to_owned());
@@ -5725,6 +6112,59 @@ fn resolve_source_path(token: &Token) -> PathBuf {
         return parent.join(path);
     }
     path
+}
+
+fn resolve_root_path(token: &Token) -> PathBuf {
+    let path = PathBuf::from(&token.text);
+    if path.as_os_str().is_empty() || path.is_absolute() || path == std::path::Path::new(".") {
+        return path;
+    }
+    if let Some(parent) = token.source.as_deref().and_then(|source| source.parent())
+        && !parent.as_os_str().is_empty()
+    {
+        let joined = parent.join(&path);
+        if joined.exists() || !path.exists() {
+            return joined;
+        }
+    }
+    path
+}
+
+fn parse_layer4_listen_range(
+    value: &str,
+    default_bind: IpAddr,
+    token: &Token,
+) -> Result<(bool, bool, IpAddr, u16, u16)> {
+    let (is_udp, address) = if let Some(rest) = value.strip_prefix("udp://") {
+        (true, rest)
+    } else if let Some(rest) = value.strip_prefix("udp/") {
+        (true, rest)
+    } else if let Some(rest) = value.strip_prefix("tcp://") {
+        (false, rest)
+    } else if let Some(rest) = value.strip_prefix("tcp/") {
+        (false, rest)
+    } else {
+        (false, value)
+    };
+    if address.contains('/') {
+        return Err(at(
+            token,
+            format!("unsupported listener network in {value:?}"),
+        ));
+    }
+    let (explicit_ip, with_ip) = if let Some(port) = address.strip_prefix(':') {
+        let formatted = match default_bind {
+            IpAddr::V4(v4) => format!("{v4}:{port}"),
+            IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+        };
+        (false, formatted)
+    } else {
+        (true, address.to_owned())
+    };
+    let proto = if is_udp { "UDP" } else { "TCP" };
+    let (ip, start, end) = crate::config::parse_socket_addr_or_range(&with_ip)
+        .map_err(|e| at(token, format!("invalid {proto} listener {value:?}: {e}")))?;
+    Ok((is_udp, explicit_ip, ip, start, end))
 }
 
 fn parse_listen(value: &str, token: &Token) -> Result<SocketAddr> {
@@ -5961,6 +6401,8 @@ pub(super) fn build(tokens: &[Token]) -> Result<Config> {
             }
         } else if directive.name.text.starts_with("tls://")
             || directive.name.text.starts_with("tcp://")
+            || directive.name.text.starts_with("udp://")
+            || directive.name.text.starts_with("quic://")
         {
             builder.stream_site(directive)?;
         } else {
