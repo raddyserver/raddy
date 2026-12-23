@@ -492,26 +492,28 @@ def test_sni_tls_pooling_and_h2c_stale_retry_toggle(raddy_bin: str) -> None:
         key = os.path.join(tmp, "up.key")
         gen_self_signed(cert, key, "decoy.internal")
 
-        up_tls_port = free_port()
         tls_handshakes = [0]
         seen_snis = []
         stop_ev = threading.Event()
 
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(cert, key)
+        sctx.set_alpn_protocols(["http/1.1"])
+        def on_sni(ssl_sock, server_name, _ctx):
+            seen_snis.append(server_name)
+        sctx.sni_callback = on_sni
+
+        tls_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tls_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tls_srv.bind(("127.0.0.1", 0))
+        tls_srv.listen(16)
+        tls_srv.settimeout(0.2)
+        up_tls_port = tls_srv.getsockname()[1]
+
         def run_https_upstream():
-            sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            sctx.load_cert_chain(cert, key)
-            sctx.set_alpn_protocols(["http/1.1"])
-            def on_sni(ssl_sock, server_name, _ctx):
-                seen_snis.append(server_name)
-            sctx.sni_callback = on_sni
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", up_tls_port))
-            srv.listen(16)
-            srv.settimeout(0.2)
             while not stop_ev.is_set():
                 try:
-                    c, _ = srv.accept()
+                    c, _ = tls_srv.accept()
                 except socket.timeout:
                     continue
                 except OSError:
@@ -521,10 +523,14 @@ def test_sni_tls_pooling_and_h2c_stale_retry_toggle(raddy_bin: str) -> None:
                     try:
                         ts = sctx.wrap_socket(raw_sock, server_side=True)
                         ts.settimeout(5.0)
+                        buf = b""
                         while not stop_ev.is_set():
-                            data = ts.recv(4096)
-                            if not data:
-                                break
+                            while b"\r\n\r\n" not in buf:
+                                chunk = ts.recv(4096)
+                                if not chunk:
+                                    return
+                                buf += chunk
+                            _, buf = buf.split(b"\r\n\r\n", 1)
                             ts.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npool")
                     except Exception:
                         pass
@@ -534,24 +540,24 @@ def test_sni_tls_pooling_and_h2c_stale_retry_toggle(raddy_bin: str) -> None:
                         except Exception:
                             pass
                 threading.Thread(target=handle, args=(c,), daemon=True).start()
-            srv.close()
+            tls_srv.close()
 
         threading.Thread(target=run_https_upstream, daemon=True).start()
 
         # Also test h2c_retry_stale_get off vs on with a mock raw h2c server that drops the 2nd
         # reused request immediately (simulating a stale idle keepalive socket)
-        h2c_port = free_port()
+        h2c_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        h2c_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        h2c_srv.bind(("127.0.0.1", 0))
+        h2c_srv.listen(16)
+        h2c_srv.settimeout(0.2)
+        h2c_port = h2c_srv.getsockname()[1]
         h2c_conns = [0]
 
         def run_stale_h2c_upstream():
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", h2c_port))
-            srv.listen(16)
-            srv.settimeout(0.2)
             while not stop_ev.is_set():
                 try:
-                    c, _ = srv.accept()
+                    c, _ = h2c_srv.accept()
                 except socket.timeout:
                     continue
                 except OSError:
@@ -588,7 +594,7 @@ def test_sni_tls_pooling_and_h2c_stale_retry_toggle(raddy_bin: str) -> None:
                         except Exception:
                             pass
                 threading.Thread(target=serve_h2c, args=(c, conn_id), daemon=True).start()
-            srv.close()
+            h2c_srv.close()
 
         threading.Thread(target=run_stale_h2c_upstream, daemon=True).start()
 
