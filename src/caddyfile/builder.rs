@@ -1004,7 +1004,13 @@ impl Builder {
         if parsed.is_empty() {
             return Err(at(&directive.name, "site block requires an address"));
         }
-        let mut bind = None;
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum SiteBind {
+            Ip(IpAddr),
+            Unix { path: PathBuf, mode: Option<u32> },
+        }
+
+        let mut bind: Option<SiteBind> = None;
         for child in directive
             .children
             .iter()
@@ -1012,20 +1018,42 @@ impl Builder {
         {
             no_children(child)?;
             one_arg(child)?;
-            let ip = parse_ip(&child.args[0].text, &child.args[0])?;
-            if bind.replace(ip).is_some_and(|previous| previous != ip) {
+            let arg_tok = &child.args[0];
+            let parsed_bind = if let Some(res) = crate::config::parse_unix_bind_spec(&arg_tok.text)
+            {
+                let (mut path, mode) = res.map_err(|err| at(arg_tok, err))?;
+                if !path.is_absolute()
+                    && let Some(parent) = arg_tok.source.as_deref().and_then(|s| s.parent())
+                    && !parent.as_os_str().is_empty()
+                {
+                    path = parent.join(path);
+                }
+                SiteBind::Unix { path, mode }
+            } else {
+                SiteBind::Ip(parse_ip(&arg_tok.text, arg_tok)?)
+            };
+            if bind
+                .replace(parsed_bind.clone())
+                .is_some_and(|previous| previous != parsed_bind)
+            {
                 return Err(at(&child.name, "conflicting bind addresses in site block"));
             }
         }
-        let mut groups = BTreeMap::<(bool, bool, Option<u16>), Vec<String>>::new();
+        type SiteGroupKey = (bool, bool, Option<u16>, Option<(PathBuf, Option<u32>)>);
+        let mut groups = BTreeMap::<SiteGroupKey, Vec<String>>::new();
         for address in parsed {
             groups
-                .entry((address.tls, address.explicit_http, address.port))
+                .entry((
+                    address.tls,
+                    address.explicit_http,
+                    address.port,
+                    address.unix_bind,
+                ))
                 .or_default()
                 .push(address.host);
         }
-        let block_has_non_http_addr = groups.keys().any(|&(_, exp_http, _)| !exp_http);
-        for ((tls, explicit_http, port), hosts) in groups {
+        let block_has_non_http_addr = groups.keys().any(|&(_, exp_http, _, _)| !exp_http);
+        for ((tls, explicit_http, port, addr_unix_bind), hosts) in groups {
             let mut site = SiteConfig {
                 hosts,
                 tls,
@@ -1053,6 +1081,7 @@ impl Builder {
                         continue;
                     }
                     if child.name.text == "tls"
+                        || child.name.text == "proxy_protocol"
                         || child.name.text == "xhttp_resumption"
                         || (child.name.text == "s3_decoy"
                             && child.args.first().is_none_or(|t| {
@@ -1135,18 +1164,54 @@ impl Builder {
                     site.root = None;
                 }
             }
-            if site.tls {
-                site.listen = Some(SocketAddr::new(
-                    bind.or(self.global_https_bind).unwrap_or(self.default_bind),
-                    port.unwrap_or(self.default_https_port),
-                ));
+            let (ip_bind, effective_unix_bind) = match (&bind, addr_unix_bind) {
+                (Some(SiteBind::Ip(_)), Some(_)) => {
+                    return Err(at(
+                        &directive.name,
+                        "cannot combine a Unix socket site address with a TCP bind address",
+                    ));
+                }
+                (Some(SiteBind::Unix { path, mode }), Some((addr_path, addr_mode))) => {
+                    if *path != addr_path
+                        || (mode.is_some() && addr_mode.is_some() && *mode != addr_mode)
+                    {
+                        return Err(at(
+                            &directive.name,
+                            "conflicting bind addresses in site block",
+                        ));
+                    }
+                    (None, Some((addr_path, mode.or(addr_mode))))
+                }
+                (Some(SiteBind::Unix { path, mode }), None) => (None, Some((path.clone(), *mode))),
+                (None, Some(unix_spec)) => (None, Some(unix_spec)),
+                (Some(SiteBind::Ip(ip)), None) => (Some(*ip), None),
+                (None, None) => (None, None),
+            };
+            if let Some((unix_path, unix_mode)) = effective_unix_bind {
+                site.unix_listen = Some(unix_path);
+                site.unix_mode = unix_mode;
             } else {
-                self.set_port(
-                    port.unwrap_or(self.default_http_port),
-                    false,
-                    &directive.name,
-                )?;
-                self.set_bind(false, bind, &directive.name)?;
+                if site.proxy_protocol {
+                    return Err(at(
+                        &directive.name,
+                        "site-level proxy_protocol is only supported on Unix socket sites (bind unix//...); use global proxy_protocol_accept for TCP listeners",
+                    ));
+                }
+                if site.tls {
+                    site.listen = Some(SocketAddr::new(
+                        ip_bind
+                            .or(self.global_https_bind)
+                            .unwrap_or(self.default_bind),
+                        port.unwrap_or(self.default_https_port),
+                    ));
+                } else {
+                    self.set_port(
+                        port.unwrap_or(self.default_http_port),
+                        false,
+                        &directive.name,
+                    )?;
+                    self.set_bind(false, ip_bind, &directive.name)?;
+                }
             }
             self.config.sites.push(site);
         }
@@ -1472,11 +1537,13 @@ impl Builder {
             let name = directive.name.text.as_str();
             if name.starts_with('@')
                 || top
-                    && (matches!(name, "tls" | "bind" | "handle_errors" | "xhttp_resumption")
-                        || (name == "s3_decoy"
-                            && directive.args.first().is_none_or(|t| {
-                                matches!(t.text.as_str(), "on" | "off" | "true" | "false")
-                            })))
+                    && (matches!(
+                        name,
+                        "tls" | "bind" | "proxy_protocol" | "handle_errors" | "xhttp_resumption"
+                    ) || (name == "s3_decoy"
+                        && directive.args.first().is_none_or(|t| {
+                            matches!(t.text.as_str(), "on" | "off" | "true" | "false")
+                        })))
             {
                 continue;
             }
@@ -2146,6 +2213,27 @@ impl Builder {
                         ));
                     }
                 });
+            }
+            "proxy_protocol" => {
+                no_children(directive)?;
+                site.proxy_protocol = match args.as_slice() {
+                    [] | ["on" | "true" | "v1" | "v2"] => true,
+                    ["off" | "false"] => false,
+                    [other] => {
+                        return Err(at(
+                            &directive.args[0],
+                            format!(
+                                "unsupported proxy_protocol value {other:?}; expected on, off, v1, v2, or no argument"
+                            ),
+                        ));
+                    }
+                    _ => {
+                        return Err(at(
+                            &directive.name,
+                            "proxy_protocol expects at most one argument (on, off, v1, or v2)",
+                        ));
+                    }
+                };
             }
             "tls" => {
                 let is_off = args.as_slice() == ["off"] && directive.children.is_empty();
@@ -5307,6 +5395,17 @@ struct SiteAddress {
     tls: bool,
     explicit_http: bool,
     port: Option<u16>,
+    unix_bind: Option<(PathBuf, Option<u32>)>,
+}
+
+fn resolve_token_unix_path(mut path: PathBuf, token: &Token) -> PathBuf {
+    if !path.is_absolute()
+        && let Some(parent) = token.source.as_deref().and_then(|s| s.parent())
+        && !parent.as_os_str().is_empty()
+    {
+        path = parent.join(path);
+    }
+    path
 }
 
 fn site_address(
@@ -5316,12 +5415,34 @@ fn site_address(
     http_port: u16,
     https_port: u16,
 ) -> Result<SiteAddress> {
+    if let Some(res) = crate::config::parse_unix_bind_spec(address) {
+        let (path, mode) = res.map_err(|err| at(token, err))?;
+        return Ok(SiteAddress {
+            host: "*".to_owned(),
+            tls: false,
+            explicit_http: false,
+            port: None,
+            unix_bind: Some((resolve_token_unix_path(path, token), mode)),
+        });
+    }
     let (scheme, rest) = address
         .split_once("://")
         .map_or((None, address), |(scheme, rest)| (Some(scheme), rest));
     let explicit_http = scheme == Some("http");
     if scheme.is_some_and(|scheme| !matches!(scheme, "http" | "https")) {
         return Err(at(token, format!("unsupported site scheme in {address:?}")));
+    }
+    if scheme.is_some()
+        && let Some(res) = crate::config::parse_unix_bind_spec(rest)
+    {
+        let (path, mode) = res.map_err(|err| at(token, err))?;
+        return Ok(SiteAddress {
+            host: "*".to_owned(),
+            tls: scheme == Some("https"),
+            explicit_http,
+            port: None,
+            unix_bind: Some((resolve_token_unix_path(path, token), mode)),
+        });
     }
     if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
         return Err(at(
@@ -5338,6 +5459,7 @@ fn site_address(
             tls: false,
             explicit_http,
             port: None,
+            unix_bind: None,
         });
     }
     if rest == "*" {
@@ -5355,6 +5477,7 @@ fn site_address(
             tls,
             explicit_http,
             port: None,
+            unix_bind: None,
         });
     }
     if let Some(port) = rest.strip_prefix("*:") {
@@ -5372,6 +5495,7 @@ fn site_address(
             )?,
             explicit_http,
             port: Some(port),
+            unix_bind: None,
         });
     }
     if let Some(port) = rest.strip_prefix(':') {
@@ -5389,6 +5513,7 @@ fn site_address(
             )?,
             explicit_http,
             port: Some(port),
+            unix_bind: None,
         });
     }
     let url = url::Url::parse(&format!("http://{rest}")).map_err(|_| {
@@ -5432,6 +5557,7 @@ fn site_address(
         tls,
         explicit_http,
         port,
+        unix_bind: None,
     })
 }
 

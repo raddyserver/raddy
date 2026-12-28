@@ -61,6 +61,7 @@ jobs:
           python3 -B tests/v06_tls_internal.py target/debug/raddy
           python3 -B tests/v06_port_ranges_and_wildcard_acme.py target/debug/raddy
           python3 -B tests/v06_udp_quic.py target/debug/raddy
+          python3 -B tests/unix_listeners.py target/debug/raddy
       - name: Compare wire parity with real nginx (B1 diff harness)
         run: |
           sudo apt-get update -qq

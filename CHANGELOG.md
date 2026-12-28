@@ -4,6 +4,17 @@ All notable changes to Raddy are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1-rc.1] - 2026-12-28
+
+### Added
+
+- **Unix domain socket site listeners for HTTP and HTTPS (`src/config.rs`, `src/caddyfile/builder.rs`, `src/proxy_protocol.rs`, `src/metrics.rs`, `src/acme.rs`, `src/server.rs`, `src/runtime.rs`, `tests/unix_listeners.py`)**:
+  - Added `bind unix//abs/path.sock[|mode]` (alongside `unix:///...`, `unix:/...`, and `unix/rel/path.sock`) inside HTTP and HTTPS site blocks as well as shorthand `unix//path.sock[|mode] { ... }`, `http://unix//...`, and `https://unix//...` site addresses, plus JSON `"unix_listen"`, `"unix_mode"` (`"0660"`, `"0666"`, etc., default `0660`), and `"proxy_protocol": true` on `SiteConfig`.
+  - Added site-level inbound `proxy_protocol` (`proxy_protocol [on|off|v1|v2]`) on Unix-bound sites with stream-safe non-peeking PROXY v1/v2 parsing (`proxy_protocol::read_from_stream`), propagating the real client address into `X-Forwarded-For`, `@matcher remote_ip` / `client_ip`, `rate_limit`, WAF, `max_connections_per_ip`, and access logs (e.g. behind Xray `fallbacks` with `"xver": 2` or Layer 4 `proxy unix//... { proxy_protocol v2 }`).
+  - Strictly isolated Unix-bound site routes from TCP `:80` / `:443` listeners, avoided `conflicting bind addresses for the HTTP listener` when mixing Unix and TCP HTTP sites, and skipped opening TCP `:80` / `:443` altogether when only Unix-bound sites are configured (unless an ACME HTTP-01 challenge requires TCP `:80`).
+  - Supported HTTP/1.1 (including `http1_proxy_fast` and `profile nginx-1.28-openssl-3`), cleartext HTTP/2 (`h2c` prior knowledge), WebSocket upgrades, `file_server`, WAF, `rate_limit`, and TLS (`tls internal`, static PEM certificates, and ACME) over Unix site sockets.
+  - Added TOCTOU-free private `0700` staging-directory socket creation and active-listener probe protection (`bind_unix_listener_with_mode`), zero-drop `SIGUSR1` live reload (preserving open `UnixListener` inodes, updating `chmod` permissions in place, and unlinking removed sockets), `SIGUSR2` binary upgrade FD handoff (`unix:<percent_encoded_path>=<fd>`), and clean socket unlinking on shutdown.
+
 ## [0.6.0] - 2026-12-23
 
 Stable release consolidating `v0.6.0-rc.1` through `v0.6.0-rc.17` — expanding Raddy into a full-featured HTTP/HTTPS reverse proxy, Layer 4 TCP/TLS/UDP/QUIC router, automatic ACME & local PKI manager, native WAF/rate limiter, and zero-downtime edge proxy.
@@ -462,6 +473,7 @@ See the `0.6.0-rc.1` – `0.6.0-rc.17` entries below for complete commit-level d
 
 - Initial public release of Raddy: single-binary Rust HTTP(S) reverse proxy, static file server, Layer 4 TCP/SNI TLS passthrough proxy, Caddyfile and JSON configuration, PROXY protocol v1/v2, Cloudflare DNS-01 ACME automation, `SIGUSR1` hot reload, and Docker Compose deployment support.
 
+[0.6.1-rc.1]: https://github.com/raddyserver/raddy/compare/v0.6.0...v0.6.1-rc.1
 [0.6.0]: https://github.com/raddyserver/raddy/compare/v0.5.3...v0.6.0
 [0.6.0-rc.17]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.16...v0.6.0-rc.17
 [0.6.0-rc.16]: https://github.com/raddyserver/raddy/compare/v0.6.0-rc.15...v0.6.0-rc.16

@@ -81,6 +81,85 @@ pub(crate) async fn read(stream: &mut TcpStream) -> io::Result<Option<Addresses>
     }
 }
 
+/// Reads a PROXY protocol v1 or v2 header from any `AsyncRead` stream without `peek()`,
+/// returning the parsed addresses (or `None` for `UNKNOWN` / `LOCAL`) alongside any
+/// trailing payload bytes that arrived in the same read buffer.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) async fn read_from_stream<S>(
+    stream: &mut S,
+) -> io::Result<(Option<Addresses>, bytes::Bytes)>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf).await?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed before PROXY protocol header",
+        ));
+    }
+    match buf[0] {
+        b'P' => {
+            let mut filled = n;
+            loop {
+                let search_end = filled.min(V1_MAX);
+                if let Some(rel) = buf[..search_end].iter().position(|&b| b == b'\n') {
+                    let header_len = rel + 1;
+                    let parsed = parse_v1(&buf[..header_len])?;
+                    let trailing = bytes::Bytes::copy_from_slice(&buf[header_len..filled]);
+                    return Ok((parsed, trailing));
+                }
+                if filled >= V1_MAX {
+                    return Err(invalid("PROXY v1 header too long"));
+                }
+                if filled >= 6 && &buf[..6] != b"PROXY " {
+                    return Err(invalid("invalid PROXY v1 signature"));
+                }
+                let more = stream.read(&mut buf[filled..]).await?;
+                if more == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed during PROXY v1 header",
+                    ));
+                }
+                filled += more;
+            }
+        }
+        b'\r' => {
+            let mut filled = n;
+            while filled < V2_FIXED_LEN {
+                let more = stream.read(&mut buf[filled..]).await?;
+                if more == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed during PROXY v2 header",
+                    ));
+                }
+                filled += more;
+            }
+            let (ver_cmd, fam_proto, length) = parse_v2_fixed(&buf[..V2_FIXED_LEN])?;
+            let total = V2_FIXED_LEN + length;
+            if total <= filled {
+                let parsed = parse_v2_payload(ver_cmd, fam_proto, &buf[V2_FIXED_LEN..total])?;
+                let trailing = bytes::Bytes::copy_from_slice(&buf[total..filled]);
+                Ok((parsed, trailing))
+            } else if total <= buf.len() {
+                stream.read_exact(&mut buf[filled..total]).await?;
+                let parsed = parse_v2_payload(ver_cmd, fam_proto, &buf[V2_FIXED_LEN..total])?;
+                Ok((parsed, bytes::Bytes::new()))
+            } else {
+                let mut full = vec![0u8; total];
+                full[..filled].copy_from_slice(&buf[..filled]);
+                stream.read_exact(&mut full[filled..total]).await?;
+                let parsed = parse_v2_payload(ver_cmd, fam_proto, &full[V2_FIXED_LEN..total])?;
+                Ok((parsed, bytes::Bytes::new()))
+            }
+        }
+        _ => Err(invalid("missing PROXY protocol header")),
+    }
+}
+
 async fn read_v1(
     stream: &mut TcpStream,
     buf: &mut [u8; V1_MAX],
@@ -555,5 +634,91 @@ mod tests {
             let _ = read(&mut server).await;
             let _ = writer.await;
         }
+    }
+
+    #[tokio::test]
+    async fn read_from_stream_handles_coalesced_fragmented_and_large_tlv() {
+        // 1) Coalesced PROXY v1 + trailing HTTP bytes
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        client
+            .write_all(
+                b"PROXY TCP4 198.51.100.11 203.0.113.12 43210 443\r\nGET /hello HTTP/1.1\r\n",
+            )
+            .await
+            .unwrap();
+        let (parsed, trailing) = read_from_stream(&mut server).await.unwrap();
+        let addrs = parsed.unwrap();
+        assert_eq!(addrs.source, "198.51.100.11:43210".parse().unwrap());
+        assert_eq!(addrs.destination, "203.0.113.12:443".parse().unwrap());
+        assert_eq!(&trailing[..], b"GET /hello HTTP/1.1\r\n");
+
+        // 2) 1-byte fragmented PROXY v1 + trailing payload
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            for &b in b"PROXY TCP6 2001:db8::9 2001:db8::10 5555 8443\r\nXYZ" {
+                client.write_all(&[b]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let (parsed, trailing) = read_from_stream(&mut server).await.unwrap();
+        let addrs = parsed.unwrap();
+        assert_eq!(addrs.source, "[2001:db8::9]:5555".parse().unwrap());
+        assert_eq!(addrs.destination, "[2001:db8::10]:8443".parse().unwrap());
+        let mut rest = trailing.to_vec();
+        while rest.len() < 3 {
+            let mut tmp = [0u8; 8];
+            let n = server.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            rest.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(&rest, b"XYZ");
+        writer.await.unwrap();
+
+        // 3) Coalesced PROXY v2 + trailing payload
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        write(
+            &mut client,
+            Version::V2,
+            Some(Addresses {
+                source: "198.51.100.55:12345".parse().unwrap(),
+                destination: "203.0.113.99:443".parse().unwrap(),
+            }),
+        )
+        .await
+        .unwrap();
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        let (parsed, trailing) = read_from_stream(&mut server).await.unwrap();
+        let addrs = parsed.unwrap();
+        assert_eq!(addrs.source, "198.51.100.55:12345".parse().unwrap());
+        assert_eq!(addrs.destination, "203.0.113.99:443".parse().unwrap());
+        assert_eq!(&trailing[..], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+        // 4) Large (>256-byte) PROXY v2 TLV payload + trailing bytes
+        let (mut client, mut server) = tokio::io::duplex(2048);
+        let mut msg = Vec::new();
+        msg.extend_from_slice(V2_SIGNATURE);
+        msg.push(0x21);
+        msg.push(0x11);
+        let tlv_len: u16 = 400;
+        msg.extend_from_slice(&(12 + tlv_len).to_be_bytes());
+        msg.extend_from_slice(&[198, 51, 100, 9, 203, 0, 113, 10]);
+        msg.extend_from_slice(&2222u16.to_be_bytes());
+        msg.extend_from_slice(&443u16.to_be_bytes());
+        msg.extend(std::iter::repeat_n(0xBB, usize::from(tlv_len)));
+        msg.extend_from_slice(b"tail-ok");
+        client.write_all(&msg).await.unwrap();
+        let (parsed, trailing) = read_from_stream(&mut server).await.unwrap();
+        assert_eq!(parsed.unwrap().source, "198.51.100.9:2222".parse().unwrap());
+        let mut rest = trailing.to_vec();
+        while rest.len() < 7 {
+            let mut tmp = [0u8; 8];
+            let n = server.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            rest.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(&rest, b"tail-ok");
     }
 }

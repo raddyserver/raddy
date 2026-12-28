@@ -1153,11 +1153,97 @@ pub struct CertificateFilePair {
     pub private_key_file: PathBuf,
 }
 
+pub const DEFAULT_UNIX_SITE_MODE: u32 = 0o660;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnixSiteListenerSpec {
+    pub canonical_path: PathBuf,
+    pub bind_path: PathBuf,
+    pub mode: u32,
+    pub tls: bool,
+    pub proxy_protocol: bool,
+}
+
+fn deserialize_unix_listen<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    if let Some(res) = parse_unix_bind_spec(&raw) {
+        let (path, mode) = res.map_err(serde::de::Error::custom)?;
+        if mode.is_some() {
+            return Err(serde::de::Error::custom(
+                "specify socket permissions via unix_mode instead of '|mode' in unix_listen",
+            ));
+        }
+        return Ok(Some(path));
+    }
+    Ok(Some(PathBuf::from(raw)))
+}
+
+fn serialize_unix_mode<S>(mode: &Option<u32>, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match mode {
+        Some(m) => serializer.serialize_str(&format!("{m:04o}")),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_unix_mode<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawUnixMode {
+        Int(u64),
+        Str(String),
+    }
+
+    let opt = Option::<RawUnixMode>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(RawUnixMode::Int(v)) => {
+            if v == 0 || v > 0o777 {
+                return Err(serde::de::Error::custom(format!(
+                    "invalid unix_mode {v}: expected non-zero permission mask <= 0o777 (511 decimal) or octal string such as \"0660\" or \"0666\""
+                )));
+            }
+            Ok(Some(v as u32))
+        }
+        Some(RawUnixMode::Str(s)) => parse_unix_socket_mode(&s)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<SocketAddr>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_unix_listen"
+    )]
+    pub unix_listen: Option<PathBuf>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_unix_mode",
+        deserialize_with = "deserialize_unix_mode"
+    )]
+    pub unix_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_protocol: bool,
     pub hosts: Vec<String>,
     #[serde(default = "default_true")]
     pub tls: bool,
@@ -1908,6 +1994,9 @@ impl Config {
         }
         resolve_list(&mut self.trusted_proxies_file, base_dir);
         for site in &mut self.sites {
+            if let Some(unix_listen) = &mut site.unix_listen {
+                resolve_one(unix_listen, base_dir);
+            }
             if let Some(root) = &mut site.root {
                 resolve_root_one(root, base_dir);
             }
@@ -2330,10 +2419,40 @@ impl Config {
         {
             bail!("https_addr must use a fixed port when TLS is enabled");
         }
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum SiteNameScope {
+            TcpHttp,
+            TcpHttps(SocketAddr),
+            Unix(PathBuf),
+        }
+
         let mut site_names = std::collections::BTreeSet::new();
         for (index, site) in self.sites.iter().enumerate() {
-            if !site.tls && site.listen.is_some() {
-                bail!("sites[{index}].listen is only supported for HTTPS");
+            if let Some(unix_path) = &site.unix_listen {
+                if site.listen.is_some() {
+                    bail!("sites[{index}] cannot set both listen and unix_listen");
+                }
+                let raw = unix_path.to_string_lossy();
+                validate_unix_socket_path_for(&raw, &raw, "site unix_listen")?;
+                if let Some(mode) = site.unix_mode
+                    && (mode == 0 || mode > 0o777)
+                {
+                    bail!(
+                        "sites[{index}].unix_mode must be a valid non-zero octal permission mask in 0001..=0777 (got {mode:#o})"
+                    );
+                }
+            } else {
+                if site.unix_mode.is_some() {
+                    bail!("sites[{index}].unix_mode requires unix_listen");
+                }
+                if site.proxy_protocol {
+                    bail!(
+                        "sites[{index}].proxy_protocol is only supported with unix_listen; use global proxy_protocol_accept for TCP listeners"
+                    );
+                }
+                if !site.tls && site.listen.is_some() {
+                    bail!("sites[{index}].listen is only supported for HTTPS");
+                }
             }
             if site.hosts.is_empty() {
                 bail!("sites[{index}].hosts must not be empty");
@@ -2459,12 +2578,14 @@ impl Config {
                     Some(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
                     None => host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase(),
                 };
-                if normalized.is_empty()
-                    || !site_names.insert((
-                        site.tls.then(|| site.listen.unwrap_or(self.https_addr)),
-                        normalized.clone(),
-                    ))
-                {
+                let name_scope = if let Some(unix_path) = &site.unix_listen {
+                    SiteNameScope::Unix(canonicalize_unix_socket_path(unix_path))
+                } else if site.tls {
+                    SiteNameScope::TcpHttps(site.listen.unwrap_or(self.https_addr))
+                } else {
+                    SiteNameScope::TcpHttp
+                };
+                if normalized.is_empty() || !site_names.insert((name_scope, normalized.clone())) {
                     bail!("empty or duplicate site name {host:?} in sites[{index}]");
                 }
                 if normalized == "*" && site.uses_acme() {
@@ -2800,9 +2921,37 @@ impl Config {
     pub(crate) fn https_listeners(&self) -> std::collections::BTreeSet<SocketAddr> {
         self.sites
             .iter()
-            .filter(|s| s.tls)
+            .filter(|s| s.tls && s.unix_listen.is_none())
             .map(|s| s.listen.unwrap_or(self.https_addr))
             .collect()
+    }
+
+    pub fn has_unix_sites(&self) -> bool {
+        self.sites.iter().any(|s| s.unix_listen.is_some())
+    }
+
+    pub fn has_unix_https(&self) -> bool {
+        self.sites.iter().any(|s| s.tls && s.unix_listen.is_some())
+    }
+
+    pub fn unix_site_listeners(&self) -> Vec<UnixSiteListenerSpec> {
+        let mut by_path: BTreeMap<PathBuf, UnixSiteListenerSpec> = BTreeMap::new();
+        for site in &self.sites {
+            let Some(unix_path) = &site.unix_listen else {
+                continue;
+            };
+            let canonical_path = canonicalize_unix_socket_path(unix_path);
+            by_path
+                .entry(canonical_path.clone())
+                .or_insert_with(|| UnixSiteListenerSpec {
+                    canonical_path,
+                    bind_path: unix_path.clone(),
+                    mode: site.unix_mode.unwrap_or(DEFAULT_UNIX_SITE_MODE),
+                    tls: site.tls,
+                    proxy_protocol: site.proxy_protocol,
+                });
+        }
+        by_path.into_values().collect()
     }
 
     pub fn has_tls_internal(&self) -> bool {
@@ -2833,8 +2982,17 @@ impl Config {
             })
     }
 
+    pub fn needs_site_http01(&self) -> bool {
+        self.sites
+            .iter()
+            .filter(|s| s.unix_listen.is_some())
+            .any(|s| s.uses_acme() && self.effective_dns_provider(s).is_none())
+    }
+
     pub fn needs_http_listener(&self) -> bool {
-        !self.sites.is_empty() || self.needs_stream_http01()
+        self.sites.iter().any(|s| s.unix_listen.is_none())
+            || self.needs_site_http01()
+            || self.needs_stream_http01()
     }
 
     fn validate_listener_ports(&self) -> Result<()> {
@@ -2852,7 +3010,11 @@ impl Config {
 
         let mut by_port: BTreeMap<u16, Vec<SocketAddr>> = BTreeMap::new();
         let mut https_names = std::collections::BTreeSet::new();
-        for site in self.sites.iter().filter(|s| s.tls) {
+        for site in self
+            .sites
+            .iter()
+            .filter(|s| s.tls && s.unix_listen.is_none())
+        {
             let addr = site.listen.unwrap_or(self.https_addr);
             if addr.port() == self.http_addr.port() && ips_overlap(addr.ip(), self.http_addr.ip()) {
                 bail!(
@@ -3005,6 +3167,38 @@ impl Config {
                 stream.mode == StreamMode::TlsTerminate,
             ));
         }
+        let mut unix_sites: BTreeMap<PathBuf, (usize, bool, u32, bool)> = BTreeMap::new();
+        for (index, site) in self.sites.iter().enumerate() {
+            let Some(unix_path) = &site.unix_listen else {
+                continue;
+            };
+            let raw = unix_path.to_string_lossy();
+            validate_unix_socket_path_for(&raw, &raw, "site unix_listen")?;
+            let canon = canonicalize_unix_socket_path(unix_path);
+            let mode = site.unix_mode.unwrap_or(DEFAULT_UNIX_SITE_MODE);
+            if let Some(&(prev_idx, prev_tls, prev_mode, prev_pp)) = unix_sites.get(&canon) {
+                if prev_tls != site.tls {
+                    bail!(
+                        "sites[{index}] and sites[{prev_idx}] cannot mix HTTP and HTTPS on Unix socket {}",
+                        unix_path.display()
+                    );
+                }
+                if prev_mode != mode {
+                    bail!(
+                        "sites[{index}] and sites[{prev_idx}] configure conflicting socket permissions ({prev_mode:04o} vs {mode:04o}) on Unix socket {}",
+                        unix_path.display()
+                    );
+                }
+                if prev_pp != site.proxy_protocol {
+                    bail!(
+                        "sites[{index}] and sites[{prev_idx}] configure conflicting proxy_protocol settings on Unix socket {}",
+                        unix_path.display()
+                    );
+                }
+            } else {
+                unix_sites.insert(canon, (index, site.tls, mode, site.proxy_protocol));
+            }
+        }
         if let Some(metrics_addr) = &self.metrics_addr {
             match metrics_addr {
                 MetricsAddr::Tcp(metrics_addr) => {
@@ -3031,6 +3225,13 @@ impl Config {
                 MetricsAddr::Unix(path) => {
                     let raw = path.to_string_lossy();
                     validate_unix_socket_path_for(&raw, &metrics_addr.to_string(), "metrics_addr")?;
+                    let metrics_canon = canonicalize_unix_socket_path(path);
+                    if unix_sites.contains_key(&metrics_canon) {
+                        bail!(
+                            "metrics_addr conflicts with a Unix site listener at {}",
+                            path.display()
+                        );
+                    }
                 }
             }
         }
@@ -3046,10 +3247,11 @@ impl Config {
                     ProxyAccept::FromTrusted { from_trusted } => (from_trusted, true),
                 };
                 if direct_tls
-                    && !self
-                        .sites
-                        .iter()
-                        .any(|site| site.tls && site.listen.unwrap_or(self.https_addr).port() == port)
+                    && !self.sites.iter().any(|site| {
+                        site.tls
+                            && site.unix_listen.is_none()
+                            && site.listen.unwrap_or(self.https_addr).port() == port
+                    })
                     && !self.streams.iter().any(|stream| {
                         stream.listen.port() == port
                             && matches!(
@@ -3069,7 +3271,9 @@ impl Config {
                 }
                 let has_listener = self.needs_http_listener() && self.http_addr.port() == port
                     || self.sites.iter().any(|site| {
-                        site.tls && site.listen.unwrap_or(self.https_addr).port() == port
+                        site.tls
+                            && site.unix_listen.is_none()
+                            && site.listen.unwrap_or(self.https_addr).port() == port
                     })
                     || self
                         .streams
@@ -3284,7 +3488,13 @@ impl Config {
                 }
             };
             let sock = parent.join("metrics.sock");
-            if sock.as_os_str().as_bytes().len() <= unix_sun_path_max_len() {
+            let sock_canon = canonicalize_unix_socket_path(&sock);
+            let collides_with_site = self
+                .sites
+                .iter()
+                .filter_map(|s| s.unix_listen.as_deref())
+                .any(|p| canonicalize_unix_socket_path(p) == sock_canon);
+            if !collides_with_site && sock.as_os_str().as_bytes().len() <= unix_sun_path_max_len() {
                 self.metrics_addr = Some(MetricsAddr::Unix(sock));
                 self.metrics_addr_implicit = true;
             }
@@ -3333,6 +3543,135 @@ pub fn parse_unix_socket_path(s: &str) -> Option<&str> {
         return Some(rest);
     }
     None
+}
+
+/// Parses an octal Unix socket file permission mask (e.g. `"0660"`, `"666"`, `"0o600"`).
+pub fn parse_unix_socket_mode(raw: &str) -> Result<u32> {
+    let digits = raw
+        .strip_prefix("0o")
+        .or_else(|| raw.strip_prefix("0O"))
+        .unwrap_or(raw);
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        bail!(
+            "invalid Unix socket permission mode {raw:?}; expected octal permissions such as 0660 or 0666"
+        );
+    }
+    let mode = u32::from_str_radix(digits, 8)
+        .with_context(|| format!("invalid Unix socket permission mode {raw:?}"))?;
+    if mode == 0 || mode > 0o777 {
+        bail!("Unix socket permission mode {raw:?} must be in 0001..=0777");
+    }
+    Ok(mode)
+}
+
+/// Parses a Unix domain socket listener bind specification with optional `|<octal_mode>` suffix:
+/// - `unix//abs/path.sock` -> `Some(Ok(("/abs/path.sock", None)))`
+/// - `unix//abs/path.sock|0666` -> `Some(Ok(("/abs/path.sock", Some(0o666))))`
+/// - `unix:///abs/path.sock|0600` -> `Some(Ok(("/abs/path.sock", Some(0o600))))`
+/// - `unix:/abs/path.sock` -> `Some(Ok(("/abs/path.sock", None)))`
+/// - `unix/rel/path.sock|0660` -> `Some(Ok(("rel/path.sock", Some(0o660))))`
+///
+/// Returns `None` when `raw` does not begin with a `unix/` or `unix:` prefix.
+pub fn parse_unix_bind_spec(raw: &str) -> Option<Result<(PathBuf, Option<u32>)>> {
+    if !raw.starts_with("unix/") && !raw.starts_with("unix:") {
+        return None;
+    }
+    Some((|| {
+        let (addr_part, mode_part) = match raw.rsplit_once('|') {
+            Some((addr, mode)) => (addr, Some(mode)),
+            None => (raw, None),
+        };
+        let Some(path_str) = parse_unix_socket_path(addr_part) else {
+            bail!(
+                "invalid Unix domain socket address {raw:?}; expected unix//abs/path.sock, unix:///abs/path.sock, unix:/abs/path.sock, or unix/rel/path.sock"
+            );
+        };
+        validate_unix_socket_path_for(path_str, raw, "site bind")?;
+        let mode = mode_part.map(parse_unix_socket_mode).transpose()?;
+        Ok((PathBuf::from(path_str), mode))
+    })())
+}
+
+/// Canonicalizes a Unix domain socket path by resolving symlinks in the deepest existing
+/// ancestor directory (e.g. `/var/run/...` -> `/run/...`) and lexically normalizing any
+/// remaining non-existent directory components.
+pub fn canonicalize_unix_socket_path(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+        return canon_parent.join(file_name);
+    }
+    let mut tail = Vec::new();
+    let mut cursor = parent;
+    let mut resolved_base = None;
+    while !cursor.as_os_str().is_empty() {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            resolved_base = Some(canon);
+            break;
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        cursor = match cursor.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            Some(_) if !cursor.is_absolute() => Path::new("."),
+            _ => break,
+        };
+    }
+    let mut out = resolved_base.unwrap_or_else(|| {
+        if parent.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        }
+    });
+    for part in tail.into_iter().rev() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            let can_pop = out
+                .components()
+                .next_back()
+                .is_some_and(|c| matches!(c, std::path::Component::Normal(_)));
+            if can_pop {
+                out.pop();
+            } else if !out.has_root() {
+                out.push(part);
+            }
+        } else {
+            out.push(part);
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for comp in out.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let can_pop = normalized
+                    .components()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, std::path::Component::Normal(_)));
+                if can_pop {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(file_name)
+    } else {
+        normalized.join(file_name)
+    }
 }
 
 /// Parses an HTTP or h2c Unix domain socket upstream into `(is_h2c, socket_path)`.
@@ -5633,6 +5972,83 @@ mod tests {
                 ..Default::default()
             };
             assert!(cfg_bad_mode.validate().is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_site_config_validation_and_json_roundtrip() {
+        assert_eq!(parse_unix_socket_mode("0660").unwrap(), 0o660);
+        assert_eq!(parse_unix_socket_mode("666").unwrap(), 0o666);
+        assert_eq!(parse_unix_socket_mode("0o600").unwrap(), 0o600);
+        assert!(parse_unix_socket_mode("0").is_err());
+        assert!(parse_unix_socket_mode("0999").is_err());
+        assert!(parse_unix_socket_mode("1777").is_err());
+
+        assert!(parse_unix_bind_spec("127.0.0.1").is_none());
+        let (p, m) = parse_unix_bind_spec("unix//run/raddy/site.sock|0666")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p, PathBuf::from("/run/raddy/site.sock"));
+        assert_eq!(m, Some(0o666));
+        let (p2, m2) = parse_unix_bind_spec("unix:///run/raddy/site.sock")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p2, PathBuf::from("/run/raddy/site.sock"));
+        assert_eq!(m2, None);
+        assert!(
+            parse_unix_bind_spec("unix//run/raddy/|0660")
+                .unwrap()
+                .is_err()
+        );
+
+        let json = r#"{
+            "sites": [
+                {
+                    "unix_listen": "unix//tmp/raddy-json-site.sock",
+                    "unix_mode": "0666",
+                    "proxy_protocol": true,
+                    "hosts": ["*"],
+                    "tls": false,
+                    "responses": [{"status": 200, "body": "ok"}]
+                }
+            ]
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.needs_http_listener());
+        assert!(cfg.https_listeners().is_empty());
+        assert!(cfg.has_unix_sites());
+        assert!(!cfg.has_unix_https());
+        let specs = cfg.unix_site_listeners();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].mode, 0o666);
+        assert!(specs[0].proxy_protocol);
+
+        let dumped = serde_json::to_string(&cfg).unwrap();
+        assert!(dumped.contains("\"unix_mode\":\"0666\""), "{dumped}");
+        let reparsed: Config = serde_json::from_str(&dumped).unwrap();
+        reparsed.validate().unwrap();
+
+        // Decimal 666 in JSON must be rejected (> 0o777 = 511) instead of silently misapplied.
+        let bad_decimal_mode = r#"{"sites":[{"unix_listen":"/tmp/a.sock","unix_mode":666,"hosts":["*"],"tls":false,"responses":[{"status":200,"body":"ok"}]}]}"#;
+        assert!(serde_json::from_str::<Config>(bad_decimal_mode).is_err());
+
+        // Reject invalid combinations: listen+unix_listen, unix_mode without unix_listen,
+        // proxy_protocol without unix_listen, metrics_addr collision, mixed HTTP/HTTPS on one socket.
+        for bad in [
+            r#"{"sites":[{"listen":"127.0.0.1:8443","unix_listen":"/tmp/a.sock","hosts":["a.test"],"tls":true,"tls_internal":true,"responses":[{"status":200,"body":"ok"}]}]}"#,
+            r#"{"sites":[{"unix_mode":"0660","hosts":["*"],"tls":false,"responses":[{"status":200,"body":"ok"}]}]}"#,
+            r#"{"sites":[{"proxy_protocol":true,"hosts":["*"],"tls":false,"responses":[{"status":200,"body":"ok"}]}]}"#,
+            r#"{"metrics_addr":"unix//tmp/collide.sock","sites":[{"unix_listen":"/tmp/collide.sock","hosts":["*"],"tls":false,"responses":[{"status":200,"body":"ok"}]}]}"#,
+            r#"{"sites":[{"unix_listen":"/tmp/mix.sock","hosts":["a.test"],"tls":false,"responses":[{"status":200,"body":"a"}]},{"unix_listen":"/tmp/mix.sock","hosts":["b.test"],"tls":true,"tls_internal":true,"responses":[{"status":200,"body":"b"}]}]}"#,
+            r#"{"sites":[{"unix_listen":"/tmp/perm.sock","unix_mode":"0666","hosts":["a.test"],"tls":false,"responses":[{"status":200,"body":"a"}]},{"unix_listen":"/tmp/perm.sock","unix_mode":"0600","hosts":["b.test"],"tls":false,"responses":[{"status":200,"body":"b"}]}]}"#,
+        ] {
+            let parsed: Config = serde_json::from_str(bad).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "expected validation failure for {bad}"
+            );
         }
     }
 }

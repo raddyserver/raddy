@@ -485,10 +485,12 @@ impl CertificateStore {
             if !site.tls || !site.tls_internal {
                 continue;
             }
-            let addr = site.listen.unwrap_or(self.config.https_addr);
             let mut extra_ips = Vec::new();
-            if !addr.ip().is_unspecified() && site.hosts.iter().any(|h| h == "*") {
-                extra_ips.push(addr.ip());
+            if site.unix_listen.is_none() {
+                let addr = site.listen.unwrap_or(self.config.https_addr);
+                if !addr.ip().is_unspecified() && site.hosts.iter().any(|h| h == "*") {
+                    extra_ips.push(addr.ip());
+                }
             }
             let (cert, _) = pki.leaf_for_hosts(&site.hosts, &extra_ips)?;
             if let Some(slot) = self.certificates.get(index) {
@@ -604,10 +606,45 @@ impl CertificateStore {
         Arc::new(self.listener_certificates(address))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn resolver_for_unix(
+        self: &Arc<Self>,
+        canonical_path: &Path,
+    ) -> Arc<dyn ResolvesServerCert> {
+        Arc::new(self.build_listener_certificates(
+            |site| {
+                site.tls
+                    && site.unix_listen.as_deref().is_some_and(|p| {
+                        crate::config::canonicalize_unix_socket_path(p) == canonical_path
+                    })
+            },
+            None,
+        ))
+    }
+
     fn listener_certificates(
         self: &Arc<Self>,
         address: std::net::SocketAddr,
     ) -> ListenerCertificates {
+        let extra_ip = (!address.ip().is_unspecified()).then_some(address.ip());
+        self.build_listener_certificates(
+            |site| {
+                site.tls
+                    && site.unix_listen.is_none()
+                    && site.listen.unwrap_or(self.config.https_addr) == address
+            },
+            extra_ip,
+        )
+    }
+
+    fn build_listener_certificates<F>(
+        self: &Arc<Self>,
+        mut include_site: F,
+        extra_ip: Option<std::net::IpAddr>,
+    ) -> ListenerCertificates
+    where
+        F: FnMut(&SiteConfig) -> bool,
+    {
         let mut exact = HashMap::new();
         let mut wildcard = HashMap::new();
         let mut catchall = None;
@@ -617,9 +654,13 @@ impl CertificateStore {
         let mut has_internal_catchall = false;
         let mut site_count = 0usize;
         let mut sole_site = None;
-        for (index, site) in self.config.sites.iter().enumerate().filter(|(_, site)| {
-            site.tls && site.listen.unwrap_or(self.config.https_addr) == address
-        }) {
+        for (index, site) in self
+            .config
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| include_site(site))
+        {
             site_count += 1;
             sole_site = Some(index);
             let on_demand = site.effective_tls_on_demand();
@@ -662,8 +703,8 @@ impl CertificateStore {
             && (has_internal_catchall || !internal_ip_hosts.is_empty())
         {
             let mut extra_ips = Vec::new();
-            if !address.ip().is_unspecified() {
-                extra_ips.push(address.ip());
+            if let Some(ip) = extra_ip {
+                extra_ips.push(ip);
             }
             if let Some(pki) = self.local_pki() {
                 let _ = pki.fallback_leaf(&internal_ip_hosts, &extra_ips);
@@ -790,10 +831,12 @@ impl CertificateStore {
                 if !site.tls || !site.tls_internal {
                     continue;
                 }
-                let addr = site.listen.unwrap_or(self.config.https_addr);
                 let mut extra_ips = Vec::new();
-                if !addr.ip().is_unspecified() && site.hosts.iter().any(|h| h == "*") {
-                    extra_ips.push(addr.ip());
+                if site.unix_listen.is_none() {
+                    let addr = site.listen.unwrap_or(self.config.https_addr);
+                    if !addr.ip().is_unspecified() && site.hosts.iter().any(|h| h == "*") {
+                        extra_ips.push(addr.ip());
+                    }
                 }
                 let (cert, _) = pki.leaf_for_hosts(&site.hosts, &extra_ips)?;
                 if let Some(slot) = self.certificates.get(index) {

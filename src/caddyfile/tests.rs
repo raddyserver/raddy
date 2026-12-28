@@ -4652,3 +4652,98 @@ quic://hop.example.test:29100-29102 {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn parses_unix_socket_site_listeners_and_rejects_invalid_combinations() {
+    // 1) Coexistence of TCP :80 catchall (default bind 0.0.0.0) + Unix-bound HTTP vhost + shorthand Unix site
+    let cfg = parse(
+        r#"
+http://*.sub.example.com {
+    bind unix//run/raddy/sub.sock|0666
+    proxy_protocol v2
+    reverse_proxy http://127.0.0.1:9001
+}
+
+unix//run/raddy/fallback.sock {
+    proxy_protocol
+    handle /health {
+        respond "healthy" 200
+    }
+    handle {
+        respond "fallback" 200
+    }
+}
+
+https://unix//run/raddy/internal-tls.sock|0600 {
+    tls internal
+    respond "secure-unix" 200
+}
+
+:80 {
+    respond 301 {
+        header Location https://{host}{uri}
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(cfg.sites.len(), 4);
+    assert!(cfg.needs_http_listener());
+    assert!(cfg.https_listeners().is_empty());
+    assert!(cfg.has_unix_sites());
+    assert!(cfg.has_unix_https());
+
+    assert_eq!(
+        cfg.sites[0].unix_listen.as_deref(),
+        Some(std::path::Path::new("/run/raddy/sub.sock"))
+    );
+    assert_eq!(cfg.sites[0].unix_mode, Some(0o666));
+    assert!(cfg.sites[0].proxy_protocol);
+    assert!(!cfg.sites[0].tls);
+
+    assert_eq!(
+        cfg.sites[1].unix_listen.as_deref(),
+        Some(std::path::Path::new("/run/raddy/fallback.sock"))
+    );
+    assert_eq!(cfg.sites[1].unix_mode, None);
+    assert!(cfg.sites[1].proxy_protocol);
+    assert!(!cfg.sites[1].routes.is_empty());
+
+    assert_eq!(
+        cfg.sites[2].unix_listen.as_deref(),
+        Some(std::path::Path::new("/run/raddy/internal-tls.sock"))
+    );
+    assert_eq!(cfg.sites[2].unix_mode, Some(0o600));
+    assert!(cfg.sites[2].tls);
+    assert!(cfg.sites[2].tls_internal);
+
+    assert!(cfg.sites[3].unix_listen.is_none());
+    assert!(!cfg.sites[3].tls);
+
+    // 2) Unix-only config must not require TCP :80 listener
+    let unix_only = parse(
+        r#"
+unix//run/raddy/a.sock|0660,
+unix//run/raddy/b.sock|0666 {
+    respond "ok" 200
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(unix_only.sites.len(), 2);
+    assert!(!unix_only.needs_http_listener());
+    assert!(unix_only.https_listeners().is_empty());
+
+    // 3) Invalid combinations
+    for bad in [
+        ":80 {\n    proxy_protocol v2\n    respond \"no\" 200\n}",
+        "unix//run/raddy/a.sock {\n    bind 127.0.0.1\n    respond \"no\" 200\n}",
+        "unix//run/raddy/a.sock|0999 {\n    respond \"no\" 200\n}",
+        "unix//run/raddy/a.sock {\n    handle /a {\n        proxy_protocol v2\n        respond \"no\" 200\n    }\n}",
+        "http://a.test {\n    bind unix//run/raddy/shared.sock\n    respond \"a\" 200\n}\nhttps://b.test {\n    bind unix//run/raddy/shared.sock\n    tls internal\n    respond \"b\" 200\n}",
+    ] {
+        assert!(parse(bad).is_err(), "expected Caddyfile error for:\n{bad}");
+    }
+}

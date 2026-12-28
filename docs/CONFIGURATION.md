@@ -28,6 +28,43 @@ two.example.com {
 
 If only `:9443` should bind to loopback, put it in a separate block. `tcp://` and `tls://` take one address per block.
 
+### Unix domain socket site listeners (`bind unix//...`)
+
+HTTP and HTTPS sites can listen on Unix domain sockets instead of TCP ports—useful for zero-port local handoff behind Xray `fallbacks` (`"dest": "/dev/shm/raddy-fallback.sock", "xver": 2`), Layer 4 SNI routers (`proxy unix//...`), HAProxy, or shared container volumes:
+
+```caddyfile
+# Shorthand catchall HTTP site on a Unix socket with custom octal permissions (default 0660)
+# and inbound PROXY protocol v1/v2 parsing (e.g. Xray fallback with "xver": 2):
+unix//run/raddy/fallback.sock|0666 {
+    proxy_protocol v2
+    root * /srv/decoy
+    file_server
+}
+
+# Virtual-hosted HTTP site on a Unix socket coexisting cleanly with TCP :80:
+http://*.app.example.com {
+    bind unix//run/raddy/app.sock|0660
+    reverse_proxy http://127.0.0.1:9001
+}
+
+:80 {
+    respond 301 {
+        header Location https://{host}{uri}
+    }
+}
+
+# Internal HTTPS termination over a Unix socket:
+https://unix//run/raddy/internal-tls.sock|0600 {
+    tls internal
+    respond "TLS over Unix socket" 200
+}
+```
+
+- **Address formats & permissions:** Accepts `unix//abs/path.sock`, `unix:///abs/path.sock`, `unix:/abs/path.sock`, and `unix/rel/path.sock` (resolved relative to the config file), with an optional Caddy-compatible `|<octal_mode>` suffix such as `|0666` or `|0600` (default `0660`). Sockets are staged atomically in a private `0700` directory before `rename(2)` so looser permissions are never exposed, stale sockets are replaced safely while active listeners are never hijacked, and sockets are unlinked automatically on reload removal or shutdown (`SIGUSR2` binary upgrades inherit active Unix site FDs seamlessly).
+- **Complete isolation from TCP `:80` / `:443`:** Unix-bound sites never conflict with TCP `bind` addresses and their routes are strictly isolated from TCP listeners. When a configuration contains only Unix-bound sites (and no HTTP-01 ACME challenge), Raddy does not open TCP `:80` or `:443` at all.
+- **Protocols & inbound `proxy_protocol`:** Supports HTTP/1.1 (including `profile nginx-1.28-openssl-3` and the HTTP/1.1 reverse-proxy fast path), cleartext HTTP/2 (`h2c` prior knowledge), WebSocket upgrades, `file_server`, WAF, `rate_limit`, and TLS (`tls internal`, static PEMs, or ACME). Adding `proxy_protocol` (or `proxy_protocol on | v1 | v2`) inside a Unix-bound site block parses an inbound PROXY protocol v1 or v2 header per connection and propagates the client IP to `X-Forwarded-For`, `@matcher remote_ip` / `client_ip`, `rate_limit`, WAF, `max_connections_per_ip`, and access logs.
+- **JSON equivalent:** Set `"unix_listen": "/run/raddy/fallback.sock"` (or `"unix//..."`), optional `"unix_mode": "0666"`, and optional `"proxy_protocol": true` on an entry in `"sites"`.
+
 ## Docker Compose (Linux host networking)
 
 Save `compose.yaml` next to your `Raddyfile`:

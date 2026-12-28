@@ -614,13 +614,106 @@ impl MetricsListenerGroup {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+struct UnixSiteEndpoint {
+    server: Arc<Server>,
+    acceptor: Option<crate::server::HttpTlsAcceptor>,
+    proxy_protocol: bool,
+    trusted_proxies: Option<Arc<crate::ip_set::IpSet>>,
+    max_connections: usize,
+    max_connections_per_ip: usize,
+}
+
+#[cfg(unix)]
+struct PendingUnixSiteListener {
+    canonical_path: PathBuf,
+    bind_path: PathBuf,
+    mode: u32,
+    listener: Option<Arc<tokio::net::UnixListener>>,
+    socket_id: Option<metrics::UnixSocketIdentity>,
+    unlink_on_drop: bool,
+    endpoint: Arc<UnixSiteEndpoint>,
+}
+
+#[cfg(unix)]
+impl PendingUnixSiteListener {
+    fn into_parts(
+        mut self,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        u32,
+        Arc<tokio::net::UnixListener>,
+        Option<metrics::UnixSocketIdentity>,
+        Arc<UnixSiteEndpoint>,
+    ) {
+        self.unlink_on_drop = false;
+        let listener = self
+            .listener
+            .take()
+            .expect("pending Unix site listener present");
+        (
+            self.canonical_path.clone(),
+            self.bind_path.clone(),
+            self.mode,
+            listener,
+            self.socket_id,
+            self.endpoint.clone(),
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PendingUnixSiteListener {
+    fn drop(&mut self) {
+        self.listener = None;
+        if self.unlink_on_drop {
+            metrics::cleanup_unix_metrics_socket(&self.bind_path, self.socket_id);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct UnixListenerGroup {
+    bind_path: PathBuf,
+    mode: u32,
+    stop: CancellationToken,
+    tracker: TaskTracker,
+    listener: Arc<tokio::net::UnixListener>,
+    socket_id: Option<metrics::UnixSocketIdentity>,
+    endpoint_tx: watch::Sender<Arc<UnixSiteEndpoint>>,
+}
+
+#[cfg(unix)]
+impl UnixListenerGroup {
+    async fn stop_and_cleanup(self) {
+        let Self {
+            bind_path,
+            stop,
+            tracker,
+            listener,
+            socket_id,
+            ..
+        } = self;
+        stop.cancel();
+        tracker.wait().await;
+        drop(listener);
+        metrics::cleanup_unix_metrics_socket(&bind_path, socket_id);
+    }
+}
+
 pub struct Runtime {
     endpoints: watch::Sender<Endpoints>,
     listeners: HashMap<SocketAddr, ListenerGroup>,
     udp_listeners: HashMap<SocketAddr, UdpListenerGroup>,
+    #[cfg(unix)]
+    unix_listeners: HashMap<PathBuf, UnixListenerGroup>,
     metrics_listener: Option<MetricsListenerGroup>,
     inherited_listeners: HashMap<SocketAddr, Vec<std::net::TcpListener>>,
     inherited_udp_listeners: HashMap<SocketAddr, std::net::UdpSocket>,
+    #[cfg(unix)]
+    inherited_unix_listeners: HashMap<PathBuf, (PathBuf, std::os::unix::net::UnixListener)>,
     inherited_metrics: Option<InheritedMetricsListener>,
     workers: JoinSet<Result<()>>,
     generation: CancellationToken,
@@ -744,6 +837,14 @@ fn resolve_upgrade_executable(configured: Option<&Path>) -> Result<PathBuf> {
 
 impl Runtime {
     pub fn new() -> Self {
+        #[cfg(unix)]
+        let (
+            inherited_listeners,
+            inherited_udp_listeners,
+            inherited_unix_listeners,
+            inherited_metrics,
+        ) = adopt_inherited_fds_from_env();
+        #[cfg(not(unix))]
         let (inherited_listeners, inherited_udp_listeners, inherited_metrics) =
             adopt_inherited_fds_from_env();
         start_drain_status_reader_from_env();
@@ -751,9 +852,13 @@ impl Runtime {
             endpoints: watch::channel(HashMap::new()).0,
             listeners: HashMap::new(),
             udp_listeners: HashMap::new(),
+            #[cfg(unix)]
+            unix_listeners: HashMap::new(),
             metrics_listener: None,
             inherited_listeners,
             inherited_udp_listeners,
+            #[cfg(unix)]
+            inherited_unix_listeners,
             inherited_metrics,
             workers: JoinSet::new(),
             generation: CancellationToken::new(),
@@ -831,6 +936,19 @@ impl Runtime {
                 .with_context(|| format!("dup failed for UDP listener {addr}"))?;
             fd_specs.push(format!("udp:{addr}={}", dup_fd.as_raw_fd()));
             dup_fds.push(dup_fd);
+        }
+        for group in self.unix_listeners.values() {
+            if let Some(path_str) = group.bind_path.to_str() {
+                let dup_fd = dup_cloexec(group.listener.as_raw_fd()).with_context(|| {
+                    format!(
+                        "dup failed for Unix site listener {}",
+                        group.bind_path.display()
+                    )
+                })?;
+                let encoded = encode_inherited_path(path_str);
+                fd_specs.push(format!("unix:{encoded}={}", dup_fd.as_raw_fd()));
+                dup_fds.push(dup_fd);
+            }
         }
         if let Some(metrics_group) = &self.metrics_listener {
             match (&metrics_group.address, &metrics_group.listener) {
@@ -989,6 +1107,12 @@ impl Runtime {
         for group in self.udp_listeners.values() {
             group.stop.cancel();
         }
+        #[cfg(unix)]
+        for group in self.unix_listeners.values() {
+            // Do NOT unlink Unix site sockets during SIGUSR2 upgrade drain:
+            // the replacement process inherited the listening FDs on those paths.
+            group.stop.cancel();
+        }
         if let Some(metrics_group) = self.metrics_listener.take() {
             // Do NOT unlink a Unix metrics socket during SIGUSR2 upgrade drain:
             // the replacement process inherited the listening FD on that path.
@@ -1008,6 +1132,8 @@ impl Runtime {
         // Release all listening socket FDs held in this process so only the child holds them.
         self.listeners.clear();
         self.udp_listeners.clear();
+        #[cfg(unix)]
+        self.unix_listeners.clear();
         self.connections.tasks.close();
 
         let remaining = self.connections.tasks.len();
@@ -1117,6 +1243,7 @@ impl Runtime {
             metrics_addr,
             http,
             https_listeners,
+            has_unix_https,
             has_stream_acme,
             addresses,
             trusted,
@@ -1140,6 +1267,8 @@ impl Runtime {
             let metrics_addr = config.metrics_addr.clone();
             let http = config.needs_http_listener().then_some(config.http_addr);
             let https_listeners = config.https_listeners();
+            let has_unix_sites = config.has_unix_sites();
+            let has_unix_https = config.has_unix_https();
             let has_stream_acme = config.has_stream_acme();
             let mut addresses = BTreeMap::new();
             for address in config
@@ -1209,22 +1338,23 @@ impl Runtime {
                     Ok(Arc::new(Cloudflare::new(config.cloudflare_config()?)?))
                 })
                 .transpose()?;
-            let (http_server, global_trusted_proxies, store_config) = if http.is_some() {
-                let server = Arc::new(Server::new(config)?);
-                let trusted_proxies = (max_connections_per_ip > 0)
-                    .then(|| server.trusted_proxies())
-                    .flatten();
-                let cfg_arc = server.config().clone();
-                (Some(server), trusted_proxies, Some(cfg_arc))
-            } else {
-                let trusted_proxies = (max_connections_per_ip > 0)
-                    .then(|| config.compile_trusted_proxies())
-                    .transpose()?
-                    .flatten()
-                    .map(Arc::new);
-                let cfg_arc = has_stream_acme.then(|| Arc::new(config));
-                (None, trusted_proxies, cfg_arc)
-            };
+            let (http_server, global_trusted_proxies, store_config) =
+                if http.is_some() || !https_listeners.is_empty() || has_unix_sites {
+                    let server = Arc::new(Server::new(config)?);
+                    let trusted_proxies = (max_connections_per_ip > 0)
+                        .then(|| server.trusted_proxies())
+                        .flatten();
+                    let cfg_arc = server.config().clone();
+                    (Some(server), trusted_proxies, Some(cfg_arc))
+                } else {
+                    let trusted_proxies = (max_connections_per_ip > 0)
+                        .then(|| config.compile_trusted_proxies())
+                        .transpose()?
+                        .flatten()
+                        .map(Arc::new);
+                    let cfg_arc = has_stream_acme.then(|| Arc::new(config));
+                    (None, trusted_proxies, cfg_arc)
+                };
 
             Ok((
                 max_connections,
@@ -1232,6 +1362,7 @@ impl Runtime {
                 metrics_addr,
                 http,
                 https_listeners,
+                has_unix_https,
                 has_stream_acme,
                 addresses,
                 trusted,
@@ -1253,7 +1384,7 @@ impl Runtime {
         let generation_guard = generation.clone().drop_guard();
 
         let mut endpoints = HashMap::new();
-        let mut health = None;
+        let health = http_server.clone();
         let mut new_cert_store = None;
         let mut renewals_paused = false;
 
@@ -1360,13 +1491,14 @@ impl Runtime {
         }
         let l4_cert_expiries: Vec<(String, i64)> = l4_cert_expiries.into_iter().collect();
 
-        if (!https_listeners.is_empty() || has_stream_acme) && self.cert_store.is_some() {
+        let needs_cert_store = !https_listeners.is_empty() || has_unix_https || has_stream_acme;
+        if needs_cert_store && self.cert_store.is_some() {
             // Stop previous generation's ACME renewal loop before provisioning so we do
             // not block on its `acme.lock` or race DNS-01 cleanup.
             self.renewals.cancel();
             renewals_paused = true;
         }
-        if !https_listeners.is_empty() || has_stream_acme {
+        if needs_cert_store {
             let store_cfg = store_config.expect("store config initialized for TLS/ACME");
             let http_challenges = http_server
                 .as_ref()
@@ -1402,8 +1534,36 @@ impl Runtime {
             }
             new_cert_store = Some(store);
         }
+        #[cfg(unix)]
+        let unix_endpoints: BTreeMap<
+            PathBuf,
+            (crate::config::UnixSiteListenerSpec, Arc<UnixSiteEndpoint>),
+        > = if let Some(server) = &http_server {
+            let prepared = match server.build_unix_endpoints(new_cert_store.as_ref()) {
+                Ok(list) => list,
+                Err(error) => {
+                    self.restart_renewals_if_needed(renewals_paused);
+                    return Err(error);
+                }
+            };
+            prepared
+                .into_iter()
+                .map(|(spec, view, acceptor)| {
+                    let ep = Arc::new(UnixSiteEndpoint {
+                        server: view,
+                        acceptor,
+                        proxy_protocol: spec.proxy_protocol,
+                        trusted_proxies: global_trusted_proxies.clone(),
+                        max_connections,
+                        max_connections_per_ip,
+                    });
+                    (spec.canonical_path.clone(), (spec, ep))
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         if let (Some(http), Some(server)) = (http, http_server) {
-            health = Some(server.clone());
             endpoints.insert(http, Endpoint::Http(server));
         }
 
@@ -1619,6 +1779,106 @@ impl Runtime {
                         return Err(error);
                     }
                 }
+            }
+        }
+
+        #[cfg(unix)]
+        let mut bound_unix_sites: Vec<PendingUnixSiteListener> = Vec::new();
+        #[cfg(unix)]
+        for (canon, (spec, ep)) in &unix_endpoints {
+            if self.unix_listeners.contains_key(canon) {
+                continue;
+            }
+            if !keep_metrics
+                && let Some(old_metrics) = self.metrics_listener.take_if(|group| {
+                    matches!(
+                        &group.address,
+                        MetricsAddr::Unix(p)
+                            if crate::config::canonicalize_unix_socket_path(p) == *canon
+                    )
+                })
+            {
+                old_metrics.stop_and_cleanup().await;
+            }
+            if let Some((inherited_path, std_listener)) =
+                self.inherited_unix_listeners.remove(canon)
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let listener =
+                    match tokio::net::UnixListener::from_std(std_listener).with_context(|| {
+                        format!(
+                            "failed to adopt inherited Unix site listener on {}",
+                            inherited_path.display()
+                        )
+                    }) {
+                        Ok(l) => l,
+                        Err(error) => {
+                            drop(bound_unix_sites);
+                            self.restart_renewals_if_needed(renewals_paused);
+                            return Err(error);
+                        }
+                    };
+                if let Err(err) = std::fs::set_permissions(
+                    &spec.bind_path,
+                    std::fs::Permissions::from_mode(spec.mode & 0o777),
+                ) {
+                    tracing::warn!(
+                        path = %spec.bind_path.display(),
+                        mode = format_args!("{:04o}", spec.mode & 0o777),
+                        error = %err,
+                        "could not update permissions on inherited Unix site socket"
+                    );
+                }
+                let socket_id = std::fs::symlink_metadata(&spec.bind_path)
+                    .or_else(|_| std::fs::symlink_metadata(&inherited_path))
+                    .ok()
+                    .map(|meta| (meta.dev(), meta.ino()));
+                tracing::info!(
+                    path = %spec.bind_path.display(),
+                    "adopted inherited Unix site listener from parent process"
+                );
+                bound_unix_sites.push(PendingUnixSiteListener {
+                    canonical_path: canon.clone(),
+                    bind_path: spec.bind_path.clone(),
+                    mode: spec.mode,
+                    listener: Some(Arc::new(listener)),
+                    socket_id,
+                    unlink_on_drop: false,
+                    endpoint: Arc::clone(ep),
+                });
+            } else {
+                match metrics::bind_unix_listener_with_mode(
+                    &spec.bind_path,
+                    spec.mode,
+                    "site unix_listen",
+                    "Unix site socket",
+                ) {
+                    Ok((listener, socket_id)) => {
+                        bound_unix_sites.push(PendingUnixSiteListener {
+                            canonical_path: canon.clone(),
+                            bind_path: spec.bind_path.clone(),
+                            mode: spec.mode,
+                            listener: Some(Arc::new(listener)),
+                            socket_id: Some(socket_id),
+                            unlink_on_drop: true,
+                            endpoint: Arc::clone(ep),
+                        });
+                    }
+                    Err(error) => {
+                        drop(bound_unix_sites);
+                        self.restart_renewals_if_needed(renewals_paused);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        if !keep_metrics && let Some(MetricsAddr::Unix(new_mpath)) = metrics_addr.as_ref() {
+            let target_canon = crate::config::canonicalize_unix_socket_path(new_mpath);
+            if !unix_endpoints.contains_key(&target_canon)
+                && let Some(old_unix_site) = self.unix_listeners.remove(&target_canon)
+            {
+                old_unix_site.stop_and_cleanup().await;
             }
         }
 
@@ -1929,6 +2189,17 @@ impl Runtime {
         for group in removed_udp_groups {
             group.tracker.wait().await;
         }
+        #[cfg(unix)]
+        {
+            let removed_unix_groups: Vec<UnixListenerGroup> = self
+                .unix_listeners
+                .extract_if(|canon, _| !unix_endpoints.contains_key(canon))
+                .map(|(_, group)| group)
+                .collect();
+            for group in removed_unix_groups {
+                group.stop_and_cleanup().await;
+            }
+        }
         if !keep_metrics && let Some(old_metrics) = self.metrics_listener.take() {
             old_metrics.stop_and_cleanup().await;
         }
@@ -1970,6 +2241,34 @@ impl Runtime {
             self.spawn_udp_listener(address, sock, endpoint);
         }
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (canon, group) in &mut self.unix_listeners {
+                if let Some((spec, next_ep)) = unix_endpoints.get(canon) {
+                    group.endpoint_tx.send_replace(Arc::clone(next_ep));
+                    if group.mode != spec.mode {
+                        if let Err(err) = std::fs::set_permissions(
+                            &group.bind_path,
+                            std::fs::Permissions::from_mode(spec.mode & 0o777),
+                        ) {
+                            tracing::warn!(
+                                path = %group.bind_path.display(),
+                                mode = format_args!("{:04o}", spec.mode & 0o777),
+                                error = %err,
+                                "could not update permissions on Unix site socket across reload"
+                            );
+                        } else {
+                            group.mode = spec.mode;
+                        }
+                    }
+                }
+            }
+            for pending in bound_unix_sites {
+                self.spawn_unix_listener(pending);
+            }
+        }
+
         if let Some(pending) = bound_metrics {
             self.spawn_metrics_listener(pending);
         }
@@ -2007,6 +2306,13 @@ impl Runtime {
         // Drop any unused inherited FDs (e.g. listeners removed from the new config).
         self.inherited_listeners.clear();
         self.inherited_udp_listeners.clear();
+        #[cfg(unix)]
+        for (canon, (raw_path, std_listener)) in self.inherited_unix_listeners.drain() {
+            drop(std_listener);
+            if !self.unix_listeners.contains_key(&canon) {
+                metrics::cleanup_unix_metrics_socket(&raw_path, None);
+            }
+        }
         #[cfg(unix)]
         if let Some(InheritedMetricsListener::Unix(path, std_listener)) =
             self.inherited_metrics.take()
@@ -2175,6 +2481,52 @@ impl Runtime {
         );
     }
 
+    #[cfg(unix)]
+    fn spawn_unix_listener(&mut self, pending: PendingUnixSiteListener) {
+        let (canonical_path, bind_path, mode, listener, socket_id, endpoint) = pending.into_parts();
+        let stop = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let (endpoint_tx, endpoint_rx) = watch::channel(endpoint);
+        tracing::info!(
+            path = %bind_path.display(),
+            mode = format_args!("{:04o}", mode & 0o777),
+            "Unix site listener ready"
+        );
+        let token = tracker.token();
+        let task_listener = Arc::clone(&listener);
+        let task_path = bind_path.clone();
+        let task_stop = stop.clone();
+        let connections = self.connections.clone();
+        let limit = self.limit.clone();
+        let per_ip_limit = self.per_ip_limit.clone();
+        self.workers.spawn(async move {
+            let _token = token;
+            accept_unix(
+                task_path,
+                task_listener,
+                endpoint_rx,
+                task_stop,
+                connections,
+                limit,
+                per_ip_limit,
+            )
+            .await
+        });
+        tracker.close();
+        self.unix_listeners.insert(
+            canonical_path,
+            UnixListenerGroup {
+                bind_path,
+                mode,
+                stop,
+                tracker,
+                listener,
+                socket_id,
+                endpoint_tx,
+            },
+        );
+    }
+
     fn spawn_udp_listener(
         &mut self,
         address: SocketAddr,
@@ -2259,6 +2611,10 @@ impl Runtime {
         for group in self.udp_listeners.values() {
             group.stop.cancel();
         }
+        #[cfg(unix)]
+        for group in self.unix_listeners.values() {
+            group.stop.cancel();
+        }
         self.renewals.cancel();
         self.generation.cancel();
         self.connections.drain.cancel();
@@ -2291,6 +2647,10 @@ impl Runtime {
         if forced {
             self.connections.force.cancel();
             let _ = timeout(Duration::from_secs(5), self.connections.tasks.wait()).await;
+        }
+        #[cfg(unix)]
+        for (_, group) in self.unix_listeners.drain() {
+            group.stop_and_cleanup().await;
         }
         if let Some(metrics_group) = self.metrics_listener.take() {
             metrics_group.stop_and_cleanup().await;
@@ -2385,6 +2745,15 @@ fn create_cloexec_pipe() -> std::io::Result<(std::os::unix::io::OwnedFd, std::os
     })
 }
 
+#[cfg(unix)]
+type InheritedFds = (
+    HashMap<SocketAddr, Vec<std::net::TcpListener>>,
+    HashMap<SocketAddr, std::net::UdpSocket>,
+    HashMap<PathBuf, (PathBuf, std::os::unix::net::UnixListener)>,
+    Option<InheritedMetricsListener>,
+);
+
+#[cfg(not(unix))]
 type InheritedFds = (
     HashMap<SocketAddr, Vec<std::net::TcpListener>>,
     HashMap<SocketAddr, std::net::UdpSocket>,
@@ -2399,6 +2768,8 @@ fn adopt_inherited_fds_spec(
     use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
     let mut listeners: HashMap<SocketAddr, Vec<std::net::TcpListener>> = HashMap::new();
     let mut udp_listeners: HashMap<SocketAddr, std::net::UdpSocket> = HashMap::new();
+    let mut unix_listeners: HashMap<PathBuf, (PathBuf, std::os::unix::net::UnixListener)> =
+        HashMap::new();
     let mut metrics_listener: Option<InheritedMetricsListener> = None;
     let mut seen_fds = std::collections::HashSet::new();
     for item in raw.split(',').filter(|s| !s.trim().is_empty()) {
@@ -2427,6 +2798,39 @@ fn adopt_inherited_fds_spec(
             let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
         let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        if let Some(raw_path) = key.strip_prefix("unix:") {
+            let Some(path_str) = decode_inherited_path(raw_path) else {
+                tracing::warn!(
+                    path = raw_path,
+                    fd,
+                    "malformed percent-encoded Unix site path in RADDY_INHERITED_FDS; closing FD"
+                );
+                continue;
+            };
+            if path_str.is_empty() || path_str.contains('\0') {
+                tracing::warn!(
+                    path = path_str,
+                    fd,
+                    "invalid Unix site path in RADDY_INHERITED_FDS; closing FD"
+                );
+                continue;
+            }
+            let std_unix =
+                unsafe { std::os::unix::net::UnixListener::from_raw_fd(owned_fd.into_raw_fd()) };
+            if let Err(error) = std_unix.set_nonblocking(true) {
+                tracing::warn!(
+                    path = path_str,
+                    fd,
+                    %error,
+                    "failed to set nonblocking on inherited Unix site listener"
+                );
+                continue;
+            }
+            let raw_pb = PathBuf::from(path_str);
+            let canon = crate::config::canonicalize_unix_socket_path(&raw_pb);
+            unix_listeners.insert(canon, (raw_pb, std_unix));
+            continue;
+        }
         if let Some(raw_path) = key.strip_prefix("metrics-unix:") {
             let Some(path_str) = decode_inherited_path(raw_path) else {
                 tracing::warn!(
@@ -2501,7 +2905,7 @@ fn adopt_inherited_fds_spec(
             listeners.entry(addr).or_default().push(std_listener);
         }
     }
-    (listeners, udp_listeners, metrics_listener)
+    (listeners, udp_listeners, unix_listeners, metrics_listener)
 }
 
 fn adopt_inherited_fds_from_env() -> InheritedFds {
@@ -2515,7 +2919,7 @@ fn adopt_inherited_fds_from_env() -> InheritedFds {
         use std::os::unix::io::FromRawFd;
 
         if INHERITED_FDS_CONSUMED.swap(true, Ordering::AcqRel) {
-            return (HashMap::new(), HashMap::new(), None);
+            return (HashMap::new(), HashMap::new(), HashMap::new(), None);
         }
         let mut reserved = std::collections::HashSet::new();
         for env_key in [
@@ -2532,10 +2936,10 @@ fn adopt_inherited_fds_from_env() -> InheritedFds {
         }
         let raw = if let Ok(fd_str) = std::env::var("RADDY_INHERITED_FDS_FD") {
             let Ok(fd) = fd_str.trim().parse::<libc::c_int>() else {
-                return (HashMap::new(), HashMap::new(), None);
+                return (HashMap::new(), HashMap::new(), HashMap::new(), None);
             };
             if fd <= 2 {
-                return (HashMap::new(), HashMap::new(), None);
+                return (HashMap::new(), HashMap::new(), HashMap::new(), None);
             }
             unsafe {
                 let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -2543,16 +2947,16 @@ fn adopt_inherited_fds_from_env() -> InheritedFds {
             let file = unsafe { std::fs::File::from_raw_fd(fd) };
             let mut buf = Vec::new();
             if file.take(16 * 1024 * 1024).read_to_end(&mut buf).is_err() {
-                return (HashMap::new(), HashMap::new(), None);
+                return (HashMap::new(), HashMap::new(), HashMap::new(), None);
             }
             let Ok(s) = String::from_utf8(buf) else {
-                return (HashMap::new(), HashMap::new(), None);
+                return (HashMap::new(), HashMap::new(), HashMap::new(), None);
             };
             s
         } else if let Ok(s) = std::env::var("RADDY_INHERITED_FDS") {
             s
         } else {
-            return (HashMap::new(), HashMap::new(), None);
+            return (HashMap::new(), HashMap::new(), HashMap::new(), None);
         };
         adopt_inherited_fds_spec(&raw, &reserved)
     }
@@ -2639,6 +3043,209 @@ async fn bind_sockets(
         );
     }
     Ok(sockets)
+}
+
+#[cfg(unix)]
+async fn accept_unix(
+    bind_path: PathBuf,
+    listener: Arc<tokio::net::UnixListener>,
+    mut endpoint_rx: watch::Receiver<Arc<UnixSiteEndpoint>>,
+    stop: CancellationToken,
+    connections: Connections,
+    limit: Arc<ConnectionLimit>,
+    per_ip_limit: Arc<PerIpLimit>,
+) -> Result<()> {
+    const UNIX_DEFAULT_PEER: SocketAddr =
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+    let mut last_resource_warning: Option<Instant> = None;
+    let mut last_conn_limit_warning: Option<Instant> = None;
+    let mut last_per_ip_warning: Option<Instant> = None;
+    let mut cached_endpoint = endpoint_rx.borrow_and_update().clone();
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            changed = endpoint_rx.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                cached_endpoint = endpoint_rx.borrow_and_update().clone();
+                continue;
+            }
+            result = listener.accept() => result,
+        };
+        let (mut socket, _) = match result {
+            Ok(pair) => pair,
+            Err(error) if is_transient_accept_error(&error) => continue,
+            Err(error) if is_resource_accept_error(&error) => {
+                if last_resource_warning
+                    .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
+                {
+                    tracing::warn!(
+                        path = %bind_path.display(),
+                        %error,
+                        "Unix accept resource limit; backing off"
+                    );
+                    last_resource_warning = Some(Instant::now());
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    _ = sleep(Duration::from_millis(100)) => continue,
+                }
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to accept on {}", bind_path.display()));
+            }
+        };
+        let admission = if cached_endpoint.max_connections == 0 {
+            None
+        } else {
+            let Some(admission) = limit.admit(cached_endpoint.max_connections) else {
+                if last_conn_limit_warning
+                    .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
+                {
+                    tracing::warn!(
+                        path = %bind_path.display(),
+                        max_connections = cached_endpoint.max_connections,
+                        "connection limit reached"
+                    );
+                    last_conn_limit_warning = Some(Instant::now());
+                }
+                drop(socket);
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    _ = sleep(Duration::from_millis(5)) => continue,
+                }
+            };
+            Some(admission)
+        };
+        if !cached_endpoint.proxy_protocol {
+            let per_ip = if cached_endpoint.max_connections_per_ip == 0
+                || is_trusted_proxy(
+                    cached_endpoint.trusted_proxies.as_deref(),
+                    UNIX_DEFAULT_PEER.ip(),
+                ) {
+                None
+            } else {
+                match per_ip_limit.try_acquire(
+                    UNIX_DEFAULT_PEER.ip(),
+                    cached_endpoint.max_connections_per_ip,
+                ) {
+                    Some(guard) => Some(PerIpAdmission {
+                        _guard: Arc::new(guard),
+                    }),
+                    None => {
+                        metrics::global()
+                            .total_per_ip_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        if last_per_ip_warning
+                            .is_none_or(|previous| previous.elapsed() >= Duration::from_secs(5))
+                        {
+                            tracing::warn!(
+                                path = %bind_path.display(),
+                                peer = %UNIX_DEFAULT_PEER,
+                                max_connections_per_ip = cached_endpoint.max_connections_per_ip,
+                                "per-IP connection limit reached"
+                            );
+                            last_per_ip_warning = Some(Instant::now());
+                        }
+                        drop(socket);
+                        continue;
+                    }
+                }
+            };
+            let server = cached_endpoint.server.clone();
+            let acceptor = cached_endpoint.acceptor.clone();
+            let mut conn = connections.clone();
+            conn.admission = admission;
+            conn.per_ip = per_ip;
+            let force = connections.force.clone();
+            connections.tasks.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = force.cancelled() => {},
+                    _ = server.serve_unix_stream(socket, UNIX_DEFAULT_PEER, acceptor, conn) => {},
+                }
+            });
+            continue;
+        }
+        let endpoint = cached_endpoint.clone();
+        let mut conn = connections.clone();
+        conn.admission = admission;
+        let deferred_per_ip = (endpoint.max_connections_per_ip > 0).then(|| per_ip_limit.clone());
+        let force = connections.force.clone();
+        let path_for_log = bind_path.clone();
+        connections.tasks.spawn(async move {
+            let fut = async move {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = conn.drain.cancelled() => return,
+                    res = timeout(
+                        crate::proxy_protocol::HEADER_TIMEOUT,
+                        crate::proxy_protocol::read_from_stream(&mut socket),
+                    ) => res,
+                };
+                let (parsed_addrs, trailing) = match read_res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(error)) => {
+                        tracing::debug!(
+                            path = %path_for_log.display(),
+                            %error,
+                            "invalid PROXY protocol header on Unix listener"
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            path = %path_for_log.display(),
+                            "timed out reading PROXY protocol header on Unix listener"
+                        );
+                        return;
+                    }
+                };
+                let peer = parsed_addrs.map_or(UNIX_DEFAULT_PEER, |a| a.source);
+                conn.addresses = parsed_addrs;
+                if let Some(limiter) = deferred_per_ip
+                    && !is_trusted_proxy(endpoint.trusted_proxies.as_deref(), peer.ip())
+                {
+                    let Some(guard) =
+                        limiter.try_acquire(peer.ip(), endpoint.max_connections_per_ip)
+                    else {
+                        metrics::global()
+                            .total_per_ip_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    conn.per_ip = Some(PerIpAdmission {
+                        _guard: Arc::new(guard),
+                    });
+                }
+                if trailing.is_empty() {
+                    endpoint
+                        .server
+                        .clone()
+                        .serve_unix_stream(socket, peer, endpoint.acceptor.clone(), conn)
+                        .await;
+                } else {
+                    let prefixed = crate::server::PrefixStream::new(trailing, socket);
+                    endpoint
+                        .server
+                        .clone()
+                        .serve_unix_stream(prefixed, peer, endpoint.acceptor.clone(), conn)
+                        .await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = force.cancelled() => {},
+                _ = fut => {},
+            }
+        });
+    }
 }
 
 async fn accept(
@@ -4958,8 +5565,10 @@ mod tests {
             "{addr}={dup_good},{addr}={dup_good},{addr}={reserved_raw},not-an-addr={dup_bad_addr}"
         );
 
-        let (listeners, udp_listeners, metrics) = adopt_inherited_fds_spec(&spec, &reserved);
+        let (listeners, udp_listeners, unix_listeners, metrics) =
+            adopt_inherited_fds_spec(&spec, &reserved);
         assert!(udp_listeners.is_empty());
+        assert!(unix_listeners.is_empty());
         assert!(metrics.is_none());
         assert_eq!(listeners.get(&addr).map(Vec::len), Some(1));
         // Invalid-address FD must have been closed instead of leaked.
@@ -5960,6 +6569,485 @@ https://127.0.0.1:{https_port} {{
 
         runtime.shutdown(Duration::from_secs(2)).await;
         echo_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_site_listener_coexists_with_tcp_and_serves_http1_static_ws_and_h2c() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-unix-site-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let web_root = dir.join("www");
+        std::fs::create_dir_all(&web_root).unwrap();
+        std::fs::write(web_root.join("hello.txt"), b"static-over-unix\n").unwrap();
+        let unix_sock = dir.join("site.sock");
+
+        // Upstream HTTP/1.1 + WebSocket echo server
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc =
+                        hyper::service::service_fn(
+                            |mut req: http::Request<hyper::body::Incoming>| async move {
+                                if req.headers().get(http::header::UPGRADE).is_some_and(|v| {
+                                    v.as_bytes().eq_ignore_ascii_case(b"websocket")
+                                }) {
+                                    use base64::{Engine as _, engine::general_purpose::STANDARD};
+                                    let ws_key = req
+                                        .headers()
+                                        .get(http::header::SEC_WEBSOCKET_KEY)
+                                        .unwrap()
+                                        .to_str()
+                                        .unwrap();
+                                    let mut digest = ring::digest::Context::new(
+                                        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                                    );
+                                    digest.update(ws_key.as_bytes());
+                                    digest.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                                    let accept = STANDARD.encode(digest.finish().as_ref());
+                                    let on_upgrade = hyper::upgrade::on(&mut req);
+                                    tokio::spawn(async move {
+                                        if let Ok(upgraded) = on_upgrade.await {
+                                            let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                                            let mut buf = [0u8; 64];
+                                            if let Ok(n) = io.read(&mut buf).await
+                                                && n > 0
+                                            {
+                                                let _ = io.write_all(&buf[..n]).await;
+                                                let _ = io.shutdown().await;
+                                            }
+                                        }
+                                    });
+                                    let resp = http::Response::builder()
+                                        .status(101)
+                                        .header(http::header::CONNECTION, "Upgrade")
+                                        .header(http::header::UPGRADE, "websocket")
+                                        .header(http::header::SEC_WEBSOCKET_ACCEPT, accept)
+                                        .body(http_body_util::Full::new(bytes::Bytes::new()))
+                                        .unwrap();
+                                    return Ok::<_, std::convert::Infallible>(resp);
+                                }
+                                let xff = req
+                                    .headers()
+                                    .get("x-forwarded-for")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("none")
+                                    .to_owned();
+                                let body = format!("up:{}:{xff}", req.uri().path());
+                                Ok(http::Response::new(http_body_util::Full::new(
+                                    bytes::Bytes::from(body),
+                                )))
+                            },
+                        );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+
+        let tcp_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_http_port = tcp_probe.local_addr().unwrap().port();
+        drop(tcp_probe);
+
+        let caddyfile = format!(
+            r#"
+{{
+    metrics_addr off
+    http_addr 127.0.0.1:{tcp_http_port}
+    profile nginx-1.28-openssl-3
+}}
+
+http://unix.only.test {{
+    bind unix/{sock}|0666
+    root * {root}
+    handle /static/* {{
+        uri strip_prefix /static
+    }}
+    handle_path /files/* {{
+        file_server
+    }}
+    handle {{
+        reverse_proxy http://{upstream_addr}
+    }}
+}}
+
+http://tcp.only.test:{tcp_http_port} {{
+    respond "tcp-site-ok" 200
+}}
+"#,
+            sock = unix_sock.display(),
+            root = web_root.display(),
+        );
+        // Note: `uri strip_prefix` is not used; keep `handle_path` + `handle` clean:
+        let caddyfile = caddyfile.replace(
+            "    handle /static/* {\n        uri strip_prefix /static\n    }\n",
+            "",
+        );
+        let cfg = crate::caddyfile::parse(&caddyfile).unwrap();
+
+        let mut runtime = Runtime::new();
+        runtime.apply(cfg).await.unwrap();
+
+        // Check 0666 socket mode on disk
+        let mode = std::fs::symlink_metadata(&unix_sock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o666);
+
+        // 1) Route isolation: Unix host must NOT be reachable on TCP, TCP host must NOT match on Unix
+        {
+            let mut tcp = TcpStream::connect(("127.0.0.1", tcp_http_port))
+                .await
+                .unwrap();
+            tcp.write_all(b"GET / HTTP/1.1\r\nHost: unix.only.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            tcp.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 404 "),
+                "unexpected TCP response: {text}"
+            );
+        }
+        {
+            let mut tcp = TcpStream::connect(("127.0.0.1", tcp_http_port))
+                .await
+                .unwrap();
+            tcp.write_all(b"GET / HTTP/1.1\r\nHost: tcp.only.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            tcp.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.contains("tcp-site-ok"), "{text}");
+        }
+        {
+            let mut u = tokio::net::UnixStream::connect(&unix_sock).await.unwrap();
+            u.write_all(b"GET / HTTP/1.1\r\nHost: tcp.only.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 404 "), "{text}");
+            assert!(text.contains("Server: nginx\r\n"), "{text}");
+        }
+
+        // 2) HTTP/1.1 reverse_proxy + nginx profile over Unix socket
+        {
+            let mut u = tokio::net::UnixStream::connect(&unix_sock).await.unwrap();
+            u.write_all(
+                b"GET /api/ping HTTP/1.1\r\nHost: unix.only.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+            assert!(text.contains("Server: nginx\r\n"), "{text}");
+            assert!(text.ends_with("up:/api/ping:127.0.0.1"), "{text}");
+        }
+
+        // 3) Static file_server over Unix socket
+        {
+            let mut u = tokio::net::UnixStream::connect(&unix_sock).await.unwrap();
+            u.write_all(
+                b"GET /files/hello.txt HTTP/1.1\r\nHost: unix.only.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+            assert!(text.ends_with("static-over-unix\n"), "{text}");
+        }
+
+        // 4) WebSocket upgrade over Unix socket
+        {
+            let mut u = tokio::net::UnixStream::connect(&unix_sock).await.unwrap();
+            u.write_all(
+                b"GET /ws HTTP/1.1\r\nHost: unix.only.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut hdr = Vec::new();
+            let mut byte = [0u8; 1];
+            while !hdr.ends_with(b"\r\n\r\n") {
+                let n = u.read(&mut byte).await.unwrap();
+                assert!(n == 1);
+                hdr.push(byte[0]);
+            }
+            assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101 "));
+            u.write_all(b"ws-unix-frame").await.unwrap();
+            let mut echoed = [0u8; 13];
+            u.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"ws-unix-frame");
+        }
+
+        // 5) Cleartext HTTP/2 (h2c prior knowledge) over Unix socket
+        {
+            let u = tokio::net::UnixStream::connect(&unix_sock).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                hyper_util::rt::TokioExecutor::new(),
+                hyper_util::rt::TokioIo::new(u),
+            )
+            .await
+            .unwrap();
+            let conn_task = tokio::spawn(conn);
+            let req = http::Request::builder()
+                .method("GET")
+                .uri("http://unix.only.test/h2c-check")
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(&body[..], b"up:/h2c-check:127.0.0.1");
+            conn_task.abort();
+        }
+
+        runtime.shutdown(Duration::from_secs(2)).await;
+        assert!(
+            !unix_sock.exists(),
+            "Unix site socket must be unlinked on shutdown"
+        );
+        upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_only_proxy_protocol_tls_internal_live_reload_and_fd_inheritance() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::{AsRawFd, IntoRawFd};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-unix-pp-tls-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pp_sock = dir.join("pp.sock");
+        let tls_sock = dir.join("tls.sock");
+
+        let cfg1 = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    metrics_addr off
+    data_dir {data}
+}}
+
+unix/{pp} {{
+    proxy_protocol v2
+    @allowed remote_ip 198.51.100.0/24
+    handle @allowed {{
+        respond "pp-client={{client_ip}}" 200
+    }}
+    handle {{
+        respond "denied={{client_ip}}" 403
+    }}
+}}
+
+https://unix/{tls}|0600 {{
+    tls internal
+    respond "unix-tls-v1" 200
+}}
+"#,
+            data = data_dir.display(),
+            pp = pp_sock.display(),
+            tls = tls_sock.display(),
+        ))
+        .unwrap();
+
+        let mut runtime = Runtime::new();
+        runtime.apply(cfg1).await.unwrap();
+
+        // Unix-only config must bind ZERO TCP listeners!
+        assert!(
+            runtime.listeners.is_empty(),
+            "Unix-only configuration must not bind TCP :80 or :443"
+        );
+        assert_eq!(runtime.unix_listeners.len(), 2);
+        assert_eq!(
+            std::fs::symlink_metadata(&pp_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o660
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&tls_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let pp_ino_before = std::fs::symlink_metadata(&pp_sock).unwrap().ino();
+
+        // 1) Coalesced PROXY v2 + HTTP/1.1 over Unix socket
+        {
+            let mut u = tokio::net::UnixStream::connect(&pp_sock).await.unwrap();
+            let hdr = crate::proxy_protocol::encode(
+                crate::proxy_protocol::Version::V2,
+                Some(crate::proxy_protocol::Addresses {
+                    source: "198.51.100.42:51234".parse().unwrap(),
+                    destination: "203.0.113.1:443".parse().unwrap(),
+                }),
+            );
+            let mut payload = hdr.as_slice().to_vec();
+            payload.extend_from_slice(
+                b"GET / HTTP/1.1\r\nHost: fallback.local\r\nConnection: close\r\n\r\n",
+            );
+            u.write_all(&payload).await.unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+            assert!(text.ends_with("pp-client=198.51.100.42"), "{text}");
+        }
+
+        // 2) PROXY v1 from non-allowed IP matches 403 branch with real client IP
+        {
+            let mut u = tokio::net::UnixStream::connect(&pp_sock).await.unwrap();
+            u.write_all(
+                b"PROXY TCP4 192.0.2.88 203.0.113.1 40000 443\r\nGET / HTTP/1.1\r\nHost: fallback.local\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 403 "), "{text}");
+            assert!(text.ends_with("denied=192.0.2.88"), "{text}");
+        }
+
+        // 3) Missing PROXY header on proxy_protocol Unix socket is rejected cleanly
+        {
+            let mut u = tokio::net::UnixStream::connect(&pp_sock).await.unwrap();
+            let _ = u
+                .write_all(b"GET / HTTP/1.1\r\nHost: fallback.local\r\nConnection: close\r\n\r\n")
+                .await;
+            let mut resp = Vec::new();
+            let _ = u.read_to_end(&mut resp).await;
+            assert!(
+                resp.is_empty(),
+                "expected connection drop without PROXY header"
+            );
+        }
+
+        // 4) HTTPS (`tls internal`) over Unix socket (with on-demand SNI minting)
+        {
+            use rustls::pki_types::pem::PemObject as _;
+            let root_pem = std::fs::read(data_dir.join("pki/local/root.crt")).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            let root_der = rustls::pki_types::CertificateDer::from_pem_slice(&root_pem).unwrap();
+            roots.add(root_der).unwrap();
+            let mut client_cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let u = tokio::net::UnixStream::connect(&tls_sock).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("internal.unix.test").unwrap();
+            let mut tls = connector.connect(sni, u).await.unwrap();
+            tls.write_all(
+                b"GET / HTTP/1.1\r\nHost: internal.unix.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            tls.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+            assert!(text.ends_with("unix-tls-v1"), "{text}");
+        }
+
+        // 5) SIGUSR1 live reload: keep pp.sock open (same inode!), chmod 0660 -> 0666,
+        // swap handler to plain HTTP (no proxy_protocol), and remove + unlink tls.sock!
+        let cfg2 = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    metrics_addr off
+    data_dir {data}
+}}
+
+unix/{pp}|0666 {{
+    respond "reloaded-v2" 200
+}}
+"#,
+            data = data_dir.display(),
+            pp = pp_sock.display(),
+        ))
+        .unwrap();
+        runtime.apply(cfg2).await.unwrap();
+        assert!(
+            !tls_sock.exists(),
+            "removed Unix TLS socket must be unlinked on reload"
+        );
+        let pp_meta_after = std::fs::symlink_metadata(&pp_sock).unwrap();
+        assert_eq!(
+            pp_meta_after.ino(),
+            pp_ino_before,
+            "kept Unix site socket must preserve its bound inode across reload"
+        );
+        assert_eq!(pp_meta_after.permissions().mode() & 0o777, 0o666);
+        {
+            let mut u = tokio::net::UnixStream::connect(&pp_sock).await.unwrap();
+            u.write_all(b"GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp).ends_with("reloaded-v2"));
+        }
+
+        runtime.shutdown(Duration::from_secs(2)).await;
+        assert!(!pp_sock.exists());
+
+        // 6) SIGUSR2 FD inheritance parsing for percent-encoded Unix site path (`unix:<encoded>=<fd>`)
+        let special_sock = dir.join("site,a=1%.sock");
+        let std_unix = std::os::unix::net::UnixListener::bind(&special_sock).unwrap();
+        let dup_fd = dup_cloexec(std_unix.as_raw_fd()).unwrap().into_raw_fd();
+        drop(std_unix);
+        let encoded = encode_inherited_path(special_sock.to_str().unwrap());
+        let spec = format!("unix:{encoded}={dup_fd}");
+        let (_, _, mut unix_inherited, _) =
+            adopt_inherited_fds_spec(&spec, &std::collections::HashSet::new());
+        let canon = crate::config::canonicalize_unix_socket_path(&special_sock);
+        assert!(unix_inherited.remove(&canon).is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

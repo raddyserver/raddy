@@ -3894,6 +3894,13 @@ fn normalize_response_path(path: &str, merge_slashes: bool) -> String {
     format!("/{}", segments.join("/"))
 }
 
+#[cfg(unix)]
+pub(crate) type PreparedUnixEndpoint = (
+    crate::config::UnixSiteListenerSpec,
+    Arc<Server>,
+    Option<HttpTlsAcceptor>,
+);
+
 impl Server {
     pub fn new(config: Config) -> Result<Self> {
         let h2_config = h2_config_from(&config);
@@ -3978,6 +3985,9 @@ impl Server {
         let mut has_fast_http_proxy = false;
         let mut has_fast_https_proxy = false;
         for (index, site) in sites.iter().enumerate() {
+            if site.config.unix_listen.is_some() {
+                continue;
+            }
             let site_static_fast = !site.config.access_log.unwrap_or(global_access_log);
             let site_proxy_fast = site_can_fast_proxy(site, &config, global_access_log);
             if site.config.tls {
@@ -5869,6 +5879,44 @@ impl Server {
         &self.http_challenges
     }
 
+    fn build_http_tls_acceptor(
+        &self,
+        resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+    ) -> Result<HttpTlsAcceptor> {
+        let mut provider = rustls::crypto::CryptoProvider::get_default()
+            .context("TLS provider is not installed")?
+            .as_ref()
+            .clone();
+        configure_tls_cipher_suites(&mut provider, &self.config);
+        let builder = match self.config.tls_min_version {
+            TlsMinVersion::Tls13 => rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])?,
+            TlsMinVersion::Tls12 => rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()?,
+        };
+        let mut tls = builder.with_no_client_auth().with_cert_resolver(resolver);
+        tls.ignore_client_order = self.config.effective_tls_prefer_server_ciphers();
+        let alpn_mode = self.config.effective_tls_alpn_mode();
+        tls.alpn_protocols = match alpn_mode {
+            TlsAlpnMode::Nginx => vec![
+                b"h2".to_vec(),
+                b"http/1.1".to_vec(),
+                b"http/1.0".to_vec(),
+                b"http/0.9".to_vec(),
+            ],
+            TlsAlpnMode::Strict | TlsAlpnMode::Permissive => {
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+            }
+        };
+        if self.config.tls_session_tickets {
+            tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
+        } else {
+            tls.send_tls13_tickets = 0;
+            tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        }
+        Ok(HttpTlsAcceptor::new(Arc::new(tls), alpn_mode))
+    }
+
     pub(crate) fn build_tls_endpoints_with_store(
         self: &Arc<Self>,
         store: &Arc<CertificateStore>,
@@ -5888,6 +5936,7 @@ impl Server {
                 let mut view_fast_https = false;
                 for (index, site) in self.sites.iter().enumerate().filter(|(_, site)| {
                     site.config.tls
+                        && site.config.unix_listen.is_none()
                         && site.config.listen.unwrap_or(self.config.https_addr) == address
                 }) {
                     if site_can_fast_proxy(site, &self.config, global_access_log)
@@ -5920,53 +5969,82 @@ impl Server {
                     drr_scheduler: self.drr_scheduler.clone(),
                 })
             };
-            let mut provider = rustls::crypto::CryptoProvider::get_default()
-                .context("TLS provider is not installed")?
-                .as_ref()
-                .clone();
-            configure_tls_cipher_suites(&mut provider, &self.config);
-            let builder = match self.config.tls_min_version {
-                TlsMinVersion::Tls13 => {
-                    rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-                        .with_protocol_versions(&[&rustls::version::TLS13])?
-                }
-                TlsMinVersion::Tls12 => {
-                    rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-                        .with_safe_default_protocol_versions()?
-                }
-            };
-            let mut tls = builder
-                .with_no_client_auth()
-                .with_cert_resolver(store.resolver_for(address));
-            tls.ignore_client_order = self.config.effective_tls_prefer_server_ciphers();
-            let alpn_mode = self.config.effective_tls_alpn_mode();
-            tls.alpn_protocols = match alpn_mode {
-                TlsAlpnMode::Nginx => vec![
-                    b"h2".to_vec(),
-                    b"http/1.1".to_vec(),
-                    b"http/1.0".to_vec(),
-                    b"http/0.9".to_vec(),
-                ],
-                TlsAlpnMode::Strict | TlsAlpnMode::Permissive => {
-                    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-                }
-            };
-            if self.config.tls_session_tickets {
-                tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
-            } else {
-                tls.send_tls13_tickets = 0;
-                tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-            }
-            endpoints.push((
-                address,
-                view,
-                HttpTlsAcceptor::new(Arc::new(tls), alpn_mode),
-            ));
+            let acceptor = self.build_http_tls_acceptor(store.resolver_for(address))?;
+            endpoints.push((address, view, acceptor));
         }
         for (address, view, _) in &endpoints {
             view.handshake_log.start(*address, stop.clone());
         }
         Ok(endpoints)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn build_unix_endpoints(
+        self: &Arc<Self>,
+        store: Option<&Arc<CertificateStore>>,
+    ) -> Result<Vec<PreparedUnixEndpoint>> {
+        let specs = self.config.unix_site_listeners();
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let global_access_log = self.config.access_log != AccessLogMode::Off;
+        let mut out = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let mut routes = HostRoutes::default();
+            let mut view_fast_http = false;
+            let mut view_fast_https = false;
+            for (index, site) in self.sites.iter().enumerate().filter(|(_, site)| {
+                site.config.unix_listen.as_deref().is_some_and(|p| {
+                    crate::config::canonicalize_unix_socket_path(p) == spec.canonical_path
+                })
+            }) {
+                if site_can_fast_proxy(site, &self.config, global_access_log)
+                    && site_has_fast_proxy(site)
+                {
+                    if spec.tls {
+                        view_fast_https = true;
+                    } else {
+                        view_fast_http = true;
+                    }
+                }
+                for host in &site.config.hosts {
+                    routes.insert(host, index);
+                }
+            }
+            let (http_routes, https_routes) = if spec.tls {
+                (HostRoutes::default(), Arc::new(routes))
+            } else {
+                (routes, Arc::default())
+            };
+            let view = Arc::new(Self {
+                config: self.config.clone(),
+                sites: self.sites.clone(),
+                http_routes,
+                https_routes,
+                all_tls_redirect_routes: Arc::default(),
+                has_static_http: false,
+                has_fast_http_proxy: view_fast_http,
+                has_fast_https_proxy: view_fast_https,
+                has_any_access_log_override: self.has_any_access_log_override,
+                trusted_proxies: self.trusted_proxies.clone(),
+                client_ip_headers: self.client_ip_headers.clone(),
+                clients: self.clients.clone(),
+                handshake_log: Arc::default(),
+                http_challenges: Arc::default(),
+                xhttp_sessions: self.xhttp_sessions.clone(),
+                shaping_policy: self.shaping_policy.clone(),
+                mesh_router: self.mesh_router.clone(),
+                drr_scheduler: self.drr_scheduler.clone(),
+            });
+            let acceptor = if spec.tls {
+                let store = store.context("CertificateStore not initialized for Unix TLS site")?;
+                Some(self.build_http_tls_acceptor(store.resolver_for_unix(&spec.canonical_path))?)
+            } else {
+                None
+            };
+            out.push((spec, view, acceptor));
+        }
+        Ok(out)
     }
 
     pub(crate) fn tls_sni_specificity(&self, sni: &str) -> Option<u8> {
@@ -8531,6 +8609,43 @@ impl Server {
         log_connection_result(peer, result);
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn serve_unix_stream<I>(
+        self: Arc<Self>,
+        stream: I,
+        peer: SocketAddr,
+        acceptor: Option<HttpTlsAcceptor>,
+        connections: crate::runtime::Connections,
+    ) where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        if let Some(acceptor) = acceptor {
+            self.serve_tls(stream, peer, acceptor, connections).await;
+            return;
+        }
+        let _conn_guard = crate::metrics::global().track_http_conn();
+        let result = if self.has_fast_http_proxy {
+            Box::pin(crate::http1_proxy_fast::serve_connection_with_drain(
+                stream,
+                self,
+                peer,
+                false,
+                connections,
+            ))
+            .await
+        } else {
+            Box::pin(serve_connection_with_drain(
+                stream,
+                self,
+                peer,
+                false,
+                connections,
+            ))
+            .await
+        };
+        log_connection_result(peer, result);
+    }
+
     pub(crate) async fn serve_tls<I>(
         self: Arc<Self>,
         stream: I,
@@ -9909,9 +10024,16 @@ where
 const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(15);
 const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-struct PrefixStream<I> {
+pub(crate) struct PrefixStream<I> {
     prefix: Bytes,
     inner: I,
+}
+
+impl<I> PrefixStream<I> {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn new(prefix: Bytes, inner: I) -> Self {
+        Self { prefix, inner }
+    }
 }
 
 impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixStream<I> {

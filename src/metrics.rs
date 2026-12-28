@@ -1572,29 +1572,30 @@ pub type UnixSocketIdentity = (u64, u64);
 /// (e.g. `/var/run/raddy.sock` vs `/run/raddy.sock`) compare equal.
 #[cfg(unix)]
 pub fn canonicalize_unix_metrics_path(path: &std::path::Path) -> std::path::PathBuf {
-    let Some(file_name) = path.file_name() else {
-        return path.to_path_buf();
-    };
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => std::path::Path::new("."),
-    };
-    match std::fs::canonicalize(parent) {
-        Ok(canon_parent) => canon_parent.join(file_name),
-        Err(_) => path.to_path_buf(),
-    }
+    crate::config::canonicalize_unix_socket_path(path)
 }
 
 /// Binds a Unix domain socket for the metrics/health listener with `0660` permissions.
-///
-/// - Refuses to overwrite non-socket files, symlinks, or directories.
-/// - Probes any existing socket via `connect` and refuses to hijack an active listener.
-/// - Creates the socket inside a private `0700` staging directory, sets `0660`, and
-///   atomically `rename`s it into place so the socket never exists at `path` with looser
-///   permissions (falling back to direct bind only if the staging path exceeds `sun_path`).
 #[cfg(unix)]
 pub fn bind_unix_metrics_listener(
     path: &std::path::Path,
+) -> anyhow::Result<(tokio::net::UnixListener, UnixSocketIdentity)> {
+    bind_unix_listener_with_mode(path, 0o660, "metrics_addr", "metrics socket")
+}
+
+/// Binds a Unix domain socket listener with explicit octal `mode` permissions (`0001..=0777`).
+///
+/// - Refuses to overwrite non-socket files, symlinks, or directories.
+/// - Probes any existing socket via `connect` and refuses to hijack an active listener.
+/// - Creates the socket inside a private `0700` staging directory, sets `mode`, and
+///   atomically `rename`s it into place so the socket never exists at `path` with looser
+///   permissions (falling back to direct bind only if the staging path exceeds `sun_path`).
+#[cfg(unix)]
+pub fn bind_unix_listener_with_mode(
+    path: &std::path::Path,
+    mode: u32,
+    kind: &str,
+    label: &str,
 ) -> anyhow::Result<(tokio::net::UnixListener, UnixSocketIdentity)> {
     use std::{
         io::ErrorKind,
@@ -1606,20 +1607,21 @@ pub fn bind_unix_metrics_listener(
     };
 
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let perm_mode = mode & 0o777;
 
     let mut had_stale_socket = false;
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.file_type().is_socket() {
                 anyhow::bail!(
-                    "refusing to replace non-socket path {} for metrics_addr",
+                    "refusing to replace non-socket path {} for {kind}",
                     path.display()
                 );
             }
             match std::os::unix::net::UnixStream::connect(path) {
                 Ok(_) => {
                     anyhow::bail!(
-                        "metrics socket {} is already in use by another process",
+                        "{label} {} is already in use by another process",
                         path.display()
                     );
                 }
@@ -1633,24 +1635,18 @@ pub fn bind_unix_metrics_listener(
                     ) =>
                 {
                     anyhow::bail!(
-                        "metrics socket {} is already in use by another process",
+                        "{label} {} is already in use by another process",
                         path.display()
                     );
                 }
                 Err(err) => {
-                    anyhow::bail!(
-                        "could not probe existing metrics socket {}: {err}",
-                        path.display()
-                    );
+                    anyhow::bail!("could not probe existing {label} {}: {err}", path.display());
                 }
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
-            anyhow::bail!(
-                "could not inspect metrics socket path {}: {err}",
-                path.display()
-            );
+            anyhow::bail!("could not inspect {label} path {}: {err}", path.display());
         }
     }
 
@@ -1660,7 +1656,7 @@ pub fn bind_unix_metrics_listener(
     };
     let max_sun = crate::config::unix_sun_path_max_len();
 
-    // Fast, TOCTOU-free path: bind inside a private 0700 directory, chmod 0660, then rename.
+    // Fast, TOCTOU-free path: bind inside a private 0700 directory, chmod `perm_mode`, then rename.
     let mut stage_dir = None;
     for _ in 0..8 {
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1685,25 +1681,21 @@ pub fn bind_unix_metrics_listener(
     if let Some((dir, tmp_sock)) = stage_dir {
         let bind_res = (|| -> anyhow::Result<(tokio::net::UnixListener, UnixSocketIdentity)> {
             let listener = tokio::net::UnixListener::bind(&tmp_sock).map_err(|err| {
-                anyhow::anyhow!("could not bind metrics socket {}: {err}", path.display())
+                anyhow::anyhow!("could not bind {label} {}: {err}", path.display())
             })?;
-            std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(0o660)).map_err(
-                |err| {
+            std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(perm_mode))
+                .map_err(|err| {
                     anyhow::anyhow!(
-                        "could not set 0660 permissions on metrics socket {}: {err}",
+                        "could not set {perm_mode:04o} permissions on {label} {}: {err}",
                         path.display()
                     )
-                },
-            )?;
+                })?;
             let meta = std::fs::symlink_metadata(&tmp_sock).map_err(|err| {
-                anyhow::anyhow!("could not stat metrics socket {}: {err}", path.display())
+                anyhow::anyhow!("could not stat {label} {}: {err}", path.display())
             })?;
             let id = (meta.dev(), meta.ino());
             std::fs::rename(&tmp_sock, path).map_err(|err| {
-                anyhow::anyhow!(
-                    "could not place metrics socket at {}: {err}",
-                    path.display()
-                )
+                anyhow::anyhow!("could not place {label} at {}: {err}", path.display())
             })?;
             Ok((listener, id))
         })();
@@ -1717,31 +1709,27 @@ pub fn bind_unix_metrics_listener(
     // Fallback when `parent` is near the OS `sun_path` limit: remove stale socket, bind directly.
     if had_stale_socket {
         std::fs::remove_file(path).map_err(|err| {
-            anyhow::anyhow!(
-                "could not remove stale metrics socket {}: {err}",
-                path.display()
-            )
+            anyhow::anyhow!("could not remove stale {label} {}: {err}", path.display())
         })?;
     }
-    let listener = tokio::net::UnixListener::bind(path).map_err(|err| {
-        anyhow::anyhow!("could not bind metrics socket {}: {err}", path.display())
-    })?;
+    let listener = tokio::net::UnixListener::bind(path)
+        .map_err(|err| anyhow::anyhow!("could not bind {label} {}: {err}", path.display()))?;
     let meta = std::fs::symlink_metadata(path).map_err(|err| {
         let _ = std::fs::remove_file(path);
-        anyhow::anyhow!("could not stat metrics socket {}: {err}", path.display())
+        anyhow::anyhow!("could not stat {label} {}: {err}", path.display())
     })?;
     if !meta.file_type().is_socket() {
         drop(listener);
         anyhow::bail!(
-            "metrics socket path {} changed to non-socket during bind",
+            "{label} path {} changed to non-socket during bind",
             path.display()
         );
     }
-    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)) {
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(perm_mode)) {
         drop(listener);
         let _ = std::fs::remove_file(path);
         anyhow::bail!(
-            "could not set 0660 permissions on metrics socket {}: {err}",
+            "could not set {perm_mode:04o} permissions on {label} {}: {err}",
             path.display()
         );
     }
