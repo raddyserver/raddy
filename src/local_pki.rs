@@ -771,7 +771,7 @@ impl InternalStreamCertResolver {
             } else {
                 if static_certs
                     .as_ref()
-                    .is_some_and(|sc| sc.has_exact_san(&normalized))
+                    .is_some_and(|sc| sc.covers_host(&normalized))
                 {
                     continue;
                 }
@@ -799,6 +799,95 @@ impl InternalStreamCertResolver {
             fallback_key,
             has_internal_catchall,
             on_demand: explicit_on_demand || has_internal_catchall,
+        }))
+    }
+
+    pub fn build_for_stream(
+        pki: Arc<LocalPki>,
+        static_certs: Option<Arc<crate::acme::StaticCertResolver>>,
+        stream: &crate::config::StreamConfig,
+    ) -> Result<Arc<Self>> {
+        if !stream.has_explicit_route_tls_internal() {
+            let route_snis: Vec<Option<String>> = stream
+                .routes
+                .iter()
+                .filter(|r| !stream.route_uses_acme(r))
+                .map(|r| r.sni.clone())
+                .collect();
+            return Self::build(
+                pki,
+                static_certs,
+                stream.listen.ip(),
+                &route_snis,
+                stream.tls_on_demand,
+            );
+        }
+
+        let listen_ip = stream.listen.ip();
+        let mut extra_ips = Vec::new();
+        if !listen_ip.is_unspecified() {
+            extra_ips.push(listen_ip);
+        }
+
+        let mut has_internal_catchall = false;
+        let mut raw_concrete_hosts = Vec::new();
+        for route in &stream.routes {
+            if !stream.route_uses_tls_internal(route) {
+                continue;
+            }
+            match route.sni.as_deref() {
+                None | Some("*") => {
+                    has_internal_catchall = true;
+                }
+                Some(pattern) => {
+                    let normalized = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if normalized.is_empty() || normalized == "*" {
+                        has_internal_catchall = true;
+                    } else {
+                        raw_concrete_hosts.push(normalized);
+                    }
+                }
+            }
+        }
+
+        let mut exact_routes = HashMap::new();
+        let mut wildcard_routes = HashMap::new();
+        let mut internal_concrete_hosts = Vec::new();
+
+        for normalized in raw_concrete_hosts {
+            if let Some(suffix) = normalized.strip_prefix("*.") {
+                if suffix.is_empty() {
+                    continue;
+                }
+                let suffix_owned = suffix.to_owned();
+                let key = canonical_san_key(std::slice::from_ref(&normalized), &[]);
+                pki.leaf_for_canonical_key(&key)?;
+                internal_concrete_hosts.push(normalized);
+                wildcard_routes.entry(suffix_owned).or_insert(key);
+            } else {
+                let key = canonical_san_key(std::slice::from_ref(&normalized), &[]);
+                pki.leaf_for_canonical_key(&key)?;
+                internal_concrete_hosts.push(normalized.clone());
+                exact_routes.entry(normalized).or_insert(key);
+            }
+        }
+
+        let fallback_key = if !has_internal_catchall && internal_concrete_hosts.len() == 1 {
+            canonical_san_key(&internal_concrete_hosts, &extra_ips)
+        } else {
+            fallback_san_key(&internal_concrete_hosts, &extra_ips)
+        };
+        pki.leaf_for_canonical_key(&fallback_key)?;
+
+        Ok(Arc::new(Self {
+            pki,
+            static_certs,
+            listen_ip,
+            exact_routes,
+            wildcard_routes,
+            fallback_key,
+            has_internal_catchall,
+            on_demand: stream.tls_on_demand || has_internal_catchall,
         }))
     }
 
@@ -1670,22 +1759,43 @@ mod tests {
         let (catchall_pair, catchall_der) = write_pair("catchall", &["default.other.test"]);
         let (wild_pair, wild_der) = write_pair("wild", &["*.example.test"]);
         let static_resolver = crate::acme::load_static_cert_resolver(
-            &[catchall_pair, wild_pair],
+            &[catchall_pair.clone(), wild_pair.clone()],
             &["*.example.test".to_owned()],
         )
         .await
         .unwrap();
 
-        let resolver = InternalStreamCertResolver::build(
+        let stream_case_a = crate::config::StreamConfig {
+            listen: "127.0.0.1:9443".parse().unwrap(),
+            mode: crate::config::StreamMode::TlsTerminate,
+            tls_internal: true,
+            certificates: vec![catchall_pair.clone(), wild_pair.clone()],
+            routes: vec![
+                crate::config::StreamRouteConfig {
+                    sni: Some("*.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:9001".to_owned()],
+                    tls_internal: false,
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: Some("app.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:9002".to_owned()],
+                    tls_internal: true,
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: None,
+                    upstreams: vec!["127.0.0.1:9003".to_owned()],
+                    tls_internal: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let resolver = InternalStreamCertResolver::build_for_stream(
             pki.clone(),
             Some(static_resolver),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            &[
-                Some("*.example.test".to_owned()),
-                Some("app.example.test".to_owned()),
-                None,
-            ],
-            false,
+            &stream_case_a,
         )
         .unwrap();
         assert!(
@@ -1714,6 +1824,125 @@ mod tests {
 
         let sniless_cert = resolver.resolve_sni(None).unwrap();
         assert_eq!(sniless_cert.cert[0].as_ref(), catchall_der.as_slice());
+
+        // Case B (M-31): Static wildcard PEM `*.example.test` used on an exact static route
+        // `tls://api.example.test:9443 { tls wild.crt wild.key }` + `tls://sub.example.test:9443 { tls internal }`.
+        // `api.example.test` MUST serve `wild.crt` (NOT shadowed by internal PKI), while `sub.example.test`
+        // serves an internal PKI leaf!
+        let wild_only_static = crate::acme::load_static_cert_resolver(
+            std::slice::from_ref(&wild_pair),
+            &["api.example.test".to_owned()],
+        )
+        .await
+        .unwrap();
+        let stream_wild_exact = crate::config::StreamConfig {
+            listen: "127.0.0.1:9443".parse().unwrap(),
+            mode: crate::config::StreamMode::TlsTerminate,
+            tls_internal: true,
+            certificates: vec![wild_pair.clone()],
+            routes: vec![
+                crate::config::StreamRouteConfig {
+                    sni: Some("api.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:9001".to_owned()],
+                    tls_internal: false,
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: Some("sub.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:9002".to_owned()],
+                    tls_internal: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let wild_exact_resolver = InternalStreamCertResolver::build_for_stream(
+            pki.clone(),
+            Some(wild_only_static.clone()),
+            &stream_wild_exact,
+        )
+        .unwrap();
+        assert!(!wild_exact_resolver.on_demand);
+        let api_resolved = wild_exact_resolver
+            .resolve_sni(Some("api.example.test"))
+            .unwrap();
+        assert_eq!(
+            api_resolved.cert[0].as_ref(),
+            wild_der.as_slice(),
+            "static route api.example.test covered by *.example.test must resolve to wild.crt"
+        );
+        let sub_internal = wild_exact_resolver
+            .resolve_sni(Some("sub.example.test"))
+            .unwrap();
+        assert_ne!(sub_internal.cert[0].as_ref(), wild_der.as_slice());
+        assert_eq!(sub_internal.cert.len(), 2);
+
+        // Case C (M-31): `tls://api.example.test:9443 { tls wild.crt wild.key }` +
+        // `tls://*:9443 { tls internal }` keeps `on_demand` active alongside `wild.crt`
+        // (both via per-route `build_for_stream` and legacy unannotated `build`).
+        let stream_wild_and_internal_catchall = crate::config::StreamConfig {
+            listen: "127.0.0.1:9443".parse().unwrap(),
+            mode: crate::config::StreamMode::TlsTerminate,
+            tls_internal: true,
+            certificates: vec![wild_pair.clone()],
+            routes: vec![
+                crate::config::StreamRouteConfig {
+                    sni: Some("api.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:9001".to_owned()],
+                    tls_internal: false,
+                    ..Default::default()
+                },
+                crate::config::StreamRouteConfig {
+                    sni: Some("*".to_owned()),
+                    upstreams: vec!["127.0.0.1:9002".to_owned()],
+                    tls_internal: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(stream_wild_and_internal_catchall.effective_tls_on_demand());
+        let catchall_internal_res = InternalStreamCertResolver::build_for_stream(
+            pki.clone(),
+            Some(wild_only_static.clone()),
+            &stream_wild_and_internal_catchall,
+        )
+        .unwrap();
+        assert!(catchall_internal_res.on_demand);
+        assert_eq!(
+            catchall_internal_res
+                .resolve_sni(Some("api.example.test"))
+                .unwrap()
+                .cert[0]
+                .as_ref(),
+            wild_der.as_slice()
+        );
+        let dynamic_other = catchall_internal_res
+            .resolve_sni(Some("dynamic.other.test"))
+            .unwrap();
+        assert_eq!(dynamic_other.cert.len(), 2);
+
+        let legacy_build_res = InternalStreamCertResolver::build(
+            pki.clone(),
+            Some(wild_only_static),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &[Some("api.example.test".to_owned()), Some("*".to_owned())],
+            false,
+        )
+        .unwrap();
+        assert!(
+            legacy_build_res.on_demand,
+            "legacy build must recognize wildcard cert matching concrete route SNI for internal catch-all on_demand"
+        );
+        assert_eq!(
+            legacy_build_res
+                .resolve_sni(Some("api.example.test"))
+                .unwrap()
+                .cert[0]
+                .as_ref(),
+            wild_der.as_slice(),
+            "legacy build must not shadow static wildcard cert on api.example.test"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

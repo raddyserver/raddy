@@ -651,6 +651,75 @@ impl Drop for ShapingConnGuard {
     }
 }
 
+/// Zero-overhead pass-through transport wrapper tying [`ShapingConnGuard`]'s lifetime to the
+/// true lifetime of the underlying I/O stream (including across HTTP/1.1 `101` `OnUpgrade`
+/// WebSocket tunnels that outlive `Server::serve_tls_prefixed`).
+///
+/// Field declaration order is load-bearing: Rust drops struct fields top-to-bottom, so `inner`
+/// (and its nested `MonitoredTcpStream`) drops FIRST—allowing `TcpConnMonitor` to evaluate
+/// `Drop14k64k` and claim `recorded`—before `_guard` drops SECOND to record `Completed` only
+/// if no earlier terminal outcome claimed `recorded`.
+pub struct ShapedConnStream<S> {
+    inner: S,
+    _guard: Option<ShapingConnGuard>,
+}
+
+impl<S> ShapedConnStream<S> {
+    #[inline]
+    pub fn new(inner: S, guard: Option<ShapingConnGuard>) -> Self {
+        Self {
+            inner,
+            _guard: guard,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ShapedConnStream<S> {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ShapedConnStream<S> {
+    #[inline]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 impl ShapingOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1285,6 +1354,47 @@ mod tests {
                 "raddy_shaping_outcome_total{{variant=\"{variant}\",outcome=\"stall\"}} 1"
             )),
             "{prom2}"
+        );
+
+        // ShapedConnStream drops `inner` BEFORE `_guard`, so `inner::drop` claiming `recorded`
+        // (e.g. MonitoredTcpStream recording Drop14k64k) suppresses `Completed`.
+        struct Drop14kClaimer {
+            variant: String,
+            flag: Arc<AtomicBool>,
+        }
+        impl Drop for Drop14kClaimer {
+            fn drop(&mut self) {
+                if !self.flag.swap(true, Ordering::Relaxed) {
+                    global_telemetry().record_outcome(&self.variant, ShapingOutcome::Drop14k64k);
+                }
+            }
+        }
+        global_telemetry().record_connection(&variant);
+        {
+            let guard = ShapingConnGuard::new(&variant);
+            let flag = guard.recorded_flag();
+            let stream = ShapedConnStream::new(
+                Drop14kClaimer {
+                    variant: variant.clone(),
+                    flag,
+                },
+                Some(guard),
+            );
+            drop(stream);
+        }
+        let mut prom3 = String::new();
+        global_telemetry().render_prometheus(&mut prom3);
+        assert!(
+            prom3.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant}\",outcome=\"drop_14k_64k\"}} 1"
+            )),
+            "{prom3}"
+        );
+        assert!(
+            prom3.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant}\",outcome=\"completed\"}} 1"
+            )),
+            "Completed must stay 1 when inner drop claims Drop14k64k:\n{prom3}"
         );
     }
 }

@@ -343,8 +343,11 @@ pub(crate) fn compile_path_glob(pattern: &str) -> Result<Vec<glob::Pattern>> {
                     '[' if !in_class => {
                         literal.push('[');
                         in_class = true;
-                        if chars.next_if_eq(&'^').is_some() {
+                        if chars.next_if_eq(&'^').is_some() || chars.next_if_eq(&'!').is_some() {
                             literal.push('!');
+                        }
+                        if chars.next_if_eq(&']').is_some() {
+                            literal.push(']');
                         }
                     }
                     ']' if in_class => {
@@ -1177,6 +1180,7 @@ mod tests {
         for glob_candidate in [
             "/assets/app.[0-9a-f]*.js",
             "pages/[!_]*",
+            "pages/[^_]*",
             r"/files/literal\[1\].txt",
             "{http.request.uri.path}/index.[hH]tml",
         ] {

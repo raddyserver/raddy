@@ -97,13 +97,6 @@ pub(crate) struct ClientInitialKeys {
     hp: ring_quic::HeaderProtectionKey,
 }
 
-struct CachedKeys {
-    version: QuicVersion,
-    dcid_len: u8,
-    dcid: [u8; MAX_CID_LEN],
-    keys: ClientInitialKeys,
-}
-
 fn hkdf_expand_label(prk: &hkdf::Prk, label: &[u8], out: &mut [u8]) -> Option<()> {
     let full_label_len = 6usize.checked_add(label.len())?;
     let out_len_u16 = u16::try_from(out.len()).ok()?;
@@ -201,7 +194,8 @@ pub struct QuicCryptoReassembler {
     ooo_bytes: usize,
     packets_seen: usize,
     largest_pn: Option<u64>,
-    cached_keys: Option<CachedKeys>,
+    pinned_target: Option<(QuicVersion, Vec<u8>)>,
+    cached_keys: Option<ClientInitialKeys>,
     failed: bool,
 }
 
@@ -230,34 +224,81 @@ impl QuicCryptoReassembler {
 
         while cursor < datagram.len() {
             let slice = &datagram[cursor..];
-            let Some(parsed_hdr) = parse_initial_header(slice) else {
-                if !decrypted_any_initial || is_initial_long_header_prefix(slice) {
+            // Trailing UDP zero-padding.
+            if slice.iter().all(|&b| b == 0) {
+                break;
+            }
+            // 1-RTT Short Header ((slice[0] & 0x80) == 0) has no Length field and per
+            // RFC 9000 §12.2 is always the final packet in a coalesced datagram.
+            if (slice[0] & 0x80) == 0 {
+                if !decrypted_any_initial && self.packets_seen == 0 {
                     self.failed = true;
                     return QuicInspectResult::NotQuicInitial;
                 }
-                // Trailing coalesced Handshake / 0-RTT / Short Header packet or UDP zero-padding.
                 break;
-            };
+            }
 
-            if self.packets_seen >= MAX_QUIC_INITIAL_PACKETS {
+            // Long Header: Fixed Bit (0x40) must be 1 and at least 7 bytes
+            // (1 flags + 4 version + 1 dcid_len + 1 scid_len) must be present.
+            if slice.len() < 7 || (slice[0] & 0x40) == 0 {
                 self.failed = true;
                 return QuicInspectResult::NotQuicInitial;
             }
-
-            let Some(plaintext) = self.decrypt_initial_packet(slice, &parsed_hdr) else {
-                self.failed = true;
-                return QuicInspectResult::NotQuicInitial;
+            let wire_version = u32::from_be_bytes([slice[1], slice[2], slice[3], slice[4]]);
+            let qv = match wire_version {
+                QUIC_V1_VERSION => QuicVersion::V1,
+                QUIC_V2_VERSION => QuicVersion::V2,
+                _ => {
+                    self.failed = true;
+                    return QuicInspectResult::NotQuicInitial;
+                }
             };
+            let long_type = (slice[0] & 0x30) >> 4;
 
-            decrypted_any_initial = true;
-            self.packets_seen += 1;
-
-            if !self.extract_crypto_frames(&plaintext) {
-                self.failed = true;
-                return QuicInspectResult::NotQuicInitial;
+            match (qv, long_type) {
+                // Initial (0b00 for QUIC v1, 0b01 for QUIC v2)
+                (QuicVersion::V1, 0x00) | (QuicVersion::V2, 0x01) => {
+                    let Some(parsed_hdr) = parse_initial_header(slice) else {
+                        self.failed = true;
+                        return QuicInspectResult::NotQuicInitial;
+                    };
+                    if self.packets_seen >= MAX_QUIC_INITIAL_PACKETS {
+                        self.failed = true;
+                        return QuicInspectResult::NotQuicInitial;
+                    }
+                    let Some(plaintext) = self.decrypt_initial_packet(slice, &parsed_hdr) else {
+                        self.failed = true;
+                        return QuicInspectResult::NotQuicInitial;
+                    };
+                    decrypted_any_initial = true;
+                    self.packets_seen += 1;
+                    if !self.extract_crypto_frames(&plaintext) {
+                        self.failed = true;
+                        return QuicInspectResult::NotQuicInitial;
+                    }
+                    cursor = cursor.saturating_add(parsed_hdr.packet_len);
+                }
+                // 0-RTT or Handshake (0b01/0b10 for QUIC v1; 0b10/0b11 for QUIC v2):
+                // Validate header bounds, varint Length, and pinned (version, DCID), then advance
+                // cursor to inspect any subsequent coalesced packets in the datagram.
+                (QuicVersion::V1, 0x01 | 0x02) | (QuicVersion::V2, 0x02 | 0x03) => {
+                    let Some((dcid, packet_total_len)) = parse_zero_rtt_or_handshake_header(slice)
+                    else {
+                        self.failed = true;
+                        return QuicInspectResult::NotQuicInitial;
+                    };
+                    if !self.check_or_pin_target(qv, dcid) {
+                        self.failed = true;
+                        return QuicInspectResult::NotQuicInitial;
+                    }
+                    cursor = cursor.saturating_add(packet_total_len);
+                }
+                // Retry (0b11 for QUIC v1, 0b00 for QUIC v2): clients never send Retry.
+                _ => {
+                    self.failed = true;
+                    return QuicInspectResult::NotQuicInitial;
+                }
             }
-
-            cursor = cursor.saturating_add(parsed_hdr.packet_len);
         }
 
         if !decrypted_any_initial {
@@ -283,26 +324,27 @@ impl QuicCryptoReassembler {
         }
     }
 
-    fn keys_for(&mut self, version: QuicVersion, dcid: &[u8]) -> Option<&ClientInitialKeys> {
-        if let Some(existing) = &self.cached_keys {
-            if existing.version != version
-                || usize::from(existing.dcid_len) != dcid.len()
-                || &existing.dcid[..dcid.len()] != dcid
-            {
-                return None;
-            }
-        } else {
-            let keys = derive_client_initial_keys(version, dcid)?;
-            let mut dcid_arr = [0u8; MAX_CID_LEN];
-            dcid_arr[..dcid.len()].copy_from_slice(dcid);
-            self.cached_keys = Some(CachedKeys {
-                version,
-                dcid_len: dcid.len() as u8,
-                dcid: dcid_arr,
-                keys,
-            });
+    fn check_or_pin_target(&mut self, version: QuicVersion, dcid: &[u8]) -> bool {
+        if dcid.len() > MAX_CID_LEN {
+            return false;
         }
-        self.cached_keys.as_ref().map(|c| &c.keys)
+        if let Some((pinned_ver, ref pinned_dcid)) = self.pinned_target {
+            pinned_ver == version && pinned_dcid.as_slice() == dcid
+        } else {
+            self.pinned_target = Some((version, dcid.to_vec()));
+            true
+        }
+    }
+
+    fn keys_for(&mut self, version: QuicVersion, dcid: &[u8]) -> Option<&ClientInitialKeys> {
+        if !self.check_or_pin_target(version, dcid) {
+            return None;
+        }
+        if self.cached_keys.is_none() {
+            let keys = derive_client_initial_keys(version, dcid)?;
+            self.cached_keys = Some(keys);
+        }
+        self.cached_keys.as_ref()
     }
 
     fn decrypt_initial_packet(
@@ -606,13 +648,37 @@ struct ParsedInitialHeader<'a> {
     packet_len: usize,
 }
 
-fn is_initial_long_header_prefix(buf: &[u8]) -> bool {
-    if buf.len() < 5 || (buf[0] & 0xc0) != 0xc0 {
-        return false;
+fn parse_zero_rtt_or_handshake_header(buf: &[u8]) -> Option<(&[u8], usize)> {
+    if buf.len() < 7 || (buf[0] & 0xc0) != 0xc0 {
+        return None;
     }
-    let long_type = (buf[0] & 0x30) >> 4;
-    let wire_version = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
-    QuicVersion::from_wire(wire_version, long_type).is_some()
+    let dcid_len = usize::from(buf[5]);
+    if dcid_len > MAX_CID_LEN {
+        return None;
+    }
+    let dcid_end = 6usize.checked_add(dcid_len)?;
+    let dcid = buf.get(6..dcid_end)?;
+
+    let scid_len = usize::from(*buf.get(dcid_end)?);
+    if scid_len > MAX_CID_LEN {
+        return None;
+    }
+    let after_scid = dcid_end.checked_add(1)?.checked_add(scid_len)?;
+    if after_scid > buf.len() {
+        return None;
+    }
+
+    let (rem_len_u64, len_varint_bytes) = read_varint(buf.get(after_scid..)?)?;
+    let rem_len = usize::try_from(rem_len_u64).ok()?;
+    if rem_len < 1 {
+        return None;
+    }
+    let hdr_after_len = after_scid.checked_add(len_varint_bytes)?;
+    let packet_total_len = hdr_after_len.checked_add(rem_len)?;
+    if packet_total_len > buf.len() {
+        return None;
+    }
+    Some((dcid, packet_total_len))
 }
 
 fn parse_initial_header(buf: &[u8]) -> Option<ParsedInitialHeader<'_>> {
@@ -1313,6 +1379,99 @@ mod tests {
         assert_eq!(
             inspect_initial(&coalesced_corrupt),
             QuicInspectResult::NotQuicInitial
+        );
+    }
+
+    #[test]
+    fn coalesced_middle_zero_rtt_cannot_smuggle_trailing_initial_or_mismatched_dcid() {
+        let dcid_a = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
+        let dcid_b = [0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8];
+
+        let hello = build_tls_client_hello(Some("coalesced-valid.example.com"), 200);
+        let split = hello.len() / 2;
+        let make_crypto = |offset: usize, chunk: &[u8]| {
+            let mut f = vec![0x06];
+            write_varint(offset as u64, &mut f);
+            write_varint(chunk.len() as u64, &mut f);
+            f.extend_from_slice(chunk);
+            f
+        };
+        let make_v1_zero_rtt = |dcid: &[u8], payload_len: usize| {
+            let mut pkt = vec![0xd3]; // Long Header + Fixed + 0-RTT(0b01)
+            pkt.extend_from_slice(&QUIC_V1_VERSION.to_be_bytes());
+            pkt.push(dcid.len() as u8);
+            pkt.extend_from_slice(dcid);
+            pkt.push(0); // scid_len = 0
+            write_varint(payload_len as u64, &mut pkt);
+            pkt.resize(pkt.len() + payload_len, 0xee);
+            pkt
+        };
+
+        let init_a_part1 = encrypt_client_initial(
+            QUIC_V1_VERSION,
+            &dcid_a,
+            0,
+            &make_crypto(0, &hello[..split]),
+            400,
+        );
+        let init_a_part2 = encrypt_client_initial(
+            QUIC_V1_VERSION,
+            &dcid_a,
+            1,
+            &make_crypto(split, &hello[split..]),
+            900,
+        );
+
+        let smuggled_hello = build_tls_client_hello(Some("smuggled.example.com"), 0);
+        let init_b_smuggled = encrypt_client_initial(
+            QUIC_V1_VERSION,
+            &dcid_b,
+            0,
+            &make_crypto(0, &smuggled_hello),
+            900,
+        );
+
+        // 1. [Initial(DCID=A, part 1), 0-RTT(DCID=A, dummy bytes), Initial(DCID=B, smuggled)] -> NotQuicInitial!
+        let mut smuggle_dcid_b = init_a_part1.clone();
+        smuggle_dcid_b.extend_from_slice(&make_v1_zero_rtt(&dcid_a, 32));
+        smuggle_dcid_b.extend_from_slice(&init_b_smuggled);
+        assert!(smuggle_dcid_b.len() >= MIN_CLIENT_INITIAL_DATAGRAM_BYTES);
+        assert_eq!(
+            inspect_initial(&smuggle_dcid_b),
+            QuicInspectResult::NotQuicInitial,
+            "H-03: middle 0-RTT packet must not skip inspection of trailing coalesced Initial(DCID=B)"
+        );
+
+        // 1b. [Initial(DCID=A, part 1), 0-RTT(DCID=A, dummy bytes), Initial(DCID=A, bad AEAD)] -> NotQuicInitial!
+        let mut init_a_bad_aead = init_a_part2.clone();
+        let last_idx = init_a_bad_aead.len() - 1;
+        init_a_bad_aead[last_idx] ^= 0xff;
+        let mut smuggle_bad_aead = init_a_part1.clone();
+        smuggle_bad_aead.extend_from_slice(&make_v1_zero_rtt(&dcid_a, 32));
+        smuggle_bad_aead.extend_from_slice(&init_a_bad_aead);
+        assert_eq!(
+            inspect_initial(&smuggle_bad_aead),
+            QuicInspectResult::NotQuicInitial,
+            "H-03: middle 0-RTT packet must not skip AEAD check on trailing Initial(DCID=A)"
+        );
+
+        // 2. [Initial(DCID=A, part 1), 0-RTT(DCID=B, dummy bytes), Initial(DCID=A, part 2)] -> NotQuicInitial!
+        let mut mismatched_0rtt = init_a_part1.clone();
+        mismatched_0rtt.extend_from_slice(&make_v1_zero_rtt(&dcid_b, 32));
+        mismatched_0rtt.extend_from_slice(&init_a_part2);
+        assert_eq!(
+            inspect_initial(&mismatched_0rtt),
+            QuicInspectResult::NotQuicInitial,
+            "H-03: coalesced 0-RTT with mismatched DCID=B must be rejected"
+        );
+
+        // 3. [Initial(DCID=A, part 1), 0-RTT(DCID=A, valid length), Initial(DCID=A, valid part 2)] -> Sni("...")!
+        let mut valid_interleaved = init_a_part1;
+        valid_interleaved.extend_from_slice(&make_v1_zero_rtt(&dcid_a, 48));
+        valid_interleaved.extend_from_slice(&init_a_part2);
+        assert_eq!(
+            inspect_initial(&valid_interleaved),
+            QuicInspectResult::Sni("coalesced-valid.example.com".to_owned())
         );
     }
 }

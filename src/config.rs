@@ -908,14 +908,33 @@ impl StreamConfig {
                     .any(|r| r.tls_acme || r.dns_provider.is_some()))
     }
 
+    pub fn has_explicit_route_tls_internal(&self) -> bool {
+        self.routes.iter().any(|r| r.tls_internal)
+    }
+
+    pub fn uses_tls_internal(&self) -> bool {
+        self.mode == StreamMode::TlsTerminate
+            && (self.tls_internal || self.has_explicit_route_tls_internal())
+    }
+
+    pub fn route_uses_tls_internal(&self, route: &StreamRouteConfig) -> bool {
+        if self.mode != StreamMode::TlsTerminate || self.route_uses_acme(route) {
+            false
+        } else if self.has_explicit_route_tls_internal() {
+            route.tls_internal
+        } else {
+            self.tls_internal
+        }
+    }
+
     pub fn effective_tls_on_demand(&self) -> bool {
-        self.tls_internal
+        self.uses_tls_internal()
             && (self.tls_on_demand
                 || self
                     .routes
                     .iter()
-                    .filter(|r| !self.route_uses_acme(r))
-                    .any(|r| matches!(r.sni.as_deref(), None | Some("*"))))
+                    .filter(|r| self.route_uses_tls_internal(r))
+                    .any(|r| matches!(r.sni.as_deref().map(str::trim), None | Some("*"))))
     }
 }
 
@@ -977,6 +996,12 @@ pub struct StreamRouteConfig {
     pub health_expected_statuses: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tls_alpn: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "internal"
+    )]
+    pub tls_internal: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "acme")]
     pub tls_acme: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1008,6 +1033,7 @@ impl Default for StreamRouteConfig {
             health_fall: default_stream_health_threshold(),
             health_expected_statuses: Vec::new(),
             tls_alpn: Vec::new(),
+            tls_internal: false,
             tls_acme: false,
             dns_provider: None,
             bridge_probe: crate::bridge_probe::BridgeProbeConfig::default(),
@@ -2664,7 +2690,7 @@ impl Config {
             }
             match stream.mode {
                 StreamMode::TlsTerminate => {
-                    if stream.tls_on_demand && !stream.tls_internal {
+                    if stream.tls_on_demand && !stream.uses_tls_internal() {
                         bail!("streams[{index}] tls_on_demand requires tls_internal");
                     }
                     if stream.tls_internal && (stream.tls_acme || stream.dns_provider.is_some()) {
@@ -2679,16 +2705,23 @@ impl Config {
                             "streams[{index}] cannot combine certificates with stream-level tls_acme or dns_provider; set tls_acme on individual routes when mixing static certificates and ACME"
                         );
                     }
-                    if stream.certificates.is_empty() && !stream.tls_internal {
-                        if !stream.uses_acme() {
-                            bail!(
-                                "streams[{index}] with type \"tls_terminate\" requires at least one certificate/key pair, tls_internal, or tls_acme"
-                            );
-                        }
-                        if stream.routes.iter().any(|r| !stream.route_uses_acme(r)) {
-                            bail!(
-                                "streams[{index}] with type \"tls_terminate\" has routes without tls_acme while stream has neither static certificates nor tls_internal"
-                            );
+                    if stream.certificates.is_empty()
+                        && !stream.uses_tls_internal()
+                        && !stream.uses_acme()
+                    {
+                        bail!(
+                            "streams[{index}] with type \"tls_terminate\" requires at least one certificate/key pair, tls_internal, or tls_acme"
+                        );
+                    }
+                    if stream.certificates.is_empty() {
+                        for (route_index, route) in stream.routes.iter().enumerate() {
+                            if !stream.route_uses_acme(route)
+                                && !stream.route_uses_tls_internal(route)
+                            {
+                                bail!(
+                                    "streams[{index}].routes[{route_index}] with type \"tls_terminate\" has neither tls_acme nor tls_internal while stream has neither static certificates nor tls_internal"
+                                );
+                            }
                         }
                     }
                     for (cert_index, pair) in stream.certificates.iter().enumerate() {
@@ -2701,11 +2734,11 @@ impl Config {
                         }
                     }
                     validate_tls_alpn(&stream.tls_alpn, &format!("streams[{index}].tls_alpn"))?;
-                    if stream.tls_internal {
+                    if stream.uses_tls_internal() {
                         let stream_hosts: Vec<String> = stream
                             .routes
                             .iter()
-                            .filter(|r| !stream.route_uses_acme(r))
+                            .filter(|r| stream.route_uses_tls_internal(r))
                             .filter_map(|r| r.sni.clone())
                             .collect();
                         if !stream_hosts.is_empty() {
@@ -2753,11 +2786,26 @@ impl Config {
                 if route.upstreams.is_empty() {
                     bail!("streams[{index}] route requires at least one upstream");
                 }
+                if route.tls_internal && stream.mode != StreamMode::TlsTerminate {
+                    bail!(
+                        "streams[{index}].routes[{route_index}] tls_internal is only valid for tls_terminate streams"
+                    );
+                }
                 if (route.tls_acme || route.dns_provider.is_some())
                     && stream.mode != StreamMode::TlsTerminate
                 {
                     bail!(
                         "streams[{index}].routes[{route_index}] tls_acme and dns_provider are only valid for tls_terminate streams"
+                    );
+                }
+                if route.tls_internal
+                    && (route.tls_acme
+                        || route.dns_provider.is_some()
+                        || stream.tls_acme
+                        || stream.dns_provider.is_some())
+                {
+                    bail!(
+                        "streams[{index}].routes[{route_index}] cannot combine tls_internal with tls_acme or dns_provider"
                     );
                 }
                 if stream.route_uses_acme(route) {
@@ -2930,6 +2978,18 @@ impl Config {
                         validate_tcp_upstream(upstream)?;
                     }
                 }
+                if route.bridge_probe.enabled
+                    && route.upstreams.iter().any(|upstream| {
+                        let trimmed = upstream.trim();
+                        parse_unix_socket_path(trimmed).is_some()
+                            || trimmed.starts_with("unix:")
+                            || trimmed.starts_with("unix/")
+                    })
+                {
+                    bail!(
+                        "streams[{index}].routes[{route_index}] bridge_probe cannot be used with Unix domain socket upstreams"
+                    );
+                }
                 route
                     .bridge_probe
                     .validate()
@@ -2977,10 +3037,7 @@ impl Config {
 
     pub fn has_tls_internal(&self) -> bool {
         self.sites.iter().any(|s| s.tls && s.tls_internal)
-            || self
-                .streams
-                .iter()
-                .any(|s| s.mode == StreamMode::TlsTerminate && s.tls_internal)
+            || self.streams.iter().any(StreamConfig::uses_tls_internal)
     }
 
     pub fn has_stream_acme(&self) -> bool {
@@ -6313,5 +6370,166 @@ mod tests {
             };
             assert!(resp_ord.validate().is_err(), "{bad_val:?}");
         }
+
+        // M-31: Per-route tls_internal validation and helpers on StreamConfig.
+        for non_term_mode in [
+            StreamMode::Tcp,
+            StreamMode::TlsPassthrough,
+            StreamMode::Udp,
+            StreamMode::QuicPassthrough,
+        ] {
+            let sni = match non_term_mode {
+                StreamMode::Tcp | StreamMode::Udp => None,
+                StreamMode::TlsPassthrough | StreamMode::QuicPassthrough => {
+                    Some("svc.example.test".to_owned())
+                }
+                StreamMode::TlsTerminate => unreachable!(),
+            };
+            let bad_mode_cfg = Config {
+                streams: vec![StreamConfig {
+                    listen: "127.0.0.1:19443".parse().unwrap(),
+                    mode: non_term_mode.clone(),
+                    routes: vec![StreamRouteConfig {
+                        sni,
+                        upstreams: vec!["127.0.0.1:9000".to_owned()],
+                        tls_internal: true,
+                        ..StreamRouteConfig::default()
+                    }],
+                    ..StreamConfig::default()
+                }],
+                ..Config::default()
+            };
+            assert!(
+                bad_mode_cfg.validate().is_err(),
+                "route.tls_internal must be rejected on {non_term_mode:?}"
+            );
+        }
+
+        // Reject route.tls_internal combined with route.tls_acme or dns_provider.
+        let bad_mixed_route = Config {
+            streams: vec![StreamConfig {
+                listen: "127.0.0.1:19443".parse().unwrap(),
+                mode: StreamMode::TlsTerminate,
+                routes: vec![StreamRouteConfig {
+                    sni: Some("svc.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:9000".to_owned()],
+                    tls_internal: true,
+                    tls_acme: true,
+                    ..StreamRouteConfig::default()
+                }],
+                ..StreamConfig::default()
+            }],
+            ..Config::default()
+        };
+        assert!(bad_mixed_route.validate().is_err());
+
+        // Reject TlsTerminate route without certificate source when sibling route uses tls_internal.
+        let missing_cert_route = Config {
+            streams: vec![StreamConfig {
+                listen: "127.0.0.1:19443".parse().unwrap(),
+                mode: StreamMode::TlsTerminate,
+                routes: vec![
+                    StreamRouteConfig {
+                        sni: Some("internal.example.test".to_owned()),
+                        upstreams: vec!["127.0.0.1:9001".to_owned()],
+                        tls_internal: true,
+                        ..StreamRouteConfig::default()
+                    },
+                    StreamRouteConfig {
+                        sni: Some("orphan.example.test".to_owned()),
+                        upstreams: vec!["127.0.0.1:9002".to_owned()],
+                        ..StreamRouteConfig::default()
+                    },
+                ],
+                ..StreamConfig::default()
+            }],
+            ..Config::default()
+        };
+        assert!(missing_cert_route.validate().is_err());
+
+        // Valid per-route tls_internal + static certificates config.
+        let valid_per_route_internal = Config {
+            streams: vec![StreamConfig {
+                listen: "127.0.0.1:19443".parse().unwrap(),
+                mode: StreamMode::TlsTerminate,
+                tls_on_demand: true,
+                certificates: vec![CertificateFilePair {
+                    certificate_file: PathBuf::from("/tmp/wild.crt"),
+                    private_key_file: PathBuf::from("/tmp/wild.key"),
+                }],
+                routes: vec![
+                    StreamRouteConfig {
+                        sni: Some("api.example.test".to_owned()),
+                        upstreams: vec!["127.0.0.1:9001".to_owned()],
+                        tls_internal: false,
+                        ..StreamRouteConfig::default()
+                    },
+                    StreamRouteConfig {
+                        sni: Some("sub.example.test".to_owned()),
+                        upstreams: vec!["127.0.0.1:9002".to_owned()],
+                        tls_internal: true,
+                        ..StreamRouteConfig::default()
+                    },
+                ],
+                ..StreamConfig::default()
+            }],
+            ..Config::default()
+        };
+        valid_per_route_internal.validate().unwrap();
+        assert!(valid_per_route_internal.has_tls_internal());
+        let st = &valid_per_route_internal.streams[0];
+        assert!(st.has_explicit_route_tls_internal());
+        assert!(st.uses_tls_internal());
+        assert!(!st.route_uses_tls_internal(&st.routes[0]));
+        assert!(st.route_uses_tls_internal(&st.routes[1]));
+        assert!(st.effective_tls_on_demand());
+
+        // M-39: bridge_probe cannot be used with Unix domain socket upstreams.
+        let probe_cfg = crate::bridge_probe::BridgeProbeConfig {
+            enabled: true,
+            sni: "bridge.example.test".to_owned(),
+            ..Default::default()
+        };
+        for unix_upstream in [
+            "unix//tmp/raddy-bridge.sock",
+            "unix:///tmp/raddy-bridge.sock",
+            "unix:/tmp/raddy-bridge.sock",
+            "unix/rel-bridge.sock",
+        ] {
+            let bad_probe_cfg = Config {
+                streams: vec![StreamConfig {
+                    listen: "127.0.0.1:19443".parse().unwrap(),
+                    mode: StreamMode::TlsPassthrough,
+                    routes: vec![StreamRouteConfig {
+                        sni: Some("bridge.example.test".to_owned()),
+                        upstreams: vec!["127.0.0.1:9443".to_owned(), unix_upstream.to_owned()],
+                        bridge_probe: probe_cfg.clone(),
+                        ..StreamRouteConfig::default()
+                    }],
+                    ..StreamConfig::default()
+                }],
+                ..Config::default()
+            };
+            let err = bad_probe_cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("bridge_probe cannot be used with Unix domain socket upstreams"),
+                "unexpected error for {unix_upstream}: {err}"
+            );
+        }
+        let ok_probe_cfg = Config {
+            streams: vec![StreamConfig {
+                listen: "127.0.0.1:19443".parse().unwrap(),
+                mode: StreamMode::TlsPassthrough,
+                routes: vec![StreamRouteConfig {
+                    sni: Some("bridge.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:9443".to_owned()],
+                    bridge_probe: probe_cfg,
+                    ..StreamRouteConfig::default()
+                }],
+                ..StreamConfig::default()
+            }],
+            ..Config::default()
+        };
+        ok_probe_cfg.validate().unwrap();
     }
 }

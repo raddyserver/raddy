@@ -2539,7 +2539,7 @@ fn generate_request_id() -> String {
 
 fn request_value<'a>(name: &str, uri: &'a Uri) -> Option<&'a str> {
     match name {
-        "path" | "http.request.uri.path" => Some(uri.path()),
+        "path" | "http.request.uri.path" | "http.request.uri.path.escaped" => Some(uri.path()),
         "query" | "http.request.uri.query" => Some(uri.query().unwrap_or_default()),
         "uri" | "http.request.uri" => Some(uri.path_and_query().map_or("/", |path| path.as_str())),
         _ => None,
@@ -2583,6 +2583,54 @@ fn expand_values_full<'a>(
     request_id: &mut Option<String>,
     file_pattern: bool,
 ) -> Cow<'a, str> {
+    expand_values_full_ctx(
+        template,
+        uri,
+        host,
+        method,
+        None,
+        None,
+        error,
+        captures,
+        ips,
+        request_id,
+        file_pattern,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_values_full_ctx<'a>(
+    template: &'a str,
+    uri: &Uri,
+    host: Option<&str>,
+    method: Option<&str>,
+    headers: Option<&HeaderMap>,
+    secure: Option<bool>,
+    error: Option<&RouteError>,
+    captures: Option<&RouteCaptures>,
+    ips: Option<ClientIpInfo>,
+    request_id: &mut Option<String>,
+    file_pattern: bool,
+    uri_target: bool,
+) -> Cow<'a, str> {
+    const GLOB_LITERAL: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b'*')
+        .add(b'?')
+        .add(b'[')
+        .add(b']')
+        .add(b'\\')
+        .add(b'#');
+
+    #[inline]
+    fn push_expanded(output: &mut String, value: &str, file_pattern: bool) {
+        if file_pattern {
+            output.extend(percent_encoding::utf8_percent_encode(value, GLOB_LITERAL));
+        } else {
+            output.push_str(value);
+        }
+    }
+
     let Some((first, mut rest)) = template.split_once('{') else {
         return Cow::Borrowed(template);
     };
@@ -2590,55 +2638,107 @@ fn expand_values_full<'a>(
     output.push_str(first);
     loop {
         if let Some((name, tail)) = rest.split_once('}') {
-            if let Some(error) = error
-                && matches!(name, "err.status_code" | "http.error.status_code")
-            {
-                output.push_str(error.status.as_str());
-            } else if let Some(error) = error
-                && matches!(name, "err.status_text" | "http.error.status_text")
-            {
-                output.push_str(error.status.canonical_reason().unwrap_or(""));
-            } else if let Some(error) = error
-                && matches!(name, "err.message" | "http.error.message")
-            {
-                output.push_str(&error.message);
+            if matches!(name, "err.status_code" | "http.error.status_code") {
+                if let Some(error) = error {
+                    output.push_str(error.status.as_str());
+                } else if !uri_target {
+                    output.push('{');
+                    output.push_str(name);
+                    output.push('}');
+                }
+            } else if matches!(name, "err.status_text" | "http.error.status_text") {
+                if let Some(error) = error {
+                    output.push_str(error.status.canonical_reason().unwrap_or(""));
+                } else if !uri_target {
+                    output.push('{');
+                    output.push_str(name);
+                    output.push('}');
+                }
+            } else if matches!(name, "err.message" | "http.error.message") {
+                if let Some(error) = error {
+                    push_expanded(&mut output, &error.message, file_pattern);
+                } else if !uri_target {
+                    output.push('{');
+                    output.push_str(name);
+                    output.push('}');
+                }
             } else if matches!(name, "request_id" | "http.request.uuid") {
                 let id = request_id.get_or_insert_with(generate_request_id);
                 output.push_str(id);
-            } else if let Some(host) = host
-                && matches!(name, "host" | "http.request.host")
+            } else if matches!(name, "host" | "http.request.host") {
+                if let Some(host) = host {
+                    push_expanded(&mut output, host, file_pattern);
+                } else if headers.is_none() && !uri_target {
+                    output.push('{');
+                    output.push_str(name);
+                    output.push('}');
+                }
+            } else if matches!(name, "method" | "http.request.method") {
+                if let Some(method) = method {
+                    output.push_str(method);
+                } else if !uri_target {
+                    output.push('{');
+                    output.push_str(name);
+                    output.push('}');
+                }
+            } else if matches!(name, "scheme" | "http.request.scheme") {
+                if let Some(sec) = secure {
+                    output.push_str(if sec { "https" } else { "http" });
+                } else if !uri_target {
+                    output.push('{');
+                    output.push_str(name);
+                    output.push('}');
+                }
+            } else if matches!(name, "client_ip" | "http.vars.client_ip") {
+                if let Some(info) = ips {
+                    output.push_str(&info.client_ip.to_string());
+                } else if !uri_target {
+                    output.push('{');
+                    output.push_str(name);
+                    output.push('}');
+                }
+            } else if matches!(
+                name,
+                "remote_host" | "http.request.remote.host" | "remote_ip" | "http.request.remote.ip"
+            ) {
+                if let Some(info) = ips {
+                    output.push_str(&info.direct_ip.to_string());
+                } else if !uri_target {
+                    output.push('{');
+                    output.push_str(name);
+                    output.push('}');
+                }
+            } else if let Some(field) = name
+                .strip_prefix("header.")
+                .or_else(|| name.strip_prefix("http.request.header."))
+                .filter(|f| !f.is_empty())
+                && (headers.is_some()
+                    || uri_target
+                    || (field.eq_ignore_ascii_case("host") && uri.authority().is_some()))
             {
-                output.push_str(host);
-            } else if let Some(method) = method
-                && matches!(name, "method" | "http.request.method")
-            {
-                output.push_str(method);
-            } else if let Some(info) = ips
-                && matches!(name, "client_ip" | "http.vars.client_ip")
-            {
-                output.push_str(&info.client_ip.to_string());
-            } else if let Some(info) = ips
-                && matches!(
-                    name,
-                    "remote_host" | "http.request.remote.host" | "remote_ip"
-                )
-            {
-                output.push_str(&info.direct_ip.to_string());
+                if field.eq_ignore_ascii_case("host")
+                    && let Some(authority) = uri.authority()
+                {
+                    push_expanded(&mut output, authority.as_str(), file_pattern);
+                } else if let Some(hdrs) = headers {
+                    let mut first_val = true;
+                    for value in hdrs.get_all(field) {
+                        if !first_val {
+                            output.push(',');
+                        }
+                        first_val = false;
+                        let s = String::from_utf8_lossy(value.as_bytes());
+                        push_expanded(&mut output, &s, file_pattern);
+                    }
+                }
+            } else if file_pattern && matches!(name, "uri" | "http.request.uri") {
+                push_expanded(&mut output, uri.path(), true);
             } else if let Some(value) = request_value(name, uri)
                 .or_else(|| captures.and_then(|captures| captures.value(name)))
             {
-                if file_pattern {
-                    const GLOB_LITERAL: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-                        .add(b'*')
-                        .add(b'?')
-                        .add(b'[')
-                        .add(b']')
-                        .add(b'\\')
-                        .add(b'#');
-                    output.extend(percent_encoding::utf8_percent_encode(value, GLOB_LITERAL));
-                } else {
-                    output.push_str(value);
-                }
+                push_expanded(&mut output, value, file_pattern);
+            } else if uri_target && (name.starts_with("re.") || name.starts_with("http.regexp.")) {
+                // Unmatched optional regexp capture in a validated URI target expands to "".
             } else {
                 output.push('{');
                 output.push_str(name);
@@ -2659,28 +2759,6 @@ fn expand_values_full<'a>(
         }
     }
     Cow::Owned(output)
-}
-
-fn expand_values_with<'a>(
-    template: &'a str,
-    uri: &Uri,
-    error: Option<&RouteError>,
-    captures: Option<&RouteCaptures>,
-    ips: Option<ClientIpInfo>,
-    file_pattern: bool,
-) -> Cow<'a, str> {
-    let mut request_id = None;
-    expand_values_full(
-        template,
-        uri,
-        None,
-        None,
-        error,
-        captures,
-        ips,
-        &mut request_id,
-        file_pattern,
-    )
 }
 
 fn select_try_file(
@@ -5918,7 +5996,9 @@ impl Server {
                     crate::metrics::cleanup_unix_metrics_socket(&self.0, Some(self.1));
                 }
             }
-            for (spec, view, acceptor) in server.build_unix_endpoints(cert_store.as_ref())? {
+            for (spec, view, acceptor) in
+                server.build_unix_endpoints_with_store(cert_store.as_ref(), &stop)?
+            {
                 let (listener, socket_id) = crate::metrics::bind_unix_listener_with_mode(
                     &spec.bind_path,
                     spec.mode,
@@ -6166,6 +6246,29 @@ impl Server {
             out.push((spec, view, acceptor));
         }
         Ok(out)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn build_unix_endpoints_with_store(
+        self: &Arc<Self>,
+        store: Option<&Arc<CertificateStore>>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<PreparedUnixEndpoint>> {
+        let out = self.build_unix_endpoints(store)?;
+        for (spec, view, acceptor) in &out {
+            if spec.tls || acceptor.is_some() {
+                view.handshake_log.start(
+                    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+                    stop.clone(),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handshake_log_strong_count(&self) -> usize {
+        Arc::strong_count(&self.handshake_log)
     }
 
     pub(crate) fn tls_sni_specificity(&self, sni: &str) -> Option<u8> {
@@ -7268,14 +7371,22 @@ impl Server {
                     stack.push(RouteCursor::new(routes, false));
                 }
                 Action::Error(status, message) => {
+                    let host = request_host(request);
                     return Err(RouteError::new(
                         *status,
-                        expand_values(
+                        expand_values_full_ctx(
                             message,
                             request.uri(),
+                            host.as_deref(),
+                            Some(request.method().as_str()),
+                            Some(request.headers()),
+                            Some(context.secure),
                             error,
                             Some(&context.captures),
                             context.ips,
+                            &mut context.request_id,
+                            false,
+                            false,
                         ),
                     ));
                 }
@@ -7291,15 +7402,18 @@ impl Server {
                             Some(&mut context.ordered_immediate_headers),
                             Some(&mut context.immediate_suppress_server),
                             |template| {
-                                expand_values_full(
+                                expand_values_full_ctx(
                                     template,
                                     request.uri(),
                                     host.as_deref(),
                                     method,
+                                    Some(request.headers()),
+                                    Some(context.secure),
                                     error,
                                     Some(&context.captures),
                                     context.ips,
                                     &mut context.request_id,
+                                    false,
                                     false,
                                 )
                                 .into_owned()
@@ -7312,12 +7426,20 @@ impl Server {
                     if !scope.ordered {
                         scope.rewrite_chain_matched = true;
                     }
-                    let to = expand_values(
+                    let host = request_host(request);
+                    let to = expand_values_full_ctx(
                         to,
                         request.uri(),
+                        host.as_deref(),
+                        Some(request.method().as_str()),
+                        Some(request.headers()),
+                        Some(context.secure),
                         error,
                         Some(&context.captures),
                         context.ips,
+                        &mut context.request_id,
+                        false,
+                        true,
                     )
                     .into_owned();
                     if replace_uri(request.uri_mut(), &to).is_err() {
@@ -7334,6 +7456,10 @@ impl Server {
                     status,
                     policy,
                 } => {
+                    let host = request_host(request);
+                    let method = Some(request.method().as_str());
+                    let req_headers = Some(request.headers());
+                    let req_secure = Some(context.secure);
                     let candidates: Vec<_> = paths
                         .iter()
                         .map(|path| {
@@ -7341,22 +7467,35 @@ impl Server {
                                 .split_once('?')
                                 .map_or((path.as_str(), None), |(file, query)| (file, Some(query)));
                             (
-                                expand_values_with(
+                                expand_values_full_ctx(
                                     file,
                                     request.uri(),
+                                    host.as_deref(),
+                                    method,
+                                    req_headers,
+                                    req_secure,
                                     error,
                                     Some(&context.captures),
                                     context.ips,
+                                    &mut context.request_id,
+                                    true,
                                     true,
                                 )
                                 .into_owned(),
                                 query.map(|query| {
-                                    expand_values(
+                                    expand_values_full_ctx(
                                         query,
                                         request.uri(),
+                                        host.as_deref(),
+                                        method,
+                                        req_headers,
+                                        req_secure,
                                         error,
                                         Some(&context.captures),
                                         context.ips,
+                                        &mut context.request_id,
+                                        false,
+                                        true,
                                     )
                                     .into_owned()
                                 }),
@@ -7885,15 +8024,18 @@ impl Server {
                     Some(&mut ordered_headers),
                     Some(&mut suppress_server),
                     |template| {
-                        expand_values_full(
+                        expand_values_full_ctx(
                             template,
                             request.uri(),
                             deferred_host.as_deref(),
                             deferred_method,
+                            Some(request.headers()),
+                            Some(context.secure),
                             error,
                             Some(&context.captures),
                             context.ips,
                             &mut context.request_id,
+                            false,
                             false,
                         )
                         .into_owned()
@@ -8148,18 +8290,18 @@ impl Server {
             h2_config.retry_stale_get = retry_stale;
         }
         let parts = Some(parts);
+        let upstream_count = proxy.upstreams.len();
         let mut retries = if replayable {
             proxy.settings.lb_retries
         } else {
             0
         };
+        let mut explicit_pre_send_retries_left = proxy.settings.lb_retries;
         let mut pre_send_failovers_left = proxy
             .settings
             .lb_retries
-            .max(proxy.upstreams.len().saturating_sub(1));
-        let fail_duration = proxy
-            .settings
-            .effective_fail_duration(proxy.upstreams.len());
+            .max(upstream_count.saturating_sub(1));
+        let fail_duration = proxy.settings.effective_fail_duration(upstream_count);
         let (mut now_ms, any_not_in_cooldown) = if fail_duration.is_some() {
             let now_ms = monotonic_ms();
             let any = proxy.upstreams.iter().any(|u| {
@@ -8178,39 +8320,66 @@ impl Server {
         let mut skipped_cooldown = false;
         let mut pending_failover_is_unsent = false;
         let mut last_failed_idx: Option<usize> = None;
-        let passes: &[bool] = if any_not_in_cooldown {
-            &[true, false]
-        } else {
-            &[false]
-        };
-        'passes: for &skip_cooldown in passes {
-            if !skip_cooldown && attempted && !skipped_cooldown {
-                let can_retry = if pending_failover_is_unsent {
-                    pre_send_failovers_left > 0
-                } else {
-                    retries > 0
-                };
-                if !can_retry {
-                    break;
+        let mut tried_and_failed = vec![false; upstream_count];
+        #[derive(Clone, Copy)]
+        enum ProxyLbPass {
+            SkipCooldown,
+            UntriedCooldown,
+            ExplicitRetry,
+        }
+        let mut pass_idx = if any_not_in_cooldown { 0usize } else { 1usize };
+        'passes: loop {
+            let pass = match pass_idx {
+                0 => ProxyLbPass::SkipCooldown,
+                1 => ProxyLbPass::UntriedCooldown,
+                _ => ProxyLbPass::ExplicitRetry,
+            };
+            pass_idx += 1;
+            match pass {
+                ProxyLbPass::SkipCooldown => {}
+                ProxyLbPass::UntriedCooldown => {
+                    if attempted && !skipped_cooldown {
+                        continue;
+                    }
+                }
+                ProxyLbPass::ExplicitRetry => {
+                    if !attempted {
+                        break;
+                    }
+                    let can_reprobe = if pending_failover_is_unsent {
+                        pre_send_failovers_left > 0 && explicit_pre_send_retries_left > 0
+                    } else {
+                        retries > 0
+                    };
+                    if !can_reprobe {
+                        break;
+                    }
                 }
             }
             let pass_start = match last_failed_idx {
-                Some(idx) if !skip_cooldown && proxy.upstreams.len() > 1 => {
-                    (idx + 1) % proxy.upstreams.len()
+                Some(idx) if !matches!(pass, ProxyLbPass::SkipCooldown) && upstream_count > 1 => {
+                    (idx + 1) % upstream_count
                 }
                 _ => start,
             };
-            for offset in 0..proxy.upstreams.len() {
-                let idx = (pass_start + offset) % proxy.upstreams.len();
+            let mut attempted_in_pass = false;
+            for offset in 0..upstream_count {
+                let idx = (pass_start + offset) % upstream_count;
                 let upstream = &proxy.upstreams[idx];
                 if !upstream.healthy.load(Ordering::Relaxed)
                     || (upstream.h2c && websocket.is_some())
                 {
                     continue;
                 }
-                if skip_cooldown && upstream.is_in_cooldown(now_ms) {
-                    skipped_cooldown = true;
-                    continue;
+                match pass {
+                    ProxyLbPass::SkipCooldown if upstream.is_in_cooldown(now_ms) => {
+                        skipped_cooldown = true;
+                        continue;
+                    }
+                    ProxyLbPass::UntriedCooldown if tried_and_failed[idx] => {
+                        continue;
+                    }
+                    _ => {}
                 }
                 if attempted {
                     if pending_failover_is_unsent {
@@ -8218,14 +8387,21 @@ impl Server {
                             break 'passes;
                         }
                         pre_send_failovers_left -= 1;
+                        retries = retries.saturating_sub(1);
+                        explicit_pre_send_retries_left =
+                            explicit_pre_send_retries_left.saturating_sub(1);
                     } else {
                         if retries == 0 {
                             break 'passes;
                         }
                         retries -= 1;
+                        pre_send_failovers_left = pre_send_failovers_left.saturating_sub(1);
+                        explicit_pre_send_retries_left =
+                            explicit_pre_send_retries_left.saturating_sub(1);
                     }
                 }
                 attempted = true;
+                attempted_in_pass = true;
                 let mut attempt = parts
                     .as_ref()
                     .expect("request parts exist before an upstream attempt")
@@ -8403,10 +8579,13 @@ impl Server {
                             upstream.mark_passive_unhealthy(dur);
                             now_ms = monotonic_ms();
                         }
+                        tried_and_failed[idx] = true;
                         last_failed_idx = Some(idx);
-                        if let Some(unsent) = unsent_body
-                            && pre_send_failovers_left > 0
-                        {
+                        if let Some(unsent) = unsent_body {
+                            if pre_send_failovers_left == 0 {
+                                last_error = Some((upstream, error));
+                                break 'passes;
+                            }
                             body = Some(unsent);
                             pending_failover_is_unsent = true;
                             last_error = Some((upstream, error));
@@ -8426,6 +8605,9 @@ impl Server {
                         }
                     }
                 }
+            }
+            if matches!(pass, ProxyLbPass::ExplicitRetry) && !attempted_in_pass {
+                break;
             }
         }
         let ((mut response, mut lease, h2_permit), winning_upstream) = match (response, last_error)
@@ -8528,6 +8710,7 @@ impl Server {
             let admission = connections.admission.clone();
             let per_ip = connections.per_ip.clone();
             let ws_site_metrics = Arc::clone(&site.metrics);
+            let ws_telemetry_guard = stream_telemetry_guard.take();
             connections.tasks.spawn(async move {
                 let _admission = admission;
                 let _per_ip = per_ip;
@@ -8542,6 +8725,7 @@ impl Server {
                                     TokioIo::new(downstream),
                                     TokioIo::new(upstream),
                                     ws_site_metrics,
+                                    ws_telemetry_guard,
                                 )
                                 .await
                                 {
@@ -9179,13 +9363,14 @@ impl Server {
                 }
                 let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                 let matched_rule = matched_shaping.lock().ok().and_then(|mut g| g.take());
-                let _shaping_guard = matched_rule.as_ref().map(|rule| {
+                let shaping_guard = matched_rule.as_ref().map(|rule| {
                     let guard = crate::shaping::ShapingConnGuard::new(rule.variant.clone());
                     if let Some(m) = &connections.monitor {
                         m.set_shaping_outcome_flag(guard.recorded_flag());
                     }
                     guard
                 });
+                let stream = crate::shaping::ShapedConnStream::new(stream, shaping_guard);
                 let result = if let Some(rule) = matched_rule {
                     if is_h2 && rule.needs_h2_frame_padding() {
                         if rule.initial_window_bytes > 0
@@ -9416,6 +9601,7 @@ fn is_corrupt_tls_message_error(error: &std::io::Error) -> bool {
         return matches!(
             rustls_err,
             rustls::Error::InvalidMessage(_)
+                | rustls::Error::PeerMisbehaved(_)
                 | rustls::Error::InappropriateHandshakeMessage { .. }
                 | rustls::Error::InappropriateMessage { .. }
                 | rustls::Error::DecryptError
@@ -9887,7 +10073,267 @@ where
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTimerKind {
     Header,
+    BodyDrain,
     Idle,
+}
+
+const MAX_WIRE_HEADER_SCAN_LINE: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkedScanPhase {
+    Size {
+        accum: u64,
+        saw_digit: bool,
+        in_ext: bool,
+    },
+    Data {
+        remaining: u64,
+    },
+    DataCrlf,
+    Trailers {
+        line_non_empty: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Http1WirePhase {
+    Idle,
+    ReadingHeader {
+        saw_request_line: bool,
+        has_chunked_te: bool,
+        content_length: Option<u64>,
+        line_overflow: bool,
+    },
+    FixedBody {
+        remaining: u64,
+    },
+    ChunkedBody(ChunkedScanPhase),
+}
+
+struct Http1WireScanner {
+    phase: Http1WirePhase,
+    line_buf: Vec<u8>,
+}
+
+impl Default for Http1WireScanner {
+    fn default() -> Self {
+        Self {
+            phase: Http1WirePhase::Idle,
+            line_buf: Vec::new(),
+        }
+    }
+}
+
+impl Http1WireScanner {
+    fn feed(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            match &mut self.phase {
+                Http1WirePhase::Idle => {
+                    self.line_buf.clear();
+                    self.phase = Http1WirePhase::ReadingHeader {
+                        saw_request_line: false,
+                        has_chunked_te: false,
+                        content_length: None,
+                        line_overflow: false,
+                    };
+                }
+                Http1WirePhase::ReadingHeader {
+                    saw_request_line,
+                    has_chunked_te,
+                    content_length,
+                    line_overflow,
+                } => {
+                    let Some(nl_idx) = data.iter().position(|&b| b == b'\n') else {
+                        let cap_left =
+                            MAX_WIRE_HEADER_SCAN_LINE.saturating_sub(self.line_buf.len());
+                        if data.len() <= cap_left {
+                            self.line_buf.extend_from_slice(data);
+                        } else {
+                            self.line_buf.extend_from_slice(&data[..cap_left]);
+                            *line_overflow = true;
+                        }
+                        break;
+                    };
+                    let segment = &data[..nl_idx];
+                    data = &data[nl_idx + 1..];
+                    let cap_left = MAX_WIRE_HEADER_SCAN_LINE.saturating_sub(self.line_buf.len());
+                    if segment.len() <= cap_left {
+                        self.line_buf.extend_from_slice(segment);
+                    } else {
+                        self.line_buf.extend_from_slice(&segment[..cap_left]);
+                        *line_overflow = true;
+                    }
+                    if *line_overflow {
+                        if !*saw_request_line {
+                            *saw_request_line = true;
+                        }
+                        self.line_buf.clear();
+                        *line_overflow = false;
+                        continue;
+                    }
+                    if self.line_buf.last() == Some(&b'\r') {
+                        self.line_buf.pop();
+                    }
+                    if self.line_buf.is_empty() {
+                        if !*saw_request_line {
+                            continue;
+                        }
+                        let next_phase = if *has_chunked_te {
+                            Http1WirePhase::ChunkedBody(ChunkedScanPhase::Size {
+                                accum: 0,
+                                saw_digit: false,
+                                in_ext: false,
+                            })
+                        } else if let Some(len) = (*content_length).filter(|&n| n > 0) {
+                            Http1WirePhase::FixedBody { remaining: len }
+                        } else {
+                            Http1WirePhase::Idle
+                        };
+                        self.line_buf.clear();
+                        self.phase = next_phase;
+                        continue;
+                    }
+                    if !*saw_request_line {
+                        *saw_request_line = true;
+                    } else if let Some(colon) = self.line_buf.iter().position(|&b| b == b':') {
+                        let name = trim_ascii_ows(&self.line_buf[..colon]);
+                        let val = trim_ascii_ows(&self.line_buf[colon + 1..]);
+                        if name.eq_ignore_ascii_case(b"content-length") {
+                            if let Ok(s) = std::str::from_utf8(val)
+                                && let Ok(n) = s.trim().parse::<u64>()
+                            {
+                                *content_length = Some(n);
+                            }
+                        } else if name.eq_ignore_ascii_case(b"transfer-encoding")
+                            && val
+                                .split(|&b| b == b',')
+                                .any(|part| trim_ascii_ows(part).eq_ignore_ascii_case(b"chunked"))
+                        {
+                            *has_chunked_te = true;
+                        }
+                    }
+                    self.line_buf.clear();
+                }
+                Http1WirePhase::FixedBody { remaining } => {
+                    let take = (*remaining).min(data.len() as u64) as usize;
+                    *remaining -= take as u64;
+                    data = &data[take..];
+                    if *remaining == 0 {
+                        self.phase = Http1WirePhase::Idle;
+                    }
+                }
+                Http1WirePhase::ChunkedBody(sub) => match *sub {
+                    ChunkedScanPhase::Size {
+                        mut accum,
+                        mut saw_digit,
+                        mut in_ext,
+                    } => {
+                        let b = data[0];
+                        data = &data[1..];
+                        match b {
+                            b'\r' => {}
+                            b'\n' => {
+                                if !saw_digit {
+                                    self.phase = Http1WirePhase::Idle;
+                                } else if accum == 0 {
+                                    self.phase =
+                                        Http1WirePhase::ChunkedBody(ChunkedScanPhase::Trailers {
+                                            line_non_empty: false,
+                                        });
+                                } else {
+                                    self.phase =
+                                        Http1WirePhase::ChunkedBody(ChunkedScanPhase::Data {
+                                            remaining: accum,
+                                        });
+                                }
+                            }
+                            b';' | b' ' | b'\t' if saw_digit => {
+                                in_ext = true;
+                                self.phase = Http1WirePhase::ChunkedBody(ChunkedScanPhase::Size {
+                                    accum,
+                                    saw_digit,
+                                    in_ext,
+                                });
+                            }
+                            b' ' | b'\t' if !in_ext => {}
+                            _ if !in_ext => {
+                                let digit = match b {
+                                    b'0'..=b'9' => Some(b - b'0'),
+                                    b'a'..=b'f' => Some(b - b'a' + 10),
+                                    b'A'..=b'F' => Some(b - b'A' + 10),
+                                    _ => None,
+                                };
+                                if let Some(d) = digit {
+                                    accum = accum.saturating_mul(16).saturating_add(u64::from(d));
+                                    saw_digit = true;
+                                    self.phase =
+                                        Http1WirePhase::ChunkedBody(ChunkedScanPhase::Size {
+                                            accum,
+                                            saw_digit,
+                                            in_ext,
+                                        });
+                                } else {
+                                    self.phase = Http1WirePhase::Idle;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ChunkedScanPhase::Data { mut remaining } => {
+                        let take = remaining.min(data.len() as u64) as usize;
+                        remaining -= take as u64;
+                        data = &data[take..];
+                        self.phase = if remaining == 0 {
+                            Http1WirePhase::ChunkedBody(ChunkedScanPhase::DataCrlf)
+                        } else {
+                            Http1WirePhase::ChunkedBody(ChunkedScanPhase::Data { remaining })
+                        };
+                    }
+                    ChunkedScanPhase::DataCrlf => {
+                        let b = data[0];
+                        data = &data[1..];
+                        match b {
+                            b'\r' => {}
+                            b'\n' => {
+                                self.phase = Http1WirePhase::ChunkedBody(ChunkedScanPhase::Size {
+                                    accum: 0,
+                                    saw_digit: false,
+                                    in_ext: false,
+                                });
+                            }
+                            _ => {
+                                self.phase = Http1WirePhase::Idle;
+                            }
+                        }
+                    }
+                    ChunkedScanPhase::Trailers { mut line_non_empty } => {
+                        let b = data[0];
+                        data = &data[1..];
+                        match b {
+                            b'\r' => {}
+                            b'\n' => {
+                                if !line_non_empty {
+                                    self.phase = Http1WirePhase::Idle;
+                                } else {
+                                    self.phase =
+                                        Http1WirePhase::ChunkedBody(ChunkedScanPhase::Trailers {
+                                            line_non_empty: false,
+                                        });
+                                }
+                            }
+                            _ => {
+                                line_non_empty = true;
+                                self.phase =
+                                    Http1WirePhase::ChunkedBody(ChunkedScanPhase::Trailers {
+                                        line_non_empty,
+                                    });
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -9896,7 +10342,6 @@ struct KeepaliveState {
     has_guard: AtomicBool,
     upgraded: AtomicBool,
     served_any: AtomicBool,
-    reading_next_header: AtomicBool,
     timed_out_reading_headers: AtomicBool,
     header_seq: AtomicU64,
     read_waker: futures_util::task::AtomicWaker,
@@ -9909,7 +10354,6 @@ impl KeepaliveInFlightGuard {
     fn new(state: Arc<KeepaliveState>) -> Self {
         state.has_guard.store(true, Ordering::Release);
         state.header_seq.fetch_add(1, Ordering::AcqRel);
-        state.reading_next_header.store(false, Ordering::Release);
         state.served_any.store(true, Ordering::Release);
         state.in_flight.fetch_add(1, Ordering::AcqRel);
         Self(state)
@@ -9956,6 +10400,7 @@ impl hyper::body::Body for KeepaliveBody {
 
 struct KeepaliveTimeoutStream<I> {
     inner: I,
+    initial_first_byte_timeout: Option<Duration>,
     first_byte_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     state: Arc<KeepaliveState>,
@@ -9963,17 +10408,36 @@ struct KeepaliveTimeoutStream<I> {
     active_timer: Option<ActiveTimerKind>,
     active_timer_seq: u64,
     h2_mode: bool,
+    wire_scanner: Http1WireScanner,
 }
 
 impl<I> KeepaliveTimeoutStream<I> {
+    #[cfg(test)]
     fn new(
         inner: I,
         first_byte_timeout: Option<Duration>,
         idle_timeout: Option<Duration>,
         state: Arc<KeepaliveState>,
     ) -> Self {
+        Self::new_with_initial_first_byte_timeout(
+            inner,
+            first_byte_timeout,
+            first_byte_timeout,
+            idle_timeout,
+            state,
+        )
+    }
+
+    fn new_with_initial_first_byte_timeout(
+        inner: I,
+        initial_first_byte_timeout: Option<Duration>,
+        first_byte_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+        state: Arc<KeepaliveState>,
+    ) -> Self {
         Self {
             inner,
+            initial_first_byte_timeout,
             first_byte_timeout,
             idle_timeout,
             state,
@@ -9981,17 +10445,20 @@ impl<I> KeepaliveTimeoutStream<I> {
             active_timer: None,
             active_timer_seq: 0,
             h2_mode: false,
+            wire_scanner: Http1WireScanner::default(),
         }
     }
 
-    fn new_h2(
+    fn new_h2_with_initial_timeout(
         inner: I,
+        initial_first_stream_timeout: Option<Duration>,
         first_stream_timeout: Option<Duration>,
         idle_timeout: Option<Duration>,
         state: Arc<KeepaliveState>,
     ) -> Self {
         Self {
             inner,
+            initial_first_byte_timeout: initial_first_stream_timeout,
             first_byte_timeout: first_stream_timeout,
             idle_timeout,
             state,
@@ -9999,6 +10466,7 @@ impl<I> KeepaliveTimeoutStream<I> {
             active_timer: None,
             active_timer_seq: 0,
             h2_mode: true,
+            wire_scanner: Http1WireScanner::default(),
         }
     }
 }
@@ -10019,9 +10487,13 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for KeepaliveTimeoutS
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() > before {
                     if self.h2_mode {
-                        self.sleep = None;
-                        self.active_timer = None;
+                        if self.state.in_flight.load(Ordering::Acquire) > 0 {
+                            self.sleep = None;
+                            self.active_timer = None;
+                        }
                     } else {
+                        let new_bytes = buf.filled()[before..].to_vec();
+                        self.wire_scanner.feed(&new_bytes);
                         let cur_seq = self.state.header_seq.load(Ordering::Acquire);
                         if self.active_timer_seq != cur_seq {
                             self.sleep = None;
@@ -10029,12 +10501,27 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for KeepaliveTimeoutS
                             self.active_timer_seq = cur_seq;
                         }
                         if self.state.in_flight.load(Ordering::Acquire) == 0 {
-                            self.state
-                                .reading_next_header
-                                .store(true, Ordering::Release);
-                            if self.active_timer == Some(ActiveTimerKind::Idle) {
-                                self.sleep = None;
-                                self.active_timer = None;
+                            match self.active_timer {
+                                Some(ActiveTimerKind::Idle)
+                                    if self.wire_scanner.phase != Http1WirePhase::Idle =>
+                                {
+                                    self.sleep = None;
+                                    self.active_timer = None;
+                                }
+                                Some(ActiveTimerKind::BodyDrain) => {
+                                    self.sleep = None;
+                                    self.active_timer = None;
+                                }
+                                Some(ActiveTimerKind::Header)
+                                    if !matches!(
+                                        self.wire_scanner.phase,
+                                        Http1WirePhase::ReadingHeader { .. }
+                                    ) && self.state.served_any.load(Ordering::Acquire) =>
+                                {
+                                    self.sleep = None;
+                                    self.active_timer = None;
+                                }
+                                _ => {}
                             }
                         } else {
                             self.sleep = None;
@@ -10052,13 +10539,19 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for KeepaliveTimeoutS
                     self.active_timer = None;
                     return Poll::Pending;
                 }
+                let cur_seq = self.state.header_seq.load(Ordering::Acquire);
+                if self.active_timer_seq != cur_seq {
+                    self.sleep = None;
+                    self.active_timer = None;
+                    self.active_timer_seq = cur_seq;
+                }
                 if self.h2_mode {
                     let (want_kind, dur) = if self.state.served_any.load(Ordering::Acquire) {
                         (ActiveTimerKind::Idle, self.idle_timeout)
                     } else {
                         (
                             ActiveTimerKind::Header,
-                            self.first_byte_timeout.or(self.idle_timeout),
+                            self.initial_first_byte_timeout.or(self.idle_timeout),
                         )
                     };
                     if self.active_timer != Some(want_kind) {
@@ -10069,6 +10562,7 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for KeepaliveTimeoutS
                         if self.sleep.is_none() {
                             self.sleep = Some(Box::pin(tokio::time::sleep(d)));
                             self.active_timer = Some(want_kind);
+                            self.active_timer_seq = cur_seq;
                         }
                         if let Some(sleep) = self.sleep.as_mut()
                             && sleep.as_mut().poll(cx).is_ready()
@@ -10084,18 +10578,20 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for KeepaliveTimeoutS
                     return Poll::Pending;
                 }
 
-                let cur_seq = self.state.header_seq.load(Ordering::Acquire);
-                if self.active_timer_seq != cur_seq {
-                    self.sleep = None;
-                    self.active_timer = None;
-                    self.active_timer_seq = cur_seq;
-                }
                 let served_any = self.state.served_any.load(Ordering::Acquire);
-                let reading_hdr = self.state.reading_next_header.load(Ordering::Acquire);
-                let (want_kind, dur) = if !served_any || reading_hdr {
-                    (ActiveTimerKind::Header, self.first_byte_timeout)
+                let (want_kind, dur) = if !served_any {
+                    (ActiveTimerKind::Header, self.initial_first_byte_timeout)
                 } else {
-                    (ActiveTimerKind::Idle, self.idle_timeout)
+                    match self.wire_scanner.phase {
+                        Http1WirePhase::ReadingHeader { .. } => {
+                            (ActiveTimerKind::Header, self.first_byte_timeout)
+                        }
+                        Http1WirePhase::FixedBody { .. } | Http1WirePhase::ChunkedBody(_) => (
+                            ActiveTimerKind::BodyDrain,
+                            self.first_byte_timeout.or(self.idle_timeout),
+                        ),
+                        Http1WirePhase::Idle => (ActiveTimerKind::Idle, self.idle_timeout),
+                    }
                 };
                 if self.active_timer != Some(want_kind) {
                     self.sleep = None;
@@ -10143,9 +10639,6 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for KeepaliveTimeou
             && !self.state.has_guard.load(Ordering::Acquire)
         {
             self.state.header_seq.fetch_add(1, Ordering::AcqRel);
-            self.state
-                .reading_next_header
-                .store(false, Ordering::Release);
             self.state.served_any.store(true, Ordering::Release);
         }
         poll
@@ -10174,9 +10667,6 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for KeepaliveTimeou
             && !self.state.has_guard.load(Ordering::Acquire)
         {
             self.state.header_seq.fetch_add(1, Ordering::AcqRel);
-            self.state
-                .reading_next_header
-                .store(false, Ordering::Release);
             self.state.served_any.store(true, Ordering::Release);
         }
         poll
@@ -10197,6 +10687,29 @@ pub(crate) async fn serve_http1_with_drain<I>(
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let initial_header_timeout = server.client_header_timeout();
+    serve_http1_with_drain_and_first_timeout(
+        io,
+        server,
+        peer,
+        secure,
+        connections,
+        initial_header_timeout,
+    )
+    .await
+}
+
+async fn serve_http1_with_drain_and_first_timeout<I>(
+    io: I,
+    server: Arc<Server>,
+    peer: SocketAddr,
+    secure: bool,
+    connections: crate::runtime::Connections,
+    initial_header_read_timeout: Option<Duration>,
+) -> std::result::Result<(), BoxError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let max_header_size = server.config.max_header_size;
     let header_read_timeout = server.client_header_timeout();
     let keepalive_timeout = server.keepalive_timeout();
@@ -10212,6 +10725,7 @@ where
             secure,
             connections,
             max_header_size,
+            initial_header_read_timeout,
             header_read_timeout,
             keepalive_timeout,
         ))
@@ -10219,8 +10733,9 @@ where
     }
 
     let keepalive_state = Arc::new(KeepaliveState::default());
-    let io = TokioIo::new(KeepaliveTimeoutStream::new(
+    let io = TokioIo::new(KeepaliveTimeoutStream::new_with_initial_first_byte_timeout(
         io,
+        initial_header_read_timeout,
         header_read_timeout,
         keepalive_timeout,
         keepalive_state.clone(),
@@ -10272,6 +10787,7 @@ async fn serve_http1_nginx_with_drain<I>(
     secure: bool,
     connections: crate::runtime::Connections,
     max_header_size: usize,
+    initial_header_read_timeout: Option<Duration>,
     header_read_timeout: Option<Duration>,
     keepalive_timeout: Option<Duration>,
 ) -> std::result::Result<(), BoxError>
@@ -10304,8 +10820,9 @@ where
     let keepalive_state = Arc::new(KeepaliveState::default());
     let ka_for_err = keepalive_state.clone();
     let wrapped = crate::nginx_parity::NginxHttp1Stream::with_queues(
-        KeepaliveTimeoutStream::new(
+        KeepaliveTimeoutStream::new_with_initial_first_byte_timeout(
             io,
+            initial_header_read_timeout,
             header_read_timeout,
             keepalive_timeout,
             keepalive_state.clone(),
@@ -10429,7 +10946,6 @@ where
     Ok(())
 }
 
-const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(15);
 const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 pub(crate) struct PrefixStream<I> {
@@ -10496,7 +11012,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixStream<I>
 async fn sniff_protocol_prefix<I>(
     io: &mut I,
     drain: &tokio_util::sync::CancellationToken,
-    sniff_timeout: Duration,
+    sniff_timeout: Option<Duration>,
     require_full_h2_preface: bool,
 ) -> std::result::Result<Option<(Bytes, bool)>, BoxError>
 where
@@ -10506,7 +11022,7 @@ where
 
     let mut buf = Vec::with_capacity(24);
     let mut chunk = [0u8; 24];
-    let deadline = Instant::now() + sniff_timeout;
+    let deadline = sniff_timeout.map(|d| Instant::now() + d);
     loop {
         if buf.len() >= H2_CLIENT_PREFACE.len() {
             let is_h2 = buf.starts_with(H2_CLIENT_PREFACE);
@@ -10517,10 +11033,17 @@ where
         }
         let max_read = H2_CLIENT_PREFACE.len() - buf.len();
         let read_fut = io.read(&mut chunk[..max_read]);
-        let res = tokio::select! {
-            biased;
-            _ = drain.cancelled() => return Ok(None),
-            r = timeout_at(deadline, read_fut) => r,
+        let res = match deadline {
+            Some(dl) => tokio::select! {
+                biased;
+                _ = drain.cancelled() => return Ok(None),
+                r = timeout_at(dl, read_fut) => r,
+            },
+            None => tokio::select! {
+                biased;
+                _ = drain.cancelled() => return Ok(None),
+                r = read_fut => Ok(r),
+            },
         };
         match res {
             Ok(Ok(0)) => {
@@ -10557,15 +11080,8 @@ async fn serve_http2_with_drain<I>(
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    serve_http2_with_drain_timeout(
-        io,
-        server,
-        peer,
-        secure,
-        connections,
-        PROTOCOL_SNIFF_TIMEOUT,
-    )
-    .await
+    let preface_timeout = server.client_header_timeout();
+    serve_http2_with_drain_timeout(io, server, peer, secure, connections, preface_timeout).await
 }
 
 async fn serve_http2_with_drain_timeout<I>(
@@ -10574,22 +11090,28 @@ async fn serve_http2_with_drain_timeout<I>(
     peer: SocketAddr,
     secure: bool,
     connections: crate::runtime::Connections,
-    preface_timeout: Duration,
+    preface_timeout: Option<Duration>,
 ) -> std::result::Result<(), BoxError>
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let started = Instant::now();
     let Some((prefix, _)) =
         sniff_protocol_prefix(&mut io, &connections.drain, preface_timeout, true).await?
     else {
         return Ok(());
     };
-    serve_http2_ready(
+    let remaining_first_stream_timeout = preface_timeout.map(|d| {
+        d.saturating_sub(started.elapsed())
+            .max(Duration::from_millis(1))
+    });
+    serve_http2_ready_with_first_timeout(
         PrefixStream { prefix, inner: io },
         server,
         peer,
         secure,
         connections,
+        remaining_first_stream_timeout,
     )
     .await
 }
@@ -10621,12 +11143,13 @@ where
     }
 }
 
-async fn serve_http2_ready<I>(
+async fn serve_http2_ready_with_first_timeout<I>(
     io: I,
     server: Arc<Server>,
     peer: SocketAddr,
     secure: bool,
     connections: crate::runtime::Connections,
+    initial_first_stream_timeout: Option<Duration>,
 ) -> std::result::Result<(), BoxError>
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -10638,8 +11161,9 @@ where
     let h2_drain = connections.h2_drain.clone();
     let h2_config = server.h2_config();
     let keepalive_state = Arc::new(KeepaliveState::default());
-    let io = KeepaliveTimeoutStream::new_h2(
+    let io = KeepaliveTimeoutStream::new_h2_with_initial_timeout(
         io,
+        initial_first_stream_timeout,
         first_stream_timeout,
         keepalive_timeout,
         keepalive_state.clone(),
@@ -10736,15 +11260,8 @@ pub(crate) async fn serve_connection_with_drain<I>(
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    serve_connection_with_drain_timeout(
-        io,
-        server,
-        peer,
-        secure,
-        connections,
-        PROTOCOL_SNIFF_TIMEOUT,
-    )
-    .await
+    let sniff_timeout = server.client_header_timeout();
+    serve_connection_with_drain_timeout(io, server, peer, secure, connections, sniff_timeout).await
 }
 
 async fn serve_connection_with_drain_timeout<I>(
@@ -10753,21 +11270,42 @@ async fn serve_connection_with_drain_timeout<I>(
     peer: SocketAddr,
     secure: bool,
     connections: crate::runtime::Connections,
-    sniff_timeout: Duration,
+    sniff_timeout: Option<Duration>,
 ) -> std::result::Result<(), BoxError>
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let started = Instant::now();
     let Some((prefix, is_h2)) =
         sniff_protocol_prefix(&mut io, &connections.drain, sniff_timeout, false).await?
     else {
         return Ok(());
     };
+    let remaining_first_header_timeout = sniff_timeout.map(|d| {
+        d.saturating_sub(started.elapsed())
+            .max(Duration::from_millis(1))
+    });
     let prefixed = PrefixStream { prefix, inner: io };
     if is_h2 {
-        serve_http2_ready(prefixed, server, peer, secure, connections).await
+        serve_http2_ready_with_first_timeout(
+            prefixed,
+            server,
+            peer,
+            secure,
+            connections,
+            remaining_first_header_timeout,
+        )
+        .await
     } else {
-        serve_http1_with_drain(prefixed, server, peer, secure, connections).await
+        serve_http1_with_drain_and_first_timeout(
+            prefixed,
+            server,
+            peer,
+            secure,
+            connections,
+            remaining_first_header_timeout,
+        )
+        .await
     }
 }
 
@@ -10954,6 +11492,7 @@ impl WsDirState {
 }
 
 struct WsRelay<A, B> {
+    telemetry_guard: Option<Box<crate::blocking_telemetry::StreamDropGuard>>,
     a: A,
     b: B,
     a_to_b: WsDirState,
@@ -10964,10 +11503,14 @@ struct WsRelay<A, B> {
 
 impl<A, B> Drop for WsRelay<A, B> {
     fn drop(&mut self) {
-        self.site_metrics
-            .record_bytes_in(self.a_to_b.take_flushed_bytes());
-        self.site_metrics
-            .record_bytes_out(self.b_to_a.take_flushed_bytes());
+        let in_bytes = self.a_to_b.take_flushed_bytes();
+        let out_bytes = self.b_to_a.take_flushed_bytes();
+        self.site_metrics.record_bytes_in(in_bytes);
+        self.site_metrics.record_bytes_out(out_bytes);
+        if let Some(g) = self.telemetry_guard.as_mut() {
+            g.add_upload_bytes(in_bytes);
+            g.add_download_bytes(out_bytes);
+        }
     }
 }
 
@@ -10992,8 +11535,11 @@ where
             &mut scratch,
             &mut half_close_armed,
         );
-        this.site_metrics
-            .record_bytes_in(this.a_to_b.take_flushed_bytes());
+        let in_bytes = this.a_to_b.take_flushed_bytes();
+        this.site_metrics.record_bytes_in(in_bytes);
+        if let Some(g) = this.telemetry_guard.as_mut() {
+            g.add_upload_bytes(in_bytes);
+        }
         let burst_a = res_a?;
         let res_b = this.b_to_a.step(
             &mut this.b,
@@ -11002,11 +11548,22 @@ where
             &mut scratch,
             &mut half_close_armed,
         );
-        this.site_metrics
-            .record_bytes_out(this.b_to_a.take_flushed_bytes());
+        let out_bytes = this.b_to_a.take_flushed_bytes();
+        this.site_metrics.record_bytes_out(out_bytes);
+        if let Some(g) = this.telemetry_guard.as_mut() {
+            g.add_download_bytes(out_bytes);
+        }
         let burst_b = res_b?;
 
         if this.a_to_b.shutdown_done && this.b_to_a.shutdown_done {
+            if let Some(mut g) = this.telemetry_guard.take() {
+                let dl = g.download_bytes();
+                if dl > 0 {
+                    g.defer_until_acked(dl);
+                } else {
+                    g.mark_clean();
+                }
+            }
             return Poll::Ready(Ok(()));
         }
         if half_close_armed && this.half_close.is_none() {
@@ -11034,8 +11591,10 @@ async fn relay_websocket(
     downstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     upstream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     site_metrics: Arc<crate::metrics::SiteMetrics>,
+    telemetry_guard: Option<Box<crate::blocking_telemetry::StreamDropGuard>>,
 ) -> std::io::Result<()> {
     WsRelay {
+        telemetry_guard,
         a: downstream,
         b: upstream,
         a_to_b: WsDirState::default(),
@@ -16581,7 +17140,7 @@ mod tests {
                 peer,
                 false,
                 crate::runtime::Connections::default(),
-                Duration::from_millis(60),
+                Some(Duration::from_millis(60)),
             )
             .await
             .unwrap_err();
@@ -16597,7 +17156,7 @@ mod tests {
                 peer,
                 true,
                 crate::runtime::Connections::default(),
-                Duration::from_millis(60),
+                Some(Duration::from_millis(60)),
             )
             .await
             .unwrap_err();
@@ -20428,5 +20987,729 @@ http://waf-p2.test:8080 {
             "Phase 2 allow rule must override Phase 1 SQLi block: {w_str}"
         );
         w_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn h10_corrupt_tls_message_error_includes_peer_misbehaved_except_middlebox_ccs() {
+        let dup_ext = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::DuplicateClientHelloExtensions),
+        );
+        assert!(
+            is_corrupt_tls_message_error(&dup_ext),
+            "PeerMisbehaved(DuplicateClientHelloExtensions) must be classified as malformed"
+        );
+
+        let bad_sni = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::DuplicateServerNameTypes),
+        );
+        assert!(
+            is_corrupt_tls_message_error(&bad_sni),
+            "PeerMisbehaved(DuplicateServerNameTypes) must be classified as malformed"
+        );
+
+        let middlebox_ccs = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::IllegalMiddleboxChangeCipherSpec),
+        );
+        assert!(
+            !is_corrupt_tls_message_error(&middlebox_ccs),
+            "middlebox CCS probe must remain excluded"
+        );
+    }
+
+    #[tokio::test]
+    async fn new01_https_websocket_upgrade_defers_shaping_outcome_until_ws_tunnel_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["ws-shaped.test".to_owned()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+
+        let mut tls_srv_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der.clone_key())
+            .unwrap();
+        tls_srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = HttpTlsAcceptor::new(Arc::new(tls_srv_cfg), TlsAlpnMode::Strict);
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut tls_cli_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls_cli_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cli_cfg));
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let close_upstream_notify = Arc::new(tokio::sync::Notify::new());
+        let close_upstream_for_task = Arc::clone(&close_upstream_notify);
+        let backend_task = tokio::spawn(async move {
+            let (mut s, _) = backend.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = websocket_accept(&key);
+            let reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            s.write_all(reply.as_bytes()).await.unwrap();
+
+            let mut ping = [0u8; 8];
+            s.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"hello-ws");
+            s.write_all(b"world-ws").await.unwrap();
+
+            close_upstream_for_task.notified().await;
+            let mut drain_buf = [0u8; 32];
+            let _ = s.read(&mut drain_buf).await;
+            let _ = s.shutdown().await;
+        });
+
+        let variant = format!("ws_new01_{}", std::process::id());
+        crate::shaping::set_enabled(true);
+        let mut cfg = Config {
+            packet_shaping: crate::shaping::PacketShapingConfig {
+                enabled: true,
+                rules: vec![crate::shaping::ShapingRule {
+                    variant: variant.clone(),
+                    sni: vec!["ws-shaped.test".to_owned()],
+                    initial_window_bytes: 32_768,
+                    chunk_bytes: 4_096,
+                    ..Default::default()
+                }],
+            },
+            ..Config::default()
+        };
+        cfg.sites.push(SiteConfig {
+            hosts: vec!["ws-shaped.test".to_owned()],
+            tls: true,
+            upstreams: vec![format!("http://{backend_addr}")],
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(cfg).unwrap());
+
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let conns = crate::runtime::Connections::default();
+        let conns_for_srv = conns.clone();
+        let srv_for_accept = Arc::clone(&server);
+        let srv_conn_task = tokio::spawn(async move {
+            let (sock, peer) = front.accept().await.unwrap();
+            srv_for_accept
+                .serve_socket(sock, peer, Some(acceptor), conns_for_srv)
+                .await;
+        });
+
+        let tcp_cli = TcpStream::connect(front_addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("ws-shaped.test").unwrap();
+        let mut tls_cli = connector.connect(sni, tcp_cli).await.unwrap();
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        tls_cli
+            .write_all(
+                format!(
+                    "GET /ws HTTP/1.1\r\nHost: ws-shaped.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls_cli.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            resp.extend_from_slice(&tmp[..n]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101 "));
+
+        tls_cli.write_all(b"hello-ws").await.unwrap();
+        let mut pong = [0u8; 8];
+        tls_cli.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"world-ws");
+
+        // Wait for `serve_socket` / `serve_tls_prefixed` to return while WS tunnel stays open.
+        tokio::time::timeout(Duration::from_secs(2), srv_conn_task)
+            .await
+            .expect("serve_tls_prefixed must return after 101 upgrade handoff")
+            .unwrap();
+
+        let mut prom_open = String::new();
+        crate::shaping::global_telemetry().render_prometheus(&mut prom_open);
+        assert!(
+            prom_open.contains(&format!(
+                "raddy_shaping_connections_total{{variant=\"{variant}\"}} 1"
+            )),
+            "expected connection recorded:\n{prom_open}"
+        );
+        assert!(
+            !prom_open.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant}\",outcome=\"completed\"}}"
+            )),
+            "completed outcome MUST remain 0 while upgraded WebSocket tunnel is still open:\n{prom_open}"
+        );
+
+        // Now close the upgraded WebSocket tunnel and verify `completed` becomes 1.
+        let _ = tls_cli.shutdown().await;
+        drop(tls_cli);
+        close_upstream_notify.notify_one();
+        backend_task.await.unwrap();
+        conns.tasks.close();
+        tokio::time::timeout(Duration::from_secs(2), conns.tasks.wait())
+            .await
+            .expect("WS relay task must exit after stream close");
+
+        let mut prom_closed = String::new();
+        crate::shaping::global_telemetry().render_prometheus(&mut prom_closed);
+        assert!(
+            prom_closed.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant}\",outcome=\"completed\"}} 1"
+            )),
+            "completed outcome must become 1 once upgraded WebSocket closes:\n{prom_closed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new04_sniff_protocol_prefix_respects_none_and_remaining_header_timeout_budget() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1) `sniff_timeout = None` (`client_header_timeout off`) does not impose an artificial timeout.
+        let (mut c1, mut s1) = tokio::io::duplex(256);
+        let drain = tokio_util::sync::CancellationToken::new();
+        let sniff_task = tokio::spawn({
+            let drain = drain.clone();
+            async move {
+                sniff_protocol_prefix(&mut s1, &drain, None, false)
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        c1.write_all(b"GET ").await.unwrap();
+        let (prefix, is_h2) = sniff_task.await.unwrap().expect("prefix");
+        assert_eq!(&prefix[..], b"GET ");
+        assert!(!is_h2);
+
+        // 2) Remaining budget: if 1 byte arrives at t = 240ms of a 360ms header timeout,
+        //    the incomplete first request must time out ~120ms later (NOT 240ms + 360ms = 600ms).
+        let cfg = crate::caddyfile::parse(
+            r#"
+{
+    auto_https off
+    keepalive_timeout 4s
+}
+http://budget.test:8080 {
+    respond "ok" 200
+}
+"#,
+        )
+        .unwrap();
+        let server = Arc::new(Server::new(cfg).unwrap());
+        let peer: SocketAddr = "127.0.0.1:52100".parse().unwrap();
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        let t0 = Instant::now();
+        let srv_task = tokio::spawn(serve_connection_with_drain_timeout(
+            s2,
+            server,
+            peer,
+            false,
+            crate::runtime::Connections::default(),
+            Some(Duration::from_millis(360)),
+        ));
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        c2.write_all(b"G").await.unwrap();
+        let res = tokio::time::timeout(Duration::from_millis(300), srv_task)
+            .await
+            .expect("first request must time out using remaining header budget (< 540ms total)")
+            .unwrap();
+        assert!(res.is_err(), "expected header timeout error");
+        assert!(
+            t0.elapsed() < Duration::from_millis(530),
+            "expected total elapsed ~360ms, got {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn h05_keepalive_pipelined_partial_header_post_early_404_drain_and_h2_trickle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cfg = crate::caddyfile::parse(
+            r#"
+{
+    auto_https off
+    profile nginx-1.28-openssl-3
+    client_header_timeout 1s
+    keepalive_timeout 4s
+}
+http://h05.test:8080 {
+    handle /ok {
+        respond "ok" 200
+    }
+    handle {
+        respond "missing" 404
+    }
+}
+"#,
+        )
+        .unwrap();
+        let server = Arc::new(Server::new(cfg).unwrap());
+        let peer: SocketAddr = "127.0.0.1:52200".parse().unwrap();
+
+        // (a) Pipelined complete Request #1 + partial Request #2 in a SINGLE write must time out
+        //     Request #2 at `client_header_timeout` (1s), NOT `keepalive_timeout` (4s)!
+        {
+            let (mut client, srv_io) = tokio::io::duplex(16 * 1024);
+            let srv_task = tokio::spawn(serve_http1_with_drain(
+                srv_io,
+                Arc::clone(&server),
+                peer,
+                false,
+                crate::runtime::Connections::default(),
+            ));
+            client
+                .write_all(b"GET /ok HTTP/1.1\r\nHost: h05.test\r\n\r\nGET /partial HTTP/1.1\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let n1 = client.read(&mut buf).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..n1]).starts_with("HTTP/1.1 200 OK\r\n"),
+                "first pipelined request must succeed"
+            );
+            let t_after_r1 = Instant::now();
+            let n2 = tokio::time::timeout(Duration::from_millis(2200), client.read(&mut buf))
+                .await
+                .expect("pipelined partial Request #2 must time out at 1s client_header_timeout, not 4s keepalive_timeout")
+                .unwrap();
+            assert_eq!(n2, 0);
+            assert!(t_after_r1.elapsed() < Duration::from_millis(2200));
+            srv_task.await.unwrap().unwrap();
+        }
+
+        // (b) Early 404 on short-body POST (both Content-Length and Transfer-Encoding: chunked)
+        //     where Hyper's post-response `poll_drain_or_close_read` drains the unread body bytes
+        //     from the socket at `in_flight == 0` must transition back to `Idle` (`keepalive_timeout` = 4s),
+        //     NOT falsely arm `ReadingHeader` and die at 1s `client_header_timeout`!
+        {
+            let (mut client, srv_io) = tokio::io::duplex(32 * 1024);
+            let srv_task = tokio::spawn(serve_http1_with_drain(
+                srv_io,
+                Arc::clone(&server),
+                peer,
+                false,
+                crate::runtime::Connections::default(),
+            ));
+            // Pad headers to 8192 bytes (Hyper's initial 8 KiB ReadBuf size) so Read #1 reads ONLY
+            // the headers, leaving the body unread in the socket until `poll_drain_or_close_read`
+            // runs Read #2 at `in_flight == 0`!
+            let build_8k_post = |head_prefix: &str, head_suffix: &str, body: &[u8]| -> Vec<u8> {
+                let fixed = head_prefix.len() + "X-Pad: \r\n".len() + head_suffix.len();
+                let pad_len = 8192usize.saturating_sub(fixed);
+                let mut out = Vec::with_capacity(8192 + body.len());
+                out.extend_from_slice(head_prefix.as_bytes());
+                out.extend_from_slice(b"X-Pad: ");
+                out.resize(out.len() + pad_len, b'p');
+                out.extend_from_slice(b"\r\n");
+                out.extend_from_slice(head_suffix.as_bytes());
+                assert_eq!(out.len(), 8192);
+                out.extend_from_slice(body);
+                out
+            };
+
+            // 1. Fixed Content-Length POST returning early 404 before body is drained at in_flight == 0
+            let post1 = build_8k_post(
+                "POST /nope HTTP/1.1\r\nHost: h05.test\r\n",
+                "Content-Length: 10\r\n\r\n",
+                b"0123456789",
+            );
+            client.write_all(&post1).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n404 = client.read(&mut buf).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..n404]).starts_with("HTTP/1.1 404 "),
+                "expected early 404"
+            );
+
+            // Stay idle for 1.4s (> 1s client_header_timeout, < 4s keepalive_timeout):
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            client
+                .write_all(b"GET /ok HTTP/1.1\r\nHost: h05.test\r\n\r\n")
+                .await
+                .unwrap();
+            let nok = client.read(&mut buf).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..nok]).starts_with("HTTP/1.1 200 OK\r\n"),
+                "connection must remain alive for keepalive_timeout after draining Content-Length body"
+            );
+
+            // 2. Chunked POST returning early 404 before chunked body is drained at in_flight == 0
+            let post2 = build_8k_post(
+                "POST /nope2 HTTP/1.1\r\nHost: h05.test\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n",
+                b"5\r\nhello\r\n0\r\n\r\n",
+            );
+            client.write_all(&post2).await.unwrap();
+            let n404_b = client.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n404_b]).starts_with("HTTP/1.1 404 "));
+
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            client
+                .write_all(b"GET /ok HTTP/1.1\r\nHost: h05.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let nok_b = client.read(&mut buf).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..nok_b]).starts_with("HTTP/1.1 200 OK\r\n"),
+                "connection must remain alive for keepalive_timeout after draining chunked body"
+            );
+            drop(client);
+            srv_task.await.unwrap().unwrap();
+        }
+
+        // (c) `h2_mode` byte/PING trickle with `served_any == false` (0 request streams) must
+        //     still time out at `first_stream_timeout` (1s) instead of extending forever!
+        {
+            let (mut c_h2, s_h2) = tokio::io::duplex(16 * 1024);
+            let h2_task = tokio::spawn(serve_http2_with_drain(
+                s_h2,
+                Arc::clone(&server),
+                peer,
+                true,
+                crate::runtime::Connections::default(),
+            ));
+            c_h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+                .await
+                .unwrap();
+            let t0 = Instant::now();
+            let trickle = tokio::spawn(async move {
+                // Trickle H2 PING frames every 200ms without opening any stream.
+                let ping_frame = b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678";
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if c_h2.write_all(ping_frame).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let _ = tokio::time::timeout(Duration::from_millis(2300), h2_task)
+                .await
+                .expect("streamless H2 PING trickle must time out at 1s client_header_timeout");
+            assert!(t0.elapsed() < Duration::from_millis(2300));
+            trickle.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rc1_06_unix_https_endpoint_starts_handshake_log_summary_task() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["unix-tls.test".to_owned()]).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-rc1-06-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let sock_path = dir.join("https.sock");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let mut cfg = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        cfg.sites.push(SiteConfig {
+            hosts: vec!["unix-tls.test".to_owned()],
+            unix_listen: Some(sock_path),
+            tls: true,
+            certificate_file: Some(cert_path),
+            private_key_file: Some(key_path),
+            ..SiteConfig::default()
+        });
+        let server = Arc::new(Server::new(cfg).unwrap());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (_, store_opt) = server.prepare_tls_endpoints(None, &stop).await.unwrap();
+        let endpoints = server
+            .build_unix_endpoints_with_store(store_opt.as_ref(), &stop)
+            .unwrap();
+        assert_eq!(endpoints.len(), 1);
+        let (_, view, acceptor) = &endpoints[0];
+        assert!(acceptor.is_some());
+        assert!(
+            view.handshake_log_strong_count() >= 2,
+            "Unix HTTPS endpoint must have an active handshake_log summary task"
+        );
+
+        stop.cancel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while view.handshake_log_strong_count() > 1 && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            view.handshake_log_strong_count(),
+            1,
+            "handshake_log summary task must exit when cancellation token is cancelled"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m05_proxy_pass2_skips_pass1_failed_upstreams_and_caps_pre_send_retry_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) M-05(a): U0 dead, U1 live-in-cooldown, U2 dead, lb_retries = 0 -> Pass 1 tries
+        //    U0 & U2, Pass 2 skips U0 and hits U1 -> 200 OK!
+        let dead_l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_u0 = dead_l0.local_addr().unwrap();
+        drop(dead_l0);
+
+        let live_l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_u1 = live_l1.local_addr().unwrap();
+        let u1_task = tokio::spawn(async move {
+            let (mut s, _) = live_l1.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req).await.unwrap();
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfrom-u1",
+            )
+            .await
+            .unwrap();
+        });
+
+        let dead_l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_u2 = dead_l2.local_addr().unwrap();
+        drop(dead_l2);
+
+        let cfg1 = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+}}
+http://m05a.test:8080 {{
+    reverse_proxy {dead_u0} {live_u1} {dead_u2} {{
+        lb_policy first
+        fail_duration 30s
+        lb_retries 0
+    }}
+}}
+"#
+        ))
+        .unwrap();
+        let srv1 = Server::new(cfg1).unwrap();
+        srv1.sites[0].proxy.as_ref().unwrap().upstreams[1]
+            .mark_passive_unhealthy(Duration::from_secs(30));
+
+        let peer = Peer::new("127.0.0.1:52300".parse().unwrap()).unwrap();
+        let resp1 = srv1
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .header(HOST, "m05a.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp1.status(),
+            StatusCode::OK,
+            "Pass 2 must skip Pass-1-failed U0 and reach cooldown U1"
+        );
+        let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body1[..], b"from-u1");
+        u1_task.await.unwrap();
+
+        // 2) M-05(b): 3 dead upstreams with `lb_retries 2` -> total upstream attempts is 3
+        //    (`1 + max(2, 2)`), NOT 5 (`1 + 2 + 2`)!
+        let cfg2 = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+}}
+http://m05b.test:8080 {{
+    reverse_proxy {dead_u0} {dead_u2} {dead_u0} {{
+        lb_policy round_robin
+        fail_duration 30s
+        lb_retries 2
+    }}
+}}
+"#
+        ))
+        .unwrap();
+        let srv2 = Server::new(cfg2).unwrap();
+        let resp2 = srv2
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .header(HOST, "m05b.test")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            srv2.sites[0]
+                .metrics
+                .upstream_errors
+                .load(Ordering::Relaxed),
+            3,
+            "3 dead upstreams with lb_retries=2 must perform 3 total attempts, not 5"
+        );
+    }
+
+    #[tokio::test]
+    async fn l02_rewrite_and_try_files_expand_full_request_placeholders() {
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-l02-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested = dir
+            .join("https")
+            .join("app.example.com")
+            .join("acme")
+            .join("GET");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("hello world.txt"), b"matched-on-disk").unwrap();
+        std::fs::write(dir.join("direct.txt"), b"direct-uri-match").unwrap();
+
+        let cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    http_addr 0.0.0.0:8080
+    https_addr 0.0.0.0:8443
+}}
+http://app.example.com:8080, https://app.example.com:8443 {{
+    tls internal
+    root * {root}
+    handle /rw/* {{
+        rewrite * /out{{http.request.uri.path.escaped}}?m={{method}}&h={{host}}&s={{scheme}}&t={{header.X-Tenant}}&ip={{http.request.remote.ip}}
+        respond "{{http.request.uri}}" 200
+    }}
+    handle_path /tf-uri/* {{
+        try_files {{http.request.uri}} /fallback.txt
+        respond "{{http.request.uri}}" 200
+    }}
+    handle {{
+        try_files /{{scheme}}/{{host}}/{{header.X-Tenant}}/{{method}}{{http.request.uri}} =404
+        respond "{{http.request.uri}}" 200
+    }}
+}}
+"#,
+            root = dir.display()
+        ))
+        .unwrap();
+        let server = Server::new(cfg).unwrap();
+        let peer = Peer::new("198.51.100.77:52400".parse().unwrap()).unwrap();
+        let conns = crate::runtime::Connections::default();
+
+        // 1) `Action::Rewrite` expands {http.request.uri.path.escaped}, {method}, {host},
+        //    {scheme}, {header.X-Tenant}, and {http.request.remote.ip}.
+        let r_rw = server
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/rw/a%20b?orig=1")
+                    .header(HOST, "app.example.com:8443")
+                    .header("X-Tenant", "acme")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                true,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rw.status(), StatusCode::OK);
+        let rw_body = r_rw.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            std::str::from_utf8(&rw_body).unwrap(),
+            "/out/rw/a%20b?m=POST&h=app.example.com&s=https&t=acme&ip=198.51.100.77"
+        );
+
+        // 2) `Action::TryFiles` with `try_files {http.request.uri} /fallback.txt` matches
+        //    `direct.txt` on disk (ignoring `?keep=1` for disk lookup) and preserves `?keep=1`!
+        let r_tf1 = server
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/tf-uri/direct.txt?keep=1")
+                    .header(HOST, "app.example.com")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                false,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_tf1.status(), StatusCode::OK);
+        let tf1_body = r_tf1.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            std::str::from_utf8(&tf1_body).unwrap(),
+            "/direct.txt?keep=1"
+        );
+
+        // 3) `Action::TryFiles` expands {scheme}, {host}, {header.X-Tenant}, {method}, and
+        //    percent-encoded `{http.request.uri}` (`hello%20world.txt?q=9`) against filesystem!
+        let r_tf2 = server
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/hello%20world.txt?q=9")
+                    .header(HOST, "app.example.com")
+                    .header("X-Tenant", "acme")
+                    .body(None)
+                    .unwrap(),
+                Some(&peer),
+                true,
+                &conns,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_tf2.status(), StatusCode::OK);
+        let tf2_body = r_tf2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            std::str::from_utf8(&tf2_body).unwrap(),
+            "/https/app.example.com/acme/GET/hello%20world.txt?q=9"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

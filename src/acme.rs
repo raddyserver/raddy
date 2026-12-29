@@ -399,12 +399,6 @@ impl SiteCertificates {
 
 type DnsChallengeKey = (u8, String, String, String);
 
-#[derive(Default)]
-struct ActiveDnsChallengeState {
-    refcount: usize,
-    created: bool,
-}
-
 pub struct CertificateStore {
     certificates: Vec<RwLock<Option<SiteCertificates>>>,
     stream_certificates: HashMap<String, RwLock<Option<Arc<CertifiedKey>>>>,
@@ -418,9 +412,8 @@ pub struct CertificateStore {
     injected_hostup: bool,
     account: OnceCell<Account>,
     http_challenges: Arc<HttpChallenges>,
-    active_dns_challenges: std::sync::Mutex<
-        HashMap<DnsChallengeKey, Arc<tokio::sync::Mutex<ActiveDnsChallengeState>>>,
-    >,
+    active_dns_challenges:
+        std::sync::Mutex<HashMap<DnsChallengeKey, Arc<tokio::sync::Mutex<usize>>>>,
     resolvers: OnceCell<DnsResolvers>,
 }
 
@@ -1744,18 +1737,13 @@ impl CertificateStore {
         )
     }
 
-    fn dns_challenge_slot(
-        &self,
-        key: &DnsChallengeKey,
-    ) -> Arc<tokio::sync::Mutex<ActiveDnsChallengeState>> {
+    fn dns_challenge_slot(&self, key: &DnsChallengeKey) -> Arc<tokio::sync::Mutex<usize>> {
         let mut map = self
             .active_dns_challenges
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         map.entry(key.clone())
-            .or_insert_with(|| {
-                Arc::new(tokio::sync::Mutex::new(ActiveDnsChallengeState::default()))
-            })
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0)))
             .clone()
     }
 
@@ -1766,12 +1754,10 @@ impl CertificateStore {
         cleanup: &mut Vec<(PathBuf, PendingChallenge)>,
     ) -> Result<()> {
         let key = Self::dns_challenge_key(pending);
-        let slot = self.dns_challenge_slot(&key);
-        let mut state = slot.lock().await;
+        let entry = self.dns_challenge_slot(&key);
+        let mut count = entry.lock().await;
         let path = self.remember_challenge(pending).await?;
-        state.refcount += 1;
-        cleanup.push((path, pending.clone()));
-        if !state.created {
+        if *count == 0 {
             dns_client
                 .ensure_txt_record(
                     &pending.zone,
@@ -1780,42 +1766,60 @@ impl CertificateStore {
                     pending.record.ttl,
                 )
                 .await?;
-            state.created = true;
         }
+        *count += 1;
+        cleanup.push((path, pending.clone()));
         Ok(())
     }
 
-    async fn release_dns_challenge_ref(&self, pending: &PendingChallenge) -> bool {
-        let key = Self::dns_challenge_key(pending);
-        let maybe_slot = {
-            let map = self
+    async fn release_dns_challenge_ref(&self, path: &Path, pending: PendingChallenge) {
+        let key = Self::dns_challenge_key(&pending);
+        let entry = {
+            let mut map = self
                 .active_dns_challenges
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            map.get(&key).cloned()
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0)))
+                .clone()
         };
-        let Some(slot) = maybe_slot else {
-            return true;
-        };
-        let mut state = slot.lock().await;
-        if state.refcount > 1 {
-            state.refcount -= 1;
-            return false;
+        let mut count = entry.lock().await;
+        if *count > 0 {
+            *count -= 1;
+            if *count > 0 {
+                return;
+            }
         }
-        state.refcount = 0;
-        state.created = false;
-        drop(state);
+        // Hold `count` (`tokio::sync::MutexGuard`) across the entire network `DELETE` + journal
+        // removal so a concurrent `present_dns_challenge` for the exact same key waits until
+        // `DELETE` completes and then re-creates the TXT record cleanly (M-34).
+        match self.dns_client_if_available(pending.provider).await {
+            Ok(Some(client)) => {
+                if let Err(error) = remove_challenge(&client, path, pending).await {
+                    warn!(%error, "ACME DNS cleanup deferred");
+                }
+            }
+            Ok(None) => {
+                warn!(
+                    provider = ?pending.provider,
+                    "ACME DNS cleanup deferred: provider credentials unavailable"
+                );
+            }
+            Err(error) => {
+                warn!(%error, "ACME DNS cleanup deferred");
+            }
+        }
         let mut map = self
             .active_dns_challenges
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = map.get(&key)
-            && Arc::ptr_eq(existing, &slot)
-            && existing.try_lock().is_ok_and(|g| g.refcount == 0)
+            && Arc::ptr_eq(existing, &entry)
+            && *count == 0
+            && Arc::strong_count(&entry) == 2
         {
             map.remove(&key);
         }
-        true
     }
 
     async fn cleanup_dns_challenges(&self, cleanup: Vec<(PathBuf, PendingChallenge)>) {
@@ -1825,25 +1829,7 @@ impl CertificateStore {
         let cleanup_all = stream::iter(cleanup).for_each_concurrent(
             CONCURRENT_CLEANUPS,
             |(path, pending)| async move {
-                if !self.release_dns_challenge_ref(&pending).await {
-                    return;
-                }
-                match self.dns_client_if_available(pending.provider).await {
-                    Ok(Some(client)) => {
-                        if let Err(error) = remove_challenge(&client, &path, pending).await {
-                            warn!(%error, "ACME DNS cleanup deferred");
-                        }
-                    }
-                    Ok(None) => {
-                        warn!(
-                            provider = ?pending.provider,
-                            "ACME DNS cleanup deferred: provider credentials unavailable"
-                        );
-                    }
-                    Err(error) => {
-                        warn!(%error, "ACME DNS cleanup deferred");
-                    }
-                }
+                self.release_dns_challenge_ref(&path, pending).await;
             },
         );
         if tokio::time::timeout(DNS_CLEANUP_GRACE, cleanup_all)
@@ -2465,7 +2451,7 @@ impl StaticCertResolver {
         self.0.certs.iter().all(|cert| {
             concrete_hosts
                 .iter()
-                .any(|h| certificate_host_match_score(cert, h).unwrap_or(0) == 2)
+                .any(|h| certificate_host_match_score(cert, h).unwrap_or(0) > 0)
         })
     }
 }
@@ -2602,6 +2588,14 @@ pub async fn load_static_cert_resolver_with_fallback(
     Ok(Arc::new(StaticCertResolver(certs)))
 }
 
+pub async fn load_stream_static_cert_resolver(
+    stream: &crate::config::StreamConfig,
+) -> Result<Arc<StaticCertResolver>> {
+    let mut cache = HashMap::new();
+    let certs = load_and_validate_stream_pem_pairs(stream, &mut cache).await?;
+    Ok(Arc::new(StaticCertResolver(certs)))
+}
+
 pub fn build_stream_tls_acceptor_with_alpn(
     resolver: Arc<dyn ResolvesServerCert>,
     config: &Config,
@@ -2659,59 +2653,105 @@ pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
         if stream.certificates.is_empty() {
             continue;
         }
-        let pairs: Vec<(&Path, &Path)> = stream
-            .certificates
+        load_and_validate_stream_pem_pairs(stream, &mut cache).await?;
+    }
+    Ok(())
+}
+
+async fn load_and_validate_stream_pem_pairs(
+    stream: &crate::config::StreamConfig,
+    cache: &mut HashMap<(PathBuf, PathBuf), Arc<CertifiedKey>>,
+) -> Result<SiteCertificates> {
+    let pairs: Vec<(&Path, &Path)> = stream
+        .certificates
+        .iter()
+        .map(|p| (p.certificate_file.as_path(), p.private_key_file.as_path()))
+        .collect();
+    let is_catchall_sni =
+        |sni: Option<&str>| matches!(sni.map(str::trim), None | Some("") | Some("*"));
+    let static_routes: Vec<&crate::config::StreamRouteConfig> = stream
+        .routes
+        .iter()
+        .filter(|r| !stream.route_uses_acme(r) && !stream.route_uses_tls_internal(r))
+        .collect();
+    let has_static_catchall = static_routes
+        .iter()
+        .any(|r| is_catchall_sni(r.sni.as_deref()));
+    let hosts: Vec<String> = if has_static_catchall {
+        Vec::new()
+    } else {
+        static_routes
             .iter()
-            .map(|p| (p.certificate_file.as_path(), p.private_key_file.as_path()))
-            .collect();
-        let hosts: Vec<String> = if stream.tls_internal {
-            Vec::new()
-        } else {
-            stream
+            .filter_map(|r| r.sni.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    let site_certs = load_site_pem_pairs(&pairs, &hosts, cache)
+        .await
+        .with_context(|| {
+            format!(
+                "invalid configured TLS certificate for stream listener {}",
+                stream.listen
+            )
+        })?;
+    if stream.uses_tls_internal() {
+        let has_legacy_unannotated_catchall = !stream.has_explicit_route_tls_internal()
+            && stream
                 .routes
                 .iter()
                 .filter(|r| !stream.route_uses_acme(r))
-                .filter_map(|r| r.sni.clone())
-                .filter(|s| s != "*")
-                .collect()
-        };
-        let site_certs = load_site_pem_pairs(&pairs, &hosts, &mut cache)
-            .await
-            .with_context(|| {
-                format!(
-                    "invalid configured TLS certificate for stream listener {}",
-                    stream.listen
-                )
-            })?;
-        if stream.tls_internal {
-            let has_non_acme_catchall = stream
+                .any(|r| is_catchall_sni(r.sni.as_deref()));
+        if !has_static_catchall && !has_legacy_unannotated_catchall {
+            let non_acme_snis: Vec<String> = stream
                 .routes
                 .iter()
                 .filter(|r| !stream.route_uses_acme(r))
-                .any(|r| matches!(r.sni.as_deref(), None | Some("*")));
-            if !has_non_acme_catchall {
-                let non_acme_snis: Vec<String> = stream
-                    .routes
+                .filter_map(|r| r.sni.as_deref().map(normalize_host))
+                .filter(|s| !s.is_empty() && s != "*")
+                .collect();
+            for cert in &site_certs.certs {
+                let matches_any = non_acme_snis
                     .iter()
-                    .filter(|r| !stream.route_uses_acme(r))
-                    .filter_map(|r| r.sni.as_deref().map(normalize_host))
-                    .filter(|s| !s.is_empty() && s != "*")
-                    .collect();
-                for cert in &site_certs.certs {
-                    let matches_any = non_acme_snis
-                        .iter()
-                        .any(|sni| certificate_host_match_score(cert, sni).unwrap_or(0) > 0);
-                    if !matches_any {
-                        bail!(
-                            "invalid configured TLS certificate for stream listener {}: certificate does not match any configured stream route SNI",
-                            stream.listen
-                        );
-                    }
+                    .any(|sni| certificate_matches_stream_route_sni(cert, sni));
+                if !matches_any {
+                    bail!(
+                        "invalid configured TLS certificate for stream listener {}: certificate does not match any configured stream route SNI",
+                        stream.listen
+                    );
                 }
             }
         }
     }
-    Ok(())
+    Ok(site_certs)
+}
+
+fn certificate_matches_stream_route_sni(cert: &CertifiedKey, normalized_sni: &str) -> bool {
+    if certificate_host_match_score(cert, normalized_sni).unwrap_or(0) > 0 {
+        return true;
+    }
+    if normalized_sni.starts_with("*.") {
+        use x509_parser::extensions::{GeneralName, ParsedExtension};
+        if let Ok(ee) = cert.end_entity_cert()
+            && let Ok((_, parsed)) = x509_parser::parse_x509_certificate(ee.as_ref())
+        {
+            return parsed.extensions().iter().any(|ext| {
+                matches!(
+                    ext.parsed_extension(),
+                    ParsedExtension::SubjectAlternativeName(san)
+                        if san.general_names.iter().any(|name| {
+                            matches!(
+                                name,
+                                GeneralName::DNSName(dns)
+                                    if dns_pattern_matches(normalized_sni, &normalize_host(dns))
+                            )
+                        })
+                )
+            });
+        }
+    }
+    false
 }
 
 async fn load_site_pem_pairs(
@@ -5359,6 +5399,291 @@ mod tests {
         assert!(!journal_path.exists());
 
         server.abort();
+
+        // 3. M-34 in-flight DELETE race: when Task A's release is sleeping mid-DELETE, Task B's
+        //    `present_dns_challenge` for the exact same `(provider, zone, name, content)` MUST
+        //    wait for Task A's DELETE to finish and then re-create the TXT record + journal so
+        //    the TXT record remains live while Task B is active!
+        let race_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let race_addr = race_listener.local_addr().unwrap();
+        let race_posts = Arc::new(AtomicUsize::new(0));
+        let race_deletes = Arc::new(AtomicUsize::new(0));
+        let live_txt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delete_started = Arc::new(tokio::sync::Notify::new());
+        let allow_delete_finish = Arc::new(tokio::sync::Notify::new());
+
+        let rp_bg = Arc::clone(&race_posts);
+        let rd_bg = Arc::clone(&race_deletes);
+        let live_bg = Arc::clone(&live_txt);
+        let del_started_bg = Arc::clone(&delete_started);
+        let allow_del_bg = Arc::clone(&allow_delete_finish);
+        let race_server = tokio::spawn(async move {
+            while let Ok((socket, _)) = race_listener.accept().await {
+                let rp_bg = Arc::clone(&rp_bg);
+                let rd_bg = Arc::clone(&rd_bg);
+                let live_bg = Arc::clone(&live_bg);
+                let del_started_bg = Arc::clone(&del_started_bg);
+                let allow_del_bg = Arc::clone(&allow_del_bg);
+                tokio::spawn(async move {
+                    let service = service_fn(
+                        move |request: hyper::Request<hyper::body::Incoming>| {
+                            let rp_bg = Arc::clone(&rp_bg);
+                            let rd_bg = Arc::clone(&rd_bg);
+                            let live_bg = Arc::clone(&live_bg);
+                            let del_started_bg = Arc::clone(&del_started_bg);
+                            let allow_del_bg = Arc::clone(&allow_del_bg);
+                            async move {
+                                let (status, body) = match (
+                                    request.method().as_str(),
+                                    request.uri().path(),
+                                ) {
+                                    ("GET", "/zones") => (
+                                        hyper::StatusCode::OK,
+                                        json!({"success": true, "errors": [], "result": [{"id": "z1", "name": "example.test", "status": "active"}]}),
+                                    ),
+                                    ("POST", "/zones/z1/dns_records") => {
+                                        rp_bg.fetch_add(1, Ordering::AcqRel);
+                                        live_bg.store(true, Ordering::Release);
+                                        (
+                                            hyper::StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": {"id": "txt-race", "type": "TXT", "name": "_acme-challenge.example.test", "content": "\"race-digest\"", "ttl": 60}}),
+                                        )
+                                    }
+                                    ("GET", "/zones/z1/dns_records") => {
+                                        let records = if live_bg.load(Ordering::Acquire) {
+                                            json!([{"id": "txt-race", "type": "TXT", "name": "_acme-challenge.example.test", "content": "\"race-digest\"", "ttl": 60}])
+                                        } else {
+                                            json!([])
+                                        };
+                                        (
+                                            hyper::StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": records}),
+                                        )
+                                    }
+                                    ("DELETE", "/zones/z1/dns_records/txt-race") => {
+                                        let idx = rd_bg.fetch_add(1, Ordering::AcqRel);
+                                        if idx == 0 {
+                                            del_started_bg.notify_one();
+                                            allow_del_bg.notified().await;
+                                        }
+                                        live_bg.store(false, Ordering::Release);
+                                        (
+                                            hyper::StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": {"id": "txt-race"}}),
+                                        )
+                                    }
+                                    _ => (
+                                        hyper::StatusCode::NOT_FOUND,
+                                        json!({"success": false, "errors": []}),
+                                    ),
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(bytes::Bytes::from(body.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let mut race_cf_cfg = crate::cloudflare::CloudflareConfig::new("a".repeat(40));
+        race_cf_cfg.api_base = format!("http://{race_addr}");
+        race_cf_cfg.retries = 0;
+        let race_cf = Arc::new(Cloudflare::new(race_cf_cfg).unwrap());
+        let race_dns_client = Dns01Client::Cloudflare(race_cf.clone());
+        let race_store = CertificateStore::new(
+            Arc::new(Config {
+                data_dir: effective_dir.clone(),
+                ..Default::default()
+            }),
+            Some(race_cf),
+        );
+        let race_pending = PendingChallenge {
+            provider: DnsChallengeProvider::Cloudflare,
+            zone: "example.test".to_owned(),
+            record: DnsRecord::txt("_acme-challenge.example.test", "race-digest"),
+        };
+
+        let mut race_cleanup_a = Vec::new();
+        race_store
+            .present_dns_challenge(&race_dns_client, &race_pending, &mut race_cleanup_a)
+            .await
+            .unwrap();
+        assert_eq!(race_posts.load(Ordering::Acquire), 1);
+        assert!(live_txt.load(Ordering::Acquire));
+
+        let store_for_a = Arc::clone(&race_store);
+        let task_a_cleanup = tokio::spawn(async move {
+            store_for_a.cleanup_dns_challenges(race_cleanup_a).await;
+        });
+
+        // Wait until Task A is actively inside the HTTP DELETE call.
+        delete_started.notified().await;
+
+        let b_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_finished_bg = Arc::clone(&b_finished);
+        let store_for_b = Arc::clone(&race_store);
+        let client_for_b = race_dns_client.clone();
+        let pending_for_b = race_pending.clone();
+        let task_b_present = tokio::spawn(async move {
+            let mut cleanup_b = Vec::new();
+            store_for_b
+                .present_dns_challenge(&client_for_b, &pending_for_b, &mut cleanup_b)
+                .await
+                .unwrap();
+            b_finished_bg.store(true, Ordering::Release);
+            cleanup_b
+        });
+
+        // Give Task B time to reach the per-key async lock while Task A is paused mid-DELETE.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !b_finished.load(Ordering::Acquire),
+            "Task B present_dns_challenge must wait for Task A's in-flight DELETE to finish"
+        );
+        assert_eq!(race_posts.load(Ordering::Acquire), 1);
+
+        // Allow Task A's DELETE to finish; Task B must then re-create the TXT record & journal!
+        allow_delete_finish.notify_one();
+        task_a_cleanup.await.unwrap();
+        let race_cleanup_b = task_b_present.await.unwrap();
+        assert!(
+            live_txt.load(Ordering::Acquire),
+            "TXT record must remain present on DNS while Task B is active"
+        );
+        assert_eq!(race_deletes.load(Ordering::Acquire), 1);
+        assert_eq!(race_posts.load(Ordering::Acquire), 2);
+        let b_journal = race_cleanup_b[0].0.clone();
+        assert!(b_journal.exists(), "Task B journal must remain on disk");
+
+        race_store.cleanup_dns_challenges(race_cleanup_b).await;
+        assert!(!live_txt.load(Ordering::Acquire));
+        assert_eq!(race_deletes.load(Ordering::Acquire), 2);
+        assert!(!b_journal.exists());
+        race_server.abort();
+
+        // 4. M-32: `load_stream_static_cert_resolver` and `validate_configured_certificates`
+        //    enforce SAN coverage on static-PEM routes even when `tls_internal` routes coexist!
+        let gen_cert = |name: &str, sans: &[&str]| -> CertificateFilePair {
+            let g = rcgen::generate_simple_self_signed(
+                sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let crt = root.join(format!("{name}.crt"));
+            let key = root.join(format!("{name}.key"));
+            std::fs::write(&crt, g.cert.pem()).unwrap();
+            std::fs::write(&key, g.signing_key.serialize_pem()).unwrap();
+            CertificateFilePair {
+                certificate_file: crt,
+                private_key_file: key,
+            }
+        };
+        let wild_pair = gen_cert("m32-wild", &["*.example.test"]);
+        let catchall_pair = gen_cert("m32-catchall", &["default.other.test"]);
+
+        // Valid mixed static wildcard PEM (`api.example.test`) + `tls internal` (`dev.internal`).
+        let ok_mixed_cfg = crate::caddyfile::parse(&format!(
+            "tls://api.example.test:19443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:9001\n\
+             }}\n\
+             tls://dev.internal:19443 {{\n\
+             tls internal\n\
+             proxy 127.0.0.1:9002\n\
+             }}",
+            wild_pair.certificate_file.display(),
+            wild_pair.private_key_file.display(),
+        ))
+        .unwrap();
+        validate_configured_certificates(&ok_mixed_cfg)
+            .await
+            .unwrap();
+        let loaded_res = load_stream_static_cert_resolver(&ok_mixed_cfg.streams[0])
+            .await
+            .unwrap();
+        assert!(loaded_res.covers_host("api.example.test"));
+
+        // Invalid mixed config: static route `typo.wrong.org` is NOT covered by `*.example.test`,
+        // even though sibling `tls internal` route `api.example.test` happens to match `*.example.test`!
+        let bad_mixed_cfg = crate::caddyfile::parse(&format!(
+            "tls://typo.wrong.org:19443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:9001\n\
+             }}\n\
+             tls://api.example.test:19443 {{\n\
+             tls internal\n\
+             proxy 127.0.0.1:9002\n\
+             }}",
+            wild_pair.certificate_file.display(),
+            wild_pair.private_key_file.display(),
+        ))
+        .unwrap();
+        assert!(
+            validate_configured_certificates(&bad_mixed_cfg)
+                .await
+                .is_err()
+        );
+        assert!(
+            load_stream_static_cert_resolver(&bad_mixed_cfg.streams[0])
+                .await
+                .is_err()
+        );
+
+        // Static catch-all `tls://*:19443 { tls catchall.crt catchall.key }` + `tls internal`
+        // allows `catchall.crt` (`default.other.test`).
+        let ok_static_catchall_cfg = crate::caddyfile::parse(&format!(
+            "tls://*:19443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:9001\n\
+             }}\n\
+             tls://dev.internal:19443 {{\n\
+             tls internal\n\
+             proxy 127.0.0.1:9002\n\
+             }}",
+            catchall_pair.certificate_file.display(),
+            catchall_pair.private_key_file.display(),
+        ))
+        .unwrap();
+        validate_configured_certificates(&ok_static_catchall_cfg)
+            .await
+            .unwrap();
+        load_stream_static_cert_resolver(&ok_static_catchall_cfg.streams[0])
+            .await
+            .unwrap();
+
+        // Conversely, when `*` is an INTERNAL catch-all (`tls://*:19443 { tls internal }`),
+        // an unrelated static cert on `tls://api.example.test:19443` MUST be rejected!
+        let bad_internal_catchall_cfg = crate::caddyfile::parse(&format!(
+            "tls://api.example.test:19443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:9001\n\
+             }}\n\
+             tls://*:19443 {{\n\
+             tls internal\n\
+             proxy 127.0.0.1:9002\n\
+             }}",
+            catchall_pair.certificate_file.display(),
+            catchall_pair.private_key_file.display(),
+        ))
+        .unwrap();
+        assert!(
+            validate_configured_certificates(&bad_internal_catchall_cfg)
+                .await
+                .is_err()
+        );
+        assert!(
+            load_stream_static_cert_resolver(&bad_internal_catchall_cfg.streams[0])
+                .await
+                .is_err()
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

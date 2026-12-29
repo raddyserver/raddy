@@ -5182,13 +5182,13 @@ fn merge_stream_tls_options(
         && target
             .routes
             .iter()
-            .all(|r| !r.tls_acme && r.dns_provider.is_none());
+            .all(|r| !r.tls_internal && !r.tls_acme && r.dns_provider.is_none());
     let source_pure_acme = (source.tls_acme || source.dns_provider.is_some())
         && source.certificates.is_empty()
         && !source.tls_internal
         && source_routes
             .iter()
-            .all(|r| !r.tls_acme && r.dns_provider.is_none());
+            .all(|r| !r.tls_internal && !r.tls_acme && r.dns_provider.is_none());
     if !(target_pure_acme
         && source_pure_acme
         && target.tls_acme == source.tls_acme
@@ -5209,6 +5209,48 @@ fn merge_stream_tls_options(
                 route.tls_acme |= source.tls_acme || source.dns_provider.is_some();
                 if route.dns_provider.is_none() {
                     route.dns_provider = source.dns_provider;
+                }
+            }
+        }
+    }
+    let target_pure_internal = target.tls_internal
+        && target.certificates.is_empty()
+        && !target.tls_acme
+        && target.dns_provider.is_none()
+        && target
+            .routes
+            .iter()
+            .all(|r| !r.tls_internal && !r.tls_acme && r.dns_provider.is_none());
+    let source_pure_internal = source.tls_internal
+        && source.certificates.is_empty()
+        && !source.tls_acme
+        && source.dns_provider.is_none()
+        && source_routes
+            .iter()
+            .all(|r| !r.tls_internal && !r.tls_acme && r.dns_provider.is_none());
+    if !(target_pure_internal && source_pure_internal)
+        && (target.tls_internal
+            || source.tls_internal
+            || target.has_explicit_route_tls_internal()
+            || source_routes.iter().any(|r| r.tls_internal))
+    {
+        if target.tls_internal
+            && !target.has_explicit_route_tls_internal()
+            && target.certificates.is_empty()
+        {
+            for route in &mut target.routes {
+                if !route.tls_acme && route.dns_provider.is_none() {
+                    route.tls_internal = true;
+                }
+            }
+        }
+        if source.tls_internal
+            && !source_routes.iter().any(|r| r.tls_internal)
+            && source.certificates.is_empty()
+        {
+            for route in source_routes.iter_mut() {
+                if !route.tls_acme && route.dns_provider.is_none() {
+                    route.tls_internal = true;
                 }
             }
         }

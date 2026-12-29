@@ -454,6 +454,7 @@ struct PermitBody {
     inner: Option<Body>,
     pending_chunk: Option<bytes::Bytes>,
     permit_ref: PermitBodyRef,
+    emitted_bytes: usize,
     finished: bool,
 }
 
@@ -503,8 +504,17 @@ impl hyper::body::Body for PermitBody {
             return Poll::Ready(None);
         }
         if let Some(mut rem) = this.pending_chunk.take() {
+            let inner_done = this
+                .inner
+                .as_ref()
+                .is_none_or(hyper::body::Body::is_end_stream);
             if rem.len() > H2_PERMIT_MAX_CHUNK_BYTES {
                 let head = rem.split_to(H2_PERMIT_MAX_CHUNK_BYTES);
+                this.pending_chunk = Some(rem);
+                return Poll::Ready(Some(Ok(Frame::data(head))));
+            }
+            if inner_done && this.emitted_bytes > H2_PERMIT_MAX_CHUNK_BYTES && rem.len() > 1 {
+                let head = rem.split_to(rem.len() - 1);
                 this.pending_chunk = Some(rem);
                 return Poll::Ready(Some(Ok(Frame::data(head))));
             }
@@ -519,12 +529,26 @@ impl hyper::body::Body for PermitBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if frame.is_data() {
                     let mut data = frame.into_data().unwrap_or_default();
+                    this.emitted_bytes = this.emitted_bytes.saturating_add(data.len());
+                    let inner_done = hyper::body::Body::is_end_stream(&*inner);
                     if data.len() > H2_PERMIT_MAX_CHUNK_BYTES {
                         let head = data.split_to(H2_PERMIT_MAX_CHUNK_BYTES);
                         this.pending_chunk = Some(data);
                         return Poll::Ready(Some(Ok(Frame::data(head))));
                     }
+                    if inner_done
+                        && this.emitted_bytes > H2_PERMIT_MAX_CHUNK_BYTES
+                        && data.len() > 1
+                    {
+                        let head = data.split_to(data.len() - 1);
+                        this.pending_chunk = Some(data);
+                        return Poll::Ready(Some(Ok(Frame::data(head))));
+                    }
                     return Poll::Ready(Some(Ok(Frame::data(data))));
+                }
+                if frame.is_trailers() {
+                    this.finished = true;
+                    this.mark_body_finished();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -1132,11 +1156,7 @@ impl Pool {
                                     let err = error.into_error();
                                     let refused = is_refused_stream(&err);
                                     if attempt < 3
-                                        && let Some((parts, opt_bytes)) = if attempt == 2 {
-                                            replay_snapshot.take()
-                                        } else {
-                                            replay_snapshot.clone()
-                                        }
+                                        && let Some((parts, opt_bytes)) = replay_snapshot.clone()
                                         && (refused
                                             || (reused
                                                 && opt_bytes.is_none()
@@ -1267,6 +1287,7 @@ fn wrap_request(request: Request<Body>, permit: &Arc<H2StreamPermit>) -> Request
             inner: Some(body),
             pending_chunk: None,
             permit_ref,
+            emitted_bytes: 0,
             finished: initial_empty,
         },
     )
@@ -1795,11 +1816,7 @@ impl MultiplexedPool {
                         }
                         let refused = is_refused_stream(&err);
                         if attempt < 3
-                            && let Some((parts, opt_bytes)) = if attempt == 2 {
-                                replay_snapshot.take()
-                            } else {
-                                replay_snapshot.clone()
-                            }
+                            && let Some((parts, opt_bytes)) = replay_snapshot.clone()
                             && (refused
                                 || (reused
                                     && opt_bytes.is_none()
@@ -4137,5 +4154,294 @@ mod tests {
         assert!(b2.as_ref() == b"c2:5" || b2.as_ref() == b"c1:5");
         drop(p2);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn exclusive_65536_byte_early_413_discards_conn_and_followup_post_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                    builder
+                        .initial_stream_window_size(65_535)
+                        .initial_connection_window_size(65_535);
+                    let _ = builder
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(|req: Request<Incoming>| async move {
+                                if req.uri().path() == "/reject-early" {
+                                    let mut resp =
+                                        Response::new(Full::new(Bytes::from_static(b"too big")));
+                                    *resp.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                                    body.len().to_string(),
+                                ))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let pool = Pool::with_max_streams_per_conn(1);
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        // M-13 boundary: exact 65,536-byte body (initial_window 65,535 + 1 byte) rejected early
+        // with 413 must hold back the final 1 byte so the wedged connection never enters ExclusiveIdle.
+        let payload = Bytes::from(vec![b'y'; 65_536]);
+        let req1 = Request::post(format!("http://{addr}/reject-early"))
+            .version(Version::HTTP_2)
+            .body(Body::Full(Some(payload.clone())))
+            .unwrap();
+        let (r1, p1) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req1,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let _ = r1.into_body().collect().await.unwrap();
+        drop(p1);
+        assert_eq!(
+            pool.exclusive_idle_len(),
+            0,
+            "M-13: 65,536-byte early 413 must not return exhausted connection to ExclusiveIdle"
+        );
+
+        let req2 = Request::post(format!("http://{addr}/echo"))
+            .version(Version::HTTP_2)
+            .body(Body::Full(Some(payload)))
+            .unwrap();
+        let (r2, p2) = tokio::time::timeout(
+            Duration::from_secs(3),
+            pool.request(
+                H2cTarget::Tcp(&connector, &target),
+                req2,
+                H2Config::default(),
+            ),
+        )
+        .await
+        .expect("follow-up 65,536-byte POST must succeed without wedging")
+        .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let body2 = r2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body2[..], b"65536");
+        drop(p2);
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.exclusive_idle_len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn exclusive_reuses_conn_after_requests_with_http_trailers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _ = h2_server::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(|req: Request<Incoming>| async move {
+                                let collected = req.into_body().collect().await.unwrap();
+                                let trailer_val = collected
+                                    .trailers()
+                                    .and_then(|t| t.get("x-trailer-sig"))
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("none")
+                                    .to_owned();
+                                let data = collected.to_bytes();
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                                    "{}:{trailer_val}",
+                                    data.len()
+                                )))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let pool = Pool::with_max_streams_per_conn(1);
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        // 1) DATA + TRAILERS on Exclusive pool -> connection preserved in ExclusiveIdle (len == 1)
+        let (tx1, rx1) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, BoxError>>(4);
+        tx1.send(Ok(Frame::data(Bytes::from_static(b"hello-with-trailers"))))
+            .await
+            .unwrap();
+        let mut trailers1 = http::HeaderMap::new();
+        trailers1.insert("x-trailer-sig", http::HeaderValue::from_static("sig-1"));
+        tx1.send(Ok(Frame::trailers(trailers1))).await.unwrap();
+        drop(tx1);
+        let body1 = Body::Boxed(http_body_util::BodyExt::boxed(
+            http_body_util::StreamBody::new(tokio_stream_from_mpsc(rx1)),
+        ));
+        let req1 = Request::post(format!("http://{addr}/trailers-data"))
+            .version(Version::HTTP_2)
+            .body(body1)
+            .unwrap();
+        let (r1, p1) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req1,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r1.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            b"19:sig-1"
+        );
+        drop(p1);
+        assert_eq!(
+            pool.exclusive_idle_len(),
+            1,
+            "NEW-02: ExclusiveConn must be returned to ExclusiveIdle after DATA + TRAILERS"
+        );
+
+        // 2) TRAILERS-only on Exclusive pool -> reuses same connection (accepts == 1) and stays idle
+        let (tx2, rx2) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, BoxError>>(2);
+        let mut trailers2 = http::HeaderMap::new();
+        trailers2.insert("x-trailer-sig", http::HeaderValue::from_static("only-2"));
+        tx2.send(Ok(Frame::trailers(trailers2))).await.unwrap();
+        drop(tx2);
+        let body2 = Body::Boxed(http_body_util::BodyExt::boxed(
+            http_body_util::StreamBody::new(tokio_stream_from_mpsc(rx2)),
+        ));
+        let req2 = Request::post(format!("http://{addr}/trailers-only"))
+            .version(Version::HTTP_2)
+            .body(body2)
+            .unwrap();
+        let (r2, p2) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req2,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            b"0:only-2"
+        );
+        drop(p2);
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "NEW-02: second request must reuse the same ExclusiveConn"
+        );
+        assert_eq!(pool.exclusive_idle_len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn four_consecutive_refused_streams_recover_full_post_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for max_streams in [1usize, 0usize] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_bg = accepts.clone();
+            let server = tokio::spawn(async move {
+                let mut held_sockets = Vec::new();
+                for _ in 0..4 {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    accepts_bg.fetch_add(1, Ordering::Relaxed);
+                    sock.write_all(&make_h2_frame(H2_FRAME_SETTINGS, 0x00, 0, &[]))
+                        .await
+                        .unwrap();
+                    let mut preface = [0u8; 24];
+                    sock.read_exact(&mut preface).await.unwrap();
+                    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                    loop {
+                        let mut hdr = [0u8; 9];
+                        sock.read_exact(&mut hdr).await.unwrap();
+                        let len = ((hdr[0] as usize) << 16)
+                            | ((hdr[1] as usize) << 8)
+                            | (hdr[2] as usize);
+                        let ftype = hdr[3];
+                        let flags = hdr[4];
+                        let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+                        let mut payload = vec![0u8; len];
+                        if len > 0 {
+                            sock.read_exact(&mut payload).await.unwrap();
+                        }
+                        if ftype == H2_FRAME_SETTINGS && (flags & H2_SETTINGS_ACK) == 0 {
+                            sock.write_all(&make_h2_frame(
+                                H2_FRAME_SETTINGS,
+                                H2_SETTINGS_ACK,
+                                0,
+                                &[],
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        if ftype == 0x01 && sid == 1 {
+                            // RST_STREAM (0x03) with REFUSED_STREAM (0x07)
+                            sock.write_all(&make_h2_frame(0x03, 0x00, 1, &7u32.to_be_bytes()))
+                                .await
+                                .unwrap();
+                            let _ = sock.flush().await;
+                            break;
+                        }
+                    }
+                    held_sockets.push(sock);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                drop(held_sockets);
+            });
+
+            let mut connector = HttpConnector::new();
+            connector.enforce_http(false);
+            let pool = Pool::with_max_streams_per_conn(max_streams);
+            let origin: Uri = format!("http://{addr}/").parse().unwrap();
+            let expected_payload = Bytes::from_static(b"important-recoverable-post-body");
+            let req = Request::post(format!("http://{addr}/refused-all-4"))
+                .version(Version::HTTP_2)
+                .body(Body::Full(Some(expected_payload.clone())))
+                .unwrap();
+
+            let res = pool
+                .request_recoverable(
+                    H2cTarget::Tcp(&connector, &origin),
+                    req,
+                    H2Config::default(),
+                )
+                .await;
+            let Err((_err, maybe_recovered)) = res else {
+                panic!("expected 4 consecutive REFUSED_STREAM attempts to return Err");
+            };
+            let recovered = maybe_recovered
+                .expect("NEW-03: 4th consecutive REFUSED_STREAM must still recover POST body");
+            let recovered_bytes = recovered.collect().await.unwrap().to_bytes();
+            assert_eq!(recovered_bytes, expected_payload);
+            assert_eq!(accepts.load(Ordering::Relaxed), 4);
+            server.abort();
+        }
     }
 }

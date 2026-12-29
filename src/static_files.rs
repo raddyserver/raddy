@@ -1949,29 +1949,73 @@ fn lookup_pattern(segment: &str) -> Option<LookupPattern> {
     if !segment.contains(['*', '?', '[', '\\']) {
         return Some(LookupPattern::Exact(decoded.into_owned()));
     }
-    let mut translated = String::with_capacity(segment.len());
-    let mut input = segment;
-    while let Some(index) = input.find('%') {
-        translated.push_str(&input[..index]);
-        let mut end = index;
-        while let Some(escape) = input.as_bytes().get(end..end + 3) {
-            if escape[0] != b'%' || !escape[1..].iter().all(u8::is_ascii_hexdigit) {
-                break;
+    let mut translated = String::with_capacity(segment.len() + 8);
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    let mut in_class = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let mut end = i;
+            while let Some(escape) = bytes.get(end..end + 3) {
+                if escape[0] != b'%' || !escape[1..].iter().all(u8::is_ascii_hexdigit) {
+                    break;
+                }
+                end += 3;
             }
-            end += 3;
+            if end == i {
+                translated.push('%');
+                i += 1;
+            } else {
+                let literal = percent_encoding::percent_decode_str(&segment[i..end])
+                    .decode_utf8()
+                    .ok()?;
+                if in_class {
+                    translated.push_str(&literal);
+                } else {
+                    translated.push_str(&glob::Pattern::escape(&literal));
+                }
+                i = end;
+            }
+            continue;
         }
-        if end == index {
-            translated.push('%');
-            input = &input[index + 1..];
-        } else {
-            let literal = percent_encoding::percent_decode_str(&input[index..end])
-                .decode_utf8()
-                .ok()?;
-            translated.push_str(&glob::Pattern::escape(&literal));
-            input = &input[end..];
+        let ch = segment[i..].chars().next()?;
+        i += ch.len_utf8();
+        match ch {
+            '\\' if !in_class => {
+                let escaped = segment[i..].chars().next()?;
+                i += escaped.len_utf8();
+                translated.push_str(&glob::Pattern::escape(&escaped.to_string()));
+            }
+            '[' if !in_class => {
+                translated.push('[');
+                in_class = true;
+                if let Some(next) = segment[i..].chars().next()
+                    && matches!(next, '^' | '!')
+                {
+                    i += next.len_utf8();
+                    translated.push('!');
+                }
+                if let Some(']') = segment[i..].chars().next() {
+                    i += 1;
+                    translated.push(']');
+                }
+            }
+            ']' if in_class => {
+                in_class = false;
+                translated.push(']');
+            }
+            '*' if !in_class => {
+                while bytes.get(i) == Some(&b'*') {
+                    i += 1;
+                }
+                translated.push('*');
+            }
+            _ => translated.push(ch),
         }
     }
-    translated.push_str(input);
+    if matches!(translated.as_str(), "." | "..") {
+        return None;
+    }
     glob::Pattern::new(&translated)
         .ok()
         .map(LookupPattern::Glob)
@@ -3239,6 +3283,63 @@ mod tests {
         // Real directory still matches trailing slash (raw and percent-encoded)
         assert_eq!(lookup.candidates("/sub/", false).len(), 1);
         assert_eq!(lookup.candidates("/sub%2F", false).len(), 1);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_lookup_and_static_files_match_caret_negated_classes_and_escaped_literals() {
+        let base =
+            std::env::temp_dir().join(format!("raddy-static-l02-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("pages")).unwrap();
+        std::fs::create_dir_all(root.join("files")).unwrap();
+        std::fs::write(root.join("pages/_draft.html"), "DRAFT").unwrap();
+        std::fs::write(root.join("pages/about.html"), "ABOUT").unwrap();
+        std::fs::write(root.join("files/literal[1].txt"), "BRACKET_LITERAL").unwrap();
+        std::fs::write(root.join("files/literal1.txt"), "PLAIN_DIGIT").unwrap();
+
+        let cfg = config(root.clone(), 30);
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+        let lookup = FileLookup::new(&root, &cfg).unwrap();
+
+        // 1) `[^_]*` negated character class must behave identically to `[!_]*` (exclude `_draft.html`, match `about.html`).
+        let caret_matches: Vec<String> = lookup
+            .candidates("/pages/[^_]*", true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        let bang_matches: Vec<String> = lookup
+            .candidates("/pages/[!_]*", true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(caret_matches, vec!["/pages/about.html".to_owned()]);
+        assert_eq!(caret_matches, bang_matches);
+        let resolved_about = files.resolve(&caret_matches[0]).await.unwrap();
+        assert_eq!(resolved_about.body.as_deref(), Some(b"ABOUT".as_slice()));
+
+        // 2) `\x` escaped literals (e.g. `/files/literal\[1\].txt`) must match literal `literal[1].txt`
+        //    and NOT `literal1.txt`.
+        let escaped_matches: Vec<String> = lookup
+            .candidates(r"/files/literal\[1\].txt", true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            escaped_matches,
+            vec!["/files/literal[1].txt".to_owned()],
+            "L-02: escaped \\[1\\].txt must match literal[1].txt"
+        );
+        let resolved_bracket = files.resolve(&escaped_matches[0]).await.unwrap();
+        assert_eq!(
+            resolved_bracket.body.as_deref(),
+            Some(b"BRACKET_LITERAL".as_slice())
+        );
+
+        // Incomplete trailing backslash must fail cleanly without matching anything.
+        assert!(lookup.candidates(r"/files/trailing\", true).is_empty());
 
         std::fs::remove_dir_all(&base).unwrap();
     }

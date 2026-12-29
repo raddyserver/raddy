@@ -4002,6 +4002,8 @@ https://web.example.test:18443 {{
         .find(|r| r.sni.as_deref() == Some("static.example.test"))
         .unwrap();
     assert!(!term.route_uses_acme(r_static));
+    assert!(!r_static.tls_internal);
+    assert!(!term.route_uses_tls_internal(r_static));
 
     let r_internal = term
         .routes
@@ -4009,6 +4011,8 @@ https://web.example.test:18443 {{
         .find(|r| r.sni.as_deref() == Some("dev.internal"))
         .unwrap();
     assert!(!term.route_uses_acme(r_internal));
+    assert!(r_internal.tls_internal);
+    assert!(term.route_uses_tls_internal(r_internal));
 
     // Full JSON roundtrip & `"acme": true` alias parity.
     let json = serde_json::to_string_pretty(&mux).expect("serialize mux Config");
@@ -5081,4 +5085,277 @@ fn snippet_positional_arg_preserves_quoted_flag_and_conflicting_header_matchers_
             .unwrap()
             .contains_key(&8443)
     );
+}
+
+#[tokio::test]
+async fn merged_stream_per_route_tls_internal_wildcard_pem_m31_m32_and_bridge_probe_unix_m39() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = std::env::temp_dir().join(format!(
+        "raddy-caddyfile-m31-m32-m39-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let write_cert =
+        |name: &str, sans: &[&str]| -> (std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
+            let g = rcgen::generate_simple_self_signed(
+                sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let crt = dir.join(format!("{name}.crt"));
+            let key = dir.join(format!("{name}.key"));
+            std::fs::write(&crt, g.cert.pem()).unwrap();
+            std::fs::write(&key, g.signing_key.serialize_pem()).unwrap();
+            (crt, key, g.cert.der().as_ref().to_vec())
+        };
+
+    let (wild_crt, wild_key, wild_der) = write_cert("wild", &["*.example.com"]);
+    let (catchall_crt, catchall_key, _catchall_der) =
+        write_cert("catchall", &["default.other.org"]);
+
+    // 1. M-31: Wildcard PEM `*.example.com` on `tls://api.example.com:9443` + `tls internal` on
+    //    `tls://sub.example.com:9443` serves `wild.crt` for `api.example.com` and internal PKI
+    //    leaf for `sub.example.com` (and round-trips per-route `tls_internal` in JSON).
+    let cfg_a = parse(&format!(
+        "tls://api.example.com:9443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:19001\n\
+         }}\n\
+         tls://sub.example.com:9443 {{\n\
+             tls internal\n\
+             proxy 127.0.0.1:19002\n\
+         }}",
+        wild_crt.display(),
+        wild_key.display(),
+    ))
+    .expect("mixed wildcard static PEM + tls internal should parse");
+    assert_eq!(cfg_a.streams.len(), 1);
+    let stream_a = &cfg_a.streams[0];
+    assert!(stream_a.tls_internal);
+    assert!(stream_a.has_explicit_route_tls_internal());
+    assert!(!stream_a.effective_tls_on_demand());
+    let r_api = stream_a
+        .routes
+        .iter()
+        .find(|r| r.sni.as_deref() == Some("api.example.com"))
+        .unwrap();
+    let r_sub = stream_a
+        .routes
+        .iter()
+        .find(|r| r.sni.as_deref() == Some("sub.example.com"))
+        .unwrap();
+    assert!(!r_api.tls_internal && !stream_a.route_uses_tls_internal(r_api));
+    assert!(r_sub.tls_internal && stream_a.route_uses_tls_internal(r_sub));
+
+    let json_a = serde_json::to_string_pretty(&cfg_a).unwrap();
+    let rt_a: crate::config::Config = serde_json::from_str(&json_a).unwrap();
+    rt_a.validate().unwrap();
+    assert!(!rt_a.streams[0].routes[0].tls_internal);
+    assert!(rt_a.streams[0].routes[1].tls_internal);
+
+    crate::acme::validate_configured_certificates(&cfg_a)
+        .await
+        .unwrap();
+    let static_a = crate::acme::load_stream_static_cert_resolver(stream_a)
+        .await
+        .unwrap();
+    let pki = crate::local_pki::LocalPki::ephemeral().unwrap();
+    let internal_a = crate::local_pki::InternalStreamCertResolver::build_for_stream(
+        pki.clone(),
+        Some(static_a.clone()),
+        stream_a,
+    )
+    .unwrap();
+    let store_a = crate::acme::CertificateStore::new(std::sync::Arc::new(cfg_a.clone()), None);
+    let mux_resolver_a = std::sync::Arc::new(crate::acme::StreamCertResolver::new(
+        stream_a,
+        store_a,
+        Some(static_a),
+        Some(internal_a),
+    ));
+    let acceptor_a = crate::acme::build_stream_tls_acceptor(&cfg_a, mux_resolver_a, &[]).unwrap();
+
+    // Perform real TLS handshakes for `api.example.com` and `sub.example.com` to confirm end-to-end resolution!
+    let handshake_leaf_der = |acceptor: tokio_rustls::TlsAcceptor, sni: &'static str| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls).await;
+        });
+
+        #[derive(Debug)]
+        struct NoVerify;
+        impl rustls::client::danger::ServerCertVerifier for NoVerify {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &rustls::pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+                _server_name: &rustls::pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &rustls::pki_types::CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &rustls::pki_types::CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let client_cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from(sni).unwrap();
+        let tls = connector.connect(name, tcp).await.unwrap();
+        let certs = tls.get_ref().1.peer_certificates().unwrap();
+        let leaf = certs[0].as_ref().to_vec();
+        let chain_len = certs.len();
+        drop(tls);
+        srv.await.unwrap();
+        (leaf, chain_len)
+    };
+
+    let (api_leaf, api_chain_len) = handshake_leaf_der(acceptor_a.clone(), "api.example.com").await;
+    assert_eq!(
+        api_leaf, wild_der,
+        "api.example.com must serve static wildcard PEM *.example.com"
+    );
+    assert_eq!(api_chain_len, 1);
+
+    let (sub_leaf, sub_chain_len) = handshake_leaf_der(acceptor_a, "sub.example.com").await;
+    assert_ne!(sub_leaf, wild_der);
+    assert_eq!(
+        sub_chain_len, 2,
+        "sub.example.com must serve 2-tier LocalPki internal leaf"
+    );
+
+    // 2. M-31: `tls://api.example.com:9443 { tls wild.crt wild.key }` + `tls://*:9443 { tls internal }`
+    //    keeps `effective_tls_on_demand()` and on-demand minting active alongside `wild.crt`!
+    let cfg_b = parse(&format!(
+        "tls://api.example.com:9443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:19001\n\
+         }}\n\
+         tls://*:9443 {{\n\
+             tls internal\n\
+             proxy 127.0.0.1:19002\n\
+         }}",
+        wild_crt.display(),
+        wild_key.display(),
+    ))
+    .unwrap();
+    let stream_b = &cfg_b.streams[0];
+    assert!(stream_b.effective_tls_on_demand());
+    let static_b = crate::acme::load_stream_static_cert_resolver(stream_b)
+        .await
+        .unwrap();
+    let internal_b = crate::local_pki::InternalStreamCertResolver::build_for_stream(
+        pki.clone(),
+        Some(static_b.clone()),
+        stream_b,
+    )
+    .unwrap();
+    let store_b = crate::acme::CertificateStore::new(std::sync::Arc::new(cfg_b.clone()), None);
+    let mux_resolver_b = std::sync::Arc::new(crate::acme::StreamCertResolver::new(
+        stream_b,
+        store_b,
+        Some(static_b),
+        Some(internal_b),
+    ));
+    let acceptor_b = crate::acme::build_stream_tls_acceptor(&cfg_b, mux_resolver_b, &[]).unwrap();
+    let (api_leaf_b, _) = handshake_leaf_der(acceptor_b.clone(), "api.example.com").await;
+    assert_eq!(api_leaf_b, wild_der);
+    let (_, dynamic_chain_len) = handshake_leaf_der(acceptor_b, "random.unmatched.test").await;
+    assert_eq!(dynamic_chain_len, 2);
+
+    // Conversely, static catch-all `tls://*:9443 { tls catchall.crt catchall.key }` +
+    // `tls://sub.example.com:9443 { tls internal }` does NOT enable `effective_tls_on_demand()`.
+    let cfg_c = parse(&format!(
+        "tls://*:9443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:19001\n\
+         }}\n\
+         tls://sub.example.com:9443 {{\n\
+             tls internal\n\
+             proxy 127.0.0.1:19002\n\
+         }}",
+        catchall_crt.display(),
+        catchall_key.display(),
+    ))
+    .unwrap();
+    assert!(!cfg_c.streams[0].effective_tls_on_demand());
+
+    // 3. M-32: Mismatched static cert on `tls://wrong.other.org:9443 { tls wild.crt wild.key }`
+    //    merged with `tls://api.example.com:9443 { tls internal }` fails `validate_configured_certificates`.
+    let cfg_bad_m32 = parse(&format!(
+        "tls://wrong.other.org:9443 {{\n\
+             tls {} {}\n\
+             proxy 127.0.0.1:19001\n\
+         }}\n\
+         tls://api.example.com:9443 {{\n\
+             tls internal\n\
+             proxy 127.0.0.1:19002\n\
+         }}",
+        wild_crt.display(),
+        wild_key.display(),
+    ))
+    .unwrap();
+    assert!(
+        crate::acme::validate_configured_certificates(&cfg_bad_m32)
+            .await
+            .is_err()
+    );
+
+    // 4. M-39: `bridge_probe` on a Caddyfile stream route with `unix/` or `unix:` upstream is rejected!
+    for bad_unix in [
+        "unix//tmp/bridge.sock",
+        "unix:/tmp/bridge.sock",
+        "unix/rel.sock",
+    ] {
+        let err = parse(&format!(
+            "tls://bridge.example.com:9443 {{\n\
+                 proxy {bad_unix} {{\n\
+                     bridge_probe {{\n\
+                         sni bridge.example.com\n\
+                     }}\n\
+                 }}\n\
+             }}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("bridge_probe cannot be used with Unix domain socket upstreams"),
+            "unexpected error for {bad_unix}: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

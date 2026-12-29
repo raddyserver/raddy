@@ -141,6 +141,32 @@ enum TlsDispatch {
 }
 
 impl TlsEndpoint {
+    fn record_unmatched_tls_probe(
+        detector: &crate::probe_detector::ProbeDetector,
+        client_ip: IpAddr,
+        local_sock: SocketAddr,
+        sni: Option<&str>,
+        prefix: &[u8],
+        force_malformed: bool,
+    ) {
+        if !detector.is_enabled() {
+            return;
+        }
+        if prefix.is_empty() {
+            if force_malformed {
+                detector.record_tls_hello(client_ip, local_sock, sni, &[], true);
+            }
+            return;
+        }
+        let (raw_alpns, alpn_malformed) =
+            crate::blocking_telemetry::extract_alpn_raw_from_client_hello(prefix);
+        let malformed =
+            force_malformed || (prefix[0] == 0x16 && prefix.len() < 43) || alpn_malformed;
+        let alpn_slices: Vec<&[u8]> = raw_alpns.iter().map(Vec::as_slice).collect();
+        detector.record_tls_hello(client_ip, local_sock, sni, &alpn_slices, malformed);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn inspect(
         self: Arc<Self>,
         socket: &mut TcpStream,
@@ -148,7 +174,44 @@ impl TlsEndpoint {
         drain: &CancellationToken,
         allow_tcp_fallback: bool,
     ) -> Result<TlsDispatch> {
+        self.inspect_with_local(socket, client_ip, None, drain, allow_tcp_fallback)
+            .await
+    }
+
+    async fn inspect_with_local(
+        self: Arc<Self>,
+        socket: &mut TcpStream,
+        client_ip: IpAddr,
+        local_addr_override: Option<SocketAddr>,
+        drain: &CancellationToken,
+        allow_tcp_fallback: bool,
+    ) -> Result<TlsDispatch> {
+        self.inspect_with_detector(
+            socket,
+            client_ip,
+            local_addr_override,
+            drain,
+            allow_tcp_fallback,
+            crate::probe_detector::ProbeDetector::global(),
+        )
+        .await
+    }
+
+    async fn inspect_with_detector(
+        self: Arc<Self>,
+        socket: &mut TcpStream,
+        client_ip: IpAddr,
+        local_addr_override: Option<SocketAddr>,
+        drain: &CancellationToken,
+        allow_tcp_fallback: bool,
+        detector: &crate::probe_detector::ProbeDetector,
+    ) -> Result<TlsDispatch> {
         let client_ip = client_ip.to_canonical();
+        let resolve_local_sock = |sock: &TcpStream| -> SocketAddr {
+            local_addr_override
+                .or_else(|| sock.local_addr().ok())
+                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0))
+        };
         let passthrough = self
             .passthrough
             .as_ref()
@@ -238,11 +301,16 @@ impl TlsEndpoint {
                         }
                     });
                 }
+                let local_sock = resolve_local_sock(socket);
+                Self::record_unmatched_tls_probe(
+                    detector, client_ip, local_sock, None, &prefix, true,
+                );
                 return Ok(TlsDispatch::Closed);
             }
             Ok(Ok(Inspection::Tls(sni))) => sni,
             Err(_) if !started_tls => {
-                return Ok(Self::tcp_fallback_dispatch(tcp, prefix, client_ip));
+                let dispatch = Self::tcp_fallback_dispatch(tcp, prefix, client_ip);
+                return Ok(dispatch);
             }
             Err(error) => {
                 if let Some(proxy) = terminate {
@@ -251,6 +319,19 @@ impl TlsEndpoint {
                         .ok()
                         .map(|a| SocketAddr::new(client_ip, a.port()));
                     proxy.record_peek_timeout(peer_addr, Some(client_ip), None, &prefix);
+                }
+                if !prefix.is_empty() {
+                    let local_sock = resolve_local_sock(socket);
+                    let parsed_sni =
+                        crate::blocking_telemetry::extract_sni_from_client_hello(&prefix);
+                    Self::record_unmatched_tls_probe(
+                        detector,
+                        client_ip,
+                        local_sock,
+                        parsed_sni.as_deref(),
+                        &prefix,
+                        false,
+                    );
                 }
                 return Err(error).context("timed out reading TLS ClientHello");
             }
@@ -261,6 +342,18 @@ impl TlsEndpoint {
                         .ok()
                         .map(|a| SocketAddr::new(client_ip, a.port()));
                     proxy.record_peek_failure(peer_addr, Some(client_ip), None, &prefix, &error);
+                } else if !prefix.is_empty() {
+                    let local_sock = resolve_local_sock(socket);
+                    let parsed_sni =
+                        crate::blocking_telemetry::extract_sni_from_client_hello(&prefix);
+                    Self::record_unmatched_tls_probe(
+                        detector,
+                        client_ip,
+                        local_sock,
+                        parsed_sni.as_deref(),
+                        &prefix,
+                        true,
+                    );
                 }
                 return Err(error);
             }
@@ -320,7 +413,29 @@ impl TlsEndpoint {
                     handshake_budget: Some(remaining),
                 })
             }
-            _ => Ok(Self::tcp_fallback_dispatch(tcp, prefix, client_ip)),
+            _ => {
+                if let Some(proxy) = tcp
+                    && let Some(route_index) = proxy.route_index(None, Some(client_ip))
+                {
+                    return Ok(TlsDispatch::Stream {
+                        proxy: proxy.clone(),
+                        route_index,
+                        prefix,
+                        sni: None,
+                        handshake_budget: None,
+                    });
+                }
+                let local_sock = resolve_local_sock(socket);
+                Self::record_unmatched_tls_probe(
+                    detector,
+                    client_ip,
+                    local_sock,
+                    sni.as_deref(),
+                    &prefix,
+                    false,
+                );
+                Ok(TlsDispatch::Closed)
+            }
         }
     }
 
@@ -439,22 +554,103 @@ enum InheritedMetricsListener {
 const IMPLICIT_FALLBACK_METRICS_SOCK: &str = "/run/raddy/metrics.sock";
 
 #[cfg(unix)]
-fn implicit_metrics_uses_run_raddy_fallback(
+fn unix_socket_has_active_listener(path: &Path) -> bool {
+    use std::os::unix::{
+        ffi::OsStrExt,
+        io::{AsRawFd, FromRawFd, OwnedFd},
+    };
+
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if path_bytes.is_empty() || path_bytes.contains(&0) || path_bytes.len() >= addr.sun_path.len() {
+        return false;
+    }
+    // SAFETY: `c_char` and `u8` are both 1-byte types and trailing NUL remains zeroed.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            path_bytes.as_ptr().cast::<libc::c_char>(),
+            addr.sun_path.as_mut_ptr(),
+            path_bytes.len(),
+        );
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return false;
+    }
+    let probe_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    unsafe {
+        let _ = libc::fcntl(probe_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        let flags = libc::fcntl(probe_fd.as_raw_fd(), libc::F_GETFL);
+        if flags < 0
+            || libc::fcntl(
+                probe_fd.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            ) < 0
+        {
+            return false;
+        }
+    }
+    let rc = unsafe {
+        libc::connect(
+            probe_fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(code)
+            if code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK
+    )
+}
+
+#[cfg(unix)]
+fn unix_primary_metrics_path_is_unusable(primary_path: &Path) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+
+    if primary_path.as_os_str().as_bytes().len() > crate::config::unix_sun_path_max_len() {
+        return true;
+    }
+    let primary_parent = match primary_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !crate::config::unix_dir_is_writable(primary_parent) {
+        return true;
+    }
+    match std::fs::symlink_metadata(primary_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return true;
+            }
+            unix_socket_has_active_listener(primary_path)
+        }
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(unix)]
+fn implicit_metrics_uses_fallback(
+    fallback_path: &Path,
     primary: &MetricsAddr,
     active_or_inherited: &MetricsAddr,
 ) -> bool {
     let MetricsAddr::Unix(primary_path) = primary else {
         return false;
     };
-    let fallback = MetricsAddr::Unix(PathBuf::from(IMPLICIT_FALLBACK_METRICS_SOCK));
+    let fallback = MetricsAddr::Unix(fallback_path.to_path_buf());
     if !metrics_addrs_equivalent(active_or_inherited, &fallback) {
         return false;
     }
-    let primary_parent = match primary_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    !crate::config::unix_dir_is_writable(primary_parent)
+    unix_primary_metrics_path_is_unusable(primary_path)
 }
 
 impl InheritedMetricsListener {
@@ -471,22 +667,16 @@ impl InheritedMetricsListener {
         }
     }
 
-    fn matches_implicit_fallback(&self, target: &MetricsAddr) -> bool {
-        #[cfg(unix)]
-        {
-            if let Self::Unix(path, _) = self {
-                return implicit_metrics_uses_run_raddy_fallback(
-                    target,
-                    &MetricsAddr::Unix(path.clone()),
-                );
-            }
-            false
+    #[cfg(unix)]
+    fn matches_implicit_fallback(&self, fallback_path: &Path, target: &MetricsAddr) -> bool {
+        if let Self::Unix(path, _) = self {
+            return implicit_metrics_uses_fallback(
+                fallback_path,
+                target,
+                &MetricsAddr::Unix(path.clone()),
+            );
         }
-        #[cfg(not(unix))]
-        {
-            let _ = target;
-            false
-        }
+        false
     }
 
     fn into_pending(self) -> Result<PendingMetricsListener> {
@@ -518,6 +708,7 @@ impl InheritedMetricsListener {
                     BoundMetricsListener::Unix(Arc::new(listener)),
                     socket_id,
                     false,
+                    None,
                 ))
             }
         }
@@ -531,6 +722,8 @@ struct PendingMetricsListener {
     socket_id: Option<metrics::UnixSocketIdentity>,
     #[cfg(unix)]
     unlink_on_drop: bool,
+    #[cfg(unix)]
+    deferred_chmod: Option<u32>,
 }
 
 impl PendingMetricsListener {
@@ -542,6 +735,8 @@ impl PendingMetricsListener {
             socket_id: None,
             #[cfg(unix)]
             unlink_on_drop: false,
+            #[cfg(unix)]
+            deferred_chmod: None,
         }
     }
 
@@ -551,12 +746,14 @@ impl PendingMetricsListener {
         listener: BoundMetricsListener,
         socket_id: Option<metrics::UnixSocketIdentity>,
         unlink_on_drop: bool,
+        deferred_chmod: Option<u32>,
     ) -> Self {
         Self {
             address: MetricsAddr::Unix(path),
             listener: Some(listener),
             socket_id,
             unlink_on_drop,
+            deferred_chmod,
         }
     }
 
@@ -567,13 +764,19 @@ impl PendingMetricsListener {
         MetricsAddr,
         BoundMetricsListener,
         Option<metrics::UnixSocketIdentity>,
+        Option<u32>,
     ) {
         self.unlink_on_drop = false;
         let listener = self
             .listener
             .take()
             .expect("pending metrics listener present");
-        (self.address.clone(), listener, self.socket_id)
+        (
+            self.address.clone(),
+            listener,
+            self.socket_id,
+            self.deferred_chmod,
+        )
     }
 
     #[cfg(not(unix))]
@@ -620,6 +823,7 @@ async fn bind_metrics_listener(
                 BoundMetricsListener::Unix(Arc::new(listener)),
                 Some(socket_id),
                 true,
+                None,
             ))
         }
     }
@@ -670,6 +874,7 @@ struct PendingUnixSiteListener {
     canonical_path: PathBuf,
     bind_path: PathBuf,
     mode: u32,
+    deferred_chmod: Option<u32>,
     listener: Option<Arc<tokio::net::UnixListener>>,
     socket_id: Option<metrics::UnixSocketIdentity>,
     unlink_on_drop: bool,
@@ -677,17 +882,19 @@ struct PendingUnixSiteListener {
 }
 
 #[cfg(unix)]
+type PendingUnixSiteParts = (
+    PathBuf,
+    PathBuf,
+    u32,
+    Option<u32>,
+    Arc<tokio::net::UnixListener>,
+    Option<metrics::UnixSocketIdentity>,
+    Arc<UnixSiteEndpoint>,
+);
+
+#[cfg(unix)]
 impl PendingUnixSiteListener {
-    fn into_parts(
-        mut self,
-    ) -> (
-        PathBuf,
-        PathBuf,
-        u32,
-        Arc<tokio::net::UnixListener>,
-        Option<metrics::UnixSocketIdentity>,
-        Arc<UnixSiteEndpoint>,
-    ) {
+    fn into_parts(mut self) -> PendingUnixSiteParts {
         self.unlink_on_drop = false;
         let listener = self
             .listener
@@ -697,6 +904,7 @@ impl PendingUnixSiteListener {
             self.canonical_path.clone(),
             self.bind_path.clone(),
             self.mode,
+            self.deferred_chmod,
             listener,
             self.socket_id,
             self.endpoint.clone(),
@@ -758,6 +966,7 @@ pub struct Runtime {
     workers: JoinSet<Result<()>>,
     generation: CancellationToken,
     renewals: CancellationToken,
+    local_pki_renewals: CancellationToken,
     cert_store: Option<Arc<CertificateStore>>,
     local_pki: Option<Arc<crate::local_pki::LocalPki>>,
     had_l4_certs: bool,
@@ -768,6 +977,8 @@ pub struct Runtime {
     last_max_stream_workers: usize,
     upgrade_binary: Option<PathBuf>,
     freebind: bool,
+    #[cfg(unix)]
+    implicit_metrics_fallback_path: PathBuf,
     #[cfg(unix)]
     pending_drain_status_fd: Mutex<Option<std::os::unix::io::OwnedFd>>,
 }
@@ -903,6 +1114,7 @@ impl Runtime {
             workers: JoinSet::new(),
             generation: CancellationToken::new(),
             renewals: CancellationToken::new(),
+            local_pki_renewals: CancellationToken::new(),
             cert_store: None,
             local_pki: None,
             had_l4_certs: false,
@@ -913,6 +1125,8 @@ impl Runtime {
             last_max_stream_workers: usize::MAX,
             upgrade_binary: None,
             freebind: false,
+            #[cfg(unix)]
+            implicit_metrics_fallback_path: PathBuf::from(IMPLICIT_FALLBACK_METRICS_SOCK),
             #[cfg(unix)]
             pending_drain_status_fd: Mutex::new(None),
         }
@@ -1160,6 +1374,7 @@ impl Runtime {
             metrics_group.tracker.wait().await;
         }
         self.renewals.cancel();
+        self.local_pki_renewals.cancel();
         self.generation.cancel();
         self.connections.h2_drain.cancel();
         while let Some(result) = self.workers.join_next().await {
@@ -1461,55 +1676,31 @@ impl Runtime {
                 let static_certs = if stream.certificates.is_empty() {
                     None
                 } else {
-                    let hosts: Vec<String> = if stream.tls_internal {
-                        Vec::new()
-                    } else {
-                        stream
-                            .routes
-                            .iter()
-                            .filter(|r| !stream.route_uses_acme(r))
-                            .filter_map(|r| r.sni.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && *s != "*")
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    };
-                    let resolver =
-                        crate::acme::load_static_cert_resolver(&stream.certificates, &hosts)
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "failed to load TLS certificates for stream listener {}",
-                                    stream.listen
-                                )
-                            })?;
-                    if !stream.tls_internal {
-                        for (host, not_after) in resolver.cert_expiry_entries() {
-                            l4_static_expiries.push((host.clone(), not_after));
-                            l4_cert_expiries
-                                .entry(host)
-                                .and_modify(|existing| *existing = (*existing).min(not_after))
-                                .or_insert(not_after);
-                        }
+                    let resolver = crate::acme::load_stream_static_cert_resolver(&stream)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to load TLS certificates for stream listener {}",
+                                stream.listen
+                            )
+                        })?;
+                    for (host, not_after) in resolver.cert_expiry_entries() {
+                        l4_static_expiries.push((host.clone(), not_after));
+                        l4_cert_expiries
+                            .entry(host)
+                            .and_modify(|existing| *existing = (*existing).min(not_after))
+                            .or_insert(not_after);
                     }
                     Some(resolver)
                 };
-                let internal_certs = if stream.tls_internal {
+                let internal_certs = if stream.uses_tls_internal() {
                     let pki = next_local_pki
                         .clone()
                         .context("local PKI was not initialized for tls_internal stream")?;
-                    let route_snis: Vec<Option<String>> = stream
-                        .routes
-                        .iter()
-                        .filter(|r| !stream.route_uses_acme(r))
-                        .map(|r| r.sni.clone())
-                        .collect();
-                    let resolver = crate::local_pki::InternalStreamCertResolver::build(
+                    let resolver = crate::local_pki::InternalStreamCertResolver::build_for_stream(
                         pki,
                         static_certs.clone(),
-                        stream.listen.ip(),
-                        &route_snis,
-                        stream.tls_on_demand,
+                        &stream,
                     )
                     .with_context(|| {
                         format!(
@@ -1581,7 +1772,9 @@ impl Runtime {
             PathBuf,
             (crate::config::UnixSiteListenerSpec, Arc<UnixSiteEndpoint>),
         > = if let Some(server) = &http_server {
-            let prepared = match server.build_unix_endpoints(new_cert_store.as_ref()) {
+            let prepared = match server
+                .build_unix_endpoints_with_store(new_cert_store.as_ref(), &generation)
+            {
                 Ok(list) => list,
                 Err(error) => {
                     self.restart_renewals_if_needed(renewals_paused);
@@ -1702,21 +1895,24 @@ impl Runtime {
             endpoints.insert(address, endpoint);
         }
 
+        #[cfg(unix)]
+        let fallback_metrics_path = self.implicit_metrics_fallback_path.clone();
+        #[cfg(unix)]
+        let fallback_metrics_canon =
+            crate::config::canonicalize_unix_socket_path(&fallback_metrics_path);
+
         // Defer listener binding until after TLS provisioning succeeds so we never leave
         // unbound listening sockets hanging clients during slow ACME issuance.
-        let keep_metrics = self.metrics_listener.as_ref().is_some_and(|group| {
+        let mut keep_metrics = self.metrics_listener.as_ref().is_some_and(|group| {
             let matches_next = metrics_addr.as_ref().is_some_and(|next| {
                 if metrics_addrs_equivalent(next, &group.address) {
                     return true;
                 }
                 #[cfg(unix)]
                 if metrics_addr_implicit
-                    && implicit_metrics_uses_run_raddy_fallback(next, &group.address)
+                    && implicit_metrics_uses_fallback(&fallback_metrics_path, next, &group.address)
                 {
-                    let fallback_canon = crate::config::canonicalize_unix_socket_path(Path::new(
-                        IMPLICIT_FALLBACK_METRICS_SOCK,
-                    ));
-                    return !unix_endpoints.contains_key(&fallback_canon);
+                    return !unix_endpoints.contains_key(&fallback_metrics_canon);
                 }
                 false
             });
@@ -1887,7 +2083,7 @@ impl Runtime {
                     }
                 });
             if let Some((inherited_path, std_listener)) = inherited_unix {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                use std::os::unix::fs::MetadataExt;
                 let listener =
                     match tokio::net::UnixListener::from_std(std_listener).with_context(|| {
                         format!(
@@ -1902,17 +2098,6 @@ impl Runtime {
                             return Err(error);
                         }
                     };
-                if let Err(err) = std::fs::set_permissions(
-                    &spec.bind_path,
-                    std::fs::Permissions::from_mode(spec.mode & 0o777),
-                ) {
-                    tracing::warn!(
-                        path = %spec.bind_path.display(),
-                        mode = format_args!("{:04o}", spec.mode & 0o777),
-                        error = %err,
-                        "could not update permissions on inherited Unix site socket"
-                    );
-                }
                 let socket_id = std::fs::symlink_metadata(&spec.bind_path)
                     .or_else(|_| std::fs::symlink_metadata(&inherited_path))
                     .ok()
@@ -1925,6 +2110,7 @@ impl Runtime {
                     canonical_path: canon.clone(),
                     bind_path: spec.bind_path.clone(),
                     mode: spec.mode,
+                    deferred_chmod: Some(spec.mode),
                     listener: Some(Arc::new(listener)),
                     socket_id,
                     unlink_on_drop: false,
@@ -1942,6 +2128,7 @@ impl Runtime {
                             canonical_path: canon.clone(),
                             bind_path: spec.bind_path.clone(),
                             mode: spec.mode,
+                            deferred_chmod: None,
                             listener: Some(Arc::new(listener)),
                             socket_id: Some(socket_id),
                             unlink_on_drop: true,
@@ -1977,18 +2164,22 @@ impl Runtime {
             && let Some(new_metrics_addr) = metrics_addr.as_ref()
         {
             #[cfg(unix)]
-            let fallback_claimed_by_site =
-                unix_endpoints.contains_key(&crate::config::canonicalize_unix_socket_path(
-                    Path::new(IMPLICIT_FALLBACK_METRICS_SOCK),
-                ));
+            let fallback_claimed_by_site = unix_endpoints.contains_key(&fallback_metrics_canon);
             #[cfg(not(unix))]
-            let fallback_claimed_by_site = false;
+            let _fallback_claimed_by_site = false;
 
             if let Some(inherited) = self.inherited_metrics.take_if(|inherited| {
-                inherited.matches(new_metrics_addr)
-                    || (metrics_addr_implicit
-                        && !fallback_claimed_by_site
-                        && inherited.matches_implicit_fallback(new_metrics_addr))
+                if inherited.matches(new_metrics_addr) {
+                    return true;
+                }
+                #[cfg(unix)]
+                if metrics_addr_implicit
+                    && !fallback_claimed_by_site
+                    && inherited.matches_implicit_fallback(&fallback_metrics_path, new_metrics_addr)
+                {
+                    return true;
+                }
+                false
             }) {
                 match inherited.into_pending() {
                     Ok(pending) => {
@@ -2020,7 +2211,7 @@ impl Runtime {
                     Some((inherited_path, std_listener)),
                 ) = (new_metrics_addr, cross_adopted)
                 {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    use std::os::unix::fs::MetadataExt;
                     let listener = match tokio::net::UnixListener::from_std(std_listener)
                         .with_context(|| {
                             format!(
@@ -2035,15 +2226,6 @@ impl Runtime {
                             return Err(error);
                         }
                     };
-                    if let Err(err) =
-                        std::fs::set_permissions(new_mpath, std::fs::Permissions::from_mode(0o660))
-                    {
-                        tracing::warn!(
-                            path = %new_mpath.display(),
-                            error = %err,
-                            "could not update permissions on inherited Unix metrics socket"
-                        );
-                    }
                     let socket_id = std::fs::symlink_metadata(new_mpath)
                         .or_else(|_| std::fs::symlink_metadata(&inherited_path))
                         .ok()
@@ -2057,23 +2239,54 @@ impl Runtime {
                         BoundMetricsListener::Unix(Arc::new(listener)),
                         socket_id,
                         false,
+                        Some(0o660),
                     ))
                 } else {
                     match bind_metrics_listener(new_metrics_addr, freebind).await {
                         Ok(pending) => Some(pending),
                         Err(error) if metrics_addr_implicit => {
-                            let run_raddy_addr =
-                                MetricsAddr::Unix(PathBuf::from(IMPLICIT_FALLBACK_METRICS_SOCK));
+                            let run_raddy_addr = MetricsAddr::Unix(fallback_metrics_path.clone());
+                            let fallback_parent = fallback_metrics_path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("/run/raddy"));
                             if !fallback_claimed_by_site
-                                && *new_metrics_addr != run_raddy_addr
-                                && crate::config::unix_dir_is_writable(Path::new("/run/raddy"))
+                                && self.metrics_listener.as_ref().is_some_and(|group| {
+                                    metrics_addrs_equivalent(&group.address, &run_raddy_addr)
+                                })
+                            {
+                                keep_metrics = true;
+                                None
+                            } else if !fallback_claimed_by_site
+                                && let Some(inherited) = self
+                                    .inherited_metrics
+                                    .take_if(|m| m.matches(&run_raddy_addr))
+                            {
+                                match inherited.into_pending() {
+                                    Ok(pending) => {
+                                        tracing::info!(
+                                            primary = %new_metrics_addr,
+                                            fallback = %pending.address,
+                                            "adopted inherited fallback metrics listener from parent process"
+                                        );
+                                        Some(pending)
+                                    }
+                                    Err(adopt_err) => {
+                                        drop(bound_unix_sites);
+                                        self.restart_renewals_if_needed(renewals_paused);
+                                        return Err(adopt_err);
+                                    }
+                                }
+                            } else if !fallback_claimed_by_site
+                                && !metrics_addrs_equivalent(new_metrics_addr, &run_raddy_addr)
+                                && crate::config::unix_dir_is_writable(fallback_parent)
                                 && let Ok(pending) =
                                     bind_metrics_listener(&run_raddy_addr, freebind).await
                             {
                                 tracing::info!(
                                     primary = %new_metrics_addr,
                                     fallback = %run_raddy_addr,
-                                    "default metrics directory is not writable; bound fallback metrics socket"
+                                    "default metrics socket could not bind; bound fallback metrics socket"
                                 );
                                 Some(pending)
                             } else {
@@ -2148,6 +2361,7 @@ impl Runtime {
                         canonical_path: canon,
                         bind_path: spec.bind_path,
                         mode: spec.mode,
+                        deferred_chmod: None,
                         listener: Some(Arc::new(listener)),
                         socket_id: Some(socket_id),
                         unlink_on_drop: true,
@@ -2283,14 +2497,20 @@ impl Runtime {
                     match bind_metrics_listener(target_metrics_addr, freebind).await {
                         Ok(pending) => bound_metrics = Some(pending),
                         Err(error) if metrics_addr_implicit => {
-                            let fallback_canon = crate::config::canonicalize_unix_socket_path(
-                                Path::new(IMPLICIT_FALLBACK_METRICS_SOCK),
-                            );
-                            let run_raddy_addr =
-                                MetricsAddr::Unix(PathBuf::from(IMPLICIT_FALLBACK_METRICS_SOCK));
-                            if !unix_endpoints.contains_key(&fallback_canon)
-                                && *target_metrics_addr != run_raddy_addr
-                                && crate::config::unix_dir_is_writable(Path::new("/run/raddy"))
+                            let run_raddy_addr = MetricsAddr::Unix(fallback_metrics_path.clone());
+                            let fallback_parent = fallback_metrics_path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("/run/raddy"));
+                            if !unix_endpoints.contains_key(&fallback_metrics_canon)
+                                && self.metrics_listener.as_ref().is_some_and(|group| {
+                                    metrics_addrs_equivalent(&group.address, &run_raddy_addr)
+                                })
+                            {
+                                keep_metrics = true;
+                            } else if !unix_endpoints.contains_key(&fallback_metrics_canon)
+                                && !metrics_addrs_equivalent(target_metrics_addr, &run_raddy_addr)
+                                && crate::config::unix_dir_is_writable(fallback_parent)
                                 && let Ok(pending) =
                                     bind_metrics_listener(&run_raddy_addr, freebind).await
                             {
@@ -2538,6 +2758,12 @@ impl Runtime {
         // Start ACME renewals ONLY AFTER the new HTTP/HTTPS endpoints and listeners are live.
         let next_renewals = CancellationToken::new();
         std::mem::replace(&mut self.renewals, next_renewals.clone()).cancel();
+        let next_local_pki_renewals = CancellationToken::new();
+        std::mem::replace(
+            &mut self.local_pki_renewals,
+            next_local_pki_renewals.clone(),
+        )
+        .cancel();
         let had_certs = self.cert_store.is_some() || self.had_l4_certs;
         self.cert_store = new_cert_store;
         self.local_pki = next_local_pki;
@@ -2545,13 +2771,13 @@ impl Runtime {
         if let Some(store) = &self.cert_store {
             store.set_extra_cert_expiries(l4_cert_expiries);
             store.publish_cert_expiries();
-            store.spawn_renewals(next_renewals.clone());
+            store.spawn_renewals(next_renewals);
         } else if !l4_cert_expiries.is_empty() || had_certs {
             metrics::global().set_cert_expiries(l4_cert_expiries);
         }
         if let Some(pki) = &self.local_pki {
             let store_weak = self.cert_store.as_ref().map(Arc::downgrade);
-            pki.spawn_renewals(next_renewals, move || {
+            pki.spawn_renewals(next_local_pki_renewals, move || {
                 let mut refreshed_l4: BTreeMap<String, i64> = BTreeMap::new();
                 for (host, exp) in &l4_static_expiries {
                     refreshed_l4
@@ -2582,9 +2808,22 @@ impl Runtime {
 
     fn spawn_metrics_listener(&mut self, pending: PendingMetricsListener) {
         #[cfg(unix)]
-        let (address, listener, socket_id) = pending.into_parts();
+        let (address, listener, socket_id, deferred_chmod) = pending.into_parts();
         #[cfg(not(unix))]
         let (address, listener) = pending.into_parts();
+        #[cfg(unix)]
+        if let (Some(chmod_mode), MetricsAddr::Unix(path)) = (deferred_chmod, &address) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(chmod_mode & 0o777))
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "could not update permissions on inherited Unix metrics socket"
+                );
+            }
+        }
         let stop = CancellationToken::new();
         let tracker = TaskTracker::new();
         let task_stop = stop.clone();
@@ -2676,7 +2915,22 @@ impl Runtime {
 
     #[cfg(unix)]
     fn spawn_unix_listener(&mut self, pending: PendingUnixSiteListener) {
-        let (canonical_path, bind_path, mode, listener, socket_id, endpoint) = pending.into_parts();
+        use std::os::unix::fs::PermissionsExt;
+        let (canonical_path, bind_path, mode, deferred_chmod, listener, socket_id, endpoint) =
+            pending.into_parts();
+        if let Some(chmod_mode) = deferred_chmod
+            && let Err(err) = std::fs::set_permissions(
+                &bind_path,
+                std::fs::Permissions::from_mode(chmod_mode & 0o777),
+            )
+        {
+            tracing::warn!(
+                path = %bind_path.display(),
+                mode = format_args!("{:04o}", chmod_mode & 0o777),
+                error = %err,
+                "could not update permissions on inherited Unix site socket"
+            );
+        }
         let stop = CancellationToken::new();
         let tracker = TaskTracker::new();
         let (endpoint_tx, endpoint_rx) = watch::channel(endpoint);
@@ -2821,6 +3075,7 @@ impl Runtime {
                         canonical_path: old_canon,
                         bind_path: old_bind_path,
                         mode: old_mode,
+                        deferred_chmod: None,
                         listener: Some(Arc::new(listener)),
                         socket_id: Some(socket_id),
                         unlink_on_drop: true,
@@ -2884,6 +3139,7 @@ impl Runtime {
             group.stop.cancel();
         }
         self.renewals.cancel();
+        self.local_pki_renewals.cancel();
         self.generation.cancel();
         self.connections.drain.cancel();
         while let Some(result) = self.workers.join_next().await {
@@ -3778,10 +4034,16 @@ async fn serve(
             Box::pin(server.serve_socket(socket, peer, None, connections)).await;
         }
         Endpoint::Tls(endpoint) => {
+            let local_sock = connections
+                .addresses
+                .map(|a| a.destination)
+                .or_else(|| socket.local_addr().ok())
+                .unwrap_or(address);
             let dispatch = match endpoint
-                .inspect(
+                .inspect_with_local(
                     &mut socket,
                     peer.ip(),
+                    Some(local_sock),
                     &connections.drain,
                     allow_tcp_fallback,
                 )
@@ -7453,6 +7715,636 @@ unix/{swap} {{
         assert!(!swap_sock.exists());
         assert!(!pp_sock.exists());
         drop(occupied_tcp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new05_deferred_inherited_unix_socket_chmod_leaves_parent_mode_untouched_on_failed_apply()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-new05-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) Inherited Unix site socket starts at mode 0600; child config requests mode 0666,
+        //    plus a second Unix site inside a non-directory file (`z_not_dir/fail.sock`) that fails
+        //    in Phase 1 AFTER `a_site.sock` was adopted.
+        let site_sock = dir.join("a_site.sock");
+        let parent_site = std::os::unix::net::UnixListener::bind(&site_sock).unwrap();
+        parent_site.set_nonblocking(true).unwrap();
+        std::fs::set_permissions(&site_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let dup_site_fd = dup_cloexec(std::os::unix::io::AsRawFd::as_raw_fd(&parent_site)).unwrap();
+        let child_site_std = unsafe {
+            use std::os::unix::io::{FromRawFd, IntoRawFd};
+            std::os::unix::net::UnixListener::from_raw_fd(dup_site_fd.into_raw_fd())
+        };
+        child_site_std.set_nonblocking(true).unwrap();
+
+        let not_a_dir = dir.join("z_not_dir");
+        std::fs::write(&not_a_dir, b"blocker").unwrap();
+        let fail_sock = not_a_dir.join("fail.sock");
+
+        let mut child_rt = Runtime::new();
+        let site_canon = crate::config::canonicalize_unix_socket_path(&site_sock);
+        child_rt
+            .inherited_unix_listeners
+            .insert(site_canon.clone(), (site_sock.clone(), child_site_std));
+
+        let failing_cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+    metrics_addr off
+}}
+unix/{site}|0666 {{
+    respond "ok" 200
+}}
+unix/{fail}|0660 {{
+    respond "never" 200
+}}
+"#,
+            site = site_sock.display(),
+            fail = fail_sock.display(),
+        ))
+        .unwrap();
+        assert!(child_rt.apply(failing_cfg).await.is_err());
+        let mode_after_fail = std::fs::metadata(&site_sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_after_fail, 0o600,
+            "failed apply must NOT mutate live parent Unix site socket permissions (got {mode_after_fail:04o})"
+        );
+        assert!(
+            site_sock.exists(),
+            "failed apply must NOT unlink live parent Unix site socket"
+        );
+
+        // 2) Cross-adopted Unix metrics socket starts at mode 0600 (wants 0660 at commit).
+        //    If `127.0.0.2` loopback alias is available (Linux), force a Phase 2 conflicting-bind
+        //    failure AFTER Phase 1 cross-adopts `metrics_sock`, proving `metrics_sock` stays 0600!
+        let metrics_sock = dir.join("m_metrics.sock");
+        let parent_metrics = std::os::unix::net::UnixListener::bind(&metrics_sock).unwrap();
+        parent_metrics.set_nonblocking(true).unwrap();
+        std::fs::set_permissions(&metrics_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let metrics_canon = crate::config::canonicalize_unix_socket_path(&metrics_sock);
+
+        let tcp_port = free_port().await;
+        if let Ok(ext_blocker) =
+            TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], tcp_port))).await
+        {
+            let loopback_addr = SocketAddr::from(([127, 0, 0, 1], tcp_port));
+            let wildcard_addr = SocketAddr::from(([0, 0, 0, 0], tcp_port));
+            let mut rt_fail = Runtime::new();
+            rt_fail
+                .apply(Config {
+                    metrics_addr: None,
+                    streams: vec![tcp_stream_config(
+                        loopback_addr,
+                        "127.0.0.1:9".parse().unwrap(),
+                        2,
+                    )],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let dup_m =
+                dup_cloexec(std::os::unix::io::AsRawFd::as_raw_fd(&parent_metrics)).unwrap();
+            let std_m = unsafe {
+                use std::os::unix::io::{FromRawFd, IntoRawFd};
+                std::os::unix::net::UnixListener::from_raw_fd(dup_m.into_raw_fd())
+            };
+            std_m.set_nonblocking(true).unwrap();
+            rt_fail
+                .inherited_unix_listeners
+                .insert(metrics_canon.clone(), (metrics_sock.clone(), std_m));
+            let err_res = rt_fail
+                .apply(Config {
+                    metrics_addr: Some(MetricsAddr::Unix(metrics_sock.clone())),
+                    streams: vec![tcp_stream_config(
+                        wildcard_addr,
+                        "127.0.0.1:9".parse().unwrap(),
+                        2,
+                    )],
+                    ..Default::default()
+                })
+                .await;
+            assert!(err_res.is_err());
+            assert_eq!(
+                std::fs::metadata(&metrics_sock)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "failed Phase 2 reload must NOT mutate cross-adopted Unix metrics socket permissions"
+            );
+            drop(ext_blocker);
+            rt_fail.shutdown(Duration::from_millis(50)).await;
+        }
+
+        // 3) Valid commit applies deferred chmod `0600 -> 0666` (site) and `0600 -> 0660` (metrics).
+        let dup_metrics_fd =
+            dup_cloexec(std::os::unix::io::AsRawFd::as_raw_fd(&parent_metrics)).unwrap();
+        let child_metrics_std = unsafe {
+            use std::os::unix::io::{FromRawFd, IntoRawFd};
+            std::os::unix::net::UnixListener::from_raw_fd(dup_metrics_fd.into_raw_fd())
+        };
+        child_metrics_std.set_nonblocking(true).unwrap();
+        let dup_site_fd2 =
+            dup_cloexec(std::os::unix::io::AsRawFd::as_raw_fd(&parent_site)).unwrap();
+        let child_site_std2 = unsafe {
+            use std::os::unix::io::{FromRawFd, IntoRawFd};
+            std::os::unix::net::UnixListener::from_raw_fd(dup_site_fd2.into_raw_fd())
+        };
+        child_site_std2.set_nonblocking(true).unwrap();
+
+        let mut rt2 = Runtime::new();
+        rt2.inherited_unix_listeners
+            .insert(site_canon, (site_sock.clone(), child_site_std2));
+        rt2.inherited_unix_listeners
+            .insert(metrics_canon, (metrics_sock.clone(), child_metrics_std));
+
+        let good_cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+    metrics_addr unix/{metrics}
+}}
+unix/{site}|0666 {{
+    respond "committed" 200
+}}
+"#,
+            metrics = metrics_sock.display(),
+            site = site_sock.display(),
+        ))
+        .unwrap();
+        rt2.apply(good_cfg).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&site_sock).unwrap().permissions().mode() & 0o777,
+            0o666,
+            "committed apply must apply deferred chmod 0666 to inherited Unix site socket"
+        );
+        assert_eq!(
+            std::fs::metadata(&metrics_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o660,
+            "committed apply must apply deferred chmod 0660 to cross-adopted Unix metrics socket"
+        );
+
+        drop(parent_site);
+        drop(parent_metrics);
+        rt2.shutdown(Duration::from_millis(100)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m02_implicit_metrics_fallback_in_writable_dir_survives_sigusr1_and_sigusr2() {
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-m02-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_dir = dir.join("writable-cfg");
+        let run_dir = dir.join("run-raddy");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        assert!(crate::config::unix_dir_is_writable(&cfg_dir));
+
+        // Occupy primary implicit metrics socket with another active listener inside writable `cfg_dir`!
+        let primary_sock = cfg_dir.join("raddy-metrics.sock");
+        let competing_instance = std::os::unix::net::UnixListener::bind(&primary_sock).unwrap();
+        let fallback_sock = run_dir.join("metrics.sock");
+
+        let http_port = free_port().await;
+        let make_cfg = |port: u16, body: &str| {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let mut c = crate::caddyfile::parse(&format!(
+                r#"
+{{
+    auto_https off
+    http_addr {addr}
+}}
+http://m02.local:{port} {{
+    respond "{body}" 200
+}}
+"#
+            ))
+            .unwrap();
+            c.metrics_addr = Some(MetricsAddr::Unix(primary_sock.clone()));
+            c.metrics_addr_implicit = true;
+            c
+        };
+
+        let mut rt = Runtime::new();
+        rt.implicit_metrics_fallback_path = fallback_sock.clone();
+        rt.apply(make_cfg(http_port, "v1")).await.unwrap();
+        assert!(
+            fallback_sock.exists(),
+            "initial apply must fall back to fallback metrics socket when primary in writable dir is occupied"
+        );
+
+        let check_healthz = |sock: PathBuf| async move {
+            let mut m = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            m.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            m.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 200 ") && text.ends_with("ok\n"),
+                "expected 200 ok on fallback metrics socket, got: {text}"
+            );
+        };
+        check_healthz(fallback_sock.clone()).await;
+
+        // 1) SIGUSR1 reload with `metrics_addr_implicit == true` while `cfg_dir` IS writable
+        //    and `primary_sock` is STILL occupied MUST keep `fallback_sock` alive!
+        rt.apply(make_cfg(http_port, "v2")).await.unwrap();
+        assert!(
+            fallback_sock.exists(),
+            "SIGUSR1 reload must NOT delete its own active fallback metrics socket"
+        );
+        check_healthz(fallback_sock.clone()).await;
+
+        // 2) SIGUSR2 child inheriting `fallback_sock` FD while `primary_sock` is still occupied
+        //    MUST adopt the inherited `fallback_sock` FD cleanly!
+        let parent_fb_fd = match &rt.metrics_listener.as_ref().unwrap().listener {
+            BoundMetricsListener::Unix(u) => {
+                dup_cloexec(std::os::unix::io::AsRawFd::as_raw_fd(u.as_ref())).unwrap()
+            }
+            BoundMetricsListener::Tcp(_) => panic!("expected Unix fallback metrics listener"),
+        };
+        let inherited_std = unsafe {
+            use std::os::unix::io::{FromRawFd, IntoRawFd};
+            std::os::unix::net::UnixListener::from_raw_fd(parent_fb_fd.into_raw_fd())
+        };
+        inherited_std.set_nonblocking(true).unwrap();
+
+        rt.drain_for_upgrade(Duration::from_millis(50), std::future::pending())
+            .await;
+
+        let mut child_rt = Runtime::new();
+        child_rt.implicit_metrics_fallback_path = fallback_sock.clone();
+        child_rt.inherited_metrics = Some(InheritedMetricsListener::Unix(
+            fallback_sock.clone(),
+            inherited_std,
+        ));
+        let child_port = free_port().await;
+        let child_cfg = make_cfg(child_port, "v3");
+        child_rt.apply(child_cfg).await.unwrap();
+        assert!(
+            fallback_sock.exists(),
+            "SIGUSR2 child must adopt inherited fallback metrics socket"
+        );
+        check_healthz(fallback_sock.clone()).await;
+
+        child_rt.shutdown(Duration::from_millis(100)).await;
+        drop(competing_instance);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m29_shared_tls_port_records_unmatched_sni_in_probe_detector_without_double_counting() {
+        let detector =
+            crate::probe_detector::ProbeDetector::new(crate::probe_detector::ProbeDetectorConfig {
+                enabled: true,
+                sni_pair_window_ms: 5_000,
+                mask_duration_secs: 60,
+                ..Default::default()
+            });
+        let listen: SocketAddr = "127.0.0.1:19443".parse().unwrap();
+        let passthrough = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen,
+                mode: StreamMode::TlsPassthrough,
+                certificates: Vec::new(),
+                tls_alpn: Vec::new(),
+                routes: vec![StreamRouteConfig {
+                    sni: Some("matched.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:10009".to_owned()],
+                    ..Default::default()
+                }],
+                connect_timeout_secs: 2,
+                idle_timeout_secs: 5,
+                handshake_timeout_secs: 3,
+                max_handshake_bytes: 16384,
+                tls_internal: false,
+                tls_on_demand: false,
+                tls_acme: false,
+                dns_provider: None,
+                max_sessions: crate::config::DEFAULT_UDP_MAX_SESSIONS,
+            })
+            .unwrap(),
+        );
+        let ep = Arc::new(TlsEndpoint {
+            https: None,
+            passthrough: Some(passthrough),
+            terminate: None,
+            tcp: None,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let probe_ip: IpAddr = "198.51.100.88".parse().unwrap();
+
+        // 1) 0-byte clean EOF must NOT record a probe.
+        {
+            let (c, a) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (c, (mut s, _)) = (c.unwrap(), a.unwrap());
+            drop(c);
+            let disp = ep
+                .clone()
+                .inspect_with_detector(
+                    &mut s,
+                    probe_ip,
+                    Some(addr),
+                    &CancellationToken::new(),
+                    true,
+                    &detector,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(disp, TlsDispatch::Closed));
+            assert!(!detector.is_masked(probe_ip, "/"));
+        }
+
+        // 2) Matched SNI returns `TlsDispatch::Stream` WITHOUT pre-recording in `TlsEndpoint::inspect`
+        //    (avoiding double-recording with downstream `StreamProxy` / `Server`).
+        {
+            let (c, a) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut c, (mut s, _)) = (c.unwrap(), a.unwrap());
+            c.write_all(&build_tls_client_hello_record("matched.example.test"))
+                .await
+                .unwrap();
+            let disp = ep
+                .clone()
+                .inspect_with_detector(
+                    &mut s,
+                    "198.51.100.99".parse().unwrap(),
+                    Some(addr),
+                    &CancellationToken::new(),
+                    true,
+                    &detector,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(disp, TlsDispatch::Stream { .. }));
+            assert!(
+                !detector
+                    .render_prometheus_string()
+                    .contains("matched.example.test")
+            );
+        }
+
+        // 3) Unmatched SNI followed by SNI-less ClientHello on the shared port both hit
+        //    `TlsDispatch::Closed` and trigger `sni_nosni_pair` + IP masking in `ProbeDetector`!
+        let nosni_hello = {
+            let mut body = Vec::new();
+            body.extend_from_slice(&[3, 3]);
+            body.extend_from_slice(&[0u8; 32]);
+            body.push(0); // session_id len
+            body.extend_from_slice(&2u16.to_be_bytes());
+            body.extend_from_slice(&0x1301u16.to_be_bytes());
+            body.push(1);
+            body.push(0);
+            body.extend_from_slice(&0u16.to_be_bytes()); // extensions len = 0 (no SNI)
+            let mut hs = vec![1u8];
+            let blen = body.len() as u32;
+            hs.extend_from_slice(&blen.to_be_bytes()[1..]);
+            hs.extend_from_slice(&body);
+            let mut rec = vec![22u8, 3, 1];
+            rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            rec.extend_from_slice(&hs);
+            rec
+        };
+
+        {
+            let (c1, a1) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut c1, (mut s1, _)) = (c1.unwrap(), a1.unwrap());
+            c1.write_all(&build_tls_client_hello_record("unmatched.example.test"))
+                .await
+                .unwrap();
+            let d1 = ep
+                .clone()
+                .inspect_with_detector(
+                    &mut s1,
+                    probe_ip,
+                    Some(addr),
+                    &CancellationToken::new(),
+                    true,
+                    &detector,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(d1, TlsDispatch::Closed));
+
+            let (c2, a2) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut c2, (mut s2, _)) = (c2.unwrap(), a2.unwrap());
+            c2.write_all(&nosni_hello).await.unwrap();
+            let d2 = ep
+                .clone()
+                .inspect_with_detector(
+                    &mut s2,
+                    probe_ip,
+                    Some(addr),
+                    &CancellationToken::new(),
+                    true,
+                    &detector,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(d2, TlsDispatch::Closed));
+        }
+
+        assert!(
+            detector.is_masked(probe_ip, "/"),
+            "shared-port unmatched SNI + no-SNI pair must mask probing IP"
+        );
+        let prom = detector.render_prometheus_string();
+        assert!(
+            prom.contains("sni=\"unmatched.example.test\",pattern=\"sni_nosni_pair\"} 1"),
+            "expected sni_nosni_pair metric for unmatched shared-port SNI:\n{prom}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m32_m33_rc1_06_runtime_rejects_mismatched_l4_static_pem_and_preserves_local_pki_renewals()
+     {
+        let _cert_metrics_guard = CERT_METRICS_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-m32-m33-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let static_cert =
+            rcgen::generate_simple_self_signed(vec!["static.example.test".to_owned()]).unwrap();
+        let cert_path = dir.join("static.crt");
+        let key_path = dir.join("static.key");
+        std::fs::write(&cert_path, static_cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, static_cert.signing_key.serialize_pem()).unwrap();
+
+        let l4_port = free_port().await;
+        let http_port = free_port().await;
+        let https_port = free_port().await;
+
+        // 1) M-32: mixed `tls` + `tls internal` L4 stream port where static route
+        //    `uncovered.wrong.test` is NOT covered by `static.crt` (`static.example.test`)
+        //    MUST be rejected by `Runtime::apply` (matching `raddy validate`)!
+        let bad_mixed_cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    data_dir "{data_dir}"
+    http_addr 127.0.0.1:{http_port}
+    https_addr 127.0.0.1:{https_port}
+    metrics_addr off
+}}
+tls://uncovered.wrong.test:{l4_port} {{
+    bind 127.0.0.1
+    tls "{cert}" "{key}"
+    proxy 127.0.0.1:9
+}}
+tls://internal.example.test:{l4_port} {{
+    bind 127.0.0.1
+    tls internal
+    proxy 127.0.0.1:9
+}}
+"#,
+            data_dir = data_dir.display(),
+            cert = cert_path.display(),
+            key = key_path.display(),
+        ))
+        .unwrap();
+
+        let mut rt = Runtime::new();
+        assert!(
+            rt.apply(bad_mixed_cfg).await.is_err(),
+            "Runtime::apply must reject uncovered static route on mixed tls_internal L4 stream"
+        );
+
+        // 2) Valid mixed L4 stream (`static.example.test` + `internal.example.test`) + HTTPS site
+        //    (and Unix HTTPS site on Unix for RC1-06) succeeds and exports both L4 cert expiries!
+        #[cfg(unix)]
+        let unix_https_block = format!(
+            "\nhttps://unix-https.example.test {{\n    bind unix/{}\n    tls internal\n    respond \"unix-https\" 200\n}}\n",
+            dir.join("unix-https.sock").display()
+        );
+        #[cfg(not(unix))]
+        let unix_https_block = String::new();
+
+        let valid_cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    data_dir "{data_dir}"
+    http_addr 127.0.0.1:{http_port}
+    https_addr 127.0.0.1:{https_port}
+    metrics_addr off
+}}
+https://site.example.test:{https_port} {{
+    bind 127.0.0.1
+    tls internal
+    respond "https-ok" 200
+}}{unix_https_block}
+tls://static.example.test:{l4_port} {{
+    bind 127.0.0.1
+    tls "{cert}" "{key}"
+    proxy 127.0.0.1:9
+}}
+tls://internal.example.test:{l4_port} {{
+    bind 127.0.0.1
+    tls internal
+    proxy 127.0.0.1:9
+}}
+"#,
+            data_dir = data_dir.display(),
+            cert = cert_path.display(),
+            key = key_path.display(),
+        ))
+        .unwrap();
+
+        rt.apply(valid_cfg.clone()).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            let unix_group = rt.unix_listeners.values().next().expect("unix https group");
+            let ep = unix_group.endpoint_tx.borrow().clone();
+            assert!(
+                ep.server.handshake_log_strong_count() >= 2,
+                "RC1-06: Runtime::apply must start handshake_log summary task on Unix HTTPS endpoints"
+            );
+        }
+
+        let expiries = metrics::global().cert_expiries();
+        assert!(
+            expiries.iter().any(|(h, _)| h == "static.example.test"),
+            "mixed L4 stream must export static PEM cert expiry: {expiries:?}"
+        );
+        assert!(
+            expiries.iter().any(|(h, _)| h == "internal.example.test"),
+            "mixed L4 stream must export internal PKI cert expiry: {expiries:?}"
+        );
+
+        // 3) M-33: A rejected SIGUSR1 reload (failing AFTER `store.provision` due to occupied
+        //    `metrics_addr`) MUST NOT cancel `local_pki_renewals` (keeping both the LocalPki
+        //    background renewal task and L4 `on_renew` callback alive!).
+        let pki_before = rt.local_pki.clone().expect("local_pki active");
+        let pki_token_before = rt.local_pki_renewals.clone();
+        let acme_token_before = rt.renewals.clone();
+        assert!(!pki_token_before.is_cancelled());
+
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let mut rejected_reload = valid_cfg.clone();
+        rejected_reload.metrics_addr = Some(occupied_addr.into());
+        assert!(rt.apply(rejected_reload).await.is_err());
+
+        assert!(
+            acme_token_before.is_cancelled() && !rt.renewals.is_cancelled(),
+            "ACME renewals must pause during provision and restart on failed reload"
+        );
+        assert!(
+            !pki_token_before.is_cancelled()
+                && Arc::ptr_eq(&pki_before, rt.local_pki.as_ref().unwrap()),
+            "M-33: rejected SIGUSR1 reload must NOT cancel active LocalPki renewal loop or L4 on_renew callback token"
+        );
+
+        // A subsequent valid reload DOES rotate `local_pki_renewals` at commit time, and shutdown cancels the new one.
+        rt.apply(valid_cfg).await.unwrap();
+        assert!(
+            pki_token_before.is_cancelled(),
+            "committed reload must cancel previous generation's LocalPki renewal token"
+        );
+        let pki_token_committed = rt.local_pki_renewals.clone();
+        assert!(!pki_token_committed.is_cancelled());
+
+        rt.shutdown(Duration::from_millis(100)).await;
+        assert!(
+            pki_token_committed.is_cancelled(),
+            "shutdown must cancel active LocalPki renewal token"
+        );
+        drop(occupied);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
