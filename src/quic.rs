@@ -238,9 +238,11 @@ impl QuicCryptoReassembler {
                 break;
             }
 
-            // Long Header: Fixed Bit (0x40) must be 1 and at least 7 bytes
-            // (1 flags + 4 version + 1 dcid_len + 1 scid_len) must be present.
-            if slice.len() < 7 || (slice[0] & 0x40) == 0 {
+            // Long Header requires at least 7 bytes (1 flags + 4 version + 1 dcid_len + 1 scid_len).
+            // Per RFC 9287 §3 (`grease_quic_bit`), a client remembering `grease_quic_bit` from a
+            // prior session may clear the Fixed Bit (`0x40 == 0`) on coalesced `0-RTT` packets,
+            // whereas `Initial` and initial-flight `Handshake` packets require `(slice[0] & 0x40) != 0`.
+            if slice.len() < 7 {
                 self.failed = true;
                 return QuicInspectResult::NotQuicInitial;
             }
@@ -254,6 +256,14 @@ impl QuicCryptoReassembler {
                 }
             };
             let long_type = (slice[0] & 0x30) >> 4;
+            let is_zero_rtt = matches!(
+                (qv, long_type),
+                (QuicVersion::V1, 0x01) | (QuicVersion::V2, 0x02)
+            );
+            if !is_zero_rtt && (slice[0] & 0x40) == 0 {
+                self.failed = true;
+                return QuicInspectResult::NotQuicInitial;
+            }
 
             match (qv, long_type) {
                 // Initial (0b00 for QUIC v1, 0b01 for QUIC v2)
@@ -649,7 +659,7 @@ struct ParsedInitialHeader<'a> {
 }
 
 fn parse_zero_rtt_or_handshake_header(buf: &[u8]) -> Option<(&[u8], usize)> {
-    if buf.len() < 7 || (buf[0] & 0xc0) != 0xc0 {
+    if buf.len() < 7 || (buf[0] & 0x80) == 0 {
         return None;
     }
     let dcid_len = usize::from(buf[5]);
@@ -1466,12 +1476,57 @@ mod tests {
         );
 
         // 3. [Initial(DCID=A, part 1), 0-RTT(DCID=A, valid length), Initial(DCID=A, valid part 2)] -> Sni("...")!
-        let mut valid_interleaved = init_a_part1;
+        let mut valid_interleaved = init_a_part1.clone();
         valid_interleaved.extend_from_slice(&make_v1_zero_rtt(&dcid_a, 48));
         valid_interleaved.extend_from_slice(&init_a_part2);
         assert_eq!(
             inspect_initial(&valid_interleaved),
             QuicInspectResult::Sni("coalesced-valid.example.com".to_owned())
+        );
+
+        // 4. F3-01: RFC 9287 `grease_quic_bit` (`0x40 == 0`) on coalesced `0-RTT` packets
+        //    (`[Initial(0x40=1), 0-RTT(0x40=0)]` and `[Initial(part 1), 0-RTT(0x40=0), Initial(part 2)]`)
+        //    must be accepted for both QUIC v1 and QUIC v2, while `Handshake(0x40=0)` is rejected.
+        let mut greased_0rtt_v1 = make_v1_zero_rtt(&dcid_a, 48);
+        greased_0rtt_v1[0] &= !0x40; // Clear Fixed Bit (0xd3 -> 0x93)
+        assert_eq!(greased_0rtt_v1[0] & 0xc0, 0x80);
+
+        let mut valid_greased_interleaved = init_a_part1.clone();
+        valid_greased_interleaved.extend_from_slice(&greased_0rtt_v1);
+        valid_greased_interleaved.extend_from_slice(&init_a_part2);
+        assert_eq!(
+            inspect_initial(&valid_greased_interleaved),
+            QuicInspectResult::Sni("coalesced-valid.example.com".to_owned()),
+            "F3-01: coalesced QUIC v1 0-RTT with RFC 9287 grease_quic_bit (0x40=0) must succeed"
+        );
+
+        let v2_full_init =
+            encrypt_client_initial(QUIC_V2_VERSION, &dcid_a, 0, &make_crypto(0, &hello), 1200);
+        let mut greased_0rtt_v2 = vec![0xa3]; // Long Header (0x80) + Fixed=0 + QUIC v2 0-RTT (0b10 << 4)
+        greased_0rtt_v2.extend_from_slice(&QUIC_V2_VERSION.to_be_bytes());
+        greased_0rtt_v2.push(dcid_a.len() as u8);
+        greased_0rtt_v2.extend_from_slice(&dcid_a);
+        greased_0rtt_v2.push(0);
+        write_varint(32, &mut greased_0rtt_v2);
+        greased_0rtt_v2.resize(greased_0rtt_v2.len() + 32, 0xaa);
+        let mut v2_coalesced_greased = v2_full_init;
+        v2_coalesced_greased.extend_from_slice(&greased_0rtt_v2);
+        assert_eq!(
+            inspect_initial(&v2_coalesced_greased),
+            QuicInspectResult::Sni("coalesced-valid.example.com".to_owned()),
+            "F3-01: coalesced QUIC v2 0-RTT with RFC 9287 grease_quic_bit (0x40=0) must succeed"
+        );
+
+        // Handshake (QUIC v1 type 0b10 -> 0xe3, cleared Fixed Bit -> 0xa3) still requires 0x40 != 0.
+        let mut bad_greased_handshake = greased_0rtt_v1;
+        bad_greased_handshake[0] = 0xa3; // Long Header (0x80) + Fixed=0 + v1 Handshake (0b10 << 4)
+        let mut bad_hs_datagram = init_a_part1;
+        bad_hs_datagram.extend_from_slice(&bad_greased_handshake);
+        bad_hs_datagram.extend_from_slice(&init_a_part2);
+        assert_eq!(
+            inspect_initial(&bad_hs_datagram),
+            QuicInspectResult::NotQuicInitial,
+            "F3-01: Handshake packet with cleared Fixed Bit (0x40=0) must be rejected"
         );
     }
 }

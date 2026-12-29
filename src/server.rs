@@ -7510,11 +7510,7 @@ impl Server {
                     .await;
                     match found {
                         Ok(Some(to)) => {
-                            let to = if to.starts_with('/') {
-                                to
-                            } else {
-                                format!("/{to}")
-                            };
+                            let to = format!("/{}", to.trim_start_matches('/'));
                             if replace_uri(request.uri_mut(), &to).is_err() {
                                 return Err(RouteError::new(
                                     StatusCode::BAD_REQUEST,
@@ -21709,6 +21705,60 @@ http://app.example.com:8080, https://app.example.com:8443 {{
             std::str::from_utf8(&tf2_body).unwrap(),
             "/https/app.example.com/acme/GET/hello%20world.txt?q=9"
         );
+
+        // 4) F3-05: `try_files {path} {path}/index.html` on `GET /` and
+        //    `try_files /{header.X-Missing}/index.html` with empty leading placeholder must collapse
+        //    `//index.html` -> `/index.html` instead of failing `replace_uri` with `400 Bad Request`!
+        std::fs::write(dir.join("index.html"), b"ROOT_INDEX").unwrap();
+        let cfg_slash = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+}}
+http://app.example.com {{
+    root * {root}
+    route /missing-hdr {{
+        try_files /{{header.X-Missing}}/index.html =404
+        respond "{{http.request.uri}}" 200
+    }}
+    route {{
+        try_files {{path}}/index.html =404
+        respond "{{http.request.uri}}" 200
+    }}
+}}
+"#,
+            root = dir.display()
+        ))
+        .unwrap();
+        let srv_slash = Server::new(cfg_slash).unwrap();
+        for req_uri in ["/", "/?v=1", "/missing-hdr"] {
+            let resp = srv_slash
+                .handle(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(req_uri)
+                        .header(HOST, "app.example.com")
+                        .body(None)
+                        .unwrap(),
+                    Some(&peer),
+                    false,
+                    &conns,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "F3-05: try_files for {req_uri} must not return 400 Bad Request on //index.html"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let expected = if req_uri == "/?v=1" {
+                "/index.html?v=1"
+            } else {
+                "/index.html"
+            };
+            assert_eq!(std::str::from_utf8(&body).unwrap(), expected);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

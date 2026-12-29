@@ -453,8 +453,10 @@ const H2_PERMIT_MAX_CHUNK_BYTES: usize = 16_000;
 struct PermitBody {
     inner: Option<Body>,
     pending_chunk: Option<bytes::Bytes>,
+    pending_trailers: Option<Frame<bytes::Bytes>>,
     permit_ref: PermitBodyRef,
     emitted_bytes: usize,
+    inner_eof: bool,
     finished: bool,
 }
 
@@ -462,6 +464,7 @@ impl PermitBody {
     fn into_inner(mut self) -> Body {
         self.finished = true;
         let _ = self.pending_chunk.take();
+        let _ = self.pending_trailers.take();
         self.inner.take().unwrap_or_else(empty_body)
     }
 
@@ -503,66 +506,126 @@ impl hyper::body::Body for PermitBody {
         if this.finished {
             return Poll::Ready(None);
         }
-        if let Some(mut rem) = this.pending_chunk.take() {
-            let inner_done = this
-                .inner
-                .as_ref()
-                .is_none_or(hyper::body::Body::is_end_stream);
-            if rem.len() > H2_PERMIT_MAX_CHUNK_BYTES {
-                let head = rem.split_to(H2_PERMIT_MAX_CHUNK_BYTES);
-                this.pending_chunk = Some(rem);
-                return Poll::Ready(Some(Ok(Frame::data(head))));
-            }
-            if inner_done && this.emitted_bytes > H2_PERMIT_MAX_CHUNK_BYTES && rem.len() > 1 {
-                let head = rem.split_to(rem.len() - 1);
-                this.pending_chunk = Some(rem);
-                return Poll::Ready(Some(Ok(Frame::data(head))));
-            }
-            return Poll::Ready(Some(Ok(Frame::data(rem))));
-        }
-        let Some(inner) = this.inner.as_mut() else {
-            this.finished = true;
-            this.mark_body_finished();
-            return Poll::Ready(None);
-        };
-        match Pin::new(&mut *inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if frame.is_data() {
-                    let mut data = frame.into_data().unwrap_or_default();
-                    this.emitted_bytes = this.emitted_bytes.saturating_add(data.len());
-                    let inner_done = hyper::body::Body::is_end_stream(&*inner);
-                    if data.len() > H2_PERMIT_MAX_CHUNK_BYTES {
-                        let head = data.split_to(H2_PERMIT_MAX_CHUNK_BYTES);
-                        this.pending_chunk = Some(data);
+        loop {
+            if let Some(mut rem) = this.pending_chunk.take() {
+                let terminal_known = this.inner_eof || this.pending_trailers.is_some();
+                if rem.len() > H2_PERMIT_MAX_CHUNK_BYTES {
+                    if !terminal_known && rem.len() == H2_PERMIT_MAX_CHUNK_BYTES + 1 {
+                        let head = rem.split_to(H2_PERMIT_MAX_CHUNK_BYTES);
+                        this.pending_chunk = Some(rem);
                         return Poll::Ready(Some(Ok(Frame::data(head))));
                     }
-                    if inner_done
-                        && this.emitted_bytes > H2_PERMIT_MAX_CHUNK_BYTES
-                        && data.len() > 1
-                    {
-                        let head = data.split_to(data.len() - 1);
-                        this.pending_chunk = Some(data);
-                        return Poll::Ready(Some(Ok(Frame::data(head))));
+                    let head = rem.split_to(H2_PERMIT_MAX_CHUNK_BYTES);
+                    this.pending_chunk = Some(rem);
+                    return Poll::Ready(Some(Ok(Frame::data(head))));
+                }
+                if this.emitted_bytes > H2_PERMIT_MAX_CHUNK_BYTES && rem.len() > 1 {
+                    let head = rem.split_to(rem.len() - 1);
+                    this.pending_chunk = Some(rem);
+                    return Poll::Ready(Some(Ok(Frame::data(head))));
+                }
+                if terminal_known || this.emitted_bytes <= H2_PERMIT_MAX_CHUNK_BYTES {
+                    return Poll::Ready(Some(Ok(Frame::data(rem))));
+                }
+                // `rem.len() == 1`, `emitted_bytes > 16_000`, and `!terminal_known`:
+                // Peek `inner.poll_frame(cx)` before releasing the 1 held-back byte so
+                // `StreamBody` / HTTP/1.1 `chunked` / H2-with-trailers bodies in `65_536..=80_000`
+                // bytes force `PipeToSendStream` through `poll_capacity` before reaching `None`
+                // or `trailers`, while flushing immediately if `inner` returns `Poll::Pending`
+                // so live duplex streams never stall.
+                let Some(inner) = this.inner.as_mut() else {
+                    this.inner_eof = true;
+                    return Poll::Ready(Some(Ok(Frame::data(rem))));
+                };
+                match Pin::new(&mut *inner).poll_frame(cx) {
+                    Poll::Pending => {
+                        return Poll::Ready(Some(Ok(Frame::data(rem))));
                     }
-                    return Poll::Ready(Some(Ok(Frame::data(data))));
+                    Poll::Ready(None) => {
+                        this.inner_eof = true;
+                        return Poll::Ready(Some(Ok(Frame::data(rem))));
+                    }
+                    Poll::Ready(Some(Err(err))) => {
+                        this.finished = true;
+                        this.mark_discard();
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                    Poll::Ready(Some(Ok(next_frame))) => {
+                        if next_frame.is_trailers() {
+                            this.pending_trailers = Some(next_frame);
+                            return Poll::Ready(Some(Ok(Frame::data(rem))));
+                        }
+                        if next_frame.is_data() {
+                            let next_data = next_frame.into_data().unwrap_or_default();
+                            if hyper::body::Body::is_end_stream(&*inner) {
+                                this.inner_eof = true;
+                            }
+                            if next_data.is_empty() {
+                                this.pending_chunk = Some(rem);
+                                continue;
+                            }
+                            this.emitted_bytes = this.emitted_bytes.saturating_add(next_data.len());
+                            this.pending_chunk = Some(next_data);
+                            return Poll::Ready(Some(Ok(Frame::data(rem))));
+                        }
+                        this.pending_chunk = Some(rem);
+                        continue;
+                    }
                 }
-                if frame.is_trailers() {
-                    this.finished = true;
-                    this.mark_body_finished();
-                }
-                Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(err))) => {
-                this.finished = true;
-                this.mark_discard();
-                Poll::Ready(Some(Err(err)))
-            }
-            Poll::Ready(None) => {
+
+            if let Some(trailers) = this.pending_trailers.take() {
                 this.finished = true;
                 this.mark_body_finished();
-                Poll::Ready(None)
+                return Poll::Ready(Some(Ok(trailers)));
             }
-            Poll::Pending => Poll::Pending,
+            if this.inner_eof {
+                this.finished = true;
+                this.mark_body_finished();
+                return Poll::Ready(None);
+            }
+            let Some(inner) = this.inner.as_mut() else {
+                this.finished = true;
+                this.mark_body_finished();
+                return Poll::Ready(None);
+            };
+            match Pin::new(&mut *inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if frame.is_data() {
+                        let data = frame.into_data().unwrap_or_default();
+                        this.emitted_bytes = this.emitted_bytes.saturating_add(data.len());
+                        if hyper::body::Body::is_end_stream(&*inner) {
+                            this.inner_eof = true;
+                        }
+                        if data.is_empty() {
+                            if this.inner_eof {
+                                this.finished = true;
+                                this.mark_body_finished();
+                                return Poll::Ready(None);
+                            }
+                            continue;
+                        }
+                        this.pending_chunk = Some(data);
+                        continue;
+                    }
+                    if frame.is_trailers() {
+                        this.finished = true;
+                        this.mark_body_finished();
+                    }
+                    return Poll::Ready(Some(Ok(frame)));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.finished = true;
+                    this.mark_discard();
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(None) => {
+                    this.finished = true;
+                    this.mark_body_finished();
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 
@@ -1286,8 +1349,10 @@ fn wrap_request(request: Request<Body>, permit: &Arc<H2StreamPermit>) -> Request
         PermitBody {
             inner: Some(body),
             pending_chunk: None,
+            pending_trailers: None,
             permit_ref,
             emitted_bytes: 0,
+            inner_eof: initial_empty,
             finished: initial_empty,
         },
     )
@@ -4443,5 +4508,138 @@ mod tests {
             assert_eq!(accepts.load(Ordering::Relaxed), 4);
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn f3_04_exclusive_65536_byte_stream_body_and_trailered_body_discard_on_early_413() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                    builder
+                        .initial_stream_window_size(65_535)
+                        .initial_connection_window_size(65_535);
+                    let _ = builder
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(|req: Request<Incoming>| async move {
+                                if req.uri().path() == "/reject-early" {
+                                    let mut resp =
+                                        Response::new(Full::new(Bytes::from_static(b"too big")));
+                                    *resp.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                let collected = req.into_body().collect().await.unwrap();
+                                let has_tr =
+                                    collected.trailers().and_then(|t| t.get("x-end")).is_some();
+                                let len = collected.to_bytes().len();
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                                    "{len}:{has_tr}"
+                                )))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let pool = Pool::with_max_streams_per_conn(1);
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        let make_stream_body = |with_trailers: bool| -> Body {
+            let mut frames: Vec<Result<Frame<Bytes>, BoxError>> = vec![
+                Ok(Frame::data(Bytes::from(vec![b'a'; 16_384]))),
+                Ok(Frame::data(Bytes::from(vec![b'b'; 16_384]))),
+                Ok(Frame::data(Bytes::from(vec![b'c'; 16_384]))),
+                Ok(Frame::data(Bytes::from(vec![b'd'; 16_384]))),
+            ];
+            if with_trailers {
+                let mut tr = http::HeaderMap::new();
+                tr.insert("x-end", http::HeaderValue::from_static("1"));
+                frames.push(Ok(Frame::trailers(tr)));
+            }
+            let stream = futures_util::stream::iter(frames);
+            let sb = http_body_util::StreamBody::new(stream);
+            assert!(
+                !hyper::body::Body::is_end_stream(&sb),
+                "StreamBody must report is_end_stream() == false"
+            );
+            Body::Boxed(http_body_util::BodyExt::boxed(sb))
+        };
+
+        // 1) 65,536-byte StreamBody (`is_end_stream() == false`) early 413 -> discarded!
+        let req1 = Request::post(format!("http://{addr}/reject-early"))
+            .version(Version::HTTP_2)
+            .body(make_stream_body(false))
+            .unwrap();
+        let (r1, p1) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req1,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let _ = r1.into_body().collect().await.unwrap();
+        drop(p1);
+        assert_eq!(
+            pool.exclusive_idle_len(),
+            0,
+            "F3-04: wedged 65,536-byte StreamBody connection must be discarded"
+        );
+
+        // 2) 65,536-byte StreamBody + HTTP trailers early 413 -> discarded!
+        let req2 = Request::post(format!("http://{addr}/reject-early"))
+            .version(Version::HTTP_2)
+            .body(make_stream_body(true))
+            .unwrap();
+        let (r2, p2) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req2,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let _ = r2.into_body().collect().await.unwrap();
+        drop(p2);
+        assert_eq!(
+            pool.exclusive_idle_len(),
+            0,
+            "F3-04: wedged 65,536-byte trailered StreamBody connection must be discarded"
+        );
+
+        // 3) Drained 65,536-byte StreamBody + HTTP trailers `/drain` -> completes and returns to ExclusiveIdle!
+        let req3 = Request::post(format!("http://{addr}/drain"))
+            .version(Version::HTTP_2)
+            .body(make_stream_body(true))
+            .unwrap();
+        let (r3, p3) = tokio::time::timeout(
+            Duration::from_secs(3),
+            pool.request(
+                H2cTarget::Tcp(&connector, &target),
+                req3,
+                H2Config::default(),
+            ),
+        )
+        .await
+        .expect("drained 65,536-byte trailered StreamBody must succeed")
+        .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let b3 = r3.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&b3[..], b"65536:true");
+        drop(p3);
+        assert_eq!(pool.exclusive_idle_len(), 1);
+
+        server.abort();
     }
 }

@@ -148,6 +148,7 @@ impl TlsEndpoint {
         sni: Option<&str>,
         prefix: &[u8],
         force_malformed: bool,
+        allow_truncated_hello: bool,
     ) {
         if !detector.is_enabled() {
             return;
@@ -158,10 +159,15 @@ impl TlsEndpoint {
             }
             return;
         }
+        let is_valid_truncated_hello = allow_truncated_hello
+            && prefix[0] == 0x16
+            && prefix.len() >= 43
+            && crate::blocking_telemetry::client_hello_needed_bytes(prefix).is_some();
         let (raw_alpns, alpn_malformed) =
             crate::blocking_telemetry::extract_alpn_raw_from_client_hello(prefix);
-        let malformed =
-            force_malformed || (prefix[0] == 0x16 && prefix.len() < 43) || alpn_malformed;
+        let malformed = force_malformed
+            || (prefix[0] == 0x16 && prefix.len() < 43)
+            || (!is_valid_truncated_hello && alpn_malformed);
         let alpn_slices: Vec<&[u8]> = raw_alpns.iter().map(Vec::as_slice).collect();
         detector.record_tls_hello(client_ip, local_sock, sni, &alpn_slices, malformed);
     }
@@ -303,7 +309,7 @@ impl TlsEndpoint {
                 }
                 let local_sock = resolve_local_sock(socket);
                 Self::record_unmatched_tls_probe(
-                    detector, client_ip, local_sock, None, &prefix, true,
+                    detector, client_ip, local_sock, None, &prefix, true, false,
                 );
                 return Ok(TlsDispatch::Closed);
             }
@@ -331,6 +337,7 @@ impl TlsEndpoint {
                         parsed_sni.as_deref(),
                         &prefix,
                         false,
+                        true,
                     );
                 }
                 return Err(error).context("timed out reading TLS ClientHello");
@@ -343,6 +350,7 @@ impl TlsEndpoint {
                         .map(|a| SocketAddr::new(client_ip, a.port()));
                     proxy.record_peek_failure(peer_addr, Some(client_ip), None, &prefix, &error);
                 } else if !prefix.is_empty() {
+                    let is_transport_io = error.downcast_ref::<std::io::Error>().is_some();
                     let local_sock = resolve_local_sock(socket);
                     let parsed_sni =
                         crate::blocking_telemetry::extract_sni_from_client_hello(&prefix);
@@ -352,7 +360,8 @@ impl TlsEndpoint {
                         local_sock,
                         parsed_sni.as_deref(),
                         &prefix,
-                        true,
+                        !is_transport_io,
+                        is_transport_io,
                     );
                 }
                 return Err(error);
@@ -432,6 +441,7 @@ impl TlsEndpoint {
                     local_sock,
                     sni.as_deref(),
                     &prefix,
+                    false,
                     false,
                 );
                 Ok(TlsDispatch::Closed)
@@ -8346,5 +8356,94 @@ tls://internal.example.test:{l4_port} {{
         );
         drop(occupied);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f3_03_shared_tls_port_truncated_client_hello_timeout_and_eof_do_not_mask_client_ip() {
+        let detector = Arc::new(crate::probe_detector::ProbeDetector::new(
+            crate::probe_detector::ProbeDetectorConfig {
+                enabled: true,
+                mask_duration_secs: 60,
+                ..Default::default()
+            },
+        ));
+        let listen: SocketAddr = "127.0.0.1:29443".parse().unwrap();
+        let passthrough = Arc::new(
+            StreamProxy::try_new(StreamConfig {
+                listen,
+                mode: StreamMode::TlsPassthrough,
+                routes: vec![StreamRouteConfig {
+                    sni: Some("pq.example.test".to_owned()),
+                    upstreams: vec!["127.0.0.1:10019".to_owned()],
+                    ..Default::default()
+                }],
+                handshake_timeout_secs: 1,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let ep = Arc::new(TlsEndpoint {
+            https: None,
+            passthrough: Some(passthrough),
+            terminate: None,
+            tcp: None,
+        });
+
+        // Build segment #1 (120 bytes >= 43) of a syntactically valid 1200-byte PQ ClientHello:
+        // record header (0x16, TLS 1.0, len=1204) + Handshake ClientHello (0x01, len=1200) + version + random + sid=0 + ciphers + comp + partial ext
+        let mut partial_pq_hello = vec![
+            0x16, 0x03, 0x01, 0x04, 0xb4, // TLS record len = 1204
+            0x01, 0x00, 0x04, 0xb0, // ClientHello len = 1200
+            0x03, 0x03, // TLS 1.2 legacy_version
+        ];
+        partial_pq_hello.extend_from_slice(&[0x42; 32]); // random
+        partial_pq_hello.push(0x00); // session_id len = 0
+        partial_pq_hello.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // 1 cipher suite
+        partial_pq_hello.extend_from_slice(&[0x01, 0x00]); // compression
+        partial_pq_hello.extend_from_slice(&[0x04, 0x87]); // extensions total len = 1159
+        // Add a complete standard ALPN ("h2") followed by a truncated PQ key_share extension header
+        partial_pq_hello.extend_from_slice(&[0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, b'h', b'2']);
+        partial_pq_hello.extend_from_slice(&[0x00, 0x33, 0x04, 0x7a]); // key_share len = 1146 (truncated!)
+        partial_pq_hello.resize(140, 0xaa);
+        assert!(crate::blocking_telemetry::client_hello_needed_bytes(&partial_pq_hello).is_some());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_ip: IpAddr = "198.51.100.91".parse().unwrap();
+        let drain = CancellationToken::new();
+
+        // 4 mid-flight TCP EOFs + 2 handshake timeouts on truncated >= 43-byte ClientHello -> NEVER masked!
+        for i in 0..6 {
+            let ep_c = Arc::clone(&ep);
+            let det_c = Arc::clone(&detector);
+            let drain_c = drain.clone();
+            let mut cli = TcpStream::connect(addr).await.unwrap();
+            let (mut srv_sock, _) = listener.accept().await.unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = ep_c
+                    .inspect_with_detector(
+                        &mut srv_sock,
+                        client_ip,
+                        Some(listen),
+                        &drain_c,
+                        false,
+                        &det_c,
+                    )
+                    .await;
+            });
+            cli.write_all(&partial_pq_hello).await.unwrap();
+            if i < 4 {
+                drop(cli); // Immediate UnexpectedEof after segment #1
+            } else {
+                // Hold open past 1s handshake_timeout_secs to trigger timeout branch
+                tokio::time::sleep(Duration::from_millis(1150)).await;
+                drop(cli);
+            }
+            srv.await.unwrap();
+        }
+        assert!(
+            !detector.is_masked(client_ip, "/"),
+            "F3-03: truncated >= 43-byte PQ ClientHello EOF/timeout on shared TLS port must not mask client IP"
+        );
     }
 }

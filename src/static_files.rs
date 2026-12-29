@@ -1812,11 +1812,15 @@ impl FileLookup {
 
     pub(crate) fn candidates(&self, path: &str, strict: bool) -> Vec<(String, Metadata)> {
         if !path.contains(['*', '?', '[', '\\']) {
+            let normalized = if path.starts_with("//") {
+                format!("/{}", path.trim_start_matches('/'))
+            } else {
+                path.to_owned()
+            };
             return self
-                .metadata(path, strict)
-                .into_iter()
-                .map(|metadata| (path.to_owned(), metadata))
-                .collect();
+                .metadata(&normalized, strict)
+                .map(|metadata| vec![(normalized, metadata)])
+                .unwrap_or_default();
         }
         let mut paths = Vec::new();
         let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
@@ -1939,6 +1943,128 @@ enum LookupPattern {
     Glob(glob::Pattern),
 }
 
+#[derive(Clone, Copy)]
+struct ClassAtom {
+    ch: char,
+    from_raw_glob: bool,
+}
+
+fn emit_glob_char_class(out: &mut String, negated: bool, atoms: &[ClassAtom]) -> Option<()> {
+    if atoms.is_empty() {
+        return None;
+    }
+    let mut has_rbracket = false;
+    let mut has_hyphen_single = false;
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut singles: Vec<char> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < atoms.len() {
+        let lo = atoms[idx];
+        if idx + 2 < atoms.len() && atoms[idx + 1].from_raw_glob && atoms[idx + 1].ch == '-' {
+            let hi = atoms[idx + 2];
+            ranges.push((lo.ch, hi.ch));
+            idx += 3;
+            continue;
+        }
+        match lo.ch {
+            ']' => has_rbracket = true,
+            '-' => has_hyphen_single = true,
+            ch => {
+                if !singles.contains(&ch) {
+                    singles.push(ch);
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    // If a positive class contains only `!` (e.g. `[%21]`) with no other characters or ranges,
+    // emit literal `!` directly because `glob::Pattern` treats `chars[1] == '!'` inside `[...]` as negation.
+    if !negated
+        && !has_rbracket
+        && !has_hyphen_single
+        && ranges.is_empty()
+        && singles.as_slice() == ['!']
+    {
+        out.push('!');
+        return Some(());
+    }
+
+    out.push('[');
+    if negated {
+        out.push('!');
+    }
+    if has_rbracket {
+        // `glob::Pattern` treats `]` immediately after `[` or `[!` as a literal `]` member.
+        out.push(']');
+    } else if !negated {
+        // Ensure the first character after `[` in a positive class is never `!` (negation) or `-`.
+        let first_would_be_bang = singles
+            .first()
+            .copied()
+            .or_else(|| ranges.first().map(|(lo, _)| *lo))
+            == Some('!');
+        if first_would_be_bang {
+            if let Some(pos) = singles.iter().position(|&c| c != '!') {
+                singles.swap(0, pos);
+            } else if let Some(&(_, hi)) = ranges.iter().find(|&&(_, hi)| hi != '!') {
+                out.push(hi);
+                out.push('-');
+                out.push(hi);
+            }
+        }
+    }
+
+    for &(lo, hi) in &ranges {
+        if lo == ']' || hi == ']' {
+            // `]` cannot appear mid-class in `glob::Pattern`; expand small ASCII range or reject if invalid.
+            if lo > hi || (hi as u32).saturating_sub(lo as u32) > 256 {
+                return None;
+            }
+            for code in (lo as u32)..=(hi as u32) {
+                if let Some(c) = char::from_u32(code) {
+                    match c {
+                        ']' => {
+                            if !has_rbracket {
+                                // Restarting isn't needed if we just disallow unescaped `]` as range endpoint,
+                                // which was already closed earlier if unencoded; `%5D` as range endpoint is rare.
+                                has_rbracket = true;
+                            }
+                        }
+                        '-' => has_hyphen_single = true,
+                        other => {
+                            if !singles.contains(&other) {
+                                singles.push(other);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            out.push(lo);
+            out.push('-');
+            out.push(hi);
+        }
+    }
+    let _ = has_rbracket;
+
+    for ch in singles {
+        // Emit each single character as a 3-char `c-c` range so `glob::Pattern`'s
+        // `parse_char_specifiers` consumes `i += 3` and never merges it with a trailing `-`.
+        out.push(ch);
+        out.push('-');
+        out.push(ch);
+    }
+    if has_hyphen_single {
+        // At the final position before closing `]`, `i + 3 <= s.len()` is false in `glob::Pattern`,
+        // so `-` is parsed unambiguously as `SingleChar('-')`.
+        out.push('-');
+    }
+    out.push(']');
+    Some(())
+}
+
 fn lookup_pattern(segment: &str) -> Option<LookupPattern> {
     let decoded = percent_encoding::percent_decode_str(segment)
         .decode_utf8()
@@ -1949,10 +2075,12 @@ fn lookup_pattern(segment: &str) -> Option<LookupPattern> {
     if !segment.contains(['*', '?', '[', '\\']) {
         return Some(LookupPattern::Exact(decoded.into_owned()));
     }
-    let mut translated = String::with_capacity(segment.len() + 8);
+    let mut translated = String::with_capacity(segment.len() + 16);
     let bytes = segment.as_bytes();
     let mut i = 0usize;
     let mut in_class = false;
+    let mut class_negated = false;
+    let mut class_atoms: Vec<ClassAtom> = Vec::new();
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let mut end = i;
@@ -1963,14 +2091,26 @@ fn lookup_pattern(segment: &str) -> Option<LookupPattern> {
                 end += 3;
             }
             if end == i {
-                translated.push('%');
+                if in_class {
+                    class_atoms.push(ClassAtom {
+                        ch: '%',
+                        from_raw_glob: false,
+                    });
+                } else {
+                    translated.push('%');
+                }
                 i += 1;
             } else {
                 let literal = percent_encoding::percent_decode_str(&segment[i..end])
                     .decode_utf8()
                     .ok()?;
                 if in_class {
-                    translated.push_str(&literal);
+                    for ch in literal.chars() {
+                        class_atoms.push(ClassAtom {
+                            ch,
+                            from_raw_glob: false,
+                        });
+                    }
                 } else {
                     translated.push_str(&glob::Pattern::escape(&literal));
                 }
@@ -1981,28 +2121,40 @@ fn lookup_pattern(segment: &str) -> Option<LookupPattern> {
         let ch = segment[i..].chars().next()?;
         i += ch.len_utf8();
         match ch {
-            '\\' if !in_class => {
+            '\\' => {
                 let escaped = segment[i..].chars().next()?;
                 i += escaped.len_utf8();
-                translated.push_str(&glob::Pattern::escape(&escaped.to_string()));
+                if in_class {
+                    class_atoms.push(ClassAtom {
+                        ch: escaped,
+                        from_raw_glob: false,
+                    });
+                } else {
+                    translated.push_str(&glob::Pattern::escape(&escaped.to_string()));
+                }
             }
             '[' if !in_class => {
-                translated.push('[');
                 in_class = true;
+                class_negated = false;
+                class_atoms.clear();
                 if let Some(next) = segment[i..].chars().next()
                     && matches!(next, '^' | '!')
                 {
                     i += next.len_utf8();
-                    translated.push('!');
+                    class_negated = true;
                 }
                 if let Some(']') = segment[i..].chars().next() {
                     i += 1;
-                    translated.push(']');
+                    class_atoms.push(ClassAtom {
+                        ch: ']',
+                        from_raw_glob: true,
+                    });
                 }
             }
             ']' if in_class => {
                 in_class = false;
-                translated.push(']');
+                emit_glob_char_class(&mut translated, class_negated, &class_atoms)?;
+                class_atoms.clear();
             }
             '*' if !in_class => {
                 while bytes.get(i) == Some(&b'*') {
@@ -2010,10 +2162,16 @@ fn lookup_pattern(segment: &str) -> Option<LookupPattern> {
                 }
                 translated.push('*');
             }
-            _ => translated.push(ch),
+            other if in_class => {
+                class_atoms.push(ClassAtom {
+                    ch: other,
+                    from_raw_glob: true,
+                });
+            }
+            other => translated.push(other),
         }
     }
-    if matches!(translated.as_str(), "." | "..") {
+    if in_class || matches!(translated.as_str(), "." | "..") {
         return None;
     }
     glob::Pattern::new(&translated)
@@ -3340,6 +3498,66 @@ mod tests {
 
         // Incomplete trailing backslash must fail cleanly without matching anything.
         assert!(lookup.candidates(r"/files/trailing\", true).is_empty());
+
+        // 3) F3-05: Percent-encoded `%5D` (`]`), `%21` (`!`), `%5E` (`^`), and `%2D` (`-`) inside `[...]`
+        //    must act purely as literal class members without prematurely closing `[...]`, negating the
+        //    class, or forming unintended `a-z` ranges! Also `//pages/about.html` normalizes to `/pages/about.html`.
+        std::fs::write(root.join("files/tag-].txt"), b"RBRACKET").unwrap();
+        std::fs::write(root.join("files/tag-!.txt"), b"BANG").unwrap();
+        std::fs::write(root.join("files/tag-^.txt"), b"CARET").unwrap();
+        std::fs::write(root.join("files/tag--.txt"), b"HYPHEN").unwrap();
+        std::fs::write(root.join("files/tag-m.txt"), b"MIDDLE").unwrap();
+
+        let rbracket_hit: Vec<String> = lookup
+            .candidates("/files/tag-[a%5Db].txt", true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            rbracket_hit,
+            vec!["/files/tag-].txt".to_owned()],
+            "F3-05: %5D inside [...] must match literal ']' without closing class early"
+        );
+
+        let bang_hit: Vec<String> = lookup
+            .candidates("/files/tag-[%21].txt", true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            bang_hit,
+            vec!["/files/tag-!.txt".to_owned()],
+            "F3-05: %21 inside [...] must match literal '!' without negating class"
+        );
+
+        let caret_lit_hit: Vec<String> = lookup
+            .candidates("/files/tag-[%5Ea].txt", true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            caret_lit_hit,
+            vec!["/files/tag-^.txt".to_owned()],
+            "F3-05: %5E inside [...] must match literal '^' without negating class"
+        );
+
+        let hyphen_lit_hit: Vec<String> = lookup
+            .candidates("/files/tag-[a%2Dz].txt", true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            hyphen_lit_hit,
+            vec!["/files/tag--.txt".to_owned()],
+            "F3-05: %2D inside [a%2Dz] must match literal '-', NOT range a..=z ('tag-m.txt')"
+        );
+
+        let double_slash: Vec<String> = lookup
+            .candidates("//pages/about.html", true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(double_slash, vec!["/pages/about.html".to_owned()]);
 
         std::fs::remove_dir_all(&base).unwrap();
     }

@@ -399,6 +399,12 @@ impl SiteCertificates {
 
 type DnsChallengeKey = (u8, String, String, String);
 
+#[derive(Default)]
+struct DnsChallengeSlot {
+    count: std::sync::atomic::AtomicUsize,
+    op_lock: tokio::sync::Mutex<()>,
+}
+
 pub struct CertificateStore {
     certificates: Vec<RwLock<Option<SiteCertificates>>>,
     stream_certificates: HashMap<String, RwLock<Option<Arc<CertifiedKey>>>>,
@@ -412,8 +418,7 @@ pub struct CertificateStore {
     injected_hostup: bool,
     account: OnceCell<Account>,
     http_challenges: Arc<HttpChallenges>,
-    active_dns_challenges:
-        std::sync::Mutex<HashMap<DnsChallengeKey, Arc<tokio::sync::Mutex<usize>>>>,
+    active_dns_challenges: std::sync::Mutex<HashMap<DnsChallengeKey, Arc<DnsChallengeSlot>>>,
     resolvers: OnceCell<DnsResolvers>,
 }
 
@@ -1737,13 +1742,13 @@ impl CertificateStore {
         )
     }
 
-    fn dns_challenge_slot(&self, key: &DnsChallengeKey) -> Arc<tokio::sync::Mutex<usize>> {
+    fn dns_challenge_slot(&self, key: &DnsChallengeKey) -> Arc<DnsChallengeSlot> {
         let mut map = self
             .active_dns_challenges
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         map.entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0)))
+            .or_insert_with(|| Arc::new(DnsChallengeSlot::default()))
             .clone()
     }
 
@@ -1755,9 +1760,9 @@ impl CertificateStore {
     ) -> Result<()> {
         let key = Self::dns_challenge_key(pending);
         let entry = self.dns_challenge_slot(&key);
-        let mut count = entry.lock().await;
+        let _op = entry.op_lock.lock().await;
         let path = self.remember_challenge(pending).await?;
-        if *count == 0 {
+        if entry.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
             dns_client
                 .ensure_txt_record(
                     &pending.zone,
@@ -1767,47 +1772,82 @@ impl CertificateStore {
                 )
                 .await?;
         }
-        *count += 1;
+        entry
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         cleanup.push((path, pending.clone()));
         Ok(())
     }
 
-    async fn release_dns_challenge_ref(&self, path: &Path, pending: PendingChallenge) {
+    async fn release_dns_challenge_ref(
+        &self,
+        path: &Path,
+        pending: PendingChallenge,
+        deadline: Option<tokio::time::Instant>,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+
         let key = Self::dns_challenge_key(&pending);
-        let entry = {
-            let mut map = self
-                .active_dns_challenges
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            map.entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0)))
-                .clone()
-        };
-        let mut count = entry.lock().await;
-        if *count > 0 {
-            *count -= 1;
-            if *count > 0 {
-                return;
+        let entry = self.dns_challenge_slot(&key);
+        // F3-06: Always decrement the active refcount synchronously before any lock/network await
+        // or grace-deadline check so `DNS_CLEANUP_GRACE` timeouts never leak `count >= 1`.
+        let mut cur = entry.count.load(Ordering::Acquire);
+        let prev = loop {
+            if cur == 0 {
+                break None;
             }
+            match entry.count.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(old) => break Some(old),
+                Err(actual) => cur = actual,
+            }
+        };
+        if matches!(prev, Some(c) if c > 1) {
+            return false;
         }
-        // Hold `count` (`tokio::sync::MutexGuard`) across the entire network `DELETE` + journal
+        // Hold `_op` (`tokio::sync::MutexGuard`) across the entire network `DELETE` + journal
         // removal so a concurrent `present_dns_challenge` for the exact same key waits until
         // `DELETE` completes and then re-creates the TXT record cleanly (M-34).
-        match self.dns_client_if_available(pending.provider).await {
-            Ok(Some(client)) => {
-                if let Err(error) = remove_challenge(&client, path, pending).await {
+        let _op = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, entry.op_lock.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => return true,
+            },
+            None => entry.op_lock.lock().await,
+        };
+        if entry.count.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        let mut timed_out = false;
+        let remove_fut = async {
+            match self.dns_client_if_available(pending.provider).await {
+                Ok(Some(client)) => {
+                    if let Err(error) = remove_challenge(&client, path, pending).await {
+                        warn!(%error, "ACME DNS cleanup deferred");
+                    }
+                }
+                Ok(None) => {
+                    warn!(
+                        provider = ?pending.provider,
+                        "ACME DNS cleanup deferred: provider credentials unavailable"
+                    );
+                }
+                Err(error) => {
                     warn!(%error, "ACME DNS cleanup deferred");
                 }
             }
-            Ok(None) => {
-                warn!(
-                    provider = ?pending.provider,
-                    "ACME DNS cleanup deferred: provider credentials unavailable"
-                );
+        };
+        match deadline {
+            Some(dl) => {
+                if tokio::time::timeout_at(dl, remove_fut).await.is_err() {
+                    timed_out = true;
+                }
             }
-            Err(error) => {
-                warn!(%error, "ACME DNS cleanup deferred");
-            }
+            None => remove_fut.await,
         }
         let mut map = self
             .active_dns_challenges
@@ -1815,27 +1855,34 @@ impl CertificateStore {
             .unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = map.get(&key)
             && Arc::ptr_eq(existing, &entry)
-            && *count == 0
+            && entry.count.load(Ordering::Acquire) == 0
             && Arc::strong_count(&entry) == 2
         {
             map.remove(&key);
         }
+        timed_out
     }
 
     async fn cleanup_dns_challenges(&self, cleanup: Vec<(PathBuf, PendingChallenge)>) {
         if cleanup.is_empty() {
             return;
         }
-        let cleanup_all = stream::iter(cleanup).for_each_concurrent(
-            CONCURRENT_CLEANUPS,
-            |(path, pending)| async move {
-                self.release_dns_challenge_ref(&path, pending).await;
-            },
-        );
-        if tokio::time::timeout(DNS_CLEANUP_GRACE, cleanup_all)
-            .await
-            .is_err()
-        {
+        let deadline = tokio::time::Instant::now() + DNS_CLEANUP_GRACE;
+        let any_timed_out = std::sync::atomic::AtomicBool::new(false);
+        stream::iter(cleanup)
+            .for_each_concurrent(CONCURRENT_CLEANUPS, |(path, pending)| {
+                let any_timed_out = &any_timed_out;
+                async move {
+                    if self
+                        .release_dns_challenge_ref(&path, pending, Some(deadline))
+                        .await
+                    {
+                        any_timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            })
+            .await;
+        if any_timed_out.load(std::sync::atomic::Ordering::Relaxed) {
             warn!("ACME DNS cleanup timed out during grace window; deferred to journal");
         }
     }
@@ -2028,6 +2075,33 @@ impl CertificateStore {
                         let result = async {
                             let pending: PendingChallenge =
                                 serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+                            let key = Self::dns_challenge_key(&pending);
+                            let slot = {
+                                let map = self
+                                    .active_dns_challenges
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                map.get(&key).cloned()
+                            };
+                            if let Some(entry) = slot {
+                                if entry.count.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                                    return Ok(());
+                                }
+                                let _op = entry.op_lock.lock().await;
+                                if entry.count.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                                    return Ok(());
+                                }
+                                let client = match pending.provider {
+                                    DnsChallengeProvider::Cloudflare => {
+                                        cf.map(Dns01Client::Cloudflare)
+                                    }
+                                    DnsChallengeProvider::Hostup => hu.map(Dns01Client::Hostup),
+                                };
+                                let Some(client) = client else {
+                                    return Ok(());
+                                };
+                                return remove_challenge(&client, &path, pending).await;
+                            }
                             let client = match pending.provider {
                                 DnsChallengeProvider::Cloudflare => {
                                     cf.map(Dns01Client::Cloudflare)
@@ -5684,6 +5758,130 @@ mod tests {
                 .is_err()
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn f3_06_dns_cleanup_timeout_still_decrements_refcount_and_retry_cleanup_skips_active_refs()
+     {
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let deletes_srv = deletes.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deletes_conn = deletes_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let deletes_req = deletes_conn.clone();
+                        async move {
+                            let method = req.method().clone();
+                            let path = req.uri().path().to_owned();
+                            let body = match (method.as_str(), path.as_str()) {
+                                ("GET", "/zones") => {
+                                    r#"{"success":true,"errors":[],"result":[{"id":"z1","name":"example.test"}]}"#
+                                }
+                                ("GET", "/zones/z1/dns_records") => {
+                                    r#"{"success":true,"errors":[],"result":[{"id":"r1","type":"TXT","name":"_acme-challenge.f306.example.test","content":"tok-f306"}]}"#
+                                }
+                                ("POST", "/zones/z1/dns_records") => {
+                                    r#"{"success":true,"errors":[],"result":{"id":"r1","type":"TXT","name":"_acme-challenge.f306.example.test","content":"tok-f306"}}"#
+                                }
+                                ("DELETE", "/zones/z1/dns_records/r1") => {
+                                    deletes_req.fetch_add(1, Ordering::Relaxed);
+                                    r#"{"success":true,"errors":[],"result":{"id":"r1"}}"#
+                                }
+                                _ => r#"{"success":true,"errors":[],"result":[]}"#,
+                            };
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                bytes::Bytes::from(body),
+                            )))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(sock), svc)
+                        .await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "raddy-f306-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cf_cfg = crate::cloudflare::CloudflareConfig::new("a".repeat(40));
+        cf_cfg.api_base = format!("http://{addr}");
+        cf_cfg.retries = 0;
+        let cf = Arc::new(Cloudflare::new(cf_cfg).unwrap());
+        let cfg = Config {
+            data_dir: root.clone(),
+            ..Default::default()
+        };
+        let store = CertificateStore::new(Arc::new(cfg), Some(cf.clone()));
+        let dns_client = Dns01Client::Cloudflare(cf);
+        let pending = PendingChallenge {
+            provider: DnsChallengeProvider::Cloudflare,
+            zone: "example.test".to_owned(),
+            record: DnsRecord::txt("_acme-challenge.f306.example.test", "tok-f306"),
+        };
+
+        // 1) Present challenge (count = 1), verify `retry_cleanup` SKIPS deleting journal while count > 0!
+        let mut cleanup = Vec::new();
+        store
+            .present_dns_challenge(&dns_client, &pending, &mut cleanup)
+            .await
+            .unwrap();
+        let journal_path = cleanup[0].0.clone();
+        assert!(journal_path.exists());
+
+        store.retry_cleanup(None).await;
+        assert!(
+            journal_path.exists() && deletes.load(Ordering::Relaxed) == 0,
+            "F3-06: retry_cleanup must skip journal entries whose in-memory refcount is > 0"
+        );
+
+        // 2) Simulate an already-expired `DNS_CLEANUP_GRACE` deadline during `release_dns_challenge_ref`:
+        //    `count` MUST still decrement 1 -> 0 while deferring network DELETE to journal!
+        let expired_deadline = tokio::time::Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap_or_else(tokio::time::Instant::now);
+        let timed_out = store
+            .release_dns_challenge_ref(&journal_path, pending.clone(), Some(expired_deadline))
+            .await;
+        assert!(timed_out, "expired deadline must report timeout");
+        assert!(
+            journal_path.exists(),
+            "journal must remain on disk when cleanup grace expires"
+        );
+        let key = CertificateStore::dns_challenge_key(&pending);
+        let slot = store.dns_challenge_slot(&key);
+        assert_eq!(
+            slot.count.load(Ordering::Acquire),
+            0,
+            "F3-06: refcount must still decrement to 0 even when cleanup grace deadline expired"
+        );
+
+        // 3) Now that `count == 0`, `retry_cleanup` cleans up the deferred TXT record & journal!
+        store.retry_cleanup(None).await;
+        assert!(
+            !journal_path.exists() && deletes.load(Ordering::Relaxed) == 1,
+            "F3-06: retry_cleanup must delete deferred TXT record once refcount is 0"
+        );
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

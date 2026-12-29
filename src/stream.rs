@@ -642,7 +642,14 @@ fn derive_passthrough_probe_sni(
             return Some(host_trimmed.to_owned());
         }
     }
-    Some(format!("healthcheck.{base}"))
+    let candidate = format!("healthcheck.{base}");
+    if rustls::pki_types::ServerName::try_from(candidate.as_str()).is_ok() {
+        return Some(candidate);
+    }
+    let short = format!("a.{base}");
+    rustls::pki_types::ServerName::try_from(short.as_str())
+        .is_ok()
+        .then_some(short)
 }
 
 fn resolve_probe_sni<'a>(sni_hint: Option<&'a str>, target: &'a UpstreamTarget) -> &'a str {
@@ -1234,8 +1241,18 @@ impl StreamProxy {
                         let expected_statuses = expected_statuses.clone();
                         probes.spawn(async move {
                             let upstream = &proxy.routes[route_idx].upstreams[upstream_idx];
+                            let upstream_has_domain_host = matches!(
+                                &upstream.target,
+                                UpstreamTarget::Host(h, _)
+                                    if h.parse::<IpAddr>().is_err()
+                                        && rustls::pki_types::ServerName::try_from(h.as_str()).is_ok()
+                            );
                             let sni_hint = explicit_sni.or_else(|| {
-                                (force_tls || check_type == StreamHealthCheckType::Tls)
+                                let use_route_sni = force_tls
+                                    || proxy.listener.mode == StreamMode::TlsPassthrough
+                                    || (check_type == StreamHealthCheckType::Tls
+                                        && !upstream_has_domain_host);
+                                use_route_sni
                                     .then(|| {
                                         derive_passthrough_probe_sni(
                                             route_sni.as_deref(),
@@ -1757,22 +1774,30 @@ impl StreamProxy {
         } else {
             io::Error::new(io::ErrorKind::InvalidData, error.to_string())
         };
+        let is_transport_io = error.downcast_ref::<io::Error>().is_some();
         // 0-byte clean TCP preconnect EOF (prefix.is_empty()) is normal browser/client behavior
-        // and must never record a malformed TLS probe or mask client IPs.
+        // and must never record a malformed TLS probe or mask client IPs. Likewise, a transport
+        // EOF/reset mid-flight on a syntactically valid >= 43-byte truncated ClientHello (e.g.
+        // dropped 2nd segment of a Post-Quantum ClientHello) must not be marked `malformed = true`.
         if !prefix.is_empty()
             && self.effective_probe_detector().is_enabled()
             && let Some(ip) = client_ip
         {
+            let is_valid_truncated_hello = is_transport_io
+                && prefix.first() == Some(&0x16)
+                && prefix.len() >= 43
+                && crate::blocking_telemetry::client_hello_needed_bytes(prefix).is_some();
             let parsed_sni = crate::blocking_telemetry::extract_sni_from_client_hello(prefix);
-            let (alpns_raw, _alpn_malformed) =
+            let (mut alpns_raw, _alpn_malformed) =
                 crate::blocking_telemetry::extract_alpn_raw_from_client_hello(prefix);
+            self.filter_configured_alpns(None, &mut alpns_raw);
             let alpn_slices: Vec<&[u8]> = alpns_raw.iter().map(Vec::as_slice).collect();
             self.effective_probe_detector().record_tls_hello(
                 ip,
                 local_sock,
                 parsed_sni.as_deref(),
                 &alpn_slices,
-                true,
+                !is_valid_truncated_hello,
             );
         }
         if crate::blocking_telemetry::is_enabled()
@@ -1792,6 +1817,32 @@ impl StreamProxy {
         }
         if let Some(log) = &self.handshake_log {
             log.failed(peer_sock, io_err);
+        }
+    }
+
+    fn filter_configured_alpns(&self, route_index: Option<usize>, alpns: &mut Vec<Vec<u8>>) {
+        let allowed: &[String] = match route_index.and_then(|idx| self.listener.routes.get(idx)) {
+            Some(cfg_route) => self.listener.effective_route_alpn(cfg_route),
+            None => &self.listener.tls_alpn,
+        };
+        if !allowed.is_empty() {
+            alpns.retain(|proto| {
+                !allowed
+                    .iter()
+                    .any(|custom| custom.as_bytes() == proto.as_slice())
+            });
+        }
+        if route_index.is_none() {
+            for cfg_route in &self.listener.routes {
+                if !cfg_route.tls_alpn.is_empty() {
+                    alpns.retain(|proto| {
+                        !cfg_route
+                            .tls_alpn
+                            .iter()
+                            .any(|custom| custom.as_bytes() == proto.as_slice())
+                    });
+                }
+            }
         }
     }
 
@@ -1881,8 +1932,9 @@ impl StreamProxy {
             && let Some(hello) = raw_hello.as_deref()
             && !hello.is_empty()
         {
-            let (alpns_raw, alpn_malformed) =
+            let (mut alpns_raw, alpn_malformed) =
                 crate::blocking_telemetry::extract_alpn_raw_from_client_hello(hello);
+            self.filter_configured_alpns(Some(route_index), &mut alpns_raw);
             let initial_malformed =
                 (hello.first() == Some(&0x16) && hello.len() < 43) || alpn_malformed;
             Some((ip, alpns_raw, initial_malformed))
@@ -7003,6 +7055,280 @@ mod tests {
             "H-10: 0-byte TCP preconnect EOFs on L4 TlsTerminate must never mask client IP"
         );
         assert_eq!(detector.masked_subnets_count(), 0);
+
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn f3_02_tls_terminate_health_check_preserves_backend_domain_sni_and_long_wildcard_bounds()
+     {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1) Near-max-length wildcard `*.<245-char-base>` (247 chars total) where `healthcheck.<base>`
+        //    would be 257 chars (> 253 RFC 6066 limit) must fall back to `a.<base>` (247 chars <= 253)!
+        let label60 = "a".repeat(60);
+        let long_base = format!("{label60}.{label60}.{label60}.{label60}.te"); // 60*4 + 4 + 2 = 246 chars
+        let long_wildcard = format!("*.{long_base}"); // 248 chars <= 253
+        assert!(long_wildcard.len() <= 253 && format!("healthcheck.{long_base}").len() > 253);
+        let ip_target = UpstreamTarget::Addr("127.0.0.1:9443".parse().unwrap());
+        let derived = derive_passthrough_probe_sni(Some(&long_wildcard), &ip_target)
+            .expect("must derive valid <= 253-byte SNI");
+        assert_eq!(derived, format!("a.{long_base}"));
+        assert!(rustls::pki_types::ServerName::try_from(derived.as_str()).is_ok());
+
+        // 2) `StreamMode::TlsTerminate` with external `route_sni = "front.public.com"` and a domain
+        //    upstream `localhost:<port>` with `health_check_type = Tls` MUST send SNI `"localhost"`
+        //    (the backend's own domain), NOT `"front.public.com"`!
+        let backend_cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let backend_cert_der =
+            rustls::pki_types::CertificateDer::from(backend_cert.cert.der().to_vec());
+        let backend_key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(backend_cert.signing_key.serialize_der())
+                .unwrap();
+        let backend_tls_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![backend_cert_der], backend_key_der)
+                .unwrap(),
+        );
+        let backend_acceptor = tokio_rustls::TlsAcceptor::from(backend_tls_cfg);
+
+        let back_v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back_port = back_v4.local_addr().unwrap().port();
+        let back_v6 = TcpListener::bind(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            back_port,
+        ))
+        .await
+        .ok();
+        let observed_snis = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut srv_tasks = Vec::new();
+        for listener in std::iter::once(back_v4).chain(back_v6) {
+            let acc = backend_acceptor.clone();
+            let snis = observed_snis.clone();
+            srv_tasks.push(tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acc = acc.clone();
+                    let snis = snis.clone();
+                    tokio::spawn(async move {
+                        if let Ok(tls) = acc.accept(sock).await
+                            && let Some(name) = tls.get_ref().1.server_name()
+                        {
+                            snis.lock().unwrap().push(name.to_owned());
+                        }
+                    });
+                }
+            }));
+        }
+
+        let front_cert =
+            rcgen::generate_simple_self_signed(vec!["front.public.com".to_owned()]).unwrap();
+        let front_cert_der =
+            rustls::pki_types::CertificateDer::from(front_cert.cert.der().to_vec());
+        let front_key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(front_cert.signing_key.serialize_der())
+                .unwrap();
+        let front_tls_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![front_cert_der], front_key_der)
+                .unwrap(),
+        );
+
+        let cfg = crate::config::StreamConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            mode: StreamMode::TlsTerminate,
+            routes: vec![crate::config::StreamRouteConfig {
+                sni: Some("front.public.com".to_owned()),
+                upstreams: vec![format!("localhost:{back_port}")],
+                health_interval_secs: Some(1),
+                health_timeout_secs: Some(1),
+                health_check_type: crate::config::StreamHealthCheckType::Tls,
+                health_rise: 1,
+                health_fall: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let front_acceptor = tokio_rustls::TlsAcceptor::from(front_tls_cfg);
+        let proxy = Arc::new(
+            StreamProxy::try_new(cfg)
+                .unwrap()
+                .with_tls_acceptor(front_acceptor),
+        );
+        let cancel = CancellationToken::new();
+        proxy.spawn_health_checks(&cancel);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if !observed_snis.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for TlsTerminate active TLS health probe"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        cancel.cancel();
+        for t in srv_tasks {
+            t.abort();
+        }
+        let snis = observed_snis.lock().unwrap().clone();
+        assert!(
+            snis.iter().all(|s| s == "localhost"),
+            "F3-02: TlsTerminate TLS health probe to domain upstream must send backend hostname 'localhost', got {snis:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn f3_03_tls_terminate_custom_tls_alpn_and_truncated_hello_eof_do_not_mask_client_ip() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = backend.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(b"ack!").await;
+                    }
+                });
+            }
+        });
+
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["mqtt.example.test".to_owned()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let mut srv_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"mqtt".to_vec()];
+
+        let detector = Arc::new(crate::probe_detector::ProbeDetector::new(
+            crate::probe_detector::ProbeDetectorConfig {
+                enabled: true,
+                mask_duration_secs: 60,
+                ..Default::default()
+            },
+        ));
+        let local_dst: SocketAddr = "127.0.0.1:28883".parse().unwrap();
+        let stream_cfg = crate::config::StreamConfig {
+            listen: local_dst,
+            mode: StreamMode::TlsTerminate,
+            tls_alpn: vec!["mqtt".to_owned()],
+            routes: vec![crate::config::StreamRouteConfig {
+                sni: Some("mqtt.example.test".to_owned()),
+                upstreams: vec![backend_addr.to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let srv_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_tls));
+        let proxy = Arc::new(
+            StreamProxy::try_new(stream_cfg)
+                .unwrap()
+                .with_tls_acceptor(srv_acceptor)
+                .with_probe_detector(Arc::clone(&detector)),
+        );
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut cli_tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cli_tls.alpn_protocols = vec![b"mqtt".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cli_tls));
+
+        // 1) 5 valid L4 connections with custom configured `tls_alpn = ["mqtt"]` -> NEVER masked!
+        let mqtt_src: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+        for _ in 0..5 {
+            let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front_addr = front.local_addr().unwrap();
+            let p = Arc::clone(&proxy);
+            let srv = tokio::spawn(async move {
+                let (sock, _) = front.accept().await.unwrap();
+                p.serve_socket_with_addresses(
+                    sock,
+                    Some(Addresses {
+                        source: mqtt_src,
+                        destination: local_dst,
+                    }),
+                )
+                .await
+            });
+            let tcp = TcpStream::connect(front_addr).await.unwrap();
+            let mut tls = connector
+                .connect(
+                    rustls::pki_types::ServerName::try_from("mqtt.example.test").unwrap(),
+                    tcp,
+                )
+                .await
+                .unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"mqtt".as_slice()));
+            tls.write_all(b"ping").await.unwrap();
+            let mut reply = [0u8; 4];
+            tls.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ack!");
+            let _ = tls.shutdown().await;
+            srv.await.unwrap().unwrap();
+        }
+        assert!(
+            !detector.is_masked(mqtt_src.ip(), "/"),
+            "F3-03: custom configured L4 tls_alpn 'mqtt' must not mask client IP"
+        );
+
+        // 2) 5 mid-ClientHello transport EOFs after segment #1 (120 bytes >= 43) of a 1200-byte PQ ClientHello -> NEVER masked!
+        let mut partial_pq = vec![
+            0x16, 0x03, 0x01, 0x04, 0xb4, // record len 1204
+            0x01, 0x00, 0x04, 0xb0, // ClientHello len 1200
+            0x03, 0x03,
+        ];
+        partial_pq.extend_from_slice(&[0x33; 32]);
+        partial_pq.push(0x00);
+        partial_pq.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x01, 0x00, 0x04, 0x87]);
+        partial_pq.extend_from_slice(&[
+            0x00, 0x10, 0x00, 0x07, 0x00, 0x05, 0x04, b'm', b'q', b't', b't',
+        ]);
+        partial_pq.extend_from_slice(&[0x00, 0x33, 0x04, 0x78]);
+        partial_pq.resize(120, 0xbb);
+
+        let trunc_src: SocketAddr = "198.51.100.78:52000".parse().unwrap();
+        for _ in 0..5 {
+            let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front_addr = front.local_addr().unwrap();
+            let p = Arc::clone(&proxy);
+            let srv = tokio::spawn(async move {
+                let (sock, _) = front.accept().await.unwrap();
+                let _ = p
+                    .serve_socket_with_addresses(
+                        sock,
+                        Some(Addresses {
+                            source: trunc_src,
+                            destination: local_dst,
+                        }),
+                    )
+                    .await;
+            });
+            let mut cli = TcpStream::connect(front_addr).await.unwrap();
+            cli.write_all(&partial_pq).await.unwrap();
+            drop(cli);
+            srv.await.unwrap();
+        }
+        assert!(
+            !detector.is_masked(trunc_src.ip(), "/"),
+            "F3-03: mid-ClientHello transport EOF on >= 43-byte truncated ClientHello must not mask client IP"
+        );
 
         backend_task.abort();
     }
