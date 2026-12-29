@@ -2021,10 +2021,15 @@ impl Route {
                         )?)
                     }
                     HttpAction::FileServer { root, index } => Action::Files(
-                        StaticFiles::with_root(root, index, &site.response_headers, global)
-                            .with_context(|| {
-                                format!("could not open file_server root {}", root.display())
-                            })?,
+                        StaticFiles::with_root(
+                            root,
+                            index,
+                            &site.ordered_response_headers(),
+                            global,
+                        )
+                        .with_context(|| {
+                            format!("could not open file_server root {}", root.display())
+                        })?,
                     ),
                     HttpAction::RateLimit(limit) => {
                         limit.validate()?;
@@ -3369,18 +3374,13 @@ impl ResponseHeaders {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        // Fast path when all ops are distinct static Set or Add operations with no
-        // header appearing in both Set and Add (since slow path applies Adds before Sets).
+        // Fast path when all ops are static Set or Add operations with at most one Set per header.
         let mut seen_sets = HashSet::new();
-        let mut seen_adds = HashSet::new();
         let fast_static = ops.iter().all(|op| match op {
             ResponseHeaderOp::Set(name, _, HeaderTemplate::Static(_), false) => {
-                seen_sets.insert(name) && !seen_adds.contains(name)
+                seen_sets.insert(name)
             }
-            ResponseHeaderOp::Add(name, _, HeaderTemplate::Static(_)) => {
-                seen_adds.insert(name);
-                !seen_sets.contains(name)
-            }
+            ResponseHeaderOp::Add(_, _, HeaderTemplate::Static(_)) => true,
             _ => false,
         });
         let mut compiled = Self {
@@ -3487,11 +3487,11 @@ impl ResponseHeaders {
                 *sup = true;
             }
         }
-        let mut set = HashMap::<&HeaderName, Vec<String>>::new();
-        let mut set_raw = Vec::<(&HeaderName, &str)>::new();
+        let mut set_in_block = HashMap::<&HeaderName, String>::new();
         for operation in &self.operations {
             match operation {
                 ResponseHeaderOp::Add(name, raw_name, template) => {
+                    set_in_block.remove(name);
                     if let Some(value) = template.resolve(&mut expand) {
                         if let Some(list) = ordered.as_deref_mut()
                             && let Ok(s) = value.to_str()
@@ -3507,33 +3507,28 @@ impl ResponseHeaders {
                     }
                 }
                 ResponseHeaderOp::Set(name, raw_name, template, false) => {
-                    if !set.contains_key(name) {
-                        set_raw.push((name, raw_name.as_str()));
+                    let resolved = template.resolve_string(&mut expand).into_owned();
+                    let combined = match set_in_block.remove(name) {
+                        Some(prev) => format!("{prev},{resolved}"),
+                        None => resolved,
+                    };
+                    if let Ok(value) = HeaderValue::from_bytes(combined.as_bytes()) {
+                        if let Some(replacements) = &mut replacements {
+                            replacements.insert(name.clone());
+                        }
+                        headers.insert(name, value);
+                        if let Some(list) = ordered.as_deref_mut() {
+                            ordered_set_in_place(list, raw_name, combined.clone());
+                        }
+                        if *name == header::SERVER
+                            && let Some(sup) = suppress_server.as_deref_mut()
+                        {
+                            *sup = false;
+                        }
+                        set_in_block.insert(name, combined);
                     }
-                    set.entry(name)
-                        .or_default()
-                        .push(template.resolve_string(&mut expand).into_owned());
                 }
                 _ => {}
-            }
-        }
-        for (name, raw_name) in set_raw {
-            if let Some(values) = set.get(name) {
-                let joined = values.join(",");
-                if let Ok(value) = HeaderValue::from_bytes(joined.as_bytes()) {
-                    if let Some(replacements) = &mut replacements {
-                        replacements.insert(name.clone());
-                    }
-                    headers.insert(name, value);
-                    if let Some(list) = ordered.as_deref_mut() {
-                        ordered_set_in_place(list, raw_name, joined);
-                    }
-                    if *name == header::SERVER
-                        && let Some(sup) = suppress_server.as_deref_mut()
-                    {
-                        *sup = false;
-                    }
-                }
             }
         }
         for operation in &self.operations {
@@ -3907,7 +3902,7 @@ impl Server {
         let trusted_proxies = config.compile_trusted_proxies()?.map(Arc::new);
         let client_ip_headers: Arc<[HeaderName]> = config.resolved_client_ip_headers()?.into();
         let site_labels = canonical_site_labels(&config);
-        let mut seen_site_metrics: Vec<Arc<crate::metrics::SiteMetrics>> =
+        let mut seen_site_metrics: Vec<(Option<PathBuf>, Arc<crate::metrics::SiteMetrics>)> =
             Vec::with_capacity(config.sites.len());
         let sites =
             config
@@ -3915,15 +3910,21 @@ impl Server {
                 .iter()
                 .zip(site_labels)
                 .map(|(site, site_label)| {
-                    let site_metrics = if let Some(existing) = seen_site_metrics
-                        .iter()
-                        .find(|m| m.site == site_label && m.tls == site.tls)
-                    {
+                    let site_unix_canon = site
+                        .unix_listen
+                        .as_deref()
+                        .map(crate::config::canonicalize_unix_socket_path);
+                    let site_metrics = if let Some((_, existing)) =
+                        seen_site_metrics.iter().find(|(unix_canon, m)| {
+                            *unix_canon == site_unix_canon
+                                && m.site == site_label
+                                && m.tls == site.tls
+                        }) {
                         Arc::clone(existing)
                     } else {
                         let created = crate::metrics::global()
                             .adopt_or_create_site_metrics(site_label, site.tls);
-                        seen_site_metrics.push(Arc::clone(&created));
+                        seen_site_metrics.push((site_unix_canon, Arc::clone(&created)));
                         created
                     };
                     let mut responses = site
@@ -4009,6 +4010,8 @@ impl Server {
                     && site.routes.is_empty()
                     && !config.blocking_telemetry.enabled
                     && !site.config.has_b6_to_b15_active(&config)
+                    && config.effective_http1_profile() != crate::config::Http1Profile::Nginx
+                    && config.effective_server_header().is_none()
                 {
                     has_static_http = true;
                 }
@@ -4435,12 +4438,15 @@ impl Server {
         target_node_id: &str,
         request: Request<Option<Incoming>>,
         peer: Option<&Peer>,
+        ips: Option<ClientIpInfo>,
         connections: &crate::runtime::Connections,
         default_log: bool,
         site_metrics: Arc<crate::metrics::SiteMetrics>,
     ) -> (Response<Body>, bool) {
-        let client_addr = peer
-            .map(|p| p.address)
+        let peer_port = peer.map_or(0, |p| p.address.port());
+        let client_addr = ips
+            .map(|info| SocketAddr::new(info.client_ip, peer_port))
+            .or_else(|| peer.map(|p| p.address))
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
         let local_addr = connections
             .addresses
@@ -5251,6 +5257,9 @@ impl Server {
             });
             let grace = Duration::from_secs(proxy.settings.core_health.restart_grace_secs);
             let deadline = tokio::time::Instant::now() + grace;
+            let fail_duration = proxy
+                .settings
+                .effective_fail_duration(proxy.upstreams.len());
             'outer: loop {
                 let now_ms = monotonic_ms();
                 let mut tried_any = false;
@@ -5322,6 +5331,21 @@ impl Server {
                         .await
                     {
                         Ok((resp, permit)) => {
+                            if !resp.status().is_success() {
+                                if let Some(p) = &permit {
+                                    p.mark_discard();
+                                }
+                                crate::metrics::global()
+                                    .total_upstream_errors
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if let Some(dur) = fail_duration {
+                                    upstream.mark_passive_unhealthy(dur);
+                                }
+                                continue;
+                            }
+                            if fail_duration.is_some() {
+                                upstream.clear_passive_unhealthy();
+                            }
                             sess.set_pinned_upstream(idx);
                             let mut body = resp.into_body();
                             let mut completed = false;
@@ -5349,7 +5373,15 @@ impl Server {
                             }
                             break 'outer;
                         }
-                        Err(_) => continue,
+                        Err(_) => {
+                            crate::metrics::global()
+                                .total_upstream_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            if let Some(dur) = fail_duration {
+                                upstream.mark_passive_unhealthy(dur);
+                            }
+                            continue;
+                        }
                     }
                 }
                 if !tried_any {
@@ -5358,7 +5390,39 @@ impl Server {
                         && let Ok(uri) = upstream.uri(pq.clone())
                     {
                         let mut headers = req_headers.clone();
+                        let orig_headers = headers.clone();
                         upstream.apply_host(&mut headers);
+                        let up_ctx = ProxyPlaceholderCtx {
+                            method: &Method::GET,
+                            uri: &req_uri,
+                            headers: Some(&orig_headers),
+                            ips,
+                            secure,
+                            upstream_hostport: upstream.authority.as_str(),
+                        };
+                        HeaderOperation::apply_all_with(
+                            &proxy.header_up,
+                            &mut headers,
+                            Some(&up_ctx),
+                        );
+                        let force_http1_tls =
+                            upstream.scheme == http::uri::Scheme::HTTPS
+                                && !upstream.h2c
+                                && (tls_sni.is_none() || proxy.settings.proxy_protocol.is_none())
+                                && headers.get(HOST).and_then(|v| v.to_str().ok()).is_some_and(
+                                    |h| !authorities_match(h, upstream.authority.as_str()),
+                                );
+                        if force_http1_tls {
+                            headers.remove(header::TE);
+                        } else if upstream.scheme == http::uri::Scheme::HTTPS
+                            && !upstream.h2c
+                            && headers
+                                .get(HOST)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|h| authorities_match(h, upstream.authority.as_str()))
+                        {
+                            headers.remove(HOST);
+                        }
                         let mut builder = Request::get(uri).version(if upstream.h2c {
                             http::Version::HTTP_2
                         } else {
@@ -5373,7 +5437,7 @@ impl Server {
                                 .request_upstream(
                                     upstream,
                                     false,
-                                    false,
+                                    force_http1_tls,
                                     tls_sni.clone(),
                                     proxy.settings.proxy_protocol,
                                     proxy_addresses,
@@ -5382,32 +5446,44 @@ impl Server {
                                 )
                                 .await
                             {
-                                let mut body = resp.into_body();
-                                let mut completed = false;
-                                loop {
-                                    match body.frame().await {
-                                        Some(Ok(frame)) => {
-                                            if let Some(data) = frame.data_ref() {
-                                                if !mgr.wait_for_ring_space(&sid, data.len()).await
-                                                {
-                                                    break;
-                                                }
-                                                if !mgr.push_downlink_chunk(&sid, data.clone()) {
-                                                    break;
+                                if resp.status().is_success() {
+                                    if fail_duration.is_some() {
+                                        upstream.clear_passive_unhealthy();
+                                    }
+                                    sess.set_pinned_upstream(0);
+                                    let mut body = resp.into_body();
+                                    let mut completed = false;
+                                    loop {
+                                        match body.frame().await {
+                                            Some(Ok(frame)) => {
+                                                if let Some(data) = frame.data_ref() {
+                                                    if !mgr
+                                                        .wait_for_ring_space(&sid, data.len())
+                                                        .await
+                                                    {
+                                                        break;
+                                                    }
+                                                    if !mgr.push_downlink_chunk(&sid, data.clone())
+                                                    {
+                                                        break;
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Some(Err(_)) => break,
-                                        None => {
-                                            completed = true;
-                                            break;
+                                            Some(Err(_)) => break,
+                                            None => {
+                                                completed = true;
+                                                break;
+                                            }
                                         }
                                     }
+                                    if !completed && let Some(p) = &permit {
+                                        p.mark_discard();
+                                    }
+                                    break 'outer;
                                 }
-                                if !completed && let Some(p) = &permit {
+                                if let Some(p) = &permit {
                                     p.mark_discard();
                                 }
-                                break 'outer;
                             }
                         }
                     }
@@ -5814,14 +5890,52 @@ impl Server {
         let stop = tokio_util::sync::CancellationToken::new();
         let _stop = stop.clone().drop_guard();
         let mut tasks = tokio::task::JoinSet::new();
-        let http = TcpListener::bind(server.config.http_addr).await?;
-        tasks.spawn(accept_loop(http, server.clone(), None));
+        if server.config.needs_http_listener() {
+            let http = TcpListener::bind(server.config.http_addr)
+                .await
+                .with_context(|| {
+                    format!(
+                        "could not bind HTTP listener on {}",
+                        server.config.http_addr
+                    )
+                })?;
+            tasks.spawn(accept_loop(http, server.clone(), None));
+        }
         let (listeners, cert_store) = server.prepare_tls_endpoints(cloudflare, &stop).await?;
         for (address, view, acceptor) in listeners {
             let socket = TcpListener::bind(address)
                 .await
                 .with_context(|| format!("could not bind HTTPS listener on {address}"))?;
             tasks.spawn(accept_loop(socket, view, Some(acceptor)));
+        }
+        #[cfg(unix)]
+        let mut unix_cleanup_guards = Vec::new();
+        #[cfg(unix)]
+        {
+            struct UnixRunCleanup(PathBuf, crate::metrics::UnixSocketIdentity);
+            impl Drop for UnixRunCleanup {
+                fn drop(&mut self) {
+                    crate::metrics::cleanup_unix_metrics_socket(&self.0, Some(self.1));
+                }
+            }
+            for (spec, view, acceptor) in server.build_unix_endpoints(cert_store.as_ref())? {
+                let (listener, socket_id) = crate::metrics::bind_unix_listener_with_mode(
+                    &spec.bind_path,
+                    spec.mode,
+                    "site unix_listen",
+                    "Unix site socket",
+                )?;
+                unix_cleanup_guards.push(UnixRunCleanup(spec.bind_path.clone(), socket_id));
+                tasks.spawn(unix_accept_loop(
+                    listener,
+                    spec.proxy_protocol,
+                    view,
+                    acceptor,
+                ));
+            }
+        }
+        if tasks.is_empty() {
+            anyhow::bail!("no listeners configured");
         }
         server.spawn_health_checks(&stop);
         server.spawn_b6_to_b15_tasks(&stop);
@@ -5832,6 +5946,8 @@ impl Server {
         while let Some(result) = tasks.join_next().await {
             result??;
         }
+        #[cfg(unix)]
+        drop(unix_cleanup_guards);
         Ok(())
     }
 
@@ -5857,9 +5973,14 @@ impl Server {
         Option<Arc<CertificateStore>>,
     )> {
         let addresses = self.config.https_listeners();
-        if addresses.is_empty() {
+        if addresses.is_empty() && !self.config.has_unix_https() {
             return Ok((Vec::new(), None));
         }
+        let local_pki = if local_pki.is_none() && self.config.has_tls_internal() {
+            Some(crate::local_pki::LocalPki::load_or_init(&self.config).await?)
+        } else {
+            local_pki
+        };
         let store = CertificateStore::with_challenges_and_pki(
             self.config.clone(),
             cloudflare,
@@ -6030,7 +6151,7 @@ impl Server {
                 client_ip_headers: self.client_ip_headers.clone(),
                 clients: self.clients.clone(),
                 handshake_log: Arc::default(),
-                http_challenges: Arc::default(),
+                http_challenges: self.http_challenges.clone(),
                 xhttp_sessions: self.xhttp_sessions.clone(),
                 shaping_policy: self.shaping_policy.clone(),
                 mesh_router: self.mesh_router.clone(),
@@ -6095,7 +6216,11 @@ impl Server {
         host: &str,
         path: &str,
     ) -> Option<&Arc<crate::static_files::StaticFiles>> {
-        if path.starts_with(crate::acme::HTTP01_PREFIX) || self.config.blocking_telemetry.enabled {
+        if path.starts_with(crate::acme::HTTP01_PREFIX)
+            || self.config.blocking_telemetry.enabled
+            || self.config.effective_http1_profile() == crate::config::Http1Profile::Nginx
+            || self.config.effective_server_header().is_some()
+        {
             return None;
         }
         let site = self.site(host, false)?;
@@ -6243,38 +6368,122 @@ impl Server {
                 || name.as_str().eq_ignore_ascii_case("keep-alive")
                 || name.as_str().eq_ignore_ascii_case("proxy-connection")
         };
-        let mut consumed_custom: Vec<(HeaderName, HeaderValue)> = Vec::new();
-        if let Some(custom) = ordered_custom {
-            for (raw_name, raw_val) in custom {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(raw_name.as_bytes()),
-                    HeaderValue::from_str(&raw_val),
-                ) && !skip(&name)
+        let mut remaining_old: Vec<Option<(HeaderName, HeaderValue)>> = old
+            .iter()
+            .filter(|(name, _)| !skip(name))
+            .map(|(n, v)| Some((n.clone(), v.clone())))
+            .collect();
+
+        // Standard nginx rank < 100 slots (`last-modified`, `etag`) come before custom headers
+        // and consume their slot from `remaining_old` so they are never duplicated if also
+        // present in `OrderedCustomHeaders`.
+        for std_hdr in [header::LAST_MODIFIED, header::ETAG] {
+            for slot in &mut remaining_old {
+                if slot.as_ref().is_some_and(|(n, _)| *n == std_hdr)
+                    && let Some((n, v)) = slot.take()
                 {
-                    out.append(name.clone(), val.clone());
-                    consumed_custom.push((name, val));
+                    out.append(n, v);
                 }
             }
         }
-        for (name, val) in &old {
-            if skip(name) {
-                continue;
+
+        if let Some(custom) = ordered_custom {
+            let parsed_custom: Vec<(HeaderName, Option<HeaderValue>)> = custom
+                .into_iter()
+                .filter_map(|(raw_name, raw_val)| {
+                    let name = HeaderName::from_bytes(raw_name.as_bytes()).ok()?;
+                    if skip(&name) {
+                        return None;
+                    }
+                    let val = HeaderValue::from_str(&raw_val).ok();
+                    Some((name, val))
+                })
+                .collect();
+
+            // Emit non-custom response headers (e.g. `location`, `accept-ranges`, upstream headers)
+            // before custom headers, matching `NginxHttp1Stream`.
+            for slot in &mut remaining_old {
+                let is_custom = slot
+                    .as_ref()
+                    .is_some_and(|(n, _)| parsed_custom.iter().any(|(cn, _)| cn == n));
+                if !is_custom && let Some((n, v)) = slot.take() {
+                    out.append(n, v);
+                }
             }
-            if let Some(pos) = consumed_custom
-                .iter()
-                .position(|(cn, cv)| cn == name && cv == val)
-            {
-                consumed_custom.swap_remove(pos);
-                continue;
+
+            // Emit only custom headers that are actually present in `old`, in configured order.
+            for (cname, cval_opt) in &parsed_custom {
+                let matched_idx = cval_opt
+                    .as_ref()
+                    .and_then(|cval| {
+                        remaining_old.iter().position(|slot| {
+                            slot.as_ref().is_some_and(|(n, v)| n == cname && v == cval)
+                        })
+                    })
+                    .or_else(|| {
+                        remaining_old
+                            .iter()
+                            .position(|slot| slot.as_ref().is_some_and(|(n, _)| n == cname))
+                    });
+                if let Some(idx) = matched_idx
+                    && let Some((n, v)) = remaining_old[idx].take()
+                {
+                    out.append(n, v);
+                }
             }
-            out.append(name.clone(), val.clone());
+        }
+
+        for (n, v) in remaining_old.into_iter().flatten() {
+            out.append(n, v);
         }
         *response.headers_mut() = out;
     }
 
+    fn resolve_and_verify_request_ips(
+        &self,
+        request: &mut Request<Option<Incoming>>,
+        peer: Option<&Peer>,
+    ) -> Option<ClientIpInfo> {
+        let mut ips = peer.map(|p| {
+            let direct_ip = p.address.ip().to_canonical();
+            resolve_client_ip_info(
+                direct_ip,
+                self.trusted_proxies.as_deref(),
+                request.headers(),
+                &self.client_ip_headers,
+            )
+        });
+        if let Some(mesh) = &self.mesh_router {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if let Some(mesh_ip) = mesh.verify_client_ip(request.headers(), now_unix) {
+                if let Some(info) = &mut ips {
+                    info.client_ip = mesh_ip;
+                    info.trusted = true;
+                    info.from_dedicated_header = true;
+                } else {
+                    ips = Some(ClientIpInfo {
+                        direct_ip: mesh_ip,
+                        client_ip: mesh_ip,
+                        trusted: true,
+                        from_dedicated_header: true,
+                    });
+                }
+            }
+            request
+                .headers_mut()
+                .remove(crate::mesh::MESH_CLIENT_IP_HEADER);
+            request
+                .headers_mut()
+                .remove(crate::mesh::MESH_CLIENT_SIG_HEADER);
+        }
+        ips
+    }
+
     async fn handle(
         &self,
-        request: Request<Option<Incoming>>,
+        mut request: Request<Option<Incoming>>,
         peer: Option<&Peer>,
         secure: bool,
         connections: &crate::runtime::Connections,
@@ -6299,6 +6508,7 @@ impl Server {
         };
         let req_started = Instant::now();
         let req_header_bytes = estimate_http_request_header_bytes(&request);
+        let ips = self.resolve_and_verify_request_ips(&mut request, peer);
         let log_meta = if skip_log_meta {
             None
         } else {
@@ -6313,22 +6523,13 @@ impl Server {
                 http::Version::HTTP_10 => "HTTP/1.0",
                 _ => "HTTP/1.1",
             };
-            let ips = peer.map(|p| {
-                let direct_ip = p.address.ip().to_canonical();
-                resolve_client_ip_info(
-                    direct_ip,
-                    self.trusted_proxies.as_deref(),
-                    request.headers(),
-                    &self.client_ip_headers,
-                )
-            });
             let client_ip = ips
                 .map(|info| info.client_ip.to_string())
                 .unwrap_or_else(|| "-".to_owned());
-            Some(Box::new((start, method, host, path, proto, client_ip, ips)))
+            Some(Box::new((start, method, host, path, proto, client_ip)))
         };
         let probe_enabled = crate::probe_detector::ProbeDetector::global().is_enabled();
-        let probe_meta = if probe_enabled && peer.is_some() {
+        let probe_meta = if probe_enabled && let Some(info) = ips {
             let host = log_meta.as_ref().map(|m| m.2.clone()).unwrap_or_else(|| {
                 request_host_parts(&request)
                     .map(Cow::into_owned)
@@ -6338,51 +6539,24 @@ impl Server {
                 .as_ref()
                 .map(|m| m.3.clone())
                 .unwrap_or_else(|| request.uri().path().to_owned());
-            let eff_ip = log_meta
-                .as_ref()
-                .and_then(|m| m.6.map(|i| i.client_ip))
-                .unwrap_or_else(|| {
-                    let direct_ip = peer.unwrap().address.ip().to_canonical();
-                    resolve_client_ip_info(
-                        direct_ip,
-                        self.trusted_proxies.as_deref(),
-                        request.headers(),
-                        &self.client_ip_headers,
-                    )
-                    .client_ip
-                });
-            Some(Box::new((host, path, eff_ip)))
+            Some(Box::new((host, path, info.client_ip)))
         } else {
             None
         };
         let is_h2_req = request.version() == http::Version::HTTP_2;
         let is_head_req = *request.method() == Method::HEAD;
-        let precomputed_ips = log_meta.as_ref().map(|meta| meta.6);
-        let drr_client_ip = if self.drr_scheduler.is_some() {
-            precomputed_ips
-                .flatten()
-                .map(|info| info.client_ip)
-                .or_else(|| {
-                    peer.map(|p| {
-                        resolve_client_ip_info(
-                            p.address.ip().to_canonical(),
-                            self.trusted_proxies.as_deref(),
-                            request.headers(),
-                            &self.client_ip_headers,
-                        )
-                        .client_ip
-                    })
-                })
-        } else {
-            None
-        };
+        let drr_client_ip = self
+            .drr_scheduler
+            .is_some()
+            .then(|| ips.map(|info| info.client_ip))
+            .flatten();
         let (mut response, should_log, site_metrics, site_active) = self
             .handle_inner_with_metrics(
                 request,
                 peer,
                 secure,
                 connections,
-                precomputed_ips,
+                Some(ips),
                 req_header_bytes,
             )
             .await;
@@ -6397,7 +6571,12 @@ impl Server {
                 self.config.effective_server_header(),
             );
         }
-        if let Some(pmeta) = probe_meta {
+        if let Some(pmeta) = probe_meta
+            && response
+                .extensions()
+                .get::<SyntheticDecoyResponse>()
+                .is_none()
+        {
             let (host, req_path, eff_ip) = *pmeta;
             let local_sock = connections
                 .addresses
@@ -6489,7 +6668,7 @@ impl Server {
             }
         }
         if should_log && let Some(meta) = log_meta {
-            let (start, method, host, path, proto, client_ip, _) = *meta;
+            let (start, method, host, path, proto, client_ip) = *meta;
             let effective_mode = if log_mode == AccessLogMode::Off {
                 AccessLogMode::Stdout
             } else {
@@ -6553,6 +6732,10 @@ impl Server {
         crate::metrics::OwnedSiteActiveGuard,
     ) {
         let default_log = self.config.access_log != AccessLogMode::Off;
+        let ips = match precomputed_ips {
+            Some(resolved) => resolved,
+            None => self.resolve_and_verify_request_ips(&mut request, peer),
+        };
         if let Some(limit) = self.config.effective_max_request_line_size() {
             let uri_len = request
                 .uri()
@@ -6597,16 +6780,6 @@ impl Server {
                     let sm = Arc::clone(&site.metrics);
                     let active = sm.track_active_owned();
                     sm.record_bytes_in(req_header_bytes);
-                    let ips = precomputed_ips.unwrap_or_else(|| {
-                        peer.map(|peer| {
-                            resolve_client_ip_info(
-                                peer.address.ip().to_canonical(),
-                                self.trusted_proxies.as_deref(),
-                                request.headers(),
-                                &self.client_ip_headers,
-                            )
-                        })
-                    });
                     let error = RouteError::new(StatusCode::BAD_REQUEST, message);
                     let (mut resp, should_log) = Box::pin(self.dispatch_error_routes(
                         &mut request,
@@ -6656,6 +6829,7 @@ impl Server {
                     &target_node_id,
                     request,
                     peer,
+                    ips,
                     connections,
                     default_log,
                     Arc::clone(&sm),
@@ -6685,7 +6859,7 @@ impl Server {
             match Box::pin(self.try_handle_client_report(
                 &mut request,
                 peer,
-                precomputed_ips,
+                Some(ips),
                 &site_metrics,
             ))
             .await
@@ -6769,34 +6943,6 @@ impl Server {
             return (response, site_log, site_metrics, site_active);
         }
         drop(host);
-        let mut ips = precomputed_ips.unwrap_or_else(|| {
-            peer.map(|peer| {
-                resolve_client_ip_info(
-                    peer.address.ip().to_canonical(),
-                    self.trusted_proxies.as_deref(),
-                    request.headers(),
-                    &self.client_ip_headers,
-                )
-            })
-        });
-        if let Some(mesh) = &self.mesh_router {
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            if let Some(mesh_ip) = mesh.verify_client_ip(request.headers(), now_unix)
-                && let Some(info) = &mut ips
-            {
-                info.client_ip = mesh_ip;
-                info.trusted = true;
-                info.from_dedicated_header = true;
-            }
-            request
-                .headers_mut()
-                .remove(crate::mesh::MESH_CLIENT_IP_HEADER);
-            request
-                .headers_mut()
-                .remove(crate::mesh::MESH_CLIENT_SIG_HEADER);
-        }
         if crate::probe_detector::ProbeDetector::global().is_enabled()
             && let Some(info) = ips
             && crate::probe_detector::ProbeDetector::global()
@@ -6810,12 +6956,9 @@ impl Server {
                     ..Default::default()
                 }
             };
-            return (
-                s3_decoy_http_response(&request, &decoy_cfg),
-                site_log,
-                site_metrics,
-                site_active,
-            );
+            let mut resp = s3_decoy_http_response(&request, &decoy_cfg);
+            resp.extensions_mut().insert(SyntheticDecoyResponse);
+            return (resp, site_log, site_metrics, site_active);
         }
         if !site.routes.is_empty() || !site.error_routes.is_empty() {
             let (resp, should_log) = Box::pin(self.route_request(
@@ -7461,7 +7604,7 @@ impl Server {
                         request.headers(),
                         client_ip,
                     );
-                    if !decision.blocked
+                    if (!decision.blocked || engine.has_phase2_pass_rules())
                         && !decision.passed
                         && engine.inspect_body_enabled()
                         && engine.should_inspect_body(
@@ -7640,6 +7783,9 @@ impl Server {
                                     ));
                                 }
                             }
+                            if decision.passed {
+                                decision.blocked = false;
+                            }
                         }
                     }
                     if decision.blocked {
@@ -7710,6 +7856,7 @@ impl Server {
                 response.headers_mut().append(name, value.clone());
             }
         }
+        let mut cleared_ordered_replacements: HashSet<HeaderName> = HashSet::new();
         for (raw_name, val) in std::mem::take(&mut context.ordered_immediate_headers) {
             if raw_name.eq_ignore_ascii_case("server") {
                 suppress_server = false;
@@ -7717,7 +7864,11 @@ impl Server {
             if let Ok(hn) = HeaderName::from_bytes(raw_name.as_bytes())
                 && context.immediate_replacements.contains(&hn)
             {
-                ordered_set_in_place(&mut ordered_headers, &raw_name, val);
+                if cleared_ordered_replacements.insert(hn) {
+                    ordered_set_in_place(&mut ordered_headers, &raw_name, val);
+                } else {
+                    ordered_headers.push((raw_name, val));
+                }
             } else {
                 ordered_headers.push((raw_name, val));
             }
@@ -7967,6 +8118,7 @@ impl Server {
         {
             g.set_has_upload();
         }
+        let had_transfer_encoding = parts.headers.contains_key(header::TRANSFER_ENCODING);
         let trailers = prepare_proxy_headers(
             &mut parts.headers,
             &parts.uri,
@@ -7995,7 +8147,7 @@ impl Server {
         if let Some(retry_stale) = proxy.settings.h2c_retry_stale_get {
             h2_config.retry_stale_get = retry_stale;
         }
-        let mut parts = Some(parts);
+        let parts = Some(parts);
         let mut retries = if replayable {
             proxy.settings.lb_retries
         } else {
@@ -8023,37 +8175,63 @@ impl Server {
         let mut last_error = None;
         let mut response = None;
         let mut attempted = false;
-        let mut unsent_recover = false;
+        let mut skipped_cooldown = false;
+        let mut pending_failover_is_unsent = false;
+        let mut last_failed_idx: Option<usize> = None;
         let passes: &[bool] = if any_not_in_cooldown {
             &[true, false]
         } else {
             &[false]
         };
         'passes: for &skip_cooldown in passes {
-            if !skip_cooldown && attempted && !(unsent_recover && pre_send_failovers_left > 0) {
-                break;
+            if !skip_cooldown && attempted && !skipped_cooldown {
+                let can_retry = if pending_failover_is_unsent {
+                    pre_send_failovers_left > 0
+                } else {
+                    retries > 0
+                };
+                if !can_retry {
+                    break;
+                }
             }
-            for upstream in proxy.upstreams[start..]
-                .iter()
-                .chain(&proxy.upstreams[..start])
-            {
+            let pass_start = match last_failed_idx {
+                Some(idx) if !skip_cooldown && proxy.upstreams.len() > 1 => {
+                    (idx + 1) % proxy.upstreams.len()
+                }
+                _ => start,
+            };
+            for offset in 0..proxy.upstreams.len() {
+                let idx = (pass_start + offset) % proxy.upstreams.len();
+                let upstream = &proxy.upstreams[idx];
                 if !upstream.healthy.load(Ordering::Relaxed)
                     || (upstream.h2c && websocket.is_some())
-                    || (skip_cooldown && upstream.is_in_cooldown(now_ms))
                 {
                     continue;
                 }
+                if skip_cooldown && upstream.is_in_cooldown(now_ms) {
+                    skipped_cooldown = true;
+                    continue;
+                }
+                if attempted {
+                    if pending_failover_is_unsent {
+                        if pre_send_failovers_left == 0 {
+                            break 'passes;
+                        }
+                        pre_send_failovers_left -= 1;
+                    } else {
+                        if retries == 0 {
+                            break 'passes;
+                        }
+                        retries -= 1;
+                    }
+                }
                 attempted = true;
-                let mut attempt = if retries == 0 && pre_send_failovers_left == 0 {
-                    parts
-                        .take()
-                        .expect("request parts exist before final attempt")
-                } else {
-                    parts
-                        .as_ref()
-                        .expect("request parts exist before a retry")
-                        .clone()
-                };
+                let mut attempt = parts
+                    .as_ref()
+                    .expect("request parts exist before an upstream attempt")
+                    .clone();
+                let attempt_body_is_empty =
+                    body.as_ref().is_none_or(hyper::body::Body::is_end_stream);
                 let orig_uri_for_up = header_up_needs_req_snapshot.then(|| attempt.uri.clone());
                 let is_asterisk_options =
                     attempt.method == Method::OPTIONS && attempt.uri.path() == "*";
@@ -8089,6 +8267,16 @@ impl Server {
                         attempt
                             .headers
                             .insert(header::TE, HeaderValue::from_static("trailers"));
+                    }
+                    if websocket.is_none()
+                        && attempt_body_is_empty
+                        && (matches!(attempt.method, Method::POST | Method::PUT | Method::PATCH)
+                            || had_transfer_encoding)
+                        && !attempt.headers.contains_key(header::CONTENT_LENGTH)
+                    {
+                        attempt
+                            .headers
+                            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
                     }
                 }
                 let orig_headers_for_up =
@@ -8215,21 +8403,19 @@ impl Server {
                             upstream.mark_passive_unhealthy(dur);
                             now_ms = monotonic_ms();
                         }
+                        last_failed_idx = Some(idx);
                         if let Some(unsent) = unsent_body
                             && pre_send_failovers_left > 0
                         {
                             body = Some(unsent);
-                            unsent_recover = true;
+                            pending_failover_is_unsent = true;
                             last_error = Some((upstream, error));
-                            pre_send_failovers_left -= 1;
-                            retries = retries.saturating_sub(1);
                             continue;
                         }
-                        unsent_recover = false;
+                        pending_failover_is_unsent = false;
                         if error.is::<UpstreamTimeout>() {
                             if replayable && retries > 0 {
                                 last_error = Some((upstream, error));
-                                retries -= 1;
                                 continue;
                             }
                             return Err(error);
@@ -8238,7 +8424,6 @@ impl Server {
                         if retries == 0 {
                             break 'passes;
                         }
-                        retries -= 1;
                     }
                 }
             }
@@ -8809,12 +8994,17 @@ impl Server {
         let matched_shaping_for_hs = matched_shaping.clone();
         let recorded_hello = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let recorded_hello_for_hs = recorded_hello.clone();
+        let saw_any_bytes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_any_bytes_for_hs = saw_any_bytes.clone();
+        type HelloProbeMeta = (Option<String>, Vec<Vec<u8>>, bool);
+        let hello_probe_info = Arc::new(std::sync::Mutex::new(None::<HelloProbeMeta>));
+        let hello_probe_info_for_hs = hello_probe_info.clone();
         let handshake = tokio::select! {
             biased;
             _ = connections.drain.cancelled() => return,
             result = timeout(handshake_timeout, Box::pin(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                const MAX_CLIENT_HELLO_READ: usize = 16_384 + 5;
+                const MAX_CLIENT_HELLO_READ: usize = 24 * 1024;
                 let mut probe = Vec::with_capacity(2048);
                 let mut chunk = [0u8; 4096];
                 let n = stream.read(&mut chunk).await?;
@@ -8824,20 +9014,16 @@ impl Server {
                         "EOF before TLS ClientHello",
                     ));
                 }
+                saw_any_bytes_for_hs.store(true, Ordering::Release);
                 probe.extend_from_slice(&chunk[..n]);
 
                 if matches!(probe[0], 0x14..=0x17 | 0x80) {
                     if probe[0] == 0x16 {
-                        loop {
-                            let target_len = if probe.len() >= 5 {
-                                (5 + u16::from_be_bytes([probe[3], probe[4]]) as usize)
-                                    .min(MAX_CLIENT_HELLO_READ)
-                            } else {
-                                MAX_CLIENT_HELLO_READ
-                            };
-                            if probe.len() >= target_len {
-                                break;
-                            }
+                        while probe.len() < MAX_CLIENT_HELLO_READ
+                            && let Some(needed) =
+                                crate::blocking_telemetry::client_hello_needed_bytes(&probe)
+                            && probe.len() < needed
+                        {
                             let n = stream.read(&mut chunk).await?;
                             if n == 0 {
                                 break;
@@ -8853,18 +9039,13 @@ impl Server {
                         m.set_sni(Some(sni));
                     }
                     if probe_detector_enabled {
-                        let alpns =
-                            crate::blocking_telemetry::extract_alpn_from_client_hello(&probe);
-                        let alpn_slices: Vec<&[u8]> = alpns.iter().map(String::as_bytes).collect();
-                        let malformed = probe[0] == 0x16 && probe.len() < 43;
-                        recorded_hello_for_hs.store(true, Ordering::Relaxed);
-                        crate::probe_detector::ProbeDetector::global().record_tls_hello(
-                            peer_ip,
-                            local_sock,
-                            parsed_sni.as_deref(),
-                            &alpn_slices,
-                            malformed,
-                        );
+                        let (raw_alpns, alpn_malformed) =
+                            crate::blocking_telemetry::extract_alpn_raw_from_client_hello(&probe);
+                        let initial_malformed =
+                            (probe[0] == 0x16 && probe.len() < 43) || alpn_malformed;
+                        if let Ok(mut guard) = hello_probe_info_for_hs.lock() {
+                            *guard = Some((parsed_sni.clone(), raw_alpns, initial_malformed));
+                        }
                     }
                     if shaping_enabled
                         && let Some(policy) = &shaping_policy_for_hs
@@ -8892,6 +9073,21 @@ impl Server {
                         inner: stream,
                     };
                     let mut tls = acceptor.accept(prefixed).await?;
+                    if probe_detector_enabled
+                        && let Some((sni, raw_alpns, initial_malformed)) =
+                            hello_probe_info_for_hs.lock().ok().and_then(|mut g| g.take())
+                    {
+                        let alpn_slices: Vec<&[u8]> =
+                            raw_alpns.iter().map(Vec::as_slice).collect();
+                        recorded_hello_for_hs.store(true, Ordering::Release);
+                        crate::probe_detector::ProbeDetector::global().record_tls_hello(
+                            peer_ip,
+                            local_sock,
+                            sni.as_deref(),
+                            &alpn_slices,
+                            initial_malformed,
+                        );
+                    }
                     if let Some(rule) = matched_shaping_for_hs
                         .lock()
                         .ok()
@@ -8902,8 +9098,8 @@ impl Server {
                     return Ok(Some(tls));
                 }
 
-                if probe_detector_enabled && !nginx_http1 {
-                    recorded_hello_for_hs.store(true, Ordering::Relaxed);
+                if probe_detector_enabled {
+                    recorded_hello_for_hs.store(true, Ordering::Release);
                     crate::probe_detector::ProbeDetector::global().record_tls_hello(
                         peer_ip,
                         local_sock,
@@ -8925,10 +9121,16 @@ impl Server {
                                 PlainOnTlsAction::Send414 => 414,
                                 PlainOnTlsAction::Send497 => 497,
                             };
+                            let mut trimmed = probe.as_slice();
+                            while let Some(rest) = trimmed.strip_prefix(b"\r\n") {
+                                trimmed = rest;
+                            }
+                            let head_only = action == PlainOnTlsAction::Send497
+                                && trimmed.starts_with(b"HEAD ");
                             let resp = crate::nginx_parity::format_nginx_error_http1(
                                 code,
                                 &server_label,
-                                false,
+                                head_only,
                                 true,
                             );
                             let _ = stream.write_all(&resp).await;
@@ -8977,6 +9179,13 @@ impl Server {
                 }
                 let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                 let matched_rule = matched_shaping.lock().ok().and_then(|mut g| g.take());
+                let _shaping_guard = matched_rule.as_ref().map(|rule| {
+                    let guard = crate::shaping::ShapingConnGuard::new(rule.variant.clone());
+                    if let Some(m) = &connections.monitor {
+                        m.set_shaping_outcome_flag(guard.recorded_flag());
+                    }
+                    guard
+                });
                 let result = if let Some(rule) = matched_rule {
                     if is_h2 && rule.needs_h2_frame_padding() {
                         if rule.initial_window_bytes > 0
@@ -9083,7 +9292,20 @@ impl Server {
                 };
                 log_connection_result(peer, result);
             }
-            Ok(Ok(None)) => {}
+            Ok(Ok(None)) => {
+                if tel_enabled {
+                    let hello = captured.lock().ok().map(|g| g.clone());
+                    let tel = crate::blocking_telemetry::global();
+                    tel.record_entry_handshake_start(peer_ip, &local_addr_label, None);
+                    tel.record_handshake_failed_ctx(
+                        peer_ip,
+                        crate::blocking_telemetry::HandshakeFailReason::Other,
+                        hello.as_deref(),
+                        &local_addr_label,
+                        None,
+                    );
+                }
+            }
             Ok(Err(error)) => {
                 if let Some(rule) = matched_shaping.lock().ok().and_then(|mut g| g.take()) {
                     crate::shaping::global_telemetry().record_outcome(
@@ -9091,21 +9313,31 @@ impl Server {
                         crate::shaping::ShapingOutcome::HandshakeFail,
                     );
                 }
-                if probe_detector_enabled && !recorded_hello.load(Ordering::Relaxed) {
-                    let hello = captured.lock().ok().map(|g| g.clone());
-                    let mon_sni = connections.monitor.as_ref().and_then(|m| m.sni());
-                    let alpns = hello
-                        .as_deref()
-                        .map(crate::blocking_telemetry::extract_alpn_from_client_hello)
-                        .unwrap_or_default();
-                    let alpn_slices: Vec<&[u8]> = alpns.iter().map(String::as_bytes).collect();
-                    crate::probe_detector::ProbeDetector::global().record_tls_hello(
-                        peer_ip,
-                        local_sock,
-                        mon_sni.as_deref(),
-                        &alpn_slices,
-                        true,
-                    );
+                if probe_detector_enabled
+                    && saw_any_bytes.load(Ordering::Acquire)
+                    && !recorded_hello.load(Ordering::Acquire)
+                {
+                    if let Some((sni, raw_alpns, initial_malformed)) =
+                        hello_probe_info.lock().ok().and_then(|mut g| g.take())
+                    {
+                        let malformed = initial_malformed || is_corrupt_tls_message_error(&error);
+                        let alpn_slices: Vec<&[u8]> = raw_alpns.iter().map(Vec::as_slice).collect();
+                        crate::probe_detector::ProbeDetector::global().record_tls_hello(
+                            peer_ip,
+                            local_sock,
+                            sni.as_deref(),
+                            &alpn_slices,
+                            malformed,
+                        );
+                    } else {
+                        crate::probe_detector::ProbeDetector::global().record_tls_hello(
+                            peer_ip,
+                            local_sock,
+                            None,
+                            &[],
+                            true,
+                        );
+                    }
                 }
                 if tel_enabled && !crate::tls_log::is_middlebox_ccs_probe(&error) {
                     let hello = captured.lock().ok().map(|g| g.clone());
@@ -9135,6 +9367,21 @@ impl Server {
                         crate::shaping::ShapingOutcome::HandshakeFail,
                     );
                 }
+                if probe_detector_enabled
+                    && saw_any_bytes.load(Ordering::Acquire)
+                    && !recorded_hello.load(Ordering::Acquire)
+                    && let Some((sni, raw_alpns, initial_malformed)) =
+                        hello_probe_info.lock().ok().and_then(|mut g| g.take())
+                {
+                    let alpn_slices: Vec<&[u8]> = raw_alpns.iter().map(Vec::as_slice).collect();
+                    crate::probe_detector::ProbeDetector::global().record_tls_hello(
+                        peer_ip,
+                        local_sock,
+                        sni.as_deref(),
+                        &alpn_slices,
+                        initial_malformed,
+                    );
+                }
                 if tel_enabled {
                     let hello = captured.lock().ok().map(|g| g.clone());
                     let mon_sni = connections.monitor.as_ref().and_then(|m| m.sni());
@@ -9158,8 +9405,30 @@ impl Server {
     }
 }
 
+fn is_corrupt_tls_message_error(error: &std::io::Error) -> bool {
+    if crate::tls_log::is_middlebox_ccs_probe(error) {
+        return false;
+    }
+    if let Some(rustls_err) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+    {
+        return matches!(
+            rustls_err,
+            rustls::Error::InvalidMessage(_)
+                | rustls::Error::InappropriateHandshakeMessage { .. }
+                | rustls::Error::InappropriateMessage { .. }
+                | rustls::Error::DecryptError
+        );
+    }
+    false
+}
+
 #[derive(Clone, Copy)]
 struct MalformedHttpRequest;
+
+#[derive(Clone, Copy)]
+struct SyntheticDecoyResponse;
 
 fn s3_decoy_http_response<B>(
     request: &Request<B>,
@@ -9189,20 +9458,21 @@ fn core_down_decoy_response(
     request: &Request<Option<Incoming>>,
 ) -> Response<Body> {
     crate::metrics::global().record_core_down_decoy_response();
-    match core_cfg.decoy_mode {
+    let mut resp = match core_cfg.decoy_mode {
         crate::config::CoreDownDecoy::SiteDecoy if site.config.s3_decoy.enabled => {
             s3_decoy_http_response(request, &site.config.s3_decoy)
         }
         crate::config::CoreDownDecoy::SiteDecoy => {
             if let Some(rule) = site.respond(request.uri().path()) {
                 let mut rid = None;
-                return rule.response(request, None, None, None, &mut rid);
+                rule.response(request, None, None, None, &mut rid)
+            } else {
+                let decoy = crate::s3_decoy::S3DecoyConfig {
+                    enabled: true,
+                    ..Default::default()
+                };
+                s3_decoy_http_response(request, &decoy)
             }
-            let decoy = crate::s3_decoy::S3DecoyConfig {
-                enabled: true,
-                ..Default::default()
-            };
-            s3_decoy_http_response(request, &decoy)
         }
         crate::config::CoreDownDecoy::S3403 => {
             let decoy = if site.config.s3_decoy.enabled {
@@ -9215,7 +9485,9 @@ fn core_down_decoy_response(
             };
             s3_decoy_http_response(request, &decoy)
         }
-    }
+    };
+    resp.extensions_mut().insert(SyntheticDecoyResponse);
+    resp
 }
 
 fn xhttp_error_http_response(err: &crate::xhttp_session::XhttpError) -> Response<Body> {
@@ -9537,6 +9809,61 @@ async fn accept_loop(
     }
 }
 
+#[cfg(unix)]
+async fn unix_accept_loop(
+    listener: tokio::net::UnixListener,
+    proxy_protocol: bool,
+    server: Arc<Server>,
+    tls: Option<HttpTlsAcceptor>,
+) -> Result<()> {
+    const UNIX_DEFAULT_PEER: SocketAddr =
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+    let connections = crate::runtime::Connections::default();
+    loop {
+        let (mut stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                warn!(%error, "Unix accept failed; backing off");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let mut conn = connections.clone();
+        let srv = server.clone();
+        let acc = tls.clone();
+        if !proxy_protocol {
+            tokio::spawn(srv.serve_unix_stream(stream, UNIX_DEFAULT_PEER, acc, conn));
+            continue;
+        }
+        tokio::spawn(async move {
+            let Ok(Ok((parsed_addrs, trailing))) = timeout(
+                crate::proxy_protocol::HEADER_TIMEOUT,
+                crate::proxy_protocol::read_from_stream(&mut stream),
+            )
+            .await
+            else {
+                return;
+            };
+            let peer = parsed_addrs.map_or(UNIX_DEFAULT_PEER, |a| a.source);
+            conn.addresses = parsed_addrs;
+            if trailing.is_empty() {
+                srv.serve_unix_stream(stream, peer, acc, conn).await;
+            } else {
+                let prefixed = PrefixStream::new(trailing, stream);
+                srv.serve_unix_stream(prefixed, peer, acc, conn).await;
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn serve_connection<I>(
     io: I,
@@ -9557,11 +9884,21 @@ where
     .await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTimerKind {
+    Header,
+    Idle,
+}
+
 #[derive(Default)]
 struct KeepaliveState {
     in_flight: AtomicUsize,
+    has_guard: AtomicBool,
     upgraded: AtomicBool,
     served_any: AtomicBool,
+    reading_next_header: AtomicBool,
+    timed_out_reading_headers: AtomicBool,
+    header_seq: AtomicU64,
     read_waker: futures_util::task::AtomicWaker,
     drain_waker: futures_util::task::AtomicWaker,
 }
@@ -9570,6 +9907,9 @@ struct KeepaliveInFlightGuard(Arc<KeepaliveState>);
 
 impl KeepaliveInFlightGuard {
     fn new(state: Arc<KeepaliveState>) -> Self {
+        state.has_guard.store(true, Ordering::Release);
+        state.header_seq.fetch_add(1, Ordering::AcqRel);
+        state.reading_next_header.store(false, Ordering::Release);
         state.served_any.store(true, Ordering::Release);
         state.in_flight.fetch_add(1, Ordering::AcqRel);
         Self(state)
@@ -9620,8 +9960,8 @@ struct KeepaliveTimeoutStream<I> {
     idle_timeout: Option<Duration>,
     state: Arc<KeepaliveState>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    seen_first_byte: bool,
-    waiting_idle: bool,
+    active_timer: Option<ActiveTimerKind>,
+    active_timer_seq: u64,
     h2_mode: bool,
 }
 
@@ -9638,8 +9978,8 @@ impl<I> KeepaliveTimeoutStream<I> {
             idle_timeout,
             state,
             sleep: None,
-            seen_first_byte: false,
-            waiting_idle: false,
+            active_timer: None,
+            active_timer_seq: 0,
             h2_mode: false,
         }
     }
@@ -9656,8 +9996,8 @@ impl<I> KeepaliveTimeoutStream<I> {
             idle_timeout,
             state,
             sleep: None,
-            seen_first_byte: false,
-            waiting_idle: false,
+            active_timer: None,
+            active_timer_seq: 0,
             h2_mode: true,
         }
     }
@@ -9671,52 +10011,114 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for KeepaliveTimeoutS
     ) -> Poll<std::io::Result<()>> {
         if self.state.upgraded.load(Ordering::Acquire) {
             self.sleep = None;
+            self.active_timer = None;
             return Pin::new(&mut self.inner).poll_read(cx, buf);
         }
         let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() > before {
-                    self.seen_first_byte = true;
-                    self.waiting_idle = false;
-                    self.sleep = None;
+                    if self.h2_mode {
+                        self.sleep = None;
+                        self.active_timer = None;
+                    } else {
+                        let cur_seq = self.state.header_seq.load(Ordering::Acquire);
+                        if self.active_timer_seq != cur_seq {
+                            self.sleep = None;
+                            self.active_timer = None;
+                            self.active_timer_seq = cur_seq;
+                        }
+                        if self.state.in_flight.load(Ordering::Acquire) == 0 {
+                            self.state
+                                .reading_next_header
+                                .store(true, Ordering::Release);
+                            if self.active_timer == Some(ActiveTimerKind::Idle) {
+                                self.sleep = None;
+                                self.active_timer = None;
+                            }
+                        } else {
+                            self.sleep = None;
+                            self.active_timer = None;
+                        }
+                    }
                 }
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Pending => {
-                if self.h2_mode {
-                    self.state.read_waker.register(cx.waker());
-                }
-                let in_flight = self.state.in_flight.load(Ordering::Acquire) > 0;
-                let dur = if in_flight {
+                self.state.read_waker.register(cx.waker());
+                if self.state.in_flight.load(Ordering::Acquire) > 0 {
                     self.sleep = None;
-                    None
-                } else if self.h2_mode {
-                    if self.state.served_any.load(Ordering::Acquire) {
-                        self.idle_timeout
+                    self.active_timer = None;
+                    return Poll::Pending;
+                }
+                if self.h2_mode {
+                    let (want_kind, dur) = if self.state.served_any.load(Ordering::Acquire) {
+                        (ActiveTimerKind::Idle, self.idle_timeout)
                     } else {
-                        self.first_byte_timeout.or(self.idle_timeout)
+                        (
+                            ActiveTimerKind::Header,
+                            self.first_byte_timeout.or(self.idle_timeout),
+                        )
+                    };
+                    if self.active_timer != Some(want_kind) {
+                        self.sleep = None;
+                        self.active_timer = None;
                     }
-                } else if self.waiting_idle {
-                    self.idle_timeout
-                } else if !self.seen_first_byte {
-                    self.first_byte_timeout
+                    if let Some(d) = dur {
+                        if self.sleep.is_none() {
+                            self.sleep = Some(Box::pin(tokio::time::sleep(d)));
+                            self.active_timer = Some(want_kind);
+                        }
+                        if let Some(sleep) = self.sleep.as_mut()
+                            && sleep.as_mut().poll(cx).is_ready()
+                        {
+                            self.sleep = None;
+                            self.active_timer = None;
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "HTTP/2 idle connection timed out",
+                            )));
+                        }
+                    }
+                    return Poll::Pending;
+                }
+
+                let cur_seq = self.state.header_seq.load(Ordering::Acquire);
+                if self.active_timer_seq != cur_seq {
+                    self.sleep = None;
+                    self.active_timer = None;
+                    self.active_timer_seq = cur_seq;
+                }
+                let served_any = self.state.served_any.load(Ordering::Acquire);
+                let reading_hdr = self.state.reading_next_header.load(Ordering::Acquire);
+                let (want_kind, dur) = if !served_any || reading_hdr {
+                    (ActiveTimerKind::Header, self.first_byte_timeout)
                 } else {
-                    None
+                    (ActiveTimerKind::Idle, self.idle_timeout)
                 };
+                if self.active_timer != Some(want_kind) {
+                    self.sleep = None;
+                    self.active_timer = None;
+                }
                 if let Some(d) = dur {
                     if self.sleep.is_none() {
                         self.sleep = Some(Box::pin(tokio::time::sleep(d)));
+                        self.active_timer = Some(want_kind);
+                        self.active_timer_seq = cur_seq;
                     }
                     if let Some(sleep) = self.sleep.as_mut()
                         && sleep.as_mut().poll(cx).is_ready()
                     {
                         self.sleep = None;
-                        if self.h2_mode {
+                        self.active_timer = None;
+                        if want_kind == ActiveTimerKind::Header {
+                            self.state
+                                .timed_out_reading_headers
+                                .store(true, Ordering::Release);
                             return Poll::Ready(Err(std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
-                                "HTTP/2 idle connection timed out",
+                                "client header timeout",
                             )));
                         }
                         return Poll::Ready(Ok(()));
@@ -9734,11 +10136,19 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for KeepaliveTimeou
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if !self.h2_mode && !buf.is_empty() && !self.state.upgraded.load(Ordering::Acquire) {
-            self.waiting_idle = true;
-            self.sleep = None;
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+            && !self.h2_mode
+            && !self.state.has_guard.load(Ordering::Acquire)
+        {
+            self.state.header_seq.fetch_add(1, Ordering::AcqRel);
+            self.state
+                .reading_next_header
+                .store(false, Ordering::Release);
+            self.state.served_any.store(true, Ordering::Release);
         }
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        poll
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
@@ -9757,14 +10167,19 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for KeepaliveTimeou
         cx: &mut TaskContext<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        if !self.h2_mode
-            && bufs.iter().any(|b| !b.is_empty())
-            && !self.state.upgraded.load(Ordering::Acquire)
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+            && !self.h2_mode
+            && !self.state.has_guard.load(Ordering::Acquire)
         {
-            self.waiting_idle = true;
-            self.sleep = None;
+            self.state.header_seq.fetch_add(1, Ordering::AcqRel);
+            self.state
+                .reading_next_header
+                .store(false, Ordering::Release);
+            self.state.served_any.store(true, Ordering::Release);
         }
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        poll
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -9832,13 +10247,7 @@ where
         })
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .max_headers(256)
-        .max_buf_size(max_header_size);
-    if let Some(dur) = header_read_timeout {
-        builder.header_read_timeout(dur);
-    }
+    builder.max_headers(256).max_buf_size(max_header_size);
     let connection = builder.serve_connection(io, service).with_upgrades();
     tokio::pin!(connection);
     tokio::select! {
@@ -9893,6 +10302,7 @@ where
     let http10_for_service = pending_http10.clone();
     let server_suppress_for_service = pending_server_suppress.clone();
     let keepalive_state = Arc::new(KeepaliveState::default());
+    let ka_for_err = keepalive_state.clone();
     let wrapped = crate::nginx_parity::NginxHttp1Stream::with_queues(
         KeepaliveTimeoutStream::new(
             io,
@@ -9961,14 +10371,10 @@ where
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
-        .timer(TokioTimer::new())
         .title_case_headers(true)
         .auto_date_header(false)
         .max_headers(256)
         .max_buf_size(max_header_size);
-    if let Some(dur) = header_read_timeout {
-        builder.header_read_timeout(dur);
-    }
     let mut connection = builder.serve_connection(io, service).with_upgrades();
     let res = tokio::select! {
         result = &mut connection => result,
@@ -9982,12 +10388,14 @@ where
         }
     };
     if let Err(err) = res {
-        if err.is_timeout() || err.is_parse() || err.is_parse_too_large() {
+        let header_timed_out =
+            err.is_timeout() || ka_for_err.timed_out_reading_headers.load(Ordering::Acquire);
+        if header_timed_out || err.is_parse() || err.is_parse_too_large() {
             use tokio::io::AsyncWriteExt;
             if let Some(parts) = connection.into_parts() {
                 let wrapper = parts.io.into_inner();
-                if !wrapper.saw_response() {
-                    if err.is_timeout() {
+                if header_timed_out || !wrapper.saw_response() {
+                    if header_timed_out {
                         // Match nginx: close connection silently (0 bytes) on incomplete-header timeout.
                         let mut raw = wrapper.into_inner();
                         let _ = raw.shutdown().await;
@@ -10639,7 +11047,17 @@ async fn relay_websocket(
 }
 
 fn canonical_site_labels(config: &Config) -> Vec<String> {
-    let base_entries: Vec<(String, bool, u16, bool)> = config
+    struct SiteLabelEntry {
+        base: String,
+        is_catchall: bool,
+        tls: bool,
+        port: u16,
+        has_custom_listen: bool,
+        unix_display: Option<String>,
+        unix_canon: Option<PathBuf>,
+    }
+
+    let base_entries: Vec<SiteLabelEntry> = config
         .sites
         .iter()
         .map(|site| {
@@ -10655,30 +11073,59 @@ fn canonical_site_labels(config: &Config) -> Vec<String> {
                 config.http_addr.port()
             };
             let port = site.listen.map_or(default_port, |a| a.port());
-            let base = if concrete.is_empty() {
-                format!(":{port}")
+            let (unix_display, unix_canon) = match &site.unix_listen {
+                Some(path) => (
+                    Some(path.display().to_string()),
+                    Some(crate::config::canonicalize_unix_socket_path(path)),
+                ),
+                None => (None, None),
+            };
+            let is_catchall = concrete.is_empty();
+            let base = if is_catchall {
+                if let Some(disp) = &unix_display {
+                    format!("unix:{disp}")
+                } else {
+                    format!(":{port}")
+                }
             } else {
                 concrete.join(", ")
             };
-            (base, site.tls, port, site.listen.is_some())
+            SiteLabelEntry {
+                base,
+                is_catchall,
+                tls: site.tls,
+                port,
+                has_custom_listen: site.listen.is_some(),
+                unix_display,
+                unix_canon,
+            }
         })
         .collect();
     base_entries
         .iter()
         .enumerate()
-        .map(|(idx, (base, tls, port, has_custom_listen))| {
-            if *has_custom_listen
-                && !base.starts_with(':')
-                && base_entries.iter().enumerate().any(
-                    |(other_idx, (other_base, other_tls, _, _))| {
-                        other_idx != idx && other_base == base && other_tls == tls
-                    },
-                )
-            {
-                format!("{base}:{port}")
-            } else {
-                base.clone()
+        .map(|(idx, entry)| {
+            if !entry.is_catchall {
+                if let Some(disp) = &entry.unix_display {
+                    if base_entries.iter().enumerate().any(|(other_idx, other)| {
+                        other_idx != idx
+                            && other.base == entry.base
+                            && other.unix_canon != entry.unix_canon
+                    }) {
+                        return format!("{}@unix:{disp}", entry.base);
+                    }
+                } else if entry.has_custom_listen
+                    && base_entries.iter().enumerate().any(|(other_idx, other)| {
+                        other_idx != idx
+                            && other.base == entry.base
+                            && other.tls == entry.tls
+                            && other.unix_canon.is_none()
+                    })
+                {
+                    return format!("{}:{}", entry.base, entry.port);
+                }
             }
+            entry.base.clone()
         })
         .collect()
 }
@@ -13155,8 +13602,19 @@ mod tests {
             )
             .await
             .unwrap();
-        let vals_static: Vec<_> = r_static.headers().get_all("x-foo").iter().collect();
-        let vals_slow: Vec<_> = r_slow.headers().get_all("x-foo").iter().collect();
+        let vals_static: Vec<_> = r_static
+            .headers()
+            .get_all("x-foo")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        let vals_slow: Vec<_> = r_slow
+            .headers()
+            .get_all("x-foo")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(vals_static, vec!["two", "one"]);
         assert_eq!(vals_static, vals_slow);
 
         // Ordered route must re-evaluate matcher on consecutive rewrites with identical matchers.
@@ -19616,5 +20074,359 @@ http://limits.test:8080 {
             "unexpected status for 300 headers: {out_s}"
         );
         let _ = h_h1.await;
+    }
+
+    #[tokio::test]
+    async fn http1_keepalive_outlives_client_header_timeout_and_partial_second_request_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cfg = crate::caddyfile::parse(
+            r#"
+{
+    auto_https off
+    profile nginx-1.28-openssl-3
+    client_header_timeout 1s
+    keepalive_timeout 4s
+}
+http://ka.test:8080 {
+    respond "alive" 200
+}
+"#,
+        )
+        .unwrap();
+        let server = Arc::new(Server::new(cfg).unwrap());
+        assert!(
+            !server.has_static_http,
+            "nginx profile must not bypass nginx HTTP/1.1 layer via has_static_http"
+        );
+        let peer: SocketAddr = "127.0.0.1:51500".parse().unwrap();
+
+        let (mut client, srv_io) = tokio::io::duplex(16 * 1024);
+        let srv_task = tokio::spawn(serve_http1_with_drain(
+            srv_io,
+            Arc::clone(&server),
+            peer,
+            false,
+            crate::runtime::Connections::default(),
+        ));
+
+        // Request 1 succeeds immediately.
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: ka.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let n1 = client.read(&mut buf).await.unwrap();
+        let r1 = String::from_utf8_lossy(&buf[..n1]);
+        assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "{r1}");
+
+        // Remain idle for 1.4s (> 1s client_header_timeout, < 4s keepalive_timeout):
+        // connection MUST stay alive and serve Request 2!
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: ka.test\r\n\r\n")
+            .await
+            .unwrap();
+        let n2 = client.read(&mut buf).await.unwrap();
+        let r2 = String::from_utf8_lossy(&buf[..n2]);
+        assert!(
+            r2.starts_with("HTTP/1.1 200 OK\r\n"),
+            "idle keepalive connection must not be killed by client_header_timeout: {r2}"
+        );
+
+        // Now send partial Request 3 (`"GET /partial HTTP/1.1\r\n"`) and stall -> must close
+        // silently (0 bytes) within ~1s client_header_timeout!
+        client
+            .write_all(b"GET /partial HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        let n3 = tokio::time::timeout(Duration::from_millis(2200), client.read(&mut buf))
+            .await
+            .expect("partial Request 3 must time out at client_header_timeout")
+            .unwrap();
+        assert_eq!(n3, 0, "nginx partial header timeout must close silently");
+        srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unix_site_labels_h2_header_reorder_and_empty_post_content_length_zero() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) RC1-06: canonical_site_labels disambiguates Unix catch-all & colliding hostnames.
+        let mut label_cfg = Config::default();
+        label_cfg.sites.push(SiteConfig {
+            hosts: vec!["*".to_owned()],
+            unix_listen: Some(PathBuf::from("/run/catchall.sock")),
+            ..SiteConfig::default()
+        });
+        label_cfg.sites.push(SiteConfig {
+            hosts: vec!["app.example.com".to_owned()],
+            ..SiteConfig::default()
+        });
+        label_cfg.sites.push(SiteConfig {
+            hosts: vec!["app.example.com".to_owned()],
+            unix_listen: Some(PathBuf::from("/run/app.sock")),
+            ..SiteConfig::default()
+        });
+        let labels = canonical_site_labels(&label_cfg);
+        assert_eq!(labels[0], "unix:/run/catchall.sock");
+        assert_eq!(labels[1], "app.example.com");
+        assert_eq!(labels[2], "app.example.com@unix:/run/app.sock");
+
+        // 2) M-15: `reorder_nginx_h2_response_headers` never ghost-injects missing site headers
+        // on 404/405 or duplicates `etag` / `location`.
+        let mut resp404 = text_response(StatusCode::NOT_FOUND, "not found\n");
+        resp404.extensions_mut().insert(OrderedCustomHeaders(vec![
+            ("X-Static-Site".to_owned(), "should-not-appear".to_owned()),
+            ("ETag".to_owned(), "\"abc\"".to_owned()),
+        ]));
+        resp404
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static("\"abc\""));
+        Server::reorder_nginx_h2_response_headers(&mut resp404);
+        assert!(
+            !resp404.headers().contains_key("x-static-site"),
+            "missing custom header must not be ghost-injected onto 404 response"
+        );
+        assert_eq!(
+            resp404.headers().get_all(header::ETAG).iter().count(),
+            1,
+            "ETag must not be duplicated"
+        );
+
+        // 3) H-06: HTTP/2 empty-body POST proxied to HTTP/1.1 upstream sends `Content-Length: 0`.
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let (mut sock, _) = up_listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            }
+            let req_text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            let has_cl0 = req_text.contains("content-length: 0\r\n");
+            let body = if has_cl0 { "cl0-ok" } else { "missing-cl0" };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let proxy_cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+}}
+http://cl0.test {{
+    reverse_proxy {up_addr}
+}}
+"#
+        ))
+        .unwrap();
+        let proxy_srv = Arc::new(Server::new(proxy_cfg).unwrap());
+        let h2_post = Request::builder()
+            .method(Method::POST)
+            .version(http::Version::HTTP_2)
+            .uri("http://cl0.test/submit")
+            .body(None)
+            .unwrap();
+        let resp = proxy_srv
+            .handle(
+                h2_post,
+                None,
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"cl0-ok");
+        up_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mesh_verified_ip_stripping_waf_phase2_pass_cooldown_pass2_and_decoy_marker() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) RC1-06: Unix HTTP endpoint view shares `http_challenges` Arc with `Server`.
+        #[cfg(unix)]
+        {
+            let mut ucfg = Config::default();
+            ucfg.sites.push(SiteConfig {
+                hosts: vec!["*".to_owned()],
+                unix_listen: Some(PathBuf::from("/tmp/rc106-chal-share.sock")),
+                tls: false,
+                ..SiteConfig::default()
+            });
+            let usrv = Arc::new(Server::new(ucfg).unwrap());
+            let eps = usrv.build_unix_endpoints(None).unwrap();
+            assert_eq!(eps.len(), 1);
+            assert!(Arc::ptr_eq(
+                eps[0].1.http_challenges(),
+                usrv.http_challenges()
+            ));
+        }
+
+        // 2) H-04 & M-05: `Server::handle` verifies `X-Raddy-Mesh-Client-*` once up front,
+        // strips both mesh headers before proxying upstream, and `Server::proxy` fails over
+        // on Pass 2 to a passive-cooldown secondary upstream when primary connection fails!
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let (mut sock, _) = live_listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            }
+            let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            let leaked_mesh = lower.contains("x-raddy-mesh-client-");
+            let xff_ok = lower.contains("x-real-client: 203.0.113.99\r\n");
+            let body = format!("leaked={leaked_mesh};xff_ok={xff_ok}");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let secret = "mesh-shared-secret-h04-test-key";
+        let mut cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+}}
+http://mesh-m05.test {{
+    reverse_proxy {dead_addr} {live_addr} {{
+        lb_policy first
+        fail_duration 30s
+        header_up X-Real-Client {{client_ip}}
+    }}
+}}
+"#
+        ))
+        .unwrap();
+        cfg.mesh = crate::mesh::MeshConfig {
+            enabled: true,
+            node_id: "exit-1".to_owned(),
+            shared_secret: secret.to_owned(),
+            ..crate::mesh::MeshConfig::default()
+        };
+        let srv = Arc::new(Server::new(cfg).unwrap());
+        // Put secondary (`live_addr`) into passive cooldown so Pass 1 skips it and tries `dead_addr`,
+        // then Pass 2 (`skip_cooldown = false`) must fail over to `live_addr` via `pre_send_failovers_left`!
+        srv.sites[0].proxy.as_ref().unwrap().upstreams[1]
+            .mark_passive_unhealthy(Duration::from_secs(30));
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let real_ip: IpAddr = "203.0.113.99".parse().unwrap();
+        let (ip_hdr, sig_hdr) = crate::mesh::sign_forwarded_client_ip(real_ip, secret, now_unix);
+        let transit_peer = Peer::new("10.100.0.2:41234".parse().unwrap()).unwrap();
+        let mesh_req = Request::builder()
+            .method(Method::GET)
+            .uri("http://mesh-m05.test/api")
+            .header(HOST, "mesh-m05.test")
+            .header(crate::mesh::MESH_CLIENT_IP_HEADER, ip_hdr)
+            .header(crate::mesh::MESH_CLIENT_SIG_HEADER, sig_hdr)
+            .body(None)
+            .unwrap();
+        let mesh_resp = srv
+            .handle(
+                mesh_req,
+                Some(&transit_peer),
+                false,
+                &crate::runtime::Connections::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mesh_resp.status(), StatusCode::OK);
+        let mesh_body = mesh_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            std::str::from_utf8(&mesh_body).unwrap(),
+            "leaked=false;xff_ok=true"
+        );
+        up_task.await.unwrap();
+
+        // 3) H-09: `core_down_decoy_response` tags synthetic decoy responses with `SyntheticDecoyResponse`.
+        let dummy_req = Request::builder()
+            .method(Method::GET)
+            .uri("/secret")
+            .body(None)
+            .unwrap();
+        let decoy_resp = core_down_decoy_response(
+            &srv.sites[0],
+            &crate::config::CoreHealthConfig::default(),
+            &dummy_req,
+        );
+        assert!(
+            decoy_resp
+                .extensions()
+                .get::<SyntheticDecoyResponse>()
+                .is_some(),
+            "core_down_decoy_response must carry SyntheticDecoyResponse marker"
+        );
+
+        // 4) M-36: Phase 2 `allow` (`WafAction::Pass`) rule overrides a Phase 1 block in `Server::run_routes`.
+        let waf_cfg = crate::caddyfile::parse(
+            r#"
+{
+    auto_https off
+}
+http://waf-p2.test:8080 {
+    waf {
+        preset owasp
+        inspect_body on
+        rule 9201 {
+            target body
+            regex "signed_webhook_allow=1"
+            action pass
+        }
+    }
+    respond "webhook-accepted" 200
+}
+"#,
+        )
+        .unwrap();
+        let waf_srv = Arc::new(Server::new(waf_cfg).unwrap());
+        let (mut w_client, w_srv_io) = tokio::io::duplex(16 * 1024);
+        let w_task = tokio::spawn(serve_http1_with_drain(
+            w_srv_io,
+            waf_srv,
+            "198.51.100.12:52000".parse().unwrap(),
+            false,
+            crate::runtime::Connections::default(),
+        ));
+        w_client
+            .write_all(
+                b"POST /hook?q=1+UNION+SELECT+1 HTTP/1.1\r\nHost: waf-p2.test\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 22\r\nConnection: close\r\n\r\nsigned_webhook_allow=1",
+            )
+            .await
+            .unwrap();
+        let mut w_out = Vec::new();
+        w_client.read_to_end(&mut w_out).await.unwrap();
+        let w_str = String::from_utf8_lossy(&w_out);
+        assert!(
+            w_str.starts_with("HTTP/1.1 200 OK\r\n") && w_str.ends_with("webhook-accepted"),
+            "Phase 2 allow rule must override Phase 1 SQLi block: {w_str}"
+        );
+        w_task.await.unwrap().unwrap();
     }
 }

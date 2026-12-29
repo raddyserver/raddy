@@ -527,7 +527,7 @@ pub struct XhttpSession {
     hold_for_restart: AtomicBool,
     hold_until_ms: AtomicU64,
     downlink: Mutex<DownlinkState>,
-    downlink_ack_monitor: Mutex<Option<DownlinkAckTrack>>,
+    downlink_ack_monitor: Mutex<(u64, Option<DownlinkAckTrack>)>,
     uplink: Mutex<UplinkState>,
     uplink_rx_slot: Mutex<Option<mpsc::Receiver<Bytes>>>,
     pinned_upstream: AtomicUsize,
@@ -579,7 +579,7 @@ impl XhttpSession {
                 waiter: None,
                 space_waiter: None,
             }),
-            downlink_ack_monitor: Mutex::new(None),
+            downlink_ack_monitor: Mutex::new((0, None)),
             uplink: Mutex::new(UplinkState {
                 upload_acked_bytes: 0,
                 next_expected_seq: 0,
@@ -644,15 +644,20 @@ impl XhttpSession {
     }
 
     pub fn refresh_client_cursor_from_monitor(&self) -> u64 {
+        let cur_gen = self.writer_gen.load(Ordering::Acquire);
         let snapshot = {
             let guard = self
                 .downlink_ack_monitor
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            guard.as_ref().filter(|t| t.has_tcp_info).map(|t| {
-                let (acked, _, outq, _) = t.monitor.socket_counters_with_source();
-                (t.attach_offset, t.baseline_acked, acked, outq)
-            })
+            (guard.0 == cur_gen)
+                .then_some(guard.1.as_ref())
+                .flatten()
+                .filter(|t| t.has_tcp_info)
+                .map(|t| {
+                    let (acked, _, outq, _) = t.monitor.socket_counters_with_source();
+                    (t.attach_offset, t.baseline_acked, acked, outq)
+                })
         };
         let Some((attach_offset, baseline_acked, acked, outq)) = snapshot else {
             return self.client_cursor.load(Ordering::Acquire);
@@ -686,12 +691,13 @@ impl XhttpSession {
             return;
         }
         self.pulled_cursor.fetch_max(new_cursor, Ordering::SeqCst);
-        let has_tcp_info = self
-            .downlink_ack_monitor
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .is_some_and(|t| t.has_tcp_info);
+        let has_tcp_info = {
+            let guard = self
+                .downlink_ack_monitor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.0 == my_gen && guard.1.as_ref().is_some_and(|t| t.has_tcp_info)
+        };
         if has_tcp_info {
             self.refresh_client_cursor_from_monitor();
         } else {
@@ -731,12 +737,14 @@ impl XhttpSession {
         let raw_needed = next_chunk_len.min(self.per_session_ring_bytes) as u64;
 
         loop {
-            let has_tcp_info = self
-                .downlink_ack_monitor
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-                .is_some_and(|t| t.has_tcp_info);
+            let has_tcp_info = {
+                let cur_gen = self.writer_gen.load(Ordering::Acquire);
+                let guard = self
+                    .downlink_ack_monitor
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.0 == cur_gen && guard.1.as_ref().is_some_and(|t| t.has_tcp_info)
+            };
             // Under Linux TCP_INFO, compute_safe_client_cursor_floor holds up to 5/8 of the ring
             // as RX/framing slack; cap effective needed wait threshold to 1/4 of the ring so
             // large chunks cannot permanently deadlock when outq == 0.
@@ -1044,7 +1052,9 @@ impl XhttpSession {
             }
             dl.waiter.take()
         };
-        self.touch();
+        if self.is_attached() {
+            self.touch();
+        }
         if let Some(w) = waker {
             w.wake();
         }
@@ -1156,6 +1166,11 @@ impl XhttpSession {
 
         let (initial_chunks, my_gen, prev_waker) = {
             let mut dl = self.downlink.lock().unwrap_or_else(|p| p.into_inner());
+            if self.downlink_closed.load(Ordering::Acquire) {
+                return Err(XhttpError::SessionExpired {
+                    base_offset: dl.ring.base_offset(),
+                });
+            }
             let base = dl.ring.base_offset();
             let head = dl.ring.head_offset();
             if start_offset < base {
@@ -1193,7 +1208,9 @@ impl XhttpSession {
                 .downlink_ack_monitor
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            *ack_guard = track;
+            if my_gen >= ack_guard.0 {
+                *ack_guard = (my_gen, track);
+            }
         }
         self.touch();
 
@@ -1370,7 +1387,7 @@ impl XhttpSession {
         let _flush_guard = self.packet_flush_lock.lock().await;
         self.touch();
 
-        let (mut ready_to_send, duplicate, acked_snapshot) = {
+        let (ready_to_send, duplicate, acked_snapshot) = {
             if self.downlink_closed.load(Ordering::Acquire) {
                 return Err(XhttpError::UpstreamClosed);
             }
@@ -1378,8 +1395,10 @@ impl XhttpSession {
             if ul.upstream_tx.is_none() {
                 return Err(XhttpError::UpstreamClosed);
             }
-            if seq < ul.next_expected_seq {
-                (Vec::new(), true, ul.upload_acked_bytes)
+            let mut ready = Vec::new();
+            let mut flushed_pending_bytes = 0usize;
+            let duplicate = if seq < ul.next_expected_seq {
+                true
             } else if seq > ul.next_expected_seq {
                 if seq.saturating_sub(ul.next_expected_seq) > MAX_PACKET_UP_REORDER_GAP {
                     return Err(XhttpError::PacketReorderWindowExceeded {
@@ -1387,7 +1406,7 @@ impl XhttpSession {
                     });
                 }
                 if ul.pending_packets.contains_key(&seq) {
-                    (Vec::new(), true, ul.upload_acked_bytes)
+                    true
                 } else {
                     if ul.pending_packet_bytes.saturating_add(payload.len()) > max_pending_bytes {
                         return Err(XhttpError::PacketReorderWindowExceeded {
@@ -1405,39 +1424,50 @@ impl XhttpSession {
                     }
                     ul.pending_packet_bytes = ul.pending_packet_bytes.saturating_add(payload.len());
                     ul.pending_packets.insert(seq, payload);
-                    (Vec::new(), false, ul.upload_acked_bytes)
+                    false
                 }
             } else {
-                let mut ready = Vec::new();
+                if let Some(prev) = ul.pending_packets.remove(&seq) {
+                    let plen = prev.len();
+                    ul.pending_packet_bytes = ul.pending_packet_bytes.saturating_sub(plen);
+                    flushed_pending_bytes = flushed_pending_bytes.saturating_add(plen);
+                }
                 ready.push((seq, payload));
-                let mut next_seq = ul.next_expected_seq.saturating_add(1);
-                let mut flushed_pending_bytes = 0usize;
-                while let Some(next_payload) = ul.pending_packets.remove(&next_seq) {
-                    let nlen = next_payload.len();
-                    ul.pending_packet_bytes = ul.pending_packet_bytes.saturating_sub(nlen);
-                    flushed_pending_bytes = flushed_pending_bytes.saturating_add(nlen);
-                    ready.push((next_seq, next_payload));
-                    next_seq = next_seq.saturating_add(1);
-                }
-                if flushed_pending_bytes > 0 {
-                    self.total_pending_packet_bytes
-                        .fetch_sub(flushed_pending_bytes, Ordering::AcqRel);
-                }
-                ul.next_expected_seq = next_seq;
-                (ready, false, ul.upload_acked_bytes)
+                ul.next_expected_seq = ul.next_expected_seq.saturating_add(1);
+                false
+            };
+
+            while let Some(next_payload) = {
+                let next_seq = ul.next_expected_seq;
+                ul.pending_packets.remove(&next_seq)
+            } {
+                let nlen = next_payload.len();
+                ul.pending_packet_bytes = ul.pending_packet_bytes.saturating_sub(nlen);
+                flushed_pending_bytes = flushed_pending_bytes.saturating_add(nlen);
+                let cur_seq = ul.next_expected_seq;
+                ul.next_expected_seq = ul.next_expected_seq.saturating_add(1);
+                ready.push((cur_seq, next_payload));
             }
+            if flushed_pending_bytes > 0 {
+                self.total_pending_packet_bytes
+                    .fetch_sub(flushed_pending_bytes, Ordering::AcqRel);
+            }
+            (ready, duplicate, ul.upload_acked_bytes)
         };
 
         let mut acked = acked_snapshot;
-        let mut iter = ready_to_send.drain(..);
+        let mut iter = ready_to_send.into_iter();
         while let Some((pkt_seq, chunk)) = iter.next() {
             let len = chunk.len() as u64;
             if let Err(err) = send_packet(pkt_seq, chunk.clone()).await {
-                // Re-stash unsent packets (including the failed one) so a client retry can recover
-                // if the upstream failure was transient, unless pending capacity would overflow.
+                // Re-stash the failed packet AND all remaining unsent packets without advancing
+                // `next_expected_seq` past `pkt_seq`, so subsequent retries recover seamlessly.
                 let mut ul = self.uplink.lock().unwrap_or_else(|p| p.into_inner());
                 ul.next_expected_seq = pkt_seq;
-                for (rem_seq, rem_chunk) in iter {
+                for (rem_seq, rem_chunk) in std::iter::once((pkt_seq, chunk)).chain(iter) {
+                    if ul.pending_packets.contains_key(&rem_seq) {
+                        continue;
+                    }
                     if try_reserve_exact_global_bytes(
                         &self.total_pending_packet_bytes,
                         self.max_total_ring_bytes,
@@ -3287,5 +3317,100 @@ mod tests {
             vec![(0, b"hello".to_vec()), (1, b"world".to_vec())]
         );
         assert!(sess.take_stashed_uplink_receiver().is_some());
+    }
+
+    #[tokio::test]
+    async fn forward_packet_up_ordered_preserves_failed_mid_batch_packet_for_retry() {
+        let mgr = XhttpSessionManager::new(XhttpResumptionConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let (sess, _rx) = mgr.create_session("ordered-retry-sess1").unwrap();
+
+        // Buffer seq=1 and seq=2 out of order.
+        sess.forward_packet_up_ordered(1, Bytes::from_static(b"-one"), 65536, |_, _| async {
+            Ok(())
+        })
+        .await
+        .unwrap();
+        sess.forward_packet_up_ordered(2, Bytes::from_static(b"-two"), 65536, |_, _| async {
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(mgr.total_pending_packet_bytes(), 8);
+
+        // Send seq=0: seq=0 succeeds, seq=1 fails transiently -> neither seq=1 nor seq=2 may be lost!
+        let delivered = Arc::new(Mutex::new(Vec::<(u64, Vec<u8>)>::new()));
+        let fail_seq1_once = Arc::new(AtomicBool::new(true));
+        let d_first = Arc::clone(&delivered);
+        let f_first = Arc::clone(&fail_seq1_once);
+        let err = sess
+            .forward_packet_up_ordered(0, Bytes::from_static(b"zero"), 65536, move |s, b| {
+                let d = Arc::clone(&d_first);
+                let f = Arc::clone(&f_first);
+                async move {
+                    if s == 1 && f.swap(false, Ordering::AcqRel) {
+                        return Err(XhttpError::UpstreamClosed);
+                    }
+                    d.lock().unwrap().push((s, b.to_vec()));
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, XhttpError::UpstreamClosed);
+        assert_eq!(sess.upload_acked_bytes(), 4);
+        assert_eq!(mgr.total_pending_packet_bytes(), 8);
+
+        // Client retries seq=0 (the HTTP request that received 502): seq=0 is deduplicated while
+        // stashed seq=1 and seq=2 flush cleanly in strict sequence order.
+        let d_retry = Arc::clone(&delivered);
+        let outcome = sess
+            .forward_packet_up_ordered(0, Bytes::from_static(b"zero"), 65536, move |s, b| {
+                let d = Arc::clone(&d_retry);
+                async move {
+                    d.lock().unwrap().push((s, b.to_vec()));
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert!(outcome.duplicate);
+        assert_eq!(outcome.ack_bytes, 12);
+        assert_eq!(mgr.total_pending_packet_bytes(), 0);
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![
+                (0, b"zero".to_vec()),
+                (1, b"-one".to_vec()),
+                (2, b"-two".to_vec())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_downlink_rejects_closed_session_and_unattached_push_does_not_block_reap() {
+        let mgr = Arc::new(XhttpSessionManager::new(XhttpResumptionConfig {
+            enabled: true,
+            session_idle_timeout_secs: 5,
+            ..Default::default()
+        }));
+        let sid = "abandoned-sess-001";
+        let (sess, _rx) = mgr.create_session(sid).unwrap();
+        let created = Instant::now();
+
+        // Unattached background upstream pushes must NOT reset last_activity_ms (M-12).
+        assert!(!sess.is_attached());
+        assert!(mgr.push_downlink_chunk(sid, Bytes::from_static(b"bg-chunk-1")));
+        assert_eq!(mgr.reap_expired_at(created + Duration::from_secs(6)), 1);
+        assert!(mgr.get_session(sid).is_none());
+
+        // Closed session reference must reject attach_downlink_with_monitor with 410 Gone (M-11).
+        let err = match sess.attach_downlink_with_monitor(0, None) {
+            Ok(_) => panic!("closed session must reject attach_downlink_with_monitor"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status_code(), StatusCode::GONE);
     }
 }

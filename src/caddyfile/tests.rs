@@ -4747,3 +4747,338 @@ unix//run/raddy/b.sock|0666 {
         assert!(parse(bad).is_err(), "expected Caddyfile error for:\n{bad}");
     }
 }
+
+#[test]
+fn route_root_resolves_relative_to_caddyfile_and_imported_file_directory() {
+    use crate::routes::HttpAction;
+
+    let work = std::env::temp_dir().join(format!(
+        "raddy-m18-route-root-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(work.join("sites/public")).unwrap();
+    std::fs::create_dir_all(work.join("main_pub")).unwrap();
+    let result = (|| -> anyhow::Result<()> {
+        std::fs::write(
+            work.join("sites/app.caddy"),
+            "http://app.test:8080 {\n    root * ./public\n    handle {\n        try_files {path} index.html\n        file_server\n    }\n}\n",
+        )?;
+        std::fs::write(
+            work.join("Raddyfile"),
+            "import sites/app.caddy\nhttp://main.test:8080 {\n    root * ./main_pub\n    @static path /assets/*\n    file_server @static\n}\n",
+        )?;
+        let cfg = super::parse_file(&work.join("Raddyfile"))?;
+        assert_eq!(cfg.sites.len(), 2);
+        match &cfg.sites[0].routes[0].action {
+            HttpAction::Handle { routes, .. } => {
+                match &routes[0].action {
+                    HttpAction::TryFiles { root, .. } => {
+                        assert_eq!(root, &work.join("sites").join("./public"));
+                    }
+                    other => panic!("expected TryFiles, got {other:?}"),
+                }
+                match &routes[1].action {
+                    HttpAction::FileServer { root, .. } => {
+                        assert_eq!(root, &work.join("sites").join("./public"));
+                    }
+                    other => panic!("expected FileServer, got {other:?}"),
+                }
+            }
+            other => panic!("expected Handle, got {other:?}"),
+        }
+        match &cfg.sites[1].routes[0].action {
+            HttpAction::FileServer { root, .. } => {
+                assert_eq!(root, &work.join("./main_pub"));
+            }
+            other => panic!("expected FileServer, got {other:?}"),
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result.unwrap();
+}
+
+#[test]
+fn wildcard_star_matcher_on_header_and_s3_decoy_uses_http_routes() {
+    use crate::routes::HttpAction;
+
+    // M-20: `header * -Server` and `header * { ... }` must enter http_routes, never emit a literal `*` header.
+    let cfg = parse(
+        r#"http://a.test:8080 {
+            header * -Server
+            respond "ok" 200
+        }"#,
+    )
+    .unwrap();
+    assert!(cfg.sites[0].response_headers.is_empty());
+    assert!(cfg.sites[0].routes.iter().any(|r| {
+        r.matcher.is_empty()
+            && matches!(
+                &r.action,
+                HttpAction::Header { operations, .. }
+                    if operations.len() == 1 && operations[0].name == "-Server"
+            )
+    }));
+
+    let cfg_block = parse(
+        r#"http://a.test:8080 {
+            header * {
+                X-Custom "one"
+                -X-Powered-By
+            }
+            s3_decoy * {
+                region "eu-west-1"
+            }
+            respond "ok" 200
+        }"#,
+    )
+    .unwrap();
+    assert!(cfg_block.sites[0].response_headers.is_empty());
+    assert!(cfg_block.sites[0].routes.iter().any(|r| {
+        r.matcher.is_empty()
+            && matches!(
+                &r.action,
+                HttpAction::Header { operations, .. } if operations.len() == 2
+            )
+    }));
+    assert!(cfg_block.sites[0].routes.iter().any(|r| {
+        r.matcher.is_empty()
+            && matches!(
+                &r.action,
+                HttpAction::S3Decoy(decoy) if decoy.region == "eu-west-1"
+            )
+    }));
+
+    let cfg_fs_rp = parse(
+        r#"http://a.test:8080 {
+            header * -Server
+            root * ./pub
+            file_server *
+        }
+        http://b.test:8080 {
+            header * -Server
+            reverse_proxy * 127.0.0.1:9000
+        }"#,
+    )
+    .unwrap();
+    assert!(cfg_fs_rp.sites[0].routes.iter().any(|r| {
+        r.matcher.is_empty()
+            && matches!(
+                &r.action,
+                HttpAction::FileServer { root, .. } if root == std::path::Path::new("./pub")
+            )
+    }));
+    assert!(cfg_fs_rp.sites[1].routes.iter().any(|r| {
+        r.matcher.is_empty()
+            && matches!(
+                &r.action,
+                HttpAction::ReverseProxy { upstreams, .. }
+                    if upstreams == &["http://127.0.0.1:9000"]
+            )
+    }));
+}
+
+#[test]
+fn global_option_ordering_and_default_bind_apply_to_port_only_addrs_and_layer4() {
+    // M-21 & M-22: `layer4`, `http_addr :port`, `https_addr :port`, and `metrics_addr :port`
+    // placed BEFORE `default_bind` and `stream_*` timeouts inherit them consistently.
+    let cfg_v4 = parse(
+        r#"{
+            layer4 {
+                :9443 {
+                    @app tls sni app.example.test
+                    route @app {
+                        proxy 127.0.0.1:19443
+                    }
+                }
+            }
+            http_addr :8080
+            https_addr :8443
+            metrics_addr :9100
+            stream_connect_timeout 4s
+            stream_idle_timeout 75s
+            stream_handshake_timeout 6s
+            stream_max_handshake_bytes 8192
+            default_bind 127.0.0.1
+        }
+        http://a.test {
+            respond "ok"
+        }
+        https://b.test {
+            tls internal
+            respond "ok"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg_v4.http_addr, "127.0.0.1:8080".parse().unwrap());
+    assert_eq!(cfg_v4.https_addr, "127.0.0.1:8443".parse().unwrap());
+    assert_eq!(cfg_v4.metrics_addr, Some("127.0.0.1:9100".parse().unwrap()));
+    assert_eq!(cfg_v4.streams.len(), 1);
+    assert_eq!(cfg_v4.streams[0].listen, "127.0.0.1:9443".parse().unwrap());
+    assert_eq!(cfg_v4.streams[0].connect_timeout_secs, 4);
+    assert_eq!(cfg_v4.streams[0].idle_timeout_secs, 75);
+    assert_eq!(cfg_v4.streams[0].handshake_timeout_secs, 6);
+    assert_eq!(cfg_v4.streams[0].max_handshake_bytes, 8192);
+
+    // IPv6 default_bind with `:port` formatting (`[::1]:port`).
+    let cfg_v6 = parse(
+        r#"{
+            http_addr :18080
+            https_addr :18443
+            metrics_addr :19100
+            default_bind ::1
+        }
+        http://a.test {
+            respond "ok"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg_v6.http_addr, "[::1]:18080".parse().unwrap());
+    assert_eq!(cfg_v6.https_addr, "[::1]:18443".parse().unwrap());
+    assert_eq!(cfg_v6.metrics_addr, Some("[::1]:19100".parse().unwrap()));
+}
+
+#[test]
+fn layer4_tls_passthrough_splits_unmatched_fallback_into_tcp_stream() {
+    // M-23: unmatched `route { proxy ... }` (and IP-only matcher without `tls`) on a
+    // `TlsPassthrough` layer4 listener emits a separate `StreamMode::Tcp` fallback stream.
+    let cfg = parse(
+        r#"{
+            default_bind 127.0.0.1
+            layer4 {
+                :9443 {
+                    @app tls sni app.example.test
+                    route @app {
+                        proxy 127.0.0.1:19001
+                    }
+                    @trusted_raw remote_ip 10.0.0.0/8
+                    route @trusted_raw {
+                        proxy 127.0.0.1:19002
+                    }
+                    route {
+                        proxy 127.0.0.1:19003
+                    }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.streams.len(), 2);
+    let tls_stream = cfg
+        .streams
+        .iter()
+        .find(|s| s.mode == StreamMode::TlsPassthrough)
+        .expect("missing TlsPassthrough stream");
+    assert_eq!(tls_stream.listen, "127.0.0.1:9443".parse().unwrap());
+    assert_eq!(tls_stream.routes.len(), 1);
+    assert_eq!(
+        tls_stream.routes[0].sni.as_deref(),
+        Some("app.example.test")
+    );
+    assert_eq!(tls_stream.routes[0].upstreams, vec!["127.0.0.1:19001"]);
+
+    let tcp_stream = cfg
+        .streams
+        .iter()
+        .find(|s| s.mode == StreamMode::Tcp)
+        .expect("missing Tcp fallback stream");
+    assert_eq!(tcp_stream.listen, "127.0.0.1:9443".parse().unwrap());
+    assert_eq!(tcp_stream.routes.len(), 2);
+    assert_eq!(tcp_stream.routes[0].sni, None);
+    assert_eq!(tcp_stream.routes[0].remote_ip, vec!["10.0.0.0/8"]);
+    assert_eq!(tcp_stream.routes[0].upstreams, vec!["127.0.0.1:19002"]);
+    assert_eq!(tcp_stream.routes[1].sni, None);
+    assert!(tcp_stream.routes[1].remote_ip.is_empty());
+    assert_eq!(tcp_stream.routes[1].upstreams, vec!["127.0.0.1:19003"]);
+}
+
+#[test]
+fn snippet_positional_arg_preserves_quoted_flag_and_conflicting_header_matchers_error() {
+    // M-24: `{args[0]}` preserves `Token::quoted`, keeping `"404"` as a 200 body rather than status 404,
+    // and keeping quoted CEL expressions valid on `@m {args[0]}`.
+    let cfg = parse(
+        r#"
+        (body_reply) {
+            respond /quoted {args[0]}
+        }
+        (status_reply) {
+            respond /unquoted {args[0]}
+        }
+        (cel_route) {
+            @m {args[0]}
+            respond @m "matched" 200
+        }
+        http://a.test:8080 {
+            import body_reply "404"
+            import status_reply 404
+            import cel_route `{path} == "/cel"`
+        }
+        "#,
+    )
+    .unwrap();
+    let routes = &cfg.sites[0].routes;
+    let quoted_resp = routes
+        .iter()
+        .find(|r| r.matcher.paths == ["/quoted"])
+        .expect("missing /quoted route");
+    match &quoted_resp.action {
+        crate::routes::HttpAction::Respond { response } => {
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, "404");
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+    let unquoted_resp = routes
+        .iter()
+        .find(|r| r.matcher.paths == ["/unquoted"])
+        .expect("missing /unquoted route");
+    match &unquoted_resp.action {
+        crate::routes::HttpAction::Respond { response } => {
+            assert_eq!(response.status, 404);
+            assert_eq!(response.body, "");
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+    assert!(
+        routes
+            .iter()
+            .any(|r| { r.matcher.expression.as_deref() == Some(r#"{path} == "/cel""#) })
+    );
+
+    // L-06: combining `!Field` and `Field <value>` on the same header in either order is rejected.
+    for bad in [
+        "http://a.test:8080 {\n    @m {\n        header !X-Auth\n        header x-auth Bearer*\n    }\n    respond @m ok\n}",
+        "http://a.test:8080 {\n    @m {\n        header X-Auth Bearer*\n        header !x-auth\n    }\n    respond @m ok\n}",
+        "http://a.test:8080 {\n    header {\n        match {\n            header !X-Upstream\n            header x-upstream val\n        }\n        X-Out 1\n    }\n    respond ok\n}",
+    ] {
+        let err = parse(bad).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot combine negated '!header' and positive 'header' matchers"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // L-03 & L-02 via Caddyfile: proxy_protocol_accept presets + full placeholders & globs in try_files/rewrite.
+    let preset_cfg = parse(
+        r#"{
+            proxy_protocol_accept 8443 from_trusted private_ranges cloudflare
+        }
+        https://a.test:8443 {
+            tls internal
+            try_files {http.request.uri.path} /assets/app.[0-9a-f]*.js /index.html?h={header.X-Host}
+            rewrite /v1/{http.request.method}?ip={http.vars.client_ip}
+            file_server
+        }"#,
+    )
+    .unwrap();
+    assert!(
+        preset_cfg
+            .proxy_protocol_networks()
+            .unwrap()
+            .contains_key(&8443)
+    );
+}

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     io::{self, IoSlice},
@@ -407,8 +408,10 @@ impl BlockingTelemetry {
                 let sni = monitor.sni();
                 self.record_tcp_stall(monitor.peer_ip, bytes, &monitor.local_addr, sni.as_deref());
                 if let Some(variant) = monitor.shaping_variant() {
-                    crate::shaping::global_telemetry()
-                        .record_outcome(&variant, crate::shaping::ShapingOutcome::Stall);
+                    monitor.try_record_shaping_terminal_outcome(
+                        &variant,
+                        crate::shaping::ShapingOutcome::Stall,
+                    );
                 }
             }
         }
@@ -926,11 +929,43 @@ impl BlockingTelemetry {
     }
 }
 
+const MAX_RFC6066_SNI_BYTES: usize = 253;
+const MAX_TLS_RECORD_PAYLOAD: usize = 16_384;
+const MAX_CLIENT_HELLO_HANDSHAKE_LEN: usize = 16_384;
+
+fn is_valid_sni_hostname(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_RFC6066_SNI_BYTES {
+        return false;
+    }
+    if raw.parse::<std::net::Ipv4Addr>().is_ok() {
+        return false;
+    }
+    let mut label_count = 0usize;
+    for label in raw.split('.') {
+        label_count += 1;
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+    }
+    (1..=127).contains(&label_count)
+}
+
 fn normalize_sni_label(st: &mut TelemetryState, sni: Option<&str>) -> String {
     let Some(raw) = sni.map(str::trim).filter(|s| !s.is_empty()) else {
         return "none".to_owned();
     };
-    let lower = raw.to_ascii_lowercase();
+    let cleaned = raw.strip_suffix('.').unwrap_or(raw);
+    if !is_valid_sni_hostname(cleaned) {
+        return "other".to_owned();
+    }
+    let lower = cleaned.to_ascii_lowercase();
     if st.seen_snis.contains(&lower) {
         return lower;
     }
@@ -1023,92 +1058,345 @@ fn escape_label(s: &str) -> String {
     out
 }
 
-/// Best-effort TLS ClientHello SNI parser for failed-hello diagnostics.
-pub(crate) fn extract_sni_from_client_hello(buf: &[u8]) -> Option<String> {
-    if buf.len() < 43 || buf[0] != 0x16 || buf[5] != 0x01 {
+/// Inspects consecutive TLS `0x16` (Handshake) records in `buf` and returns the total wire bytes
+/// still needed in `buf` to hold the complete `ClientHello` handshake message, or `None` once the
+/// complete `ClientHello` (`4 + handshake_len` payload bytes across `0x16` records) is present or
+/// if a non-`0x16` record, invalid length, non-`ClientHello`, or `> 16_384` handshake is encountered.
+pub fn client_hello_needed_bytes(buf: &[u8]) -> Option<usize> {
+    if buf.first() != Some(&0x16) {
         return None;
     }
-    let mut pos = 5 + 4 + 2 + 32; // record(5) + handshake hdr(4) + version(2) + random(32)
-    let sid_len = *buf.get(pos)? as usize;
+    let mut offset = 0usize;
+    let mut hs_header = [0u8; 4];
+    let mut hs_accum = 0usize;
+    let mut target_hs_total: Option<usize> = None;
+
+    loop {
+        if offset == buf.len() {
+            if let Some(hs_total) = target_hs_total {
+                return Some(offset + 5 + (hs_total - hs_accum));
+            }
+            return Some(offset + 5 + (4 - hs_accum));
+        }
+        if buf[offset] != 0x16 {
+            return None;
+        }
+        if buf.len() - offset < 5 {
+            if offset == 0 {
+                return Some(5 + 4);
+            }
+            if let Some(hs_total) = target_hs_total {
+                return Some(offset + 5 + (hs_total - hs_accum));
+            }
+            return Some(offset + 5 + (4 - hs_accum));
+        }
+        let rec_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
+        if rec_len == 0 || rec_len > MAX_TLS_RECORD_PAYLOAD {
+            return None;
+        }
+        let avail_in_rec = (buf.len() - (offset + 5)).min(rec_len);
+        if hs_accum < 4 && avail_in_rec > 0 {
+            let copy_len = (4 - hs_accum).min(avail_in_rec);
+            hs_header[hs_accum..hs_accum + copy_len]
+                .copy_from_slice(&buf[offset + 5..offset + 5 + copy_len]);
+        }
+        let prev_accum = hs_accum;
+        hs_accum += avail_in_rec;
+
+        if hs_accum >= 1 && hs_header[0] != 0x01 {
+            return None;
+        }
+        if hs_accum >= 4 && target_hs_total.is_none() {
+            let hs_len = ((hs_header[1] as usize) << 16)
+                | ((hs_header[2] as usize) << 8)
+                | (hs_header[3] as usize);
+            if hs_len > MAX_CLIENT_HELLO_HANDSHAKE_LEN {
+                return None;
+            }
+            target_hs_total = Some(4 + hs_len);
+        }
+
+        if let Some(hs_total) = target_hs_total
+            && hs_accum >= hs_total
+        {
+            return None;
+        }
+
+        if avail_in_rec < rec_len {
+            if let Some(hs_total) = target_hs_total {
+                let needed_hs_from_rec_start = hs_total - prev_accum;
+                if rec_len >= needed_hs_from_rec_start {
+                    return Some(offset + 5 + needed_hs_from_rec_start);
+                }
+                return Some((offset + 5 + rec_len) + 5 + (needed_hs_from_rec_start - rec_len));
+            }
+            if prev_accum + rec_len >= 4 {
+                return Some(offset + 5 + rec_len);
+            }
+            return Some((offset + 5 + rec_len) + 5 + (4 - (prev_accum + rec_len)));
+        }
+
+        offset += 5 + rec_len;
+    }
+}
+
+/// Reassembles the `ClientHello` handshake body (after the 4-byte Handshake header) across one
+/// or more consecutive TLS `0x16` records.
+///
+/// Single-record fast path borrows `&buf[9..9 + hs_len]` with zero heap allocation (`Cow::Borrowed`).
+/// Returns `Ok((body, truncated))` or `Err(malformed)` when `buf` is not a valid `ClientHello` prefix.
+fn reassemble_client_hello_body(buf: &[u8]) -> Result<(Cow<'_, [u8]>, bool), bool> {
+    if buf.first() != Some(&0x16) {
+        return Err(false);
+    }
+    if buf.len() < 5 {
+        return Err(true);
+    }
+    let first_rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if first_rec_len == 0 || first_rec_len > MAX_TLS_RECORD_PAYLOAD {
+        return Err(true);
+    }
+    if first_rec_len >= 4 && buf.len() >= 9 {
+        if buf[5] != 0x01 {
+            return Err(true);
+        }
+        let hs_len = ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+        if hs_len > MAX_CLIENT_HELLO_HANDSHAKE_LEN {
+            return Err(true);
+        }
+        if first_rec_len >= 4 + hs_len {
+            let needed_end = 9 + hs_len;
+            if buf.len() >= needed_end {
+                return Ok((Cow::Borrowed(&buf[9..needed_end]), false));
+            }
+            return Ok((Cow::Borrowed(&buf[9..]), true));
+        }
+    }
+
+    let mut offset = 0usize;
+    let mut hs_header = [0u8; 4];
+    let mut hs_accum = 0usize;
+    let mut target_hs_len: Option<usize> = None;
+    let mut body = Vec::new();
+
+    while offset < buf.len() {
+        if buf[offset] != 0x16 {
+            return Err(true);
+        }
+        if buf.len() - offset < 5 {
+            if body.is_empty() {
+                return Err(true);
+            }
+            return Ok((Cow::Owned(body), true));
+        }
+        let rec_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
+        if rec_len == 0 || rec_len > MAX_TLS_RECORD_PAYLOAD {
+            return Err(true);
+        }
+        let avail = (buf.len() - (offset + 5)).min(rec_len);
+        let mut rec_slice = &buf[offset + 5..offset + 5 + avail];
+
+        if hs_accum < 4 && !rec_slice.is_empty() {
+            let take_hdr = (4 - hs_accum).min(rec_slice.len());
+            hs_header[hs_accum..hs_accum + take_hdr].copy_from_slice(&rec_slice[..take_hdr]);
+            hs_accum += take_hdr;
+            rec_slice = &rec_slice[take_hdr..];
+            if hs_header[0] != 0x01 {
+                return Err(true);
+            }
+            if hs_accum == 4 {
+                let hs_len = ((hs_header[1] as usize) << 16)
+                    | ((hs_header[2] as usize) << 8)
+                    | (hs_header[3] as usize);
+                if hs_len > MAX_CLIENT_HELLO_HANDSHAKE_LEN {
+                    return Err(true);
+                }
+                target_hs_len = Some(hs_len);
+                body.reserve(hs_len.min(MAX_CAPTURED_HELLO_BYTES));
+            }
+        }
+
+        if let Some(hs_len) = target_hs_len {
+            let rem_body = hs_len.saturating_sub(body.len());
+            let take_body = rem_body.min(rec_slice.len());
+            body.extend_from_slice(&rec_slice[..take_body]);
+            hs_accum += take_body;
+            if body.len() == hs_len {
+                return Ok((Cow::Owned(body), false));
+            }
+        }
+
+        if avail < rec_len {
+            break;
+        }
+        offset += 5 + rec_len;
+    }
+
+    if target_hs_len.is_some() && !body.is_empty() {
+        Ok((Cow::Owned(body), true))
+    } else {
+        Err(true)
+    }
+}
+
+/// TLS ClientHello SNI parser supporting multi-record `0x16` fragmentation and RFC 6066 bounds.
+pub fn extract_sni_from_client_hello(buf: &[u8]) -> Option<String> {
+    let (body, _) = reassemble_client_hello_body(buf).ok()?;
+    if body.len() < 2 + 32 + 1 {
+        return None;
+    }
+    let mut pos = 2 + 32; // version(2) + random(32)
+    let sid_len = *body.get(pos)? as usize;
+    if sid_len > 32 {
+        return None;
+    }
     pos += 1 + sid_len;
-    let cs_len = u16::from_be_bytes([*buf.get(pos)?, *buf.get(pos + 1)?]) as usize;
+    let cs_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
     pos += 2 + cs_len;
-    let comp_len = *buf.get(pos)? as usize;
+    let comp_len = *body.get(pos)? as usize;
     pos += 1 + comp_len;
-    let ext_len = u16::from_be_bytes([*buf.get(pos)?, *buf.get(pos + 1)?]) as usize;
+    let ext_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
     pos += 2;
-    let end = (pos + ext_len).min(buf.len());
+    let end = pos.saturating_add(ext_len).min(body.len());
     while pos + 4 <= end {
-        let etype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-        let elen = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+        let etype = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let elen = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
         pos += 4;
         if pos + elen > end {
             break;
         }
         if etype == 0x0000 && elen >= 5 {
-            let name_type = buf[pos + 2];
-            let name_len = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
-            if name_type == 0x00 && 5 + name_len <= elen {
-                return std::str::from_utf8(&buf[pos + 5..pos + 5 + name_len])
-                    .ok()
-                    .map(ToOwned::to_owned);
+            let list_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+            if 2 + list_len > elen {
+                return None;
             }
+            let mut p = pos + 2;
+            let list_end = pos + 2 + list_len;
+            while p + 3 <= list_end {
+                let name_type = body[p];
+                let name_len = u16::from_be_bytes([body[p + 1], body[p + 2]]) as usize;
+                p += 3;
+                if p + name_len > list_end {
+                    return None;
+                }
+                if name_type == 0x00 {
+                    let s = std::str::from_utf8(&body[p..p + name_len]).ok()?;
+                    if is_valid_sni_hostname(s) {
+                        return Some(s.to_owned());
+                    }
+                    return None;
+                }
+                p += name_len;
+            }
+            return None;
         }
         pos += elen;
     }
     None
 }
 
-/// Best-effort TLS ClientHello ALPN list parser for `B13` active-probe detection.
-pub(crate) fn extract_alpn_from_client_hello(buf: &[u8]) -> Vec<String> {
+/// Parses the reassembled `ClientHello` across consecutive `0x16` records and returns
+/// `(raw_protocol_bytes, malformed_extension)` where `malformed_extension` is `true` if the
+/// `ClientHello` structure or ALPN extension framing (`0x0010`) is truncated/corrupt or contains
+/// an empty `0`-length protocol entry.
+pub fn extract_alpn_raw_from_client_hello(buf: &[u8]) -> (Vec<Vec<u8>>, bool) {
     let mut out = Vec::new();
-    if buf.len() < 43 || buf[0] != 0x16 || buf[5] != 0x01 {
-        return out;
+    let (body, truncated) = match reassemble_client_hello_body(buf) {
+        Ok(pair) => pair,
+        Err(malformed) => return (out, malformed),
+    };
+    let mut malformed = truncated;
+    if body.len() < 2 + 32 + 1 {
+        return (out, true);
     }
-    let mut pos = 5 + 4 + 2 + 32;
-    let Some(&sid_len) = buf.get(pos) else {
-        return out;
+    let mut pos = 2 + 32;
+    let Some(&sid_len_u8) = body.get(pos) else {
+        return (out, true);
     };
-    pos += 1 + sid_len as usize;
-    let (Some(&c0), Some(&c1)) = (buf.get(pos), buf.get(pos + 1)) else {
-        return out;
+    let sid_len = sid_len_u8 as usize;
+    if sid_len > 32 {
+        return (out, true);
+    }
+    pos += 1 + sid_len;
+    let (Some(&c0), Some(&c1)) = (body.get(pos), body.get(pos + 1)) else {
+        return (out, true);
     };
-    pos += 2 + u16::from_be_bytes([c0, c1]) as usize;
-    let Some(&comp_len) = buf.get(pos) else {
-        return out;
+    let cs_len = u16::from_be_bytes([c0, c1]) as usize;
+    if cs_len < 2 || !cs_len.is_multiple_of(2) {
+        malformed = true;
+    }
+    pos += 2 + cs_len;
+    let Some(&comp_len_u8) = body.get(pos) else {
+        return (out, true);
     };
-    pos += 1 + comp_len as usize;
-    let (Some(&e0), Some(&e1)) = (buf.get(pos), buf.get(pos + 1)) else {
-        return out;
+    let comp_len = comp_len_u8 as usize;
+    if comp_len == 0 {
+        malformed = true;
+    }
+    pos += 1 + comp_len;
+    if pos > body.len() {
+        return (out, true);
+    }
+    if pos == body.len() {
+        return (out, malformed);
+    }
+    let (Some(&e0), Some(&e1)) = (body.get(pos), body.get(pos + 1)) else {
+        return (out, true);
     };
     let ext_len = u16::from_be_bytes([e0, e1]) as usize;
     pos += 2;
-    let end = (pos + ext_len).min(buf.len());
-    while pos + 4 <= end {
-        let etype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-        let elen = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
-        pos += 4;
-        if pos + elen > end {
+    if pos + ext_len != body.len() {
+        malformed = true;
+    }
+    let end = pos.saturating_add(ext_len).min(body.len());
+    let mut saw_alpn = false;
+    while pos < end {
+        if pos + 4 > end {
+            malformed = true;
             break;
         }
-        if etype == 0x0010 && elen >= 2 {
-            let list_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-            let mut p = pos + 2;
-            let list_end = (p + list_len).min(pos + elen);
-            while p < list_end {
-                let proto_len = buf[p] as usize;
-                p += 1;
-                if proto_len == 0 || p + proto_len > list_end {
-                    break;
-                }
-                out.push(String::from_utf8_lossy(&buf[p..p + proto_len]).into_owned());
-                p += proto_len;
-            }
+        let etype = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let elen = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if pos + elen > end {
+            malformed = true;
             break;
+        }
+        if etype == 0x0010 {
+            if saw_alpn || elen < 2 {
+                malformed = true;
+            } else {
+                saw_alpn = true;
+                let list_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+                if list_len == 0 || 2 + list_len != elen {
+                    malformed = true;
+                }
+                let mut p = pos + 2;
+                let list_end = (p + list_len).min(pos + elen);
+                while p < list_end {
+                    let proto_len = body[p] as usize;
+                    p += 1;
+                    if proto_len == 0 || p + proto_len > list_end {
+                        malformed = true;
+                        break;
+                    }
+                    out.push(body[p..p + proto_len].to_vec());
+                    p += proto_len;
+                }
+            }
         }
         pos += elen;
     }
-    out
+    (out, malformed)
+}
+
+/// Best-effort TLS ClientHello ALPN list parser for `B13` active-probe detection.
+pub fn extract_alpn_from_client_hello(buf: &[u8]) -> Vec<String> {
+    extract_alpn_raw_from_client_hello(buf)
+        .0
+        .into_iter()
+        .map(|p| String::from_utf8_lossy(&p).into_owned())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,6 +1444,7 @@ pub struct TcpConnMonitor {
     local_addr: String,
     sni: Mutex<Option<String>>,
     shaping_variant: Mutex<Option<String>>,
+    shaping_outcome_recorded: Mutex<Option<Arc<AtomicBool>>>,
     xhttp_hooks: Mutex<Vec<XhttpStallHook>>,
     #[cfg(unix)]
     raw_fd: Mutex<Option<std::os::unix::io::RawFd>>,
@@ -1202,6 +1491,7 @@ impl TcpConnMonitor {
             local_addr,
             sni: Mutex::new(None),
             shaping_variant: Mutex::new(None),
+            shaping_outcome_recorded: Mutex::new(None),
             xhttp_hooks: Mutex::new(Vec::new()),
             #[cfg(unix)]
             raw_fd: Mutex::new(raw_fd),
@@ -1242,10 +1532,33 @@ impl TcpConnMonitor {
         if let Ok(mut guard) = self.shaping_variant.lock() {
             *guard = Some(variant.to_owned());
         }
+        if let Ok(mut flag_guard) = self.shaping_outcome_recorded.lock() {
+            flag_guard.get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
+        }
     }
 
     pub fn shaping_variant(&self) -> Option<String> {
         self.shaping_variant.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_shaping_outcome_flag(&self, flag: Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.shaping_outcome_recorded.lock() {
+            *guard = Some(flag);
+        }
+    }
+
+    fn try_record_shaping_terminal_outcome(
+        &self,
+        variant: &str,
+        outcome: crate::shaping::ShapingOutcome,
+    ) {
+        if let Ok(guard) = self.shaping_outcome_recorded.lock()
+            && let Some(flag) = guard.as_ref()
+            && flag.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        crate::shaping::global_telemetry().record_outcome(variant, outcome);
     }
 
     pub fn add_xhttp_stall_hook(
@@ -1390,27 +1703,13 @@ impl TcpConnMonitor {
     }
 
     pub fn add_pending_watermark(&self, watermark: PendingAckWatermark) {
-        let mut completed_variants = Vec::new();
         let (acked, _, _, _) = self.socket_counters_with_source();
         if let Ok(mut list) = self.pending_watermarks.lock() {
-            list.retain(|wm| {
-                if acked >= wm.expected_acked {
-                    if let Some(v) = wm.shaping_variant.as_ref() {
-                        completed_variants.push(v.clone());
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
+            list.retain(|wm| acked < wm.expected_acked);
             if list.len() >= MAX_PENDING_WATERMARKS_PER_CONN {
                 list.remove(0);
             }
             list.push(watermark);
-        }
-        for variant in completed_variants {
-            crate::shaping::global_telemetry()
-                .record_outcome(&variant, crate::shaping::ShapingOutcome::Completed);
         }
     }
 
@@ -1421,19 +1720,11 @@ impl TcpConnMonitor {
         expected_wire_bytes: u64,
     ) {
         if expected_wire_bytes == 0 {
-            if let Some(variant) = self.shaping_variant() {
-                crate::shaping::global_telemetry()
-                    .record_outcome(&variant, crate::shaping::ShapingOutcome::Completed);
-            }
             return;
         }
         let expected_acked = baseline_acked.saturating_add(expected_wire_bytes);
         let (acked, _, outq, has_tcp_info) = self.socket_counters_with_source();
         if has_tcp_info && acked >= expected_acked && outq == 0 {
-            if let Some(variant) = self.shaping_variant() {
-                crate::shaping::global_telemetry()
-                    .record_outcome(&variant, crate::shaping::ShapingOutcome::Completed);
-            }
             return;
         }
         self.add_pending_watermark(PendingAckWatermark {
@@ -1464,22 +1755,8 @@ impl TcpConnMonitor {
             return;
         }
         let (acked, _, _, _) = self.socket_counters_with_source();
-        let mut completed_variants = Vec::new();
         if let Ok(mut list) = self.pending_watermarks.lock() {
-            list.retain(|wm| {
-                if acked >= wm.expected_acked {
-                    if let Some(v) = wm.shaping_variant.as_ref() {
-                        completed_variants.push(v.clone());
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        for variant in completed_variants {
-            crate::shaping::global_telemetry()
-                .record_outcome(&variant, crate::shaping::ShapingOutcome::Completed);
+            list.retain(|wm| acked < wm.expected_acked);
         }
     }
 
@@ -1505,10 +1782,6 @@ impl TcpConnMonitor {
             let satisfied =
                 acked >= wm.expected_acked || (clean_shutdown && !abnormal && outq == 0);
             if satisfied {
-                if let Some(variant) = wm.shaping_variant.as_deref() {
-                    crate::shaping::global_telemetry()
-                        .record_outcome(variant, crate::shaping::ShapingOutcome::Completed);
-                }
                 continue;
             }
 
@@ -1526,8 +1799,10 @@ impl TcpConnMonitor {
             if let Some(variant) = wm.shaping_variant.as_deref() {
                 let max_delta = dl_delta.max(ul_delta);
                 if max_delta >= min_b && max_delta <= max_b {
-                    crate::shaping::global_telemetry()
-                        .record_outcome(variant, crate::shaping::ShapingOutcome::Drop14k64k);
+                    self.try_record_shaping_terminal_outcome(
+                        variant,
+                        crate::shaping::ShapingOutcome::Drop14k64k,
+                    );
                 }
             }
 
@@ -1711,19 +1986,11 @@ impl StreamDropGuard {
         let expected_dl = expected_wire_bytes.max(self.app_dl_bytes);
         let has_ul = self.has_upload || self.app_ul_bytes > 0;
         if expected_dl == 0 && !has_ul {
-            if let Some(variant) = self.monitor.shaping_variant() {
-                crate::shaping::global_telemetry()
-                    .record_outcome(&variant, crate::shaping::ShapingOutcome::Completed);
-            }
             return;
         }
         let expected_acked = self.baseline_acked.saturating_add(expected_dl);
         let (acked, _, outq, has_tcp_info) = self.monitor.socket_counters_with_source();
         if has_tcp_info && acked >= expected_acked && outq == 0 {
-            if let Some(variant) = self.monitor.shaping_variant() {
-                crate::shaping::global_telemetry()
-                    .record_outcome(&variant, crate::shaping::ShapingOutcome::Completed);
-            }
             return;
         }
         self.monitor.add_pending_watermark(PendingAckWatermark {
@@ -1805,10 +2072,6 @@ impl Drop for StreamDropGuard {
             return;
         }
         if self.clean {
-            if let Some(variant) = self.monitor.shaping_variant() {
-                crate::shaping::global_telemetry()
-                    .record_outcome(&variant, crate::shaping::ShapingOutcome::Completed);
-            }
             return;
         }
         self.clean = true;
@@ -1821,8 +2084,10 @@ impl Drop for StreamDropGuard {
             };
             let max_delta = dl_delta.max(ul_delta);
             if max_delta >= min_b && max_delta <= max_b {
-                crate::shaping::global_telemetry()
-                    .record_outcome(&variant, crate::shaping::ShapingOutcome::Drop14k64k);
+                self.monitor.try_record_shaping_terminal_outcome(
+                    &variant,
+                    crate::shaping::ShapingOutcome::Drop14k64k,
+                );
             }
         }
         if !is_enabled() {
@@ -2636,6 +2901,206 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "MMDB step budget must terminate DAG rapidly"
+        );
+    }
+
+    fn build_client_hello_handshake(sni: Option<&[u8]>, alpns: Option<&[&[u8]]>) -> Vec<u8> {
+        let mut exts = Vec::new();
+        if let Some(host) = sni {
+            let name_len = host.len() as u16;
+            let list_len = 3 + name_len;
+            let ext_len = 2 + list_len;
+            exts.extend_from_slice(&0x0000u16.to_be_bytes());
+            exts.extend_from_slice(&ext_len.to_be_bytes());
+            exts.extend_from_slice(&list_len.to_be_bytes());
+            exts.push(0x00);
+            exts.extend_from_slice(&name_len.to_be_bytes());
+            exts.extend_from_slice(host);
+        }
+        if let Some(protos) = alpns {
+            let mut list = Vec::new();
+            for p in protos {
+                list.push(p.len() as u8);
+                list.extend_from_slice(p);
+            }
+            let list_len = list.len() as u16;
+            let ext_len = 2 + list_len;
+            exts.extend_from_slice(&0x0010u16.to_be_bytes());
+            exts.extend_from_slice(&ext_len.to_be_bytes());
+            exts.extend_from_slice(&list_len.to_be_bytes());
+            exts.extend_from_slice(&list);
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy_version
+        body.extend_from_slice(&[0xaa; 32]); // random
+        body.push(0); // session_id len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // 1 cipher suite
+        body.extend_from_slice(&[0x01, 0x00]); // 1 compression method
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let hs_len = body.len();
+        let mut hs = Vec::with_capacity(4 + hs_len);
+        hs.push(0x01); // ClientHello
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+        hs
+    }
+
+    fn fragment_tls_records(handshake: &[u8], chunk_sizes: &[usize]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while pos < handshake.len() {
+            let take = chunk_sizes[idx % chunk_sizes.len()].min(handshake.len() - pos);
+            wire.extend_from_slice(&[0x16, 0x03, 0x01]);
+            wire.extend_from_slice(&(take as u16).to_be_bytes());
+            wire.extend_from_slice(&handshake[pos..pos + take]);
+            pos += take;
+            idx += 1;
+        }
+        wire
+    }
+
+    #[test]
+    fn fragmented_client_hello_reassembly_needed_bytes_alpn_raw_and_rfc6066_sni_bounds() {
+        let hs = build_client_hello_handshake(
+            Some(b"frag.cdn.example.com"),
+            Some(&[b"\xaa\xaa", b"h2", b"http/1.1"]),
+        );
+
+        // 1. Single-record fast path + multi-record DPI-bypass fragmentation (including 2-byte first record!)
+        let single_wire = fragment_tls_records(&hs, &[16_384]);
+        assert_eq!(client_hello_needed_bytes(&single_wire), None);
+        assert_eq!(
+            client_hello_needed_bytes(&single_wire[..12]),
+            Some(single_wire.len())
+        );
+        assert_eq!(
+            extract_sni_from_client_hello(&single_wire).as_deref(),
+            Some("frag.cdn.example.com")
+        );
+        let (raw_alpns, malformed) = extract_alpn_raw_from_client_hello(&single_wire);
+        assert!(!malformed);
+        assert_eq!(
+            raw_alpns,
+            vec![b"\xaa\xaa".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+
+        let multi_wire = fragment_tls_records(&hs, &[2, 7, 13, 19]);
+        // Progressive reads driven by client_hello_needed_bytes must reach exact completion.
+        for cut in 1..multi_wire.len() {
+            let needed = client_hello_needed_bytes(&multi_wire[..cut]);
+            assert!(
+                needed.is_some_and(|n| n > cut),
+                "cut={cut} must request > {cut} wire bytes, got {needed:?}"
+            );
+        }
+        assert_eq!(client_hello_needed_bytes(&multi_wire), None);
+        assert_eq!(
+            extract_sni_from_client_hello(&multi_wire).as_deref(),
+            Some("frag.cdn.example.com")
+        );
+        assert_eq!(
+            extract_alpn_from_client_hello(&multi_wire),
+            vec![
+                String::from_utf8_lossy(b"\xaa\xaa").into_owned(),
+                "h2".to_owned(),
+                "http/1.1".to_owned()
+            ]
+        );
+        let (multi_raw, multi_malformed) = extract_alpn_raw_from_client_hello(&multi_wire);
+        assert!(!multi_malformed);
+        assert_eq!(multi_raw.len(), 3);
+
+        // 2. Empty 0-length ALPN protocol entry and truncated ClientHello flag malformed_extension = true.
+        let hs_empty_proto = build_client_hello_handshake(Some(b"ok.example.com"), Some(&[b""]));
+        let wire_empty_proto = fragment_tls_records(&hs_empty_proto, &[11, 23]);
+        assert!(extract_alpn_raw_from_client_hello(&wire_empty_proto).1);
+        assert!(extract_alpn_raw_from_client_hello(&multi_wire[..multi_wire.len() - 3]).1);
+
+        // 3. RFC 6066 SNI bound (<= 253 bytes & valid ASCII hostname labels) in both parser and Prometheus state.
+        let oversized_sni = format!(
+            "{}.{}.{}.example.com",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(130)
+        );
+        assert!(oversized_sni.len() > 253);
+        let hs_oversized = build_client_hello_handshake(Some(oversized_sni.as_bytes()), None);
+        let wire_oversized = fragment_tls_records(&hs_oversized, &[16_384]);
+        assert_eq!(extract_sni_from_client_hello(&wire_oversized), None);
+
+        let mut st = TelemetryState::default();
+        assert_eq!(normalize_sni_label(&mut st, Some(&oversized_sni)), "other");
+        assert_eq!(
+            normalize_sni_label(&mut st, Some("bad\"label\n.test")),
+            "other"
+        );
+        assert!(st.seen_snis.is_empty());
+        assert_eq!(
+            normalize_sni_label(&mut st, Some("Valid.Example.COM.")),
+            "valid.example.com"
+        );
+    }
+
+    #[test]
+    fn shaping_outcome_recorded_once_per_connection_across_multiple_h2_streams() {
+        let ip: IpAddr = "198.51.100.88".parse().unwrap();
+        let variant_ok = format!("h2_multi_ok_{}", std::process::id());
+        crate::shaping::global_telemetry().record_connection(&variant_ok);
+        {
+            let conn_guard = crate::shaping::ShapingConnGuard::new(&variant_ok);
+            let mon = TcpConnMonitor::new_detached(ip, "127.0.0.1:443".to_owned());
+            mon.set_shaping_variant(&variant_ok);
+            mon.set_shaping_outcome_flag(conn_guard.recorded_flag());
+
+            // 10 clean HTTP/2 streams on a single connection must NOT increment Completed 10 times!
+            for _ in 0..10 {
+                let mut stream_guard = mon.begin_stream();
+                mon.record_write(32 * 1024);
+                stream_guard.mark_clean();
+            }
+        }
+
+        // Connection with 5 concurrent streams that drop in 14k..64k records Drop14k64k ONCE and Completed ZERO times!
+        let variant_drop = format!("h2_multi_drop_{}", std::process::id());
+        crate::shaping::global_telemetry().record_connection(&variant_drop);
+        {
+            let conn_guard = crate::shaping::ShapingConnGuard::new(&variant_drop);
+            let mon = TcpConnMonitor::new_detached(ip, "127.0.0.1:443".to_owned());
+            mon.set_shaping_variant(&variant_drop);
+            mon.set_shaping_outcome_flag(conn_guard.recorded_flag());
+
+            for _ in 0..5 {
+                let mut stream_guard = mon.begin_stream();
+                stream_guard.add_download_bytes(20 * 1024);
+                mon.record_write(20 * 1024);
+                drop(stream_guard);
+            }
+        }
+
+        let mut prom = String::new();
+        crate::shaping::global_telemetry().render_prometheus(&mut prom);
+        assert!(
+            prom.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant_ok}\",outcome=\"completed\"}} 1"
+            )),
+            "{prom}"
+        );
+        assert!(
+            prom.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant_drop}\",outcome=\"drop_14k_64k\"}} 1"
+            )),
+            "{prom}"
+        );
+        assert!(
+            !prom.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant_drop}\",outcome=\"completed\"}}"
+            )),
+            "dropped connection must not also record Completed: {prom}"
         );
     }
 }

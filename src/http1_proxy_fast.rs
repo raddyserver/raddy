@@ -31,8 +31,6 @@ use crate::{
 
 const MAX_IDLE: usize = 128;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
-const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADERS: usize = 64;
 const MAX_RESPONSE_HEADERS: usize = 1024;
@@ -41,6 +39,7 @@ const INITIAL_BUF_CAP: usize = 8 * 1024;
 const SHRINK_BUF_THRESHOLD: usize = 64 * 1024;
 const COALESCE_LIMIT: usize = 32 * 1024;
 const MAX_INLINE_REQ_BODY: usize = 64 * 1024;
+const MAX_LEADING_EMPTY_LINES: usize = 8;
 
 /// Strict RFC 3986 origin-form (`absolute-path [ "?" query ]`) allowed bytes:
 /// unreserved, sub-delims, `/`, `?`, `:`, `@`, `%`.
@@ -545,10 +544,8 @@ where
     let nginx_http1 = server.http1_profile() == crate::config::Http1Profile::Nginx;
     let server_header = server.server_header();
     let server_header_apply = server.server_header_for_apply();
-    let client_header_timeout = server
-        .client_header_timeout()
-        .unwrap_or(CLIENT_HEADER_TIMEOUT);
-    let client_idle_timeout = server.keepalive_timeout().unwrap_or(CLIENT_IDLE_TIMEOUT);
+    let client_header_timeout = server.client_header_timeout();
+    let client_idle_timeout = server.keepalive_timeout();
     let direct_ip = peer.ip().to_canonical();
     let mut down_read = BytesMut::with_capacity(2048);
     let mut up_write = BytesMut::new();
@@ -557,6 +554,7 @@ where
     let mut header_spans: Vec<HeaderSpan> = Vec::with_capacity(16);
     let mut peer_ip: Option<String> = None;
     let mut held: Option<HeldUpstream> = None;
+    let mut requests_served: u64 = 0;
 
     loop {
         if down_read.is_empty() && down_read.capacity() > SHRINK_BUF_THRESHOLD {
@@ -576,6 +574,11 @@ where
             header_spans.shrink_to(16);
         }
 
+        let initial_wait_timeout = if requests_served == 0 {
+            client_header_timeout
+        } else {
+            client_idle_timeout
+        };
         // Read until complete HTTP/1.1 request headers are buffered.
         let read_result = read_request_headers(
             &mut stream,
@@ -586,7 +589,7 @@ where
             max_request_line_size,
             nginx_http1,
             client_header_timeout,
-            client_idle_timeout,
+            initial_wait_timeout,
             drain,
             h2_drain,
         )
@@ -794,6 +797,7 @@ where
         site_metrics.record_bytes_out(resp_wire_bytes);
         site_metrics.record_request_complete(resp_status, req_started.elapsed());
         drop(_site_active);
+        requests_served = requests_served.saturating_add(1);
         if let Some(mut g) = telemetry_guard.take() {
             if dl_bytes > 0 {
                 g.defer_until_acked(dl_bytes);
@@ -925,13 +929,24 @@ async fn read_request_headers<S: AsyncRead + Unpin>(
     max_header_size: usize,
     max_request_line_size: Option<usize>,
     nginx_http1: bool,
-    client_header_timeout: Duration,
-    client_idle_timeout: Duration,
+    client_header_timeout: Option<Duration>,
+    initial_wait_timeout: Option<Duration>,
     drain: &CancellationToken,
     h2_drain: &CancellationToken,
 ) -> io::Result<ReadHead> {
     let mut header_deadline: Option<Instant> = None;
+    let mut skipped_empty_lines = 0usize;
     loop {
+        while skipped_empty_lines < MAX_LEADING_EMPTY_LINES && buf.starts_with(b"\r\n") {
+            buf.advance(2);
+            skipped_empty_lines += 1;
+        }
+        if skipped_empty_lines >= MAX_LEADING_EMPTY_LINES && buf.starts_with(b"\r\n") {
+            return Ok(ReadHead::ErrorClose {
+                status: StatusCode::BAD_REQUEST,
+                is_head: false,
+            });
+        }
         if !buf.is_empty() {
             if let Some(limit) = max_request_line_size
                 && let Some((status, is_head)) = check_request_line_limit(buf, limit)
@@ -953,10 +968,21 @@ async fn read_request_headers<S: AsyncRead + Unpin>(
                     if buf.len() >= max_header_size {
                         return Ok(ReadHead::Delegate);
                     }
-                    if header_deadline.is_none() {
-                        header_deadline = Some(Instant::now() + client_header_timeout);
+                    if header_deadline.is_none()
+                        && let Some(dur) = client_header_timeout
+                    {
+                        header_deadline = Some(Instant::now() + dur);
                     }
                 }
+            }
+        } else if skipped_empty_lines > 0 {
+            if let Some(h) = held.take() {
+                h.release();
+            }
+            if header_deadline.is_none()
+                && let Some(dur) = client_header_timeout
+            {
+                header_deadline = Some(Instant::now() + dur);
             }
         }
 
@@ -969,7 +995,7 @@ async fn read_request_headers<S: AsyncRead + Unpin>(
             buf,
             held,
             header_deadline,
-            client_idle_timeout,
+            initial_wait_timeout,
             drain,
             h2_drain,
         )
@@ -988,7 +1014,7 @@ async fn read_downstream_next<S: AsyncRead + Unpin>(
     buf: &mut BytesMut,
     held: &mut Option<HeldUpstream>,
     header_deadline: Option<Instant>,
-    client_idle_timeout: Duration,
+    initial_wait_timeout: Option<Duration>,
     drain: &CancellationToken,
     h2_drain: &CancellationToken,
 ) -> io::Result<usize> {
@@ -1006,31 +1032,55 @@ async fn read_downstream_next<S: AsyncRead + Unpin>(
     }
 
     let wait_dur = match header_deadline {
-        Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-        None => client_idle_timeout,
-    };
-    if wait_dur.is_zero() {
-        if header_deadline.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "client header read timed out",
-            ));
-        }
-        return Ok(0);
-    }
-
-    tokio::select! {
-        biased;
-        _ = drain.cancelled(), if buf.is_empty() => Ok(0),
-        _ = h2_drain.cancelled(), if buf.is_empty() => Ok(0),
-        result = timeout(wait_dur, stream.read_buf(buf)) => match result {
-            Ok(read) => read,
-            Err(_) => {
-                if buf.is_empty() {
+        Some(deadline) => {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return if buf.is_empty() {
                     Ok(0)
                 } else {
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "client header read timed out"))
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "client header read timed out",
+                    ))
+                };
+            }
+            Some(rem)
+        }
+        None if buf.is_empty() => {
+            if let Some(dur) = initial_wait_timeout
+                && dur.is_zero()
+            {
+                return Ok(0);
+            }
+            initial_wait_timeout
+        }
+        None => None,
+    };
+
+    match wait_dur {
+        Some(dur) => {
+            tokio::select! {
+                biased;
+                _ = drain.cancelled(), if buf.is_empty() => Ok(0),
+                _ = h2_drain.cancelled(), if buf.is_empty() => Ok(0),
+                result = timeout(dur, stream.read_buf(buf)) => match result {
+                    Ok(read) => read,
+                    Err(_) => {
+                        if buf.is_empty() {
+                            Ok(0)
+                        } else {
+                            Err(io::Error::new(io::ErrorKind::TimedOut, "client header read timed out"))
+                        }
+                    }
                 }
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                _ = drain.cancelled(), if buf.is_empty() => Ok(0),
+                _ = h2_drain.cancelled(), if buf.is_empty() => Ok(0),
+                result = stream.read_buf(buf) => result,
             }
         }
     }
@@ -1564,6 +1614,10 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let mut retries = if replayable { settings.lb_retries } else { 0 };
     let mut any_healthy = false;
+    let mut any_attempted = false;
+    let mut skipped_cooldown = false;
+    let mut last_failed_idx: Option<usize> = None;
+    let mut last_was_timeout = false;
     let mut last_error: Option<(&Upstream, io::Error)> = None;
     let passes: &[bool] = if any_not_in_cooldown {
         &[true, false]
@@ -1572,14 +1626,31 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     'passes: for &skip_cooldown in passes {
-        if !skip_cooldown && any_healthy {
+        if !skip_cooldown && any_attempted && !skipped_cooldown && retries == 0 {
             break;
         }
-        for upstream in upstreams[start..].iter().chain(&upstreams[..start]) {
-            if !upstream.is_healthy() || (skip_cooldown && upstream.is_in_cooldown(now_ms)) {
+        let pass_start = match last_failed_idx {
+            Some(idx) if !skip_cooldown && upstreams.len() > 1 => (idx + 1) % upstreams.len(),
+            _ => start,
+        };
+        for offset in 0..upstreams.len() {
+            let idx = (pass_start + offset) % upstreams.len();
+            let upstream = &upstreams[idx];
+            if !upstream.is_healthy() {
                 continue;
             }
             any_healthy = true;
+            if skip_cooldown && upstream.is_in_cooldown(now_ms) {
+                skipped_cooldown = true;
+                continue;
+            }
+            if any_attempted {
+                if retries == 0 {
+                    break 'passes;
+                }
+                retries -= 1;
+            }
+            any_attempted = true;
             let upstream_id = upstream as *const Upstream as usize;
             let pool = upstream.raw_pool();
 
@@ -1641,6 +1712,13 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                     site.metrics().record_upstream_error();
                     if let Some(dur) = fail_duration {
                         upstream.mark_passive_unhealthy(dur);
+                        now_ms = crate::server::monotonic_ms();
+                    }
+                    if replayable && retries > 0 {
+                        last_was_timeout = true;
+                        last_error = None;
+                        last_failed_idx = Some(idx);
+                        continue;
                     }
                     let out_bytes = match write_error_response(
                         downstream,
@@ -1680,14 +1758,13 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
                     site.metrics().record_upstream_error();
                     if let Some(dur) = fail_duration {
                         upstream.mark_passive_unhealthy(dur);
+                        now_ms = crate::server::monotonic_ms();
                     }
+                    last_was_timeout = false;
                     last_error = Some((upstream, err));
+                    last_failed_idx = Some(idx);
                     if retries == 0 {
                         break 'passes;
-                    }
-                    retries -= 1;
-                    if fail_duration.is_some() {
-                        now_ms = crate::server::monotonic_ms();
                     }
                 }
             }
@@ -1719,6 +1796,28 @@ async fn forward_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
         (StatusCode::BAD_GATEWAY.as_u16(), n)
+    } else if last_was_timeout {
+        let n = match write_error_response(
+            downstream,
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream request timed out\n",
+            is_head,
+            close_downstream,
+            nginx_http1,
+            server_header,
+        )
+        .await
+        {
+            Ok(n) => n,
+            Err(io_err) => {
+                site.metrics().record_request_complete(
+                    StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                    req_started.elapsed(),
+                );
+                return Err(io_err.into());
+            }
+        };
+        (StatusCode::GATEWAY_TIMEOUT.as_u16(), n)
     } else if !any_healthy {
         crate::metrics::global()
             .total_upstream_errors
@@ -2261,11 +2360,10 @@ fn format_downstream_response_headers(
     let site_sets_server = site_headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("server"));
-    let down_last_server = header_down
-        .iter()
-        .rev()
-        .find(|op| op.name().as_str().eq_ignore_ascii_case("server"));
-    let explicit_server_override = down_last_server.is_some() || site_sets_server;
+    let down_replaces_or_deletes_server = header_down.iter().any(|op| {
+        op.name().as_str().eq_ignore_ascii_case("server") && (!op.append() || op.value().is_none())
+    });
+    let explicit_server_override = down_replaces_or_deletes_server || site_sets_server;
     let replace_upstream_server = server_header.is_some() || explicit_server_override;
 
     if nginx_http1 {
@@ -2337,10 +2435,24 @@ fn format_downstream_response_headers(
                 collected.push((out_name, std::borrow::Cow::Borrowed(value.as_bytes())));
             }
         }
+        if !has_server
+            && !explicit_server_override
+            && let Some(srv) = server_header
+            && !srv.is_empty()
+        {
+            collected.push((
+                std::borrow::Cow::Borrowed(b"Server"),
+                std::borrow::Cow::Borrowed(srv.as_bytes()),
+            ));
+            has_server = true;
+        }
         if has_down {
-            for op in header_down {
+            for (idx, op) in header_down.iter().enumerate() {
                 if let Some(HeaderOpValue::Static(value)) = op.value() {
                     let raw = op.raw_name().as_bytes();
+                    if header_op_suppresses(&header_down[idx + 1..], raw) {
+                        continue;
+                    }
                     if raw.eq_ignore_ascii_case(b"server") {
                         has_server = true;
                     } else if raw.eq_ignore_ascii_case(b"date") {
@@ -2355,16 +2467,7 @@ fn format_downstream_response_headers(
                 }
             }
         }
-        if !has_server
-            && !explicit_server_override
-            && let Some(srv) = server_header
-            && !srv.is_empty()
-        {
-            collected.push((
-                std::borrow::Cow::Borrowed(b"Server"),
-                std::borrow::Cow::Borrowed(srv.as_bytes()),
-            ));
-        }
+        let _ = has_server;
         if !has_date {
             let date = httpdate::fmt_http_date(std::time::SystemTime::now());
             collected.push((
@@ -2456,9 +2559,22 @@ fn format_downstream_response_headers(
             out.extend_from_slice(b"\r\n");
         }
     }
+    if !has_server
+        && !explicit_server_override
+        && let Some(srv) = server_header
+        && !srv.is_empty()
+    {
+        out.extend_from_slice(b"server: ");
+        out.extend_from_slice(srv.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        has_server = true;
+    }
     if has_down {
-        for op in header_down {
+        for (idx, op) in header_down.iter().enumerate() {
             if let Some(HeaderOpValue::Static(value)) = op.value() {
+                if header_op_suppresses(&header_down[idx + 1..], op.raw_name().as_bytes()) {
+                    continue;
+                }
                 if op.name().as_str().eq_ignore_ascii_case("server") {
                     has_server = true;
                 }
@@ -2469,15 +2585,7 @@ fn format_downstream_response_headers(
             }
         }
     }
-    if !has_server
-        && !explicit_server_override
-        && let Some(srv) = server_header
-        && !srv.is_empty()
-    {
-        out.extend_from_slice(b"server: ");
-        out.extend_from_slice(srv.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
+    let _ = has_server;
     if matches!(resp.body_mode, RespBodyMode::Chunked) {
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
@@ -4978,5 +5086,152 @@ http://parity.test {{
             "telemetry_guard must have recorded download state/bytes before mid-write RST error"
         );
         let _ = writer_task.await;
+    }
+
+    #[tokio::test]
+    async fn fast_proxy_leading_crlf_limit_add_server_header_and_cooldown_timeout_failover() {
+        use tokio::net::TcpListener;
+
+        // 1) L-07: `+Server edge` in `header_down` preserves upstream's `Server: UpstreamSrv`.
+        let raw_resp = b"HTTP/1.1 200 OK\r\nServer: UpstreamSrv\r\nContent-Length: 2\r\n\r\nok";
+        let mut spans = Vec::new();
+        let RespParse::Complete(parsed_resp) = parse_upstream_response(raw_resp, &mut spans, false)
+        else {
+            panic!("expected Complete");
+        };
+        let add_srv = HeaderOperation::new(&crate::config::ProxyHeader {
+            name: "+Server".to_owned(),
+            value: Some("edge".to_owned()),
+        })
+        .unwrap();
+        let mut formatted = BytesMut::new();
+        format_downstream_response_headers(
+            &mut formatted,
+            raw_resp,
+            &parsed_resp,
+            &spans,
+            &[],
+            &[add_srv],
+            false,
+            false,
+            None,
+        );
+        let fmt_str = String::from_utf8_lossy(&formatted);
+        assert!(
+            fmt_str.contains("Server: UpstreamSrv\r\n") && fmt_str.contains("Server: edge\r\n"),
+            "expected both upstream Server and appended +Server, got:\n{fmt_str}"
+        );
+
+        // 2) M-06 & M-07: slow/timing-out primary fails over to passive-cooldown secondary when
+        // `lb_retries = 1`, AND leading `\r\n` before oversized request line still returns 414!
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_task = tokio::spawn(async move {
+            loop {
+                let Ok((_sock, _)) = slow_listener.accept().await else {
+                    break;
+                };
+                // Hold accepted socket without replying so response_header_timeout fires.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good_listener.local_addr().unwrap();
+        let good_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = good_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood")
+                    .await;
+            }
+        });
+
+        let cfg = crate::caddyfile::parse(&format!(
+            r#"
+{{
+    auto_https off
+    max_request_line_size 64
+    client_header_timeout 0
+    keepalive_timeout 0
+}}
+http://fast.test {{
+    reverse_proxy {slow_addr} {good_addr} {{
+        lb_policy first
+        lb_retries 1
+        fail_duration 30s
+        response_header_timeout 1s
+    }}
+}}
+"#
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(cfg).unwrap());
+        // Pre-mark secondary (`good_addr`) in passive cooldown so Pass 1 skips it!
+        let (_, proxy) = server
+            .resolve_fast_proxy(
+                "fast.test",
+                "GET",
+                "/ok",
+                false,
+                "127.0.0.1".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            )
+            .unwrap();
+        proxy.upstreams()[1].mark_passive_unhealthy(Duration::from_secs(30));
+
+        // Leading `\r\n` + oversized HEAD request line -> 414 without body!
+        {
+            let (mut c, s) = tokio::io::duplex(16 * 1024);
+            let srv = tokio::spawn(serve_connection_with_drain(
+                s,
+                server.clone(),
+                "127.0.0.1:53001".parse().unwrap(),
+                false,
+                crate::runtime::Connections::default(),
+            ));
+            let req = format!(
+                "\r\n\r\nHEAD /{} HTTP/1.1\r\nHost: fast.test\r\n\r\n",
+                "z".repeat(80)
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 414 "), "{text}");
+            assert!(
+                text.ends_with("\r\n\r\n"),
+                "HEAD 414 error must not include body: {text}"
+            );
+            srv.await.unwrap().unwrap();
+        }
+
+        // Timeout on primary (`slow_addr`) must fail over in Pass 2 to cooldown secondary (`good_addr`)!
+        {
+            let (mut c, s) = tokio::io::duplex(16 * 1024);
+            let srv = tokio::spawn(serve_connection_with_drain(
+                s,
+                server.clone(),
+                "127.0.0.1:53002".parse().unwrap(),
+                false,
+                crate::runtime::Connections::default(),
+            ));
+            c.write_all(b"GET /ok HTTP/1.1\r\nHost: fast.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+            assert!(text.ends_with("\r\n\r\ngood"), "{text}");
+            srv.await.unwrap().unwrap();
+        }
+
+        slow_task.abort();
+        good_task.abort();
     }
 }

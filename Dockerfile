@@ -32,6 +32,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin raddy \
     && install -d -o raddy -g raddy -m 0700 /data \
     && install -d -o raddy -g raddy -m 0755 /etc/raddy \
+    && install -d -o raddy -g raddy -m 0755 /run/raddy \
     && printf ':80 {\n    respond /healthz "ok" 200\n}\n' > /etc/raddy/Raddyfile \
     && printf '{"sites":[{"hosts":["*"],"tls":false,"responses":[{"path":"/healthz","status":200,"body":"ok"}]}]}\n' > /etc/raddy/raddy.json \
     && chown 10001:10001 /etc/raddy/Raddyfile /etc/raddy/raddy.json \

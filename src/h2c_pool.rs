@@ -239,6 +239,16 @@ impl ExclusiveConn {
     fn is_usable(&self) -> bool {
         !self.tx.is_closed() && self.tx.is_ready() && !self.closed.load(Ordering::Acquire)
     }
+
+    #[inline]
+    fn check_ready(&mut self) -> bool {
+        if !self.is_usable() {
+            return false;
+        }
+        let mut cx = TaskContext::from_waker(futures_util::task::noop_waker_ref());
+        matches!(self.tx.poll_ready(&mut cx), Poll::Ready(Ok(())))
+            && !self.closed.load(Ordering::Acquire)
+    }
 }
 
 struct ExclusiveIdle {
@@ -278,8 +288,8 @@ impl ExclusiveIdle {
                 }
             }
             let mut found = None;
-            while let Some((since_ms, conn)) = idle.pop_back() {
-                if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS && conn.is_usable() {
+            while let Some((since_ms, mut conn)) = idle.pop_back() {
+                if now_ms.saturating_sub(since_ms) < IDLE_EVICT_MS && conn.check_ready() {
                     found = Some(conn);
                     break;
                 }
@@ -291,8 +301,8 @@ impl ExclusiveIdle {
         picked
     }
 
-    fn put(self: &Arc<Self>, conn: ExclusiveConn) {
-        if !conn.is_usable() {
+    fn put(self: &Arc<Self>, mut conn: ExclusiveConn) {
+        if !conn.check_ready() {
             return;
         }
         let now_ms = monotonic_ms();
@@ -369,20 +379,21 @@ enum PermitInner {
     Exclusive {
         idle: Weak<ExclusiveIdle>,
         conn: Option<ExclusiveConn>,
-        discard: AtomicBool,
+        discard: Arc<AtomicBool>,
+        body_finished: Arc<AtomicBool>,
     },
 }
 
 /// RAII stream-slot permit for a single HTTP/2 stream on a pooled h2c connection.
 ///
-/// Held as an `Arc<H2StreamPermit>` by both the outbound request body (`PermitBody`)
-/// and the inbound response body (`UpstreamBody` in `server.rs`), so stream lifetime
+/// Held as an `Arc<H2StreamPermit>` by the inbound response body (`UpstreamBody` in `server.rs`),
+/// and in `Multiplexed` mode also by the outbound request body (`PermitBody`), so stream lifetime
 /// is tracked accurately across bidirectional uploads and streaming responses.
 ///
-/// In `Exclusive` mode (`max_streams_per_conn == 1`), dropping the last `Arc` returns
-/// a healthy, cleanly finished connection to the warm idle cache (or discards it if
-/// `mark_discard()` was called on error/timeout/abort). In `Multiplexed` mode, it
-/// decrements `in_flight` and wakes parked waiters.
+/// In `Exclusive` mode (`max_streams_per_conn == 1`), dropping the permit returns a healthy
+/// connection whose request AND response streams both completed cleanly to EOF back to the warm
+/// idle cache (or discards and tears down the connection immediately if `mark_discard()` was
+/// called or the upstream replied early while request body bytes remained unconsumed/unflushed).
 pub(crate) struct H2StreamPermit {
     inner: PermitInner,
     _active_stream: crate::metrics::ActiveGaugeGuard,
@@ -412,13 +423,14 @@ impl Drop for H2StreamPermit {
                 idle,
                 conn,
                 discard,
+                body_finished,
             } => {
-                if discard.load(Ordering::Acquire) {
+                if discard.load(Ordering::Acquire) || !body_finished.load(Ordering::Acquire) {
                     let _ = conn.take();
                     return;
                 }
-                if let Some(conn) = conn.take()
-                    && conn.is_usable()
+                if let Some(mut conn) = conn.take()
+                    && conn.check_ready()
                     && let Some(pool) = idle.upgrade()
                 {
                     pool.put(conn);
@@ -428,28 +440,52 @@ impl Drop for H2StreamPermit {
     }
 }
 
+enum PermitBodyRef {
+    Multiplexed(Arc<H2StreamPermit>),
+    Exclusive {
+        discard: Arc<AtomicBool>,
+        body_finished: Arc<AtomicBool>,
+    },
+}
+
+const H2_PERMIT_MAX_CHUNK_BYTES: usize = 16_000;
+
 struct PermitBody {
     inner: Option<Body>,
-    permit: Arc<H2StreamPermit>,
+    pending_chunk: Option<bytes::Bytes>,
+    permit_ref: PermitBodyRef,
     finished: bool,
 }
 
 impl PermitBody {
     fn into_inner(mut self) -> Body {
         self.finished = true;
+        let _ = self.pending_chunk.take();
         self.inner.take().unwrap_or_else(empty_body)
+    }
+
+    #[inline]
+    fn mark_discard(&self) {
+        match &self.permit_ref {
+            PermitBodyRef::Multiplexed(permit) => permit.mark_discard(),
+            PermitBodyRef::Exclusive { discard, .. } => {
+                discard.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_body_finished(&self) {
+        if let PermitBodyRef::Exclusive { body_finished, .. } = &self.permit_ref {
+            body_finished.store(true, Ordering::Release);
+        }
     }
 }
 
 impl Drop for PermitBody {
     fn drop(&mut self) {
-        if !self.finished
-            && self
-                .inner
-                .as_ref()
-                .is_some_and(|body| !hyper::body::Body::is_end_stream(body))
-        {
-            self.permit.mark_discard();
+        if !self.finished {
+            self.mark_discard();
         }
     }
 }
@@ -463,24 +499,43 @@ impl hyper::body::Body for PermitBody {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.as_mut().get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        if let Some(mut rem) = this.pending_chunk.take() {
+            if rem.len() > H2_PERMIT_MAX_CHUNK_BYTES {
+                let head = rem.split_to(H2_PERMIT_MAX_CHUNK_BYTES);
+                this.pending_chunk = Some(rem);
+                return Poll::Ready(Some(Ok(Frame::data(head))));
+            }
+            return Poll::Ready(Some(Ok(Frame::data(rem))));
+        }
         let Some(inner) = this.inner.as_mut() else {
             this.finished = true;
+            this.mark_body_finished();
             return Poll::Ready(None);
         };
         match Pin::new(&mut *inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                if inner.is_end_stream() {
-                    this.finished = true;
+                if frame.is_data() {
+                    let mut data = frame.into_data().unwrap_or_default();
+                    if data.len() > H2_PERMIT_MAX_CHUNK_BYTES {
+                        let head = data.split_to(H2_PERMIT_MAX_CHUNK_BYTES);
+                        this.pending_chunk = Some(data);
+                        return Poll::Ready(Some(Ok(Frame::data(head))));
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(data))));
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(err))) => {
                 this.finished = true;
-                this.permit.mark_discard();
+                this.mark_discard();
                 Poll::Ready(Some(Err(err)))
             }
             Poll::Ready(None) => {
                 this.finished = true;
+                this.mark_body_finished();
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -489,16 +544,20 @@ impl hyper::body::Body for PermitBody {
 
     fn is_end_stream(&self) -> bool {
         self.finished
-            || self
-                .inner
-                .as_ref()
-                .is_none_or(hyper::body::Body::is_end_stream)
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner
+        let mut hint = self
+            .inner
             .as_ref()
-            .map_or_else(hyper::body::SizeHint::default, hyper::body::Body::size_hint)
+            .map_or_else(hyper::body::SizeHint::default, hyper::body::Body::size_hint);
+        if let Some(extra) = self.pending_chunk.as_ref().map(|b| b.len() as u64) {
+            hint.set_lower(hint.lower().saturating_add(extra));
+            if let Some(upper) = hint.upper() {
+                hint.set_upper(upper.saturating_add(extra));
+            }
+        }
+        hint
     }
 }
 
@@ -1002,7 +1061,7 @@ impl Pool {
                 Box::pin(pool.request_recoverable(target, request, h2_config)).await
             }
             PoolInner::Exclusive { idle } => {
-                let mut replay_parts = clone_empty_request_parts(&request);
+                let mut replay_snapshot = clone_replayable_request(&request);
                 for attempt in 0..4 {
                     let (conn, reused) = if attempt == 0 {
                         match idle.take_ready() {
@@ -1035,7 +1094,8 @@ impl Pool {
                         inner: PermitInner::Exclusive {
                             idle: Arc::downgrade(idle),
                             conn: Some(conn),
-                            discard: AtomicBool::new(false),
+                            discard: Arc::new(AtomicBool::new(false)),
+                            body_finished: Arc::new(AtomicBool::new(false)),
                         },
                         _active_stream: crate::metrics::global().track_pool_stream(),
                     });
@@ -1070,22 +1130,34 @@ impl Pool {
                                 None => {
                                     drop(permit);
                                     let err = error.into_error();
+                                    let refused = is_refused_stream(&err);
                                     if attempt < 3
-                                        && let Some(parts) = if attempt == 2 {
-                                            replay_parts.take()
+                                        && let Some((parts, opt_bytes)) = if attempt == 2 {
+                                            replay_snapshot.take()
                                         } else {
-                                            replay_parts.clone()
+                                            replay_snapshot.clone()
                                         }
-                                        && (is_refused_stream(&err)
+                                        && (refused
                                             || (reused
+                                                && opt_bytes.is_none()
                                                 && h2_config.retry_stale_get
                                                 && is_idempotent_method(&parts.method)
                                                 && is_stale_reuse_error(&err)))
                                     {
-                                        request = Request::from_parts(parts, empty_body());
+                                        request = Request::from_parts(
+                                            parts,
+                                            reconstruct_replay_body(opt_bytes),
+                                        );
                                         continue;
                                     }
-                                    return Err((err.into(), None));
+                                    let recovered_body = refused
+                                        .then(|| {
+                                            replay_snapshot
+                                                .take()
+                                                .map(|(_, b)| reconstruct_replay_body(b))
+                                        })
+                                        .flatten();
+                                    return Err((err.into(), recovered_body));
                                 }
                             }
                         }
@@ -1097,8 +1169,16 @@ impl Pool {
     }
 }
 
+fn is_remote_graceful_goaway_debug(debug: &str) -> bool {
+    debug.contains("GoAway(")
+        && debug.contains("Remote")
+        && (debug.contains("NO_ERROR") || debug.contains("REFUSED_STREAM"))
+}
+
 fn is_refused_stream(err: &hyper::Error) -> bool {
-    format!("{err:?}").contains("REFUSED_STREAM")
+    let debug = format!("{err:?}");
+    (debug.contains("REFUSED_STREAM") && !debug.contains("Local"))
+        || is_remote_graceful_goaway_debug(&debug)
 }
 
 fn is_idempotent_method(method: &http::Method) -> bool {
@@ -1109,7 +1189,8 @@ fn is_idempotent_method(method: &http::Method) -> bool {
 }
 
 fn is_stale_reuse_error(err: &hyper::Error) -> bool {
-    if err.is_closed() || err.is_incomplete_message() {
+    if err.is_closed() || err.is_canceled() || err.is_incomplete_message() || is_refused_stream(err)
+    {
         return true;
     }
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
@@ -1121,6 +1202,7 @@ fn is_stale_reuse_error(err: &hyper::Error) -> bool {
                     | std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::ConnectionAborted
                     | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NotConnected
             )
         {
             return true;
@@ -1132,28 +1214,60 @@ fn is_stale_reuse_error(err: &hyper::Error) -> bool {
         || debug.contains("broken pipe")
         || debug.contains("ConnectionReset")
         || debug.contains("connection reset")
+        || debug.contains("ConnectionAborted")
+        || debug.contains("UnexpectedEof")
+        || debug.contains("NotConnected")
+        || debug.contains("Io(")
 }
 
-fn clone_empty_request_parts(request: &Request<Body>) -> Option<http::request::Parts> {
-    if !hyper::body::Body::is_end_stream(request.body()) {
-        return None;
-    }
+fn clone_replayable_request(
+    request: &Request<Body>,
+) -> Option<(http::request::Parts, Option<bytes::Bytes>)> {
+    let body_bytes = match request.body() {
+        Body::Empty => None,
+        Body::Full(opt) => opt.clone().filter(|b| !b.is_empty()),
+        other if hyper::body::Body::is_end_stream(other) => None,
+        _ => return None,
+    };
     let mut parts = Request::new(()).into_parts().0;
     parts.method = request.method().clone();
     parts.uri = request.uri().clone();
     parts.version = request.version();
     parts.headers = request.headers().clone();
-    Some(parts)
+    Some((parts, body_bytes))
+}
+
+fn reconstruct_replay_body(opt_bytes: Option<bytes::Bytes>) -> Body {
+    match opt_bytes {
+        Some(bytes) => Body::Full(Some(bytes)),
+        None => empty_body(),
+    }
 }
 
 fn wrap_request(request: Request<Body>, permit: &Arc<H2StreamPermit>) -> Request<PermitBody> {
     let (parts, body) = request.into_parts();
+    let initial_empty = hyper::body::Body::is_end_stream(&body);
+    let permit_ref = match &permit.inner {
+        PermitInner::Exclusive {
+            discard,
+            body_finished,
+            ..
+        } => {
+            body_finished.store(initial_empty, Ordering::Release);
+            PermitBodyRef::Exclusive {
+                discard: discard.clone(),
+                body_finished: body_finished.clone(),
+            }
+        }
+        PermitInner::Multiplexed { .. } => PermitBodyRef::Multiplexed(permit.clone()),
+    };
     Request::from_parts(
         parts,
         PermitBody {
             inner: Some(body),
-            permit: permit.clone(),
-            finished: false,
+            pending_chunk: None,
+            permit_ref,
+            finished: initial_empty,
         },
     )
 }
@@ -1620,7 +1734,7 @@ impl MultiplexedPool {
         h2_config: H2Config,
     ) -> Result<(Response<Incoming>, Arc<H2StreamPermit>), (BoxError, Option<Body>)> {
         let mut skip_generations: Vec<u64> = Vec::new();
-        let mut replay_parts = clone_empty_request_parts(&request);
+        let mut replay_snapshot = clone_replayable_request(&request);
 
         for attempt in 0..4 {
             let ((generation, mut tx, state, permit), reused) = if attempt == 0 {
@@ -1662,7 +1776,10 @@ impl MultiplexedPool {
                         let body = unwrap_request(unsent).into_body();
                         drop(permit);
                         let err = error.into_error();
-                        if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
+                        if tx.is_closed()
+                            || state.goaway_received.load(Ordering::Acquire)
+                            || is_stale_reuse_error(&err)
+                        {
                             self.evict(generation);
                         }
                         return Err((err.into(), Some(body)));
@@ -1670,29 +1787,42 @@ impl MultiplexedPool {
                     None => {
                         drop(permit);
                         let err = error.into_error();
-                        if tx.is_closed() || state.goaway_received.load(Ordering::Acquire) {
+                        if tx.is_closed()
+                            || state.goaway_received.load(Ordering::Acquire)
+                            || is_stale_reuse_error(&err)
+                        {
                             self.evict(generation);
                         }
+                        let refused = is_refused_stream(&err);
                         if attempt < 3
-                            && let Some(parts) = if attempt == 2 {
-                                replay_parts.take()
+                            && let Some((parts, opt_bytes)) = if attempt == 2 {
+                                replay_snapshot.take()
                             } else {
-                                replay_parts.clone()
+                                replay_snapshot.clone()
                             }
-                            && (is_refused_stream(&err)
+                            && (refused
                                 || (reused
+                                    && opt_bytes.is_none()
                                     && h2_config.retry_stale_get
                                     && is_idempotent_method(&parts.method)
                                     && is_stale_reuse_error(&err)))
                         {
-                            // RFC 9113 §8.1.4: REFUSED_STREAM guarantees zero server processing;
-                            // idempotent empty-body requests on a stale reused keepalive socket
-                            // are also safe to retry on another or newly dialed connection.
+                            // RFC 9113 §8.1.4 & §6.8: REFUSED_STREAM and remote graceful GOAWAY
+                            // guarantee zero server processing; idempotent empty-body requests on
+                            // a stale reused keepalive socket also retry on another/fresh conn.
                             skip_generations.push(generation);
-                            request = Request::from_parts(parts, empty_body());
+                            request =
+                                Request::from_parts(parts, reconstruct_replay_body(opt_bytes));
                             continue;
                         }
-                        return Err((err.into(), None));
+                        let recovered_body = refused
+                            .then(|| {
+                                replay_snapshot
+                                    .take()
+                                    .map(|(_, b)| reconstruct_replay_body(b))
+                            })
+                            .flatten();
+                        return Err((err.into(), recovered_body));
                     }
                 },
             }
@@ -3822,5 +3952,190 @@ mod tests {
         futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         })
+    }
+
+    #[tokio::test]
+    async fn exclusive_early_response_with_unconsumed_large_body_discards_conn_without_wedging() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut builder = h2_server::Builder::new(TokioExecutor::new());
+                    builder
+                        .initial_stream_window_size(65_535)
+                        .initial_connection_window_size(65_535);
+                    let _ = builder
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(|req: Request<Incoming>| async move {
+                                if req.uri().path() == "/reject-early" {
+                                    // Reply 413 immediately WITHOUT draining the 256 KiB request body!
+                                    let mut resp =
+                                        Response::new(Full::new(Bytes::from_static(b"too big")));
+                                    *resp.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                                    body.len().to_string(),
+                                ))))
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let pool = Pool::with_max_streams_per_conn(1);
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        // 1) POST 200 KiB (> 65,535 initial window) to `/reject-early`:
+        // upstream sends 413 END_STREAM immediately while bytes remain blocked in SendBuffer.
+        let payload = Bytes::from(vec![b'x'; 200 * 1024]);
+        let req1 = Request::post(format!("http://{addr}/reject-early"))
+            .version(Version::HTTP_2)
+            .body(Body::Full(Some(payload.clone())))
+            .unwrap();
+        let (r1, p1) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req1,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let _ = r1.into_body().collect().await.unwrap();
+        drop(p1);
+
+        // Wedged connection must NOT be returned to ExclusiveIdle!
+        assert_eq!(pool.exclusive_idle_len(), 0);
+
+        // 2) Subsequent 200 KiB POST `/echo` must complete promptly on a fresh connection.
+        let req2 = Request::post(format!("http://{addr}/echo"))
+            .version(Version::HTTP_2)
+            .body(Body::Full(Some(payload)))
+            .unwrap();
+        let (r2, p2) = tokio::time::timeout(
+            Duration::from_secs(3),
+            pool.request(
+                H2cTarget::Tcp(&connector, &target),
+                req2,
+                H2Config::default(),
+            ),
+        )
+        .await
+        .expect("next POST must not wedge on exhausted flow-control window")
+        .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let body2 = r2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body2[..], b"204800");
+        drop(p2);
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.exclusive_idle_len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graceful_goaway_race_classified_and_retried_transparently() {
+        assert!(is_remote_graceful_goaway_debug(
+            "hyper::Error(Http2, Error { kind: GoAway(b\"\", NO_ERROR, Remote) })"
+        ));
+        assert!(is_remote_graceful_goaway_debug(
+            "hyper::Error(Http2, Error { kind: GoAway(b\"\", REFUSED_STREAM, Remote) })"
+        ));
+        assert!(!is_remote_graceful_goaway_debug(
+            "hyper::Error(Http2, Error { kind: GoAway(b\"\", PROTOCOL_ERROR, Remote) })"
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let (goaway_tx, goaway_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut goaway_rx = Some(goaway_rx);
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let n = accepts_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                let conn = h2_server::Builder::new(TokioExecutor::new()).serve_connection(
+                    TokioIo::new(socket),
+                    service_fn(move |req: Request<Incoming>| async move {
+                        let b = req.into_body().collect().await.unwrap().to_bytes();
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                            "c{n}:{}",
+                            b.len()
+                        )))))
+                    }),
+                );
+                if n == 1 {
+                    let rx = goaway_rx.take().unwrap();
+                    tokio::spawn(async move {
+                        let mut conn = Box::pin(conn);
+                        tokio::select! {
+                            _ = &mut conn => {}
+                            _ = rx => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = conn.await;
+                            }
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                }
+            }
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        let pool = Pool::with_max_streams_per_conn(1);
+        let target: Uri = format!("http://{addr}/").parse().unwrap();
+
+        // Warm exclusive idle connection #1
+        let req1 = Request::get("http://a.test/1")
+            .version(Version::HTTP_2)
+            .body(empty_body())
+            .unwrap();
+        let (r1, p1) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req1,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.into_body().collect().await.unwrap().to_bytes(), "c1:0");
+        drop(p1);
+
+        // Trigger upstream graceful GOAWAY(NO_ERROR) and immediately send a buffered POST
+        let _ = goaway_tx.send(());
+        tokio::task::yield_now().await;
+        let req2 = Request::post("http://a.test/2")
+            .version(Version::HTTP_2)
+            .body(Body::Full(Some(Bytes::from_static(b"hello"))))
+            .unwrap();
+        let (r2, p2) = pool
+            .request(
+                H2cTarget::Tcp(&connector, &target),
+                req2,
+                H2Config::default(),
+            )
+            .await
+            .unwrap();
+        let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+        assert!(b2.as_ref() == b"c2:5" || b2.as_ref() == b"c1:5");
+        drop(p2);
+        server.abort();
     }
 }

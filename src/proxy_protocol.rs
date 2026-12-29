@@ -289,12 +289,12 @@ fn parse_v2_fixed(fixed: &[u8]) -> io::Result<(u8, u8, usize)> {
 }
 
 fn parse_v2_payload(ver_cmd: u8, fam_proto: u8, payload: &[u8]) -> io::Result<Option<Addresses>> {
-    if ver_cmd == 0x20 || fam_proto == 0 {
+    if ver_cmd == 0x20 || (fam_proto & 0xf0) == 0x00 {
         return Ok(None);
     }
     let port = |i| u16::from_be_bytes([payload[i], payload[i + 1]]);
     let (source, destination) = match fam_proto {
-        0x11 if payload.len() >= 12 => (
+        0x11 | 0x12 if payload.len() >= 12 => (
             SocketAddr::new(
                 Ipv4Addr::from(<[u8; 4]>::try_from(&payload[..4]).unwrap()).into(),
                 port(8),
@@ -304,7 +304,7 @@ fn parse_v2_payload(ver_cmd: u8, fam_proto: u8, payload: &[u8]) -> io::Result<Op
                 port(10),
             ),
         ),
-        0x21 if payload.len() >= 36 => (
+        0x21 | 0x22 if payload.len() >= 36 => (
             SocketAddr::new(
                 Ipv6Addr::from(<[u8; 16]>::try_from(&payload[..16]).unwrap()).into(),
                 port(32),
@@ -314,6 +314,7 @@ fn parse_v2_payload(ver_cmd: u8, fam_proto: u8, payload: &[u8]) -> io::Result<Op
                 port(34),
             ),
         ),
+        0x31 | 0x32 if payload.len() >= 216 => return Ok(None),
         _ => return Err(invalid("unsupported or truncated PROXY v2 address")),
     };
     Ok(Some(
@@ -326,9 +327,27 @@ fn parse_v2_payload(ver_cmd: u8, fam_proto: u8, payload: &[u8]) -> io::Result<Op
 }
 
 pub(crate) fn encode(version: Version, addresses: Option<Addresses>) -> EncodedHeader {
-    let addresses = addresses
-        .map(Addresses::canonical)
-        .filter(|addr| addr.source.is_ipv4() == addr.destination.is_ipv4());
+    let addresses = addresses.map(|addr| {
+        let addr = addr.canonical();
+        match (addr.source.ip(), addr.destination.ip()) {
+            (std::net::IpAddr::V4(_), std::net::IpAddr::V4(_))
+            | (std::net::IpAddr::V6(_), std::net::IpAddr::V6(_)) => addr,
+            (std::net::IpAddr::V4(src_v4), std::net::IpAddr::V6(dst_v6)) => Addresses {
+                source: SocketAddr::new(
+                    std::net::IpAddr::V6(src_v4.to_ipv6_mapped()),
+                    addr.source.port(),
+                ),
+                destination: SocketAddr::new(std::net::IpAddr::V6(dst_v6), addr.destination.port()),
+            },
+            (std::net::IpAddr::V6(src_v6), std::net::IpAddr::V4(dst_v4)) => Addresses {
+                source: SocketAddr::new(std::net::IpAddr::V6(src_v6), addr.source.port()),
+                destination: SocketAddr::new(
+                    std::net::IpAddr::V6(dst_v4.to_ipv6_mapped()),
+                    addr.destination.port(),
+                ),
+            },
+        }
+    });
     let mut buf = [0u8; V1_MAX];
     let len = match (version, addresses) {
         (Version::V1, Some(addr)) => {
@@ -354,11 +373,11 @@ pub(crate) fn encode(version: Version, addresses: Option<Addresses>) -> EncodedH
             buf[..unknown.len()].copy_from_slice(unknown);
             unknown.len()
         }
-        (Version::V2, addresses) => {
+        (Version::V2, Some(addr)) => {
             buf[..12].copy_from_slice(V2_SIGNATURE);
             buf[12] = 0x21;
-            match addresses.map(|addr| (addr.source.ip(), addr.destination.ip(), addr)) {
-                Some((std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst), addr)) => {
+            match (addr.source.ip(), addr.destination.ip()) {
+                (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst)) => {
                     buf[13..16].copy_from_slice(&[0x11, 0, 12]);
                     buf[16..20].copy_from_slice(&src.octets());
                     buf[20..24].copy_from_slice(&dst.octets());
@@ -366,7 +385,7 @@ pub(crate) fn encode(version: Version, addresses: Option<Addresses>) -> EncodedH
                     buf[26..28].copy_from_slice(&addr.destination.port().to_be_bytes());
                     28
                 }
-                Some((std::net::IpAddr::V6(src), std::net::IpAddr::V6(dst), addr)) => {
+                (std::net::IpAddr::V6(src), std::net::IpAddr::V6(dst)) => {
                     buf[13..16].copy_from_slice(&[0x21, 0, 36]);
                     buf[16..32].copy_from_slice(&src.octets());
                     buf[32..48].copy_from_slice(&dst.octets());
@@ -374,8 +393,14 @@ pub(crate) fn encode(version: Version, addresses: Option<Addresses>) -> EncodedH
                     buf[50..52].copy_from_slice(&addr.destination.port().to_be_bytes());
                     52
                 }
-                _ => 16,
+                _ => unreachable!("mixed IP families are promoted to IPv6 above"),
             }
+        }
+        (Version::V2, None) => {
+            buf[..12].copy_from_slice(V2_SIGNATURE);
+            buf[12] = 0x20;
+            buf[13..16].copy_from_slice(&[0x00, 0x00, 0x00]);
+            16
         }
     };
     EncodedHeader { buf, len }
@@ -720,5 +745,127 @@ mod tests {
             rest.extend_from_slice(&tmp[..n]);
         }
         assert_eq!(&rest, b"tail-ok");
+    }
+
+    #[tokio::test]
+    async fn v2_accepts_dgram_af_unspec_and_af_unix_and_rejects_truncated_unix() {
+        // AF_UNSPEC with non-zero protocol nibble (e.g. 0x01, 0x02) -> Ok(None)
+        assert!(
+            parse_v2_payload(0x21, 0x01, &[1, 2, 3, 4])
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_v2_payload(0x21, 0x02, &[]).unwrap().is_none());
+
+        // AF_INET + DGRAM (0x12)
+        let mut v4_dgram = Vec::new();
+        v4_dgram.extend_from_slice(&[198, 51, 100, 3, 203, 0, 113, 4]);
+        v4_dgram.extend_from_slice(&5353u16.to_be_bytes());
+        v4_dgram.extend_from_slice(&443u16.to_be_bytes());
+        let parsed_v4 = parse_v2_payload(0x21, 0x12, &v4_dgram).unwrap().unwrap();
+        assert_eq!(parsed_v4.source, "198.51.100.3:5353".parse().unwrap());
+        assert_eq!(parsed_v4.destination, "203.0.113.4:443".parse().unwrap());
+
+        // AF_INET6 + DGRAM (0x22)
+        let mut v6_dgram = Vec::new();
+        v6_dgram.extend_from_slice(&"2001:db8::3".parse::<Ipv6Addr>().unwrap().octets());
+        v6_dgram.extend_from_slice(&"2001:db8::4".parse::<Ipv6Addr>().unwrap().octets());
+        v6_dgram.extend_from_slice(&5353u16.to_be_bytes());
+        v6_dgram.extend_from_slice(&8443u16.to_be_bytes());
+        let parsed_v6 = parse_v2_payload(0x21, 0x22, &v6_dgram).unwrap().unwrap();
+        assert_eq!(parsed_v6.source, "[2001:db8::3]:5353".parse().unwrap());
+        assert_eq!(parsed_v6.destination, "[2001:db8::4]:8443".parse().unwrap());
+
+        // AF_UNIX STREAM (0x31) and DGRAM (0x32): >= 216 bytes succeeds as Ok(None), < 216 fails
+        assert!(parse_v2_payload(0x21, 0x31, &[0u8; 215]).is_err());
+        assert!(parse_v2_payload(0x21, 0x32, &[0u8; 215]).is_err());
+        assert!(parse_v2_payload(0x21, 0x31, &[0u8; 216]).unwrap().is_none());
+        assert!(parse_v2_payload(0x21, 0x32, &[0u8; 240]).unwrap().is_none());
+
+        // Full wire round-trip over read_from_stream with 216-byte AF_UNIX + TLVs + trailing HTTP
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let mut unix_msg = Vec::new();
+        unix_msg.extend_from_slice(V2_SIGNATURE);
+        unix_msg.extend_from_slice(&[0x21, 0x31]);
+        let payload_len: u16 = 216 + 8;
+        unix_msg.extend_from_slice(&payload_len.to_be_bytes());
+        let mut unix_addrs = [0u8; 216];
+        unix_addrs[..15].copy_from_slice(b"/tmp/client.sck");
+        unix_addrs[108..123].copy_from_slice(b"/tmp/server.sck");
+        unix_msg.extend_from_slice(&unix_addrs);
+        unix_msg.extend_from_slice(&[0x01, 0x00, 0x05, b'h', b'2', 0, 0, 0]);
+        unix_msg.extend_from_slice(b"PING");
+        client.write_all(&unix_msg).await.unwrap();
+
+        let (parsed, trailing) = read_from_stream(&mut server).await.unwrap();
+        assert!(parsed.is_none());
+        let mut rest = trailing.to_vec();
+        while rest.len() < 4 {
+            let mut tmp = [0u8; 4];
+            let n = server.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            rest.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(&rest, b"PING");
+    }
+
+    #[tokio::test]
+    async fn encode_preserves_mixed_v4_v6_families_and_emits_v2_local_for_none() {
+        // 1) Version::V2 with None must emit LOCAL (0x20, fam_proto 0x00, len 0) per spec §2.2
+        let local_v2 = encode(Version::V2, None);
+        assert_eq!(local_v2.as_slice().len(), 16);
+        assert_eq!(&local_v2.as_slice()[..12], V2_SIGNATURE);
+        assert_eq!(&local_v2.as_slice()[12..16], &[0x20, 0x00, 0x00, 0x00]);
+
+        let (mut c_loc, mut s_loc) = socket_pair().await;
+        write(&mut c_loc, Version::V2, None).await.unwrap();
+        c_loc.write_all(b"OK").await.unwrap();
+        assert!(read(&mut s_loc).await.unwrap().is_none());
+        let mut tail = [0u8; 2];
+        s_loc.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"OK");
+
+        // 2) Mixed IPv4 client on IPv6 listener preserves client IP via IPv4-mapped IPv6
+        let mixed_v4_src = Addresses {
+            source: "198.51.100.5:12345".parse().unwrap(),
+            destination: "[2001:db8::1]:443".parse().unwrap(),
+        };
+        let enc_v1 = encode(Version::V1, Some(mixed_v4_src));
+        assert_eq!(
+            enc_v1.as_slice(),
+            b"PROXY TCP6 ::ffff:198.51.100.5 2001:db8::1 12345 443\r\n"
+        );
+        let parsed_v1 = parse_v1(enc_v1.as_slice()).unwrap().unwrap();
+        assert_eq!(parsed_v1.source, "198.51.100.5:12345".parse().unwrap());
+        assert_eq!(parsed_v1.destination, "[2001:db8::1]:443".parse().unwrap());
+
+        let (mut c1, mut s1) = socket_pair().await;
+        write(&mut c1, Version::V2, Some(mixed_v4_src))
+            .await
+            .unwrap();
+        let parsed_v2 = read(&mut s1).await.unwrap().unwrap();
+        assert_eq!(parsed_v2.source, "198.51.100.5:12345".parse().unwrap());
+        assert_eq!(parsed_v2.destination, "[2001:db8::1]:443".parse().unwrap());
+
+        // 3) Mixed IPv6 client with IPv4 destination also preserves both sides
+        let mixed_v6_src = Addresses {
+            source: "[2001:db8::9]:54321".parse().unwrap(),
+            destination: "203.0.113.10:8443".parse().unwrap(),
+        };
+        let enc_v1_rev = encode(Version::V1, Some(mixed_v6_src));
+        assert_eq!(
+            enc_v1_rev.as_slice(),
+            b"PROXY TCP6 2001:db8::9 ::ffff:203.0.113.10 54321 8443\r\n"
+        );
+        let (mut c2, mut s2) = socket_pair().await;
+        write(&mut c2, Version::V2, Some(mixed_v6_src))
+            .await
+            .unwrap();
+        let parsed_v2_rev = read(&mut s2).await.unwrap().unwrap();
+        assert_eq!(parsed_v2_rev.source, "[2001:db8::9]:54321".parse().unwrap());
+        assert_eq!(
+            parsed_v2_rev.destination,
+            "203.0.113.10:8443".parse().unwrap()
+        );
     }
 }

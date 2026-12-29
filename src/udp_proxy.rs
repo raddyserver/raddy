@@ -48,6 +48,8 @@ const UDP_DNS_LOOKUP_BUDGET: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_UDP_DNS_LOOKUPS: usize = 32;
 const DNS_READY_QUEUE_CAP: usize = 256;
 const MAX_PENDING_ZERO_RTT_PACKETS: usize = 4;
+const MAX_PENDING_DNS_PACKETS: usize = 16;
+const PENDING_DNS_TTL_MS: u64 = 4_000;
 
 /// Process-wide cap on concurrent per-session connected upstream UDP sockets across all listeners
 /// and port ranges, preventing Linux `ip_local_port_range` (~28k ports) and `RLIMIT_NOFILE`
@@ -282,6 +284,7 @@ fn is_local_udp_resource_error(err: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 fn recvmsg_with_pktinfo(
     fd: std::os::unix::io::RawFd,
     buf: &mut [u8],
@@ -300,7 +303,7 @@ fn recvmsg_with_pktinfo(
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_space.as_mut_ptr().cast();
-    msg.msg_controllen = std::mem::size_of_val(&cmsg_space);
+    msg.msg_controllen = std::mem::size_of_val(&cmsg_space) as _;
 
     let rc = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
     if rc < 0 {
@@ -335,15 +338,16 @@ fn recvmsg_with_pktinfo(
     };
 
     let mut origin = None;
-    if (msg.msg_flags & libc::MSG_CTRUNC) == 0 && msg.msg_controllen > 0 {
+    if (msg.msg_flags & libc::MSG_CTRUNC) == 0 && (msg.msg_controllen as usize) > 0 {
         let mut cmsg_ptr = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
         while !cmsg_ptr.is_null() {
             let cmsg = unsafe { &*cmsg_ptr };
+            let cmsg_len = cmsg.cmsg_len as usize;
             if cmsg.cmsg_level == libc::IPPROTO_IP && cmsg.cmsg_type == libc::IP_PKTINFO {
                 let min_len =
                     unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as _) }
                         as usize;
-                if cmsg.cmsg_len >= min_len {
+                if cmsg_len >= min_len {
                     let info: libc::in_pktinfo = unsafe {
                         std::ptr::read_unaligned(
                             libc::CMSG_DATA(cmsg_ptr).cast::<libc::in_pktinfo>(),
@@ -364,7 +368,7 @@ fn recvmsg_with_pktinfo(
                 let min_len =
                     unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as _) }
                         as usize;
-                if cmsg.cmsg_len >= min_len {
+                if cmsg_len >= min_len {
                     let info: libc::in6_pktinfo = unsafe {
                         std::ptr::read_unaligned(
                             libc::CMSG_DATA(cmsg_ptr).cast::<libc::in6_pktinfo>(),
@@ -387,6 +391,7 @@ fn recvmsg_with_pktinfo(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 fn sendmsg_with_pktinfo(
     fd: std::os::unix::io::RawFd,
     listener_is_ipv6: bool,
@@ -417,16 +422,15 @@ fn sendmsg_with_pktinfo(
 
     match origin {
         UdpPktOrigin::V4 { addr } => {
-            let space =
-                unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as _) } as usize;
-            msg.msg_controllen = space;
+            let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as _) };
+            msg.msg_controllen = space as _;
             let cmsg_ptr = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
             if !cmsg_ptr.is_null() {
                 unsafe {
                     (*cmsg_ptr).cmsg_level = libc::IPPROTO_IP;
                     (*cmsg_ptr).cmsg_type = libc::IP_PKTINFO;
                     (*cmsg_ptr).cmsg_len =
-                        libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as _) as usize;
+                        libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as _) as _;
                     let info = libc::in_pktinfo {
                         ipi_ifindex: 0,
                         ipi_spec_dst: addr,
@@ -440,9 +444,8 @@ fn sendmsg_with_pktinfo(
             }
         }
         UdpPktOrigin::V6 { addr, ifindex } => {
-            let space =
-                unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as _) } as usize;
-            msg.msg_controllen = space;
+            let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as _) };
+            msg.msg_controllen = space as _;
             let cmsg_ptr = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
             if !cmsg_ptr.is_null() {
                 let v6 = Ipv6Addr::from(addr.s6_addr);
@@ -455,7 +458,7 @@ fn sendmsg_with_pktinfo(
                     (*cmsg_ptr).cmsg_level = libc::IPPROTO_IPV6;
                     (*cmsg_ptr).cmsg_type = libc::IPV6_PKTINFO;
                     (*cmsg_ptr).cmsg_len =
-                        libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as _) as usize;
+                        libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as _) as _;
                     let info = libc::in6_pktinfo {
                         ipi6_addr: addr,
                         ipi6_ifindex: out_ifindex,
@@ -518,16 +521,16 @@ fn try_send_udp_datagram(
         return sendmsg_with_pktinfo(sock.as_raw_fd(), listener_is_ipv6, pkt, peer, orig);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (listener_is_ipv6, origin);
-    let target = if listener_is_ipv6 && let SocketAddr::V4(v4) = peer {
-        SocketAddr::V6(std::net::SocketAddrV6::new(
+    let _ = origin;
+    let is_ipv6_sock = listener_is_ipv6 || sock.local_addr().is_ok_and(|a| a.is_ipv6());
+    let target = match (is_ipv6_sock, peer) {
+        (true, SocketAddr::V4(v4)) => SocketAddr::V6(std::net::SocketAddrV6::new(
             v4.ip().to_ipv6_mapped(),
             v4.port(),
             0,
             0,
-        ))
-    } else {
-        peer
+        )),
+        _ => peer,
     };
     socket2::SockRef::from(sock).send_to(pkt, &socket2::SockAddr::from(target))
 }
@@ -543,18 +546,29 @@ async fn send_udp_datagram(
     if let Some(orig) = origin {
         use std::os::unix::io::AsRawFd;
         loop {
-            match sendmsg_with_pktinfo(sock.as_raw_fd(), listener_is_ipv6, pkt, peer, orig) {
+            sock.writable().await?;
+            match sock.try_io(tokio::io::Interest::WRITABLE, || {
+                sendmsg_with_pktinfo(sock.as_raw_fd(), listener_is_ipv6, pkt, peer, orig)
+            }) {
                 Ok(sent) => return Ok(sent),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    sock.writable().await?;
-                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(err) => return Err(err),
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (listener_is_ipv6, origin);
-    sock.send_to(pkt, peer).await
+    let _ = origin;
+    let is_ipv6_sock = listener_is_ipv6 || sock.local_addr().is_ok_and(|a| a.is_ipv6());
+    let target = match (is_ipv6_sock, peer) {
+        (true, SocketAddr::V4(v4)) => SocketAddr::V6(std::net::SocketAddrV6::new(
+            v4.ip().to_ipv6_mapped(),
+            v4.port(),
+            0,
+            0,
+        )),
+        _ => peer,
+    };
+    sock.send_to(pkt, target).await
 }
 
 pub struct UdpRoute {
@@ -872,12 +886,19 @@ struct PendingQuic {
     created_ms: u64,
 }
 
+struct PendingDns {
+    packets: Vec<Vec<u8>>,
+    total_buffered_bytes: usize,
+    created_ms: u64,
+}
+
 struct DeferredDnsOpen {
     key: SessionKey,
     origin: Option<UdpPktOrigin>,
     was_quic: bool,
     matched_sni: Option<String>,
     datagrams: Vec<Vec<u8>>,
+    resolved: bool,
 }
 
 enum ReturnBatchOutcome {
@@ -1026,6 +1047,26 @@ fn insert_pending_quic_lru(
     pending_quic.insert(key, entry);
 }
 
+fn insert_pending_dns_lru(
+    pending_dns: &mut HashMap<SessionKey, PendingDns>,
+    key: SessionKey,
+    entry: PendingDns,
+    now_ms: u64,
+) {
+    if pending_dns.len() >= MAX_PENDING_QUIC_CLIENTS {
+        pending_dns.retain(|_, p| now_ms.saturating_sub(p.created_ms) < PENDING_DNS_TTL_MS);
+        if pending_dns.len() >= MAX_PENDING_QUIC_CLIENTS
+            && let Some(oldest_key) = pending_dns
+                .iter()
+                .min_by_key(|(_, p)| p.created_ms)
+                .map(|(&k, _)| k)
+        {
+            pending_dns.remove(&oldest_key);
+        }
+    }
+    pending_dns.insert(key, entry);
+}
+
 /// Runs the main shared-port UDP / QUIC SNI passthrough event loop until `stop` is cancelled.
 pub async fn serve_udp_listener(
     address: SocketAddr,
@@ -1061,6 +1102,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
     let listener_is_ipv6 = address.is_ipv6();
     let mut sessions: HashMap<SessionKey, UdpSession> = HashMap::new();
     let mut pending_quic: HashMap<SessionKey, PendingQuic> = HashMap::new();
+    let mut pending_dns: HashMap<SessionKey, PendingDns> = HashMap::new();
     let return_tracker = TaskTracker::new();
     let dns_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_DNS_LOOKUPS));
     let (dns_tx, mut dns_rx) = mpsc::channel::<DeferredDnsOpen>(DNS_READY_QUEUE_CAP);
@@ -1141,9 +1183,29 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                 if !pending_quic.is_empty() {
                     pending_quic.retain(|_, p| now_ms.saturating_sub(p.created_ms) < PENDING_QUIC_TTL_MS);
                 }
+                if !pending_dns.is_empty() {
+                    pending_dns.retain(|_, p| now_ms.saturating_sub(p.created_ms) < PENDING_DNS_TTL_MS);
+                }
             }
             Some(deferred) = dns_rx.recv() => {
                 let now_ms = udp_monotonic_ms();
+                let dns_extra = pending_dns
+                    .remove(&deferred.key)
+                    .filter(|p| now_ms.saturating_sub(p.created_ms) < PENDING_DNS_TTL_MS)
+                    .map(|p| p.packets)
+                    .unwrap_or_default();
+                let quic_extra = pending_quic
+                    .remove(&deferred.key)
+                    .filter(|p| now_ms.saturating_sub(p.created_ms) < PENDING_QUIC_TTL_MS)
+                    .map(|p| p.packets)
+                    .unwrap_or_default();
+                if !deferred.resolved {
+                    continue;
+                }
+                let mut all_datagrams = deferred.datagrams;
+                all_datagrams.extend(dns_extra);
+                all_datagrams.extend(quic_extra);
+
                 let client_ip = deferred.key.client_addr.ip().to_canonical();
                 // If another packet already opened the session while DNS resolved, forward onto it.
                 if let Some(session) = sessions.get(&deferred.key)
@@ -1151,7 +1213,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                     && !session.dead.load(Ordering::Relaxed)
                 {
                     session.last_seen_ms.store(now_ms, Ordering::Relaxed);
-                    for dgram in &deferred.datagrams {
+                    for dgram in &all_datagrams {
                         if let Ok(sent) = try_send_connected_udp(&session.upstream_sock, dgram) {
                             let bytes = sent as u64;
                             session.route_metrics.bytes_in.fetch_add(bytes, Ordering::Relaxed);
@@ -1175,7 +1237,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                 };
                 if let Some((route, idle, was_quic)) = matched {
                     let slices: Vec<&[u8]> =
-                        deferred.datagrams.iter().map(Vec::as_slice).collect();
+                        all_datagrams.iter().map(Vec::as_slice).collect();
                     open_session_and_forward(
                         &address,
                         &listener_sock,
@@ -1186,6 +1248,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                         &conn_limit,
                         &per_ip_limit,
                         &mut sessions,
+                        &mut pending_dns,
                         &return_tracker,
                         &endpoint,
                         route,
@@ -1270,6 +1333,23 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                     continue;
                 }
 
+                // 1b. Buffer early 0-RTT / follow-up datagrams arriving while async cold-DNS
+                //     resolution is in flight so they flush in order once DNS completes.
+                if let Some(pd) = pending_dns.get_mut(&key) {
+                    if now_ms.saturating_sub(pd.created_ms) >= PENDING_DNS_TTL_MS {
+                        pending_dns.remove(&key);
+                    } else {
+                        if pd.packets.len() < MAX_PENDING_DNS_PACKETS
+                            && pd.total_buffered_bytes.saturating_add(pkt.len())
+                                <= MAX_PENDING_QUIC_BUFFERED_BYTES
+                        {
+                            pd.total_buffered_bytes += pkt.len();
+                            pd.packets.push(pkt.to_vec());
+                        }
+                        continue;
+                    }
+                }
+
                 let client_ip = client_addr.ip().to_canonical();
 
                 // 2. Check pending multi-packet QUIC ClientHello reassembly table
@@ -1331,6 +1411,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                                         &conn_limit,
                                         &per_ip_limit,
                                         &mut sessions,
+                                        &mut pending_dns,
                                         &return_tracker,
                                         &endpoint,
                                         route,
@@ -1373,6 +1454,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                                         &conn_limit,
                                         &per_ip_limit,
                                         &mut sessions,
+                                        &mut pending_dns,
                                         &return_tracker,
                                         &endpoint,
                                         route,
@@ -1454,6 +1536,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                                     &conn_limit,
                                     &per_ip_limit,
                                     &mut sessions,
+                                    &mut pending_dns,
                                     &return_tracker,
                                     &endpoint,
                                     route,
@@ -1490,6 +1573,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                                     &conn_limit,
                                     &per_ip_limit,
                                     &mut sessions,
+                                    &mut pending_dns,
                                     &return_tracker,
                                     &endpoint,
                                     route,
@@ -1540,6 +1624,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                                     &conn_limit,
                                     &per_ip_limit,
                                     &mut sessions,
+                                    &mut pending_dns,
                                     &return_tracker,
                                     &endpoint,
                                     route,
@@ -1569,6 +1654,7 @@ pub(crate) async fn serve_udp_listener_with_runtime(
                         &conn_limit,
                         &per_ip_limit,
                         &mut sessions,
+                        &mut pending_dns,
                         &return_tracker,
                         &endpoint,
                         route,
@@ -1590,6 +1676,8 @@ pub(crate) async fn serve_udp_listener_with_runtime(
     // Cancel all active session return tasks and await deterministic socket/task teardown.
     sessions.clear();
     pending_quic.clear();
+    pending_dns.clear();
+    drop(dns_rx);
     return_tracker.close();
     return_tracker.wait().await;
     Ok(())
@@ -1606,6 +1694,7 @@ fn open_session_and_forward(
     conn_limit: &Arc<ConnectionLimit>,
     per_ip_limit: &Arc<PerIpLimit>,
     sessions: &mut HashMap<SessionKey, UdpSession>,
+    pending_dns: &mut HashMap<SessionKey, PendingDns>,
     return_tracker: &TaskTracker,
     endpoint: &UdpPortEndpoint,
     route: &Arc<UdpRoute>,
@@ -1766,6 +1855,17 @@ fn open_session_and_forward(
                     if allow_async_dns
                         && let Ok(permit) = Arc::clone(dns_semaphore).try_acquire_owned()
                     {
+                        let initial_bytes: usize = datagrams.iter().map(|d| d.len()).sum();
+                        insert_pending_dns_lru(
+                            pending_dns,
+                            key,
+                            PendingDns {
+                                packets: Vec::new(),
+                                total_buffered_bytes: initial_bytes,
+                                created_ms: now_ms,
+                            },
+                            now_ms,
+                        );
                         let cache = Arc::clone(dns_cache);
                         let route_clone = Arc::clone(route);
                         let tx = dns_tx.clone();
@@ -1810,15 +1910,16 @@ fn open_session_and_forward(
                                     }
                                 }
                             }
-                            if any_ok {
-                                let _ = tx.try_send(DeferredDnsOpen {
+                            let _ = tx
+                                .send(DeferredDnsOpen {
                                     key,
                                     origin,
                                     was_quic,
                                     matched_sni: deferred_sni,
                                     datagrams: owned_dgrams,
-                                });
-                            }
+                                    resolved: any_ok,
+                                })
+                                .await;
                         });
                         return;
                     }
@@ -1986,15 +2087,18 @@ fn open_session_and_forward(
                 ) {
                     ReturnBatchOutcome::Drained => {}
                     ReturnBatchOutcome::PendingSend(pkt) => {
-                        if let Ok(sent) = send_udp_datagram(
-                            &task_listener_sock,
-                            listener_is_ipv6,
-                            &pkt,
-                            client_addr,
-                            origin,
-                        )
-                        .await
-                        {
+                        let send_res = tokio::select! {
+                            biased;
+                            _ = task_stop.cancelled() => break,
+                            res = send_udp_datagram(
+                                &task_listener_sock,
+                                listener_is_ipv6,
+                                &pkt,
+                                client_addr,
+                                origin,
+                            ) => res,
+                        };
+                        if let Ok(sent) = send_res {
                             let bytes = sent as u64;
                             cur_metrics.bytes_out.fetch_add(bytes, Ordering::Relaxed);
                             metrics::global()
@@ -2105,7 +2209,7 @@ mod tests {
              cb2c0e0eb605cb0504db87632cf3d8b4 dae6e705769d1de354270123cb11450e
              fc60ac47683d7b8d0f811365565fd98c 4c8eb936bcab8d069fc33bd801b03ade
              a2e1fbc5aa463d08ca19896d2bf59a07 1b851e6c239052172f296bfb5e724047
-             90a2181014f3b94a4e977117b4381303 68cc39dbb2d198065ae3986547926cd2
+             90a2181014f3b94a4e97d117b4381303 68cc39dbb2d198065ae3986547926cd2
              162f40a29f0c3c8745c0f50fba3852e5 66d44575c29d39a03f0cda721984b6f4
              40591f355e12d439ff150aab7613499d bd49adabc8676eef023b15b65bfc5ca0
              6948109f23f350db82123535eb8a7433 bdabcb909271a6ecbcb58b936a88cd4e
@@ -2453,5 +2557,161 @@ mod tests {
         rt.shutdown(Duration::from_secs(1)).await;
         stop_u.cancel();
         stop_q.cancel();
+    }
+
+    #[tokio::test]
+    async fn send_udp_datagram_normalizes_ipv4_peer_on_dual_stack_ipv6_and_uses_try_io_pktinfo() {
+        let v4_rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v4_peer = v4_rx.local_addr().unwrap();
+
+        if let Ok(v6_dual) = bind_udp_socket_with_freebind("[::]:0".parse().unwrap(), false).await {
+            // Pass listener_is_ipv6 = false and origin = None to exercise the fallback
+            // `sock.local_addr().is_ok_and(|a| a.is_ipv6())` IPv4-mapped normalization.
+            let sent = send_udp_datagram(&v6_dual, false, b"dual-stack-v4-peer", v4_peer, None)
+                .await
+                .expect("dual-stack IPv6 fallback send_to IPv4 peer must not fail with EINVAL");
+            assert_eq!(sent, b"dual-stack-v4-peer".len());
+            let mut buf = [0u8; 64];
+            let (n, _) = timeout(Duration::from_secs(2), v4_rx.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"dual-stack-v4-peer");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let wild_v4 = bind_udp_socket_with_freebind("0.0.0.0:0".parse().unwrap(), false)
+                .await
+                .unwrap();
+            let wild_port = wild_v4.local_addr().unwrap().port();
+            let origin = UdpPktOrigin::V4 {
+                addr: libc::in_addr {
+                    s_addr: u32::from(Ipv4Addr::new(127, 0, 0, 2)).to_be(),
+                },
+            };
+            let sent = send_udp_datagram(&wild_v4, false, b"pktinfo-try-io", v4_peer, Some(origin))
+                .await
+                .unwrap();
+            assert_eq!(sent, b"pktinfo-try-io".len());
+            let mut buf = [0u8; 64];
+            let (n, from) = timeout(Duration::from_secs(2), v4_rx.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"pktinfo-try-io");
+            assert_eq!(
+                from,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), wild_port)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_dns_quic_session_flushes_in_flight_0rtt_and_subsequent_packets_in_order() {
+        let upstream_v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream_v4.local_addr().unwrap().port();
+        let upstream_v6 =
+            UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), up_port))
+                .await
+                .ok();
+        let (rx_tx, mut rx_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let up_stop = CancellationToken::new();
+        for upstream_sock in std::iter::once(upstream_v4).chain(upstream_v6) {
+            let up_stop_task = up_stop.clone();
+            let rx_tx_task = rx_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = up_stop_task.cancelled() => break,
+                        res = upstream_sock.recv_from(&mut buf) => {
+                            let Ok((n, peer)) = res else { break };
+                            let _ = rx_tx_task.send(buf[..n].to_vec());
+                            let _ = upstream_sock.send_to(b"ACK", peer).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        let listener_sock = Arc::new(
+            bind_udp_socket_with_freebind("127.0.0.1:0".parse().unwrap(), false)
+                .await
+                .unwrap(),
+        );
+        let listen_addr = listener_sock.local_addr().unwrap();
+        let quic_cfg = StreamConfig {
+            listen: listen_addr,
+            mode: StreamMode::QuicPassthrough,
+            idle_timeout_secs: 5,
+            max_sessions: 32,
+            routes: vec![StreamRouteConfig {
+                sni: Some("example.com".to_owned()),
+                upstreams: vec![format!("localhost:{up_port}")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let endpoint = Arc::new(UdpPortEndpoint {
+            quic: Some(Arc::new(UdpRouteTable::try_new(quic_cfg).unwrap())),
+            udp: None,
+            max_connections: 0,
+            max_connections_per_ip: 0,
+        });
+        let (_ep_tx, ep_rx) = watch::channel(endpoint);
+        let stop = CancellationToken::new();
+        let srv_stop = stop.clone();
+        let srv_sock = Arc::clone(&listener_sock);
+        let srv_task = tokio::spawn(async move {
+            serve_udp_listener_with_runtime(
+                listen_addr,
+                srv_sock,
+                ep_rx,
+                Arc::new(DnsCache::default()),
+                Arc::default(),
+                Arc::new(PerIpLimit::new()),
+                srv_stop,
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let initial = rfc9001_a2_initial_bytes();
+        let mut zero_rtt_1 = vec![0xd3, 0x00, 0x00, 0x00, 0x01, 0x08];
+        zero_rtt_1.extend_from_slice(&[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]);
+        zero_rtt_1.resize(31, 0x11);
+        zero_rtt_1.push(0x01);
+
+        let mut zero_rtt_2 = zero_rtt_1.clone();
+        *zero_rtt_2.last_mut().unwrap() = 0x02;
+
+        // Send Initial #1 (triggering cold-DNS resolution for `localhost`) immediately followed
+        // by two 0-RTT packets before DNS can finish resolving.
+        client.send_to(&initial, listen_addr).await.unwrap();
+        client.send_to(&zero_rtt_1, listen_addr).await.unwrap();
+        client.send_to(&zero_rtt_2, listen_addr).await.unwrap();
+
+        let p0 = timeout(Duration::from_secs(3), rx_rx.recv())
+            .await
+            .expect("timed out waiting for Initial #1")
+            .unwrap();
+        let p1 = timeout(Duration::from_secs(3), rx_rx.recv())
+            .await
+            .expect("M-30 regression: first in-flight 0-RTT packet stranded during cold DNS")
+            .unwrap();
+        let p2 = timeout(Duration::from_secs(3), rx_rx.recv())
+            .await
+            .expect("M-30 regression: second in-flight 0-RTT packet stranded during cold DNS")
+            .unwrap();
+        assert_eq!(p0, initial);
+        assert_eq!(p1, zero_rtt_1);
+        assert_eq!(p2, zero_rtt_2);
+
+        stop.cancel();
+        srv_task.await.unwrap();
+        up_stop.cancel();
     }
 }

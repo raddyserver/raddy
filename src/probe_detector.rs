@@ -21,6 +21,9 @@ const DEFAULT_PATH_ENUM_WINDOW_SECS: u64 = 60;
 const MALFORMED_ALPN_MASK_THRESHOLD: usize = 3;
 const MALFORMED_ALPN_WINDOW_SECS: u64 = 60;
 const SUBNET_ESCALATION_DISTINCT_IPS: usize = 3;
+const NUM_SHARDS: usize = 16;
+const SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const EVICT_SAMPLE_SIZE: usize = 8;
 
 static GLOBAL_DETECTOR: OnceLock<ProbeDetector> = OnceLock::new();
 
@@ -218,30 +221,103 @@ impl SubnetEscalationState {
     }
 }
 
-struct DetectorState {
+struct ShardState {
     config: ProbeDetectorConfig,
+    shard_cap: usize,
     seq: u64,
     hosts: HashMap<IpAddr, HostState>,
     subnets: HashMap<SubnetPrefix, SubnetEscalationState>,
+    active_masked_hosts: usize,
+    active_masked_subnets: usize,
+    published_masks: usize,
+    last_host_sweep: Option<Instant>,
+    last_subnet_sweep: Option<Instant>,
+}
+
+#[derive(Default)]
+struct MetricsState {
     seen_snis: HashSet<String>,
     detections: BTreeMap<MetricKey, u64>,
 }
 
-impl DetectorState {
-    fn new(config: ProbeDetectorConfig) -> Self {
+fn subnet_hash(prefix: SubnetPrefix) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    match prefix {
+        SubnetPrefix::V4([a, b, c]) => {
+            for byte in [4u8, a, b, c] {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        SubnetPrefix::V6([s0, s1, s2]) => {
+            h ^= 6u64;
+            h = h.wrapping_mul(0x100000001b3);
+            for seg in [s0, s1, s2] {
+                for byte in seg.to_be_bytes() {
+                    h ^= u64::from(byte);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+    }
+    let mut z = h.wrapping_add(0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn active_shard_count(total_max_subnets: usize) -> usize {
+    total_max_subnets.clamp(1, NUM_SHARDS)
+}
+
+#[inline]
+fn shard_index_for_prefix(prefix: SubnetPrefix, total_max_subnets: usize) -> usize {
+    let count = active_shard_count(total_max_subnets);
+    (subnet_hash(prefix) as usize) % count
+}
+
+#[inline]
+fn shard_capacity_for(total_max_subnets: usize, shard_idx: usize) -> usize {
+    let total = total_max_subnets.max(1);
+    let count = active_shard_count(total);
+    if shard_idx >= count {
+        return 0;
+    }
+    (total / count) + usize::from(shard_idx < (total % count))
+}
+
+impl ShardState {
+    fn new(config: ProbeDetectorConfig, shard_cap: usize) -> Self {
         Self {
             config,
+            shard_cap,
             seq: 0,
             hosts: HashMap::new(),
             subnets: HashMap::new(),
-            seen_snis: HashSet::new(),
-            detections: BTreeMap::new(),
+            active_masked_hosts: 0,
+            active_masked_subnets: 0,
+            published_masks: 0,
+            last_host_sweep: None,
+            last_subnet_sweep: None,
         }
     }
 
     fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.wrapping_add(1);
         self.seq
+    }
+
+    fn sync_published_masks(&mut self, global_counter: &AtomicUsize) {
+        let current = self
+            .active_masked_hosts
+            .saturating_add(self.active_masked_subnets);
+        if current > self.published_masks {
+            global_counter.fetch_add(current - self.published_masks, Ordering::Release);
+        } else if current < self.published_masks {
+            global_counter.fetch_sub(self.published_masks - current, Ordering::Release);
+        }
+        self.published_masks = current;
     }
 
     fn touch_host(&mut self, ip: IpAddr, now: Instant) -> Option<&mut HostState> {
@@ -258,61 +334,252 @@ impl DetectorState {
         Some(entry)
     }
 
-    /// Ensures room for a new host entry without evicting actively masked hosts.
-    /// Returns `false` if all `cap` slots are currently actively masked.
+    fn sweep_expired_hosts(&mut self, now: Instant) {
+        self.last_host_sweep = Some(now);
+        let idle_ttl = Duration::from_secs(self.config.path_enum_window_secs.max(60));
+        let mut active_masked = 0usize;
+        self.hosts.retain(|_, st| {
+            if let Some(until) = st.masked_until {
+                if now < until {
+                    active_masked += 1;
+                    return true;
+                }
+                st.masked_until = None;
+            }
+            now.saturating_duration_since(st.last_seen) < idle_ttl
+        });
+        self.active_masked_hosts = active_masked;
+    }
+
+    fn sweep_expired_subnets(&mut self, now: Instant) {
+        self.last_subnet_sweep = Some(now);
+        let idle_ttl = Duration::from_secs(self.config.mask_duration_secs.max(60));
+        let mut active_masked = 0usize;
+        self.subnets.retain(|_, st| {
+            if let Some(until) = st.masked_until {
+                if now < until {
+                    active_masked += 1;
+                    return true;
+                }
+                st.masked_until = None;
+            }
+            now.saturating_duration_since(st.last_seen) < idle_ttl
+        });
+        self.active_masked_subnets = active_masked;
+    }
+
+    /// Ensures room for a new host entry without evicting actively masked hosts, using a
+    /// throttled expired sweep + bounded `<= EVICT_SAMPLE_SIZE` sample eviction (`O(1)`).
     fn evict_hosts_if_full(&mut self, now: Instant) -> bool {
-        let cap = self.config.max_subnets.max(1);
+        let cap = self.shard_cap;
+        if cap == 0 {
+            return false;
+        }
         if self.hosts.len() < cap {
             return true;
         }
 
-        let idle_ttl = Duration::from_secs(self.config.path_enum_window_secs.max(60));
-        self.hosts.retain(|_, st| {
-            st.is_currently_masked(now) || now.saturating_duration_since(st.last_seen) < idle_ttl
-        });
+        if self
+            .last_host_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= SWEEP_MIN_INTERVAL)
+        {
+            self.sweep_expired_hosts(now);
+            if self.hosts.len() < cap {
+                return true;
+            }
+        }
 
         while self.hosts.len() >= cap {
-            // Only evict unmasked entries so a spray cannot self-evict active masks.
+            if self.active_masked_hosts >= self.hosts.len() {
+                if self.last_host_sweep != Some(now) {
+                    self.sweep_expired_hosts(now);
+                    if self.hosts.len() < cap {
+                        return true;
+                    }
+                }
+                if self.active_masked_hosts >= self.hosts.len() {
+                    return false;
+                }
+            }
             let victim = self
                 .hosts
                 .iter()
                 .filter(|(_, st)| !st.is_currently_masked(now))
+                .take(EVICT_SAMPLE_SIZE)
                 .min_by_key(|(_, st)| st.last_seq)
                 .map(|(k, _)| *k);
             let Some(victim_key) = victim else {
                 return false;
             };
-            self.hosts.remove(&victim_key);
+            if let Some(removed) = self.hosts.remove(&victim_key)
+                && removed.masked_until.is_some()
+            {
+                self.active_masked_hosts = self.active_masked_hosts.saturating_sub(1);
+            }
         }
         true
     }
 
     fn evict_subnets_if_full(&mut self, now: Instant) -> bool {
-        let cap = self.config.max_subnets.max(1);
+        let cap = self.shard_cap;
+        if cap == 0 {
+            return false;
+        }
         if self.subnets.len() < cap {
             return true;
         }
 
-        let idle_ttl = Duration::from_secs(self.config.mask_duration_secs.max(60));
-        self.subnets.retain(|_, st| {
-            st.is_currently_masked(now) || now.saturating_duration_since(st.last_seen) < idle_ttl
-        });
+        if self
+            .last_subnet_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= SWEEP_MIN_INTERVAL)
+        {
+            self.sweep_expired_subnets(now);
+            if self.subnets.len() < cap {
+                return true;
+            }
+        }
 
         while self.subnets.len() >= cap {
+            if self.active_masked_subnets >= self.subnets.len() {
+                if self.last_subnet_sweep != Some(now) {
+                    self.sweep_expired_subnets(now);
+                    if self.subnets.len() < cap {
+                        return true;
+                    }
+                }
+                if self.active_masked_subnets >= self.subnets.len() {
+                    return false;
+                }
+            }
             let victim = self
                 .subnets
                 .iter()
                 .filter(|(_, st)| !st.is_currently_masked(now))
+                .take(EVICT_SAMPLE_SIZE)
                 .min_by_key(|(_, st)| st.last_seq)
                 .map(|(k, _)| *k);
             let Some(victim_key) = victim else {
                 return false;
             };
-            self.subnets.remove(&victim_key);
+            if let Some(removed) = self.subnets.remove(&victim_key)
+                && removed.masked_until.is_some()
+            {
+                self.active_masked_subnets = self.active_masked_subnets.saturating_sub(1);
+            }
         }
         true
     }
 
+    /// Masks the individual IP (`/32` or `/128`) and escalates to the `/24` (`/48`) subnet
+    /// only once `SUBNET_ESCALATION_DISTINCT_IPS` distinct IPs in that subnet have triggered.
+    fn apply_mask(&mut self, ip: IpAddr, now: Instant) {
+        if self.config.mask_duration_secs == 0 {
+            return;
+        }
+        let duration = Duration::from_secs(self.config.mask_duration_secs);
+        let until = now + duration;
+        if let Some(st) = self.hosts.get_mut(&ip) {
+            let was_none = st.masked_until.is_none();
+            st.masked_until = Some(match st.masked_until {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+            if was_none {
+                self.active_masked_hosts += 1;
+            }
+        }
+
+        let prefix = SubnetPrefix::from_ip(ip);
+        let seq = self.next_seq();
+        if self.subnets.contains_key(&prefix) || self.evict_subnets_if_full(now) {
+            let sub = self
+                .subnets
+                .entry(prefix)
+                .or_insert_with(|| SubnetEscalationState::new(now, seq));
+            sub.last_seen = now;
+            sub.last_seq = seq;
+            sub.offending_ips
+                .retain(|_, ts| now.saturating_duration_since(*ts) <= duration);
+            sub.offending_ips.insert(ip, now);
+            if sub.offending_ips.len() >= SUBNET_ESCALATION_DISTINCT_IPS {
+                let was_none = sub.masked_until.is_none();
+                sub.masked_until = Some(match sub.masked_until {
+                    Some(prev) if prev > until => prev,
+                    _ => until,
+                });
+                if was_none {
+                    self.active_masked_subnets += 1;
+                }
+            }
+        }
+    }
+
+    fn is_ip_masked(&mut self, ip: IpAddr, prefix: SubnetPrefix, path: &str, now: Instant) -> bool {
+        if self.config.mask_duration_secs == 0 {
+            return false;
+        }
+        let host_masked = match self.hosts.get_mut(&ip) {
+            Some(h) => match h.masked_until {
+                Some(until) if now < until => true,
+                Some(_) => {
+                    h.masked_until = None;
+                    self.active_masked_hosts = self.active_masked_hosts.saturating_sub(1);
+                    false
+                }
+                None => false,
+            },
+            None => false,
+        };
+        let subnet_masked = if host_masked {
+            false
+        } else {
+            match self.subnets.get_mut(&prefix) {
+                Some(sub) => match sub.masked_until {
+                    Some(until) if now < until => true,
+                    Some(_) => {
+                        sub.masked_until = None;
+                        self.active_masked_subnets = self.active_masked_subnets.saturating_sub(1);
+                        false
+                    }
+                    None => false,
+                },
+                None => false,
+            }
+        };
+        if !host_masked && !subnet_masked {
+            return false;
+        }
+        path_matches_protected(path, &self.config.protected_paths)
+    }
+
+    fn prune_expired_masks(&mut self, now: Instant) -> usize {
+        let mut active_hosts = 0usize;
+        for st in self.hosts.values_mut() {
+            if let Some(until) = st.masked_until {
+                if now < until {
+                    active_hosts += 1;
+                } else {
+                    st.masked_until = None;
+                }
+            }
+        }
+        let mut active_subnets = 0usize;
+        for st in self.subnets.values_mut() {
+            if let Some(until) = st.masked_until {
+                if now < until {
+                    active_subnets += 1;
+                } else {
+                    st.masked_until = None;
+                }
+            }
+        }
+        self.active_masked_hosts = active_hosts;
+        self.active_masked_subnets = active_subnets;
+        active_hosts.saturating_add(active_subnets)
+    }
+}
+
+impl MetricsState {
     fn record_detection(
         &mut self,
         local_addr: SocketAddr,
@@ -356,87 +623,15 @@ impl DetectorState {
         }
         self.detections.insert(key, 1);
     }
-
-    /// Masks the individual IP (`/32` or `/128`) and escalates to the `/24` (`/48`) subnet
-    /// only once `SUBNET_ESCALATION_DISTINCT_IPS` distinct IPs in that subnet have triggered.
-    fn apply_mask(&mut self, ip: IpAddr, now: Instant) -> usize {
-        if self.config.mask_duration_secs == 0 {
-            return 0;
-        }
-        let duration = Duration::from_secs(self.config.mask_duration_secs);
-        let until = now + duration;
-        if let Some(st) = self.hosts.get_mut(&ip) {
-            st.masked_until = Some(match st.masked_until {
-                Some(prev) if prev > until => prev,
-                _ => until,
-            });
-        }
-
-        let prefix = SubnetPrefix::from_ip(ip);
-        let seq = self.next_seq();
-        if self.subnets.contains_key(&prefix) || self.evict_subnets_if_full(now) {
-            let sub = self
-                .subnets
-                .entry(prefix)
-                .or_insert_with(|| SubnetEscalationState::new(now, seq));
-            sub.last_seen = now;
-            sub.last_seq = seq;
-            sub.offending_ips
-                .retain(|_, ts| now.saturating_duration_since(*ts) <= duration);
-            sub.offending_ips.insert(ip, now);
-            if sub.offending_ips.len() >= SUBNET_ESCALATION_DISTINCT_IPS {
-                sub.masked_until = Some(match sub.masked_until {
-                    Some(prev) if prev > until => prev,
-                    _ => until,
-                });
-            }
-        }
-        self.count_active_masks(now)
-    }
-
-    fn count_active_masks(&self, now: Instant) -> usize {
-        let host_masks = self
-            .hosts
-            .values()
-            .filter(|st| st.is_currently_masked(now))
-            .count();
-        let subnet_masks = self
-            .subnets
-            .values()
-            .filter(|st| st.is_currently_masked(now))
-            .count();
-        host_masks.saturating_add(subnet_masks)
-    }
-
-    fn prune_expired_masks(&mut self, now: Instant) -> usize {
-        let mut active = 0usize;
-        for st in self.hosts.values_mut() {
-            if let Some(until) = st.masked_until {
-                if now < until {
-                    active += 1;
-                } else {
-                    st.masked_until = None;
-                }
-            }
-        }
-        for st in self.subnets.values_mut() {
-            if let Some(until) = st.masked_until {
-                if now < until {
-                    active += 1;
-                } else {
-                    st.masked_until = None;
-                }
-            }
-        }
-        active
-    }
 }
 
 /// Bounded active-probe detector and optional per-IP/subnet auto-masker (`B13`).
 pub struct ProbeDetector {
     enabled: AtomicBool,
     active_masked_count: AtomicUsize,
-    state: Mutex<DetectorState>,
+    total_max_subnets: AtomicUsize,
+    shards: [Mutex<ShardState>; NUM_SHARDS],
+    metrics: Mutex<MetricsState>,
 }
 
 impl Default for ProbeDetector {
@@ -452,12 +647,22 @@ impl ProbeDetector {
         GLOBAL_DETECTOR.get_or_init(ProbeDetector::default)
     }
 
-    pub fn new(config: ProbeDetectorConfig) -> Self {
+    pub fn new(mut config: ProbeDetectorConfig) -> Self {
+        config.max_subnets = config.max_subnets.max(1);
         let enabled = config.enabled;
+        let total = config.max_subnets;
+        let shards = std::array::from_fn(|idx| {
+            Mutex::new(ShardState::new(
+                config.clone(),
+                shard_capacity_for(total, idx),
+            ))
+        });
         Self {
             enabled: AtomicBool::new(enabled),
             active_masked_count: AtomicUsize::new(0),
-            state: Mutex::new(DetectorState::new(config)),
+            total_max_subnets: AtomicUsize::new(total),
+            shards,
+            metrics: Mutex::new(MetricsState::default()),
         }
     }
 
@@ -465,9 +670,56 @@ impl ProbeDetector {
     pub fn configure(&self, mut config: ProbeDetectorConfig) {
         config.max_subnets = config.max_subnets.max(1);
         let enabled = config.enabled;
-        let active_masks = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.config = config;
+        let new_total = config.max_subnets;
+        let now = Instant::now();
+
+        let mut guards: Vec<std::sync::MutexGuard<'_, ShardState>> = self
+            .shards
+            .iter()
+            .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()))
+            .collect();
+        self.total_max_subnets.store(new_total, Ordering::Release);
+
+        // Redistribute any entries whose target shard changed (e.g. if max_subnets < NUM_SHARDS).
+        let mut moved_hosts: Vec<(usize, IpAddr, HostState)> = Vec::new();
+        let mut moved_subnets: Vec<(usize, SubnetPrefix, SubnetEscalationState)> = Vec::new();
+        for (idx, st) in guards.iter_mut().enumerate() {
+            let host_keys: Vec<IpAddr> = st
+                .hosts
+                .keys()
+                .copied()
+                .filter(|&ip| shard_index_for_prefix(SubnetPrefix::from_ip(ip), new_total) != idx)
+                .collect();
+            for ip in host_keys {
+                if let Some(h) = st.hosts.remove(&ip) {
+                    let dst = shard_index_for_prefix(SubnetPrefix::from_ip(ip), new_total);
+                    moved_hosts.push((dst, ip, h));
+                }
+            }
+            let sub_keys: Vec<SubnetPrefix> = st
+                .subnets
+                .keys()
+                .copied()
+                .filter(|&p| shard_index_for_prefix(p, new_total) != idx)
+                .collect();
+            for p in sub_keys {
+                if let Some(sub) = st.subnets.remove(&p) {
+                    let dst = shard_index_for_prefix(p, new_total);
+                    moved_subnets.push((dst, p, sub));
+                }
+            }
+        }
+        for (dst, ip, h) in moved_hosts {
+            guards[dst].hosts.entry(ip).or_insert(h);
+        }
+        for (dst, p, sub) in moved_subnets {
+            guards[dst].subnets.entry(p).or_insert(sub);
+        }
+
+        let mut total_active_masks = 0usize;
+        for (idx, st) in guards.iter_mut().enumerate() {
+            st.config = config.clone();
+            st.shard_cap = shard_capacity_for(new_total, idx);
             if st.config.mask_duration_secs == 0 {
                 for h in st.hosts.values_mut() {
                     h.masked_until = None;
@@ -476,11 +728,11 @@ impl ProbeDetector {
                     sub.masked_until = None;
                 }
             }
-            let now = Instant::now();
-            while st.hosts.len() > st.config.max_subnets {
+            while st.hosts.len() > st.shard_cap {
                 let victim = st
                     .hosts
                     .iter()
+                    .take(EVICT_SAMPLE_SIZE)
                     .min_by_key(|(_, s)| (s.is_currently_masked(now), s.last_seq))
                     .map(|(k, _)| *k);
                 let Some(k) = victim else {
@@ -488,10 +740,11 @@ impl ProbeDetector {
                 };
                 st.hosts.remove(&k);
             }
-            while st.subnets.len() > st.config.max_subnets {
+            while st.subnets.len() > st.shard_cap {
                 let victim = st
                     .subnets
                     .iter()
+                    .take(EVICT_SAMPLE_SIZE)
                     .min_by_key(|(_, s)| (s.is_currently_masked(now), s.last_seq))
                     .map(|(k, _)| *k);
                 let Some(k) = victim else {
@@ -499,16 +752,25 @@ impl ProbeDetector {
                 };
                 st.subnets.remove(&k);
             }
-            st.prune_expired_masks(now)
-        };
+            let shard_active = st.prune_expired_masks(now);
+            st.published_masks = shard_active;
+            total_active_masks = total_active_masks.saturating_add(shard_active);
+        }
         self.active_masked_count
-            .store(active_masks, Ordering::Release);
+            .store(total_active_masks, Ordering::Release);
+        drop(guards);
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn shard_for_prefix(&self, prefix: SubnetPrefix) -> &Mutex<ShardState> {
+        let total = self.total_max_subnets.load(Ordering::Acquire);
+        &self.shards[shard_index_for_prefix(prefix, total)]
     }
 
     /// Records an incoming TLS ClientHello observation and returns a [`ProbePattern`] if a probe
@@ -538,75 +800,84 @@ impl ProbeDetector {
             return None;
         }
         let ip = peer_ip.to_canonical();
+        let prefix = SubnetPrefix::from_ip(ip);
         let norm_sni = sni
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
         let bad_alpn = malformed || alpn.iter().any(|proto| !is_standard_alpn(proto));
 
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let sni_window = Duration::from_millis(st.config.sni_pair_window_ms);
-        let malformed_window = Duration::from_secs(MALFORMED_ALPN_WINDOW_SECS);
-
         let mut paired_sni: Option<String> = None;
         let mut malformed_reached_threshold = false;
-        if let Some(host) = st.touch_host(ip, now) {
-            match norm_sni.as_deref() {
-                Some(sni_val) => {
-                    if let Some(nosni_ts) = host.last_nosni
-                        && now.saturating_duration_since(nosni_ts) <= sni_window
-                    {
-                        paired_sni = Some(sni_val.to_owned());
-                        host.last_nosni = None;
-                        host.last_sni = None;
-                    } else {
-                        host.last_sni = Some((now, sni_val.to_owned()));
+        {
+            let mut st = self
+                .shard_for_prefix(prefix)
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let sni_window = Duration::from_millis(st.config.sni_pair_window_ms);
+            let malformed_window = Duration::from_secs(MALFORMED_ALPN_WINDOW_SECS);
+
+            if let Some(host) = st.touch_host(ip, now) {
+                match norm_sni.as_deref() {
+                    Some(sni_val) => {
+                        if let Some(nosni_ts) = host.last_nosni
+                            && now.saturating_duration_since(nosni_ts) <= sni_window
+                        {
+                            paired_sni = Some(sni_val.to_owned());
+                            host.last_nosni = None;
+                            host.last_sni = None;
+                        } else {
+                            host.last_sni = Some((now, sni_val.to_owned()));
+                        }
+                    }
+                    None => {
+                        if let Some((sni_ts, prev_sni)) = &host.last_sni
+                            && now.saturating_duration_since(*sni_ts) <= sni_window
+                        {
+                            paired_sni = Some(prev_sni.clone());
+                            host.last_sni = None;
+                            host.last_nosni = None;
+                        } else {
+                            host.last_nosni = Some(now);
+                        }
                     }
                 }
-                None => {
-                    if let Some((sni_ts, prev_sni)) = &host.last_sni
-                        && now.saturating_duration_since(*sni_ts) <= sni_window
-                    {
-                        paired_sni = Some(prev_sni.clone());
-                        host.last_sni = None;
-                        host.last_nosni = None;
-                    } else {
-                        host.last_nosni = Some(now);
+                if bad_alpn {
+                    while let Some(&front) = host.recent_malformed.front() {
+                        if now.saturating_duration_since(front) > malformed_window {
+                            host.recent_malformed.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    host.recent_malformed.push_back(now);
+                    if host.recent_malformed.len() >= MALFORMED_ALPN_MASK_THRESHOLD {
+                        malformed_reached_threshold = true;
                     }
                 }
             }
-            if bad_alpn {
-                while let Some(&front) = host.recent_malformed.front() {
-                    if now.saturating_duration_since(front) > malformed_window {
-                        host.recent_malformed.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                host.recent_malformed.push_back(now);
-                if host.recent_malformed.len() >= MALFORMED_ALPN_MASK_THRESHOLD {
-                    malformed_reached_threshold = true;
-                }
+
+            if (bad_alpn && (malformed_reached_threshold || paired_sni.is_some()))
+                || (!bad_alpn && paired_sni.is_some())
+            {
+                st.apply_mask(ip, now);
             }
+            st.sync_published_masks(&self.active_masked_count);
         }
 
         if bad_alpn {
             let sni_label = norm_sni.as_deref().or(paired_sni.as_deref());
-            st.record_detection(local_addr, sni_label, ProbePattern::MalformedAlpn);
+            let mut m = self.metrics.lock().unwrap_or_else(|p| p.into_inner());
+            m.record_detection(local_addr, sni_label, ProbePattern::MalformedAlpn);
             if let Some(ref psni) = paired_sni {
-                st.record_detection(local_addr, Some(psni.as_str()), ProbePattern::SniNoSniPair);
-            }
-            if malformed_reached_threshold || paired_sni.is_some() {
-                let active = st.apply_mask(ip, now);
-                self.active_masked_count.store(active, Ordering::Release);
+                m.record_detection(local_addr, Some(psni.as_str()), ProbePattern::SniNoSniPair);
             }
             return Some(ProbePattern::MalformedAlpn);
         }
 
         if let Some(ref psni) = paired_sni {
-            st.record_detection(local_addr, Some(psni.as_str()), ProbePattern::SniNoSniPair);
-            let active = st.apply_mask(ip, now);
-            self.active_masked_count.store(active, Ordering::Release);
+            let mut m = self.metrics.lock().unwrap_or_else(|p| p.into_inner());
+            m.record_detection(local_addr, Some(psni.as_str()), ProbePattern::SniNoSniPair);
             return Some(ProbePattern::SniNoSniPair);
         }
 
@@ -651,27 +922,42 @@ impl ProbeDetector {
             return None;
         }
         let ip = peer_ip.to_canonical();
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let prefix = SubnetPrefix::from_ip(ip);
 
         if malformed {
-            let malformed_window = Duration::from_secs(MALFORMED_ALPN_WINDOW_SECS);
-            let mut reached = false;
-            if let Some(host) = st.touch_host(ip, now) {
-                while let Some(&front) = host.recent_malformed.front() {
-                    if now.saturating_duration_since(front) > malformed_window {
-                        host.recent_malformed.pop_front();
-                    } else {
-                        break;
-                    }
+            {
+                let mut st = self
+                    .shard_for_prefix(prefix)
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if self.active_masked_count.load(Ordering::Acquire) > 0
+                    && st.is_ip_masked(ip, prefix, path, now)
+                {
+                    st.sync_published_masks(&self.active_masked_count);
+                    return None;
                 }
-                host.recent_malformed.push_back(now);
-                reached = host.recent_malformed.len() >= MALFORMED_ALPN_MASK_THRESHOLD;
+                let malformed_window = Duration::from_secs(MALFORMED_ALPN_WINDOW_SECS);
+                let mut reached = false;
+                if let Some(host) = st.touch_host(ip, now) {
+                    while let Some(&front) = host.recent_malformed.front() {
+                        if now.saturating_duration_since(front) > malformed_window {
+                            host.recent_malformed.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    host.recent_malformed.push_back(now);
+                    reached = host.recent_malformed.len() >= MALFORMED_ALPN_MASK_THRESHOLD;
+                }
+                if reached {
+                    st.apply_mask(ip, now);
+                }
+                st.sync_published_masks(&self.active_masked_count);
             }
-            st.record_detection(local_addr, sni, ProbePattern::MalformedAlpn);
-            if reached {
-                let active = st.apply_mask(ip, now);
-                self.active_masked_count.store(active, Ordering::Release);
-            }
+            self.metrics
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_detection(local_addr, sni, ProbePattern::MalformedAlpn);
             return Some(ProbePattern::MalformedAlpn);
         }
 
@@ -679,44 +965,64 @@ impl ProbeDetector {
             return None;
         }
 
-        let threshold = st.config.path_enum_threshold;
-        let window_secs = st.config.path_enum_window_secs;
-        if threshold == 0 || window_secs == 0 {
-            return None;
-        }
-        let window = Duration::from_secs(window_secs);
         let clean_path = path.split(['?', '#']).next().unwrap_or(path);
         let path_hash = fnv1a_64(clean_path.as_bytes());
-        let cap = (threshold as usize).saturating_mul(2).max(4);
 
-        let triggered = if let Some(host) = st.touch_host(ip, now) {
-            host.recent_4xx_paths
-                .retain(|_, ts| now.saturating_duration_since(*ts) <= window);
-            if !host.recent_4xx_paths.contains_key(&path_hash)
-                && host.recent_4xx_paths.len() >= cap
-                && let Some(oldest) = host
-                    .recent_4xx_paths
-                    .iter()
-                    .min_by_key(|(_, ts)| **ts)
-                    .map(|(k, _)| *k)
+        let triggered = {
+            let mut st = self
+                .shard_for_prefix(prefix)
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if self.active_masked_count.load(Ordering::Acquire) > 0
+                && st.is_ip_masked(ip, prefix, path, now)
             {
-                host.recent_4xx_paths.remove(&oldest);
+                st.sync_published_masks(&self.active_masked_count);
+                return None;
             }
-            host.recent_4xx_paths.insert(path_hash, now);
-            if host.recent_4xx_paths.len() >= threshold as usize {
-                host.recent_4xx_paths.clear();
-                true
+            let threshold = st.config.path_enum_threshold;
+            let window_secs = st.config.path_enum_window_secs;
+            if threshold == 0 || window_secs == 0 {
+                return None;
+            }
+            let window = Duration::from_secs(window_secs);
+            let cap = (threshold as usize).saturating_mul(2).max(4);
+
+            let trig = if let Some(host) = st.touch_host(ip, now) {
+                host.recent_4xx_paths
+                    .retain(|_, ts| now.saturating_duration_since(*ts) <= window);
+                if !host.recent_4xx_paths.contains_key(&path_hash)
+                    && host.recent_4xx_paths.len() >= cap
+                    && let Some(oldest) = host
+                        .recent_4xx_paths
+                        .iter()
+                        .min_by_key(|(_, ts)| **ts)
+                        .map(|(k, _)| *k)
+                {
+                    host.recent_4xx_paths.remove(&oldest);
+                }
+                host.recent_4xx_paths.insert(path_hash, now);
+                if host.recent_4xx_paths.len() >= threshold as usize {
+                    host.recent_4xx_paths.clear();
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
+            };
+
+            if trig {
+                st.apply_mask(ip, now);
             }
-        } else {
-            false
+            st.sync_published_masks(&self.active_masked_count);
+            trig
         };
 
         if triggered {
-            st.record_detection(local_addr, sni, ProbePattern::PathEnum);
-            let active = st.apply_mask(ip, now);
-            self.active_masked_count.store(active, Ordering::Release);
+            self.metrics
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_detection(local_addr, sni, ProbePattern::PathEnum);
             return Some(ProbePattern::PathEnum);
         }
 
@@ -736,47 +1042,13 @@ impl ProbeDetector {
         }
         let ip = peer_ip.to_canonical();
         let prefix = SubnetPrefix::from_ip(ip);
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.config.mask_duration_secs == 0 {
-            return false;
-        }
-        let mut expired_any = false;
-        let host_masked = match st.hosts.get_mut(&ip) {
-            Some(h) => match h.masked_until {
-                Some(until) if now < until => true,
-                Some(_) => {
-                    h.masked_until = None;
-                    expired_any = true;
-                    false
-                }
-                None => false,
-            },
-            None => false,
-        };
-        let subnet_masked = if host_masked {
-            false
-        } else {
-            match st.subnets.get_mut(&prefix) {
-                Some(sub) => match sub.masked_until {
-                    Some(until) if now < until => true,
-                    Some(_) => {
-                        sub.masked_until = None;
-                        expired_any = true;
-                        false
-                    }
-                    None => false,
-                },
-                None => false,
-            }
-        };
-        if expired_any {
-            let active = st.count_active_masks(now);
-            self.active_masked_count.store(active, Ordering::Release);
-        }
-        if !host_masked && !subnet_masked {
-            return false;
-        }
-        path_matches_protected(path, &st.config.protected_paths)
+        let mut st = self
+            .shard_for_prefix(prefix)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let res = st.is_ip_masked(ip, prefix, path, now);
+        st.sync_published_masks(&self.active_masked_count);
+        res
     }
 
     /// Number of currently masked hosts/subnets.
@@ -788,10 +1060,14 @@ impl ProbeDetector {
         if !self.is_enabled() {
             return 0;
         }
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let active = st.prune_expired_masks(now);
-        self.active_masked_count.store(active, Ordering::Release);
-        active
+        let mut total = 0usize;
+        for shard in &self.shards {
+            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
+            let active = st.prune_expired_masks(now);
+            st.sync_published_masks(&self.active_masked_count);
+            total = total.saturating_add(active);
+        }
+        total
     }
 
     /// Appends Prometheus `0.0.4` text format metrics (`raddy_probes_detected_total` and
@@ -801,13 +1077,10 @@ impl ProbeDetector {
             return;
         }
         let now = Instant::now();
-        let (rows, masked_count) = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let masked = st.prune_expired_masks(now);
-            self.active_masked_count.store(masked, Ordering::Release);
-            let rows: Vec<(MetricKey, u64)> =
-                st.detections.iter().map(|(k, v)| (k.clone(), *v)).collect();
-            (rows, masked)
+        let masked_count = self.masked_subnets_count_at(now);
+        let rows: Vec<(MetricKey, u64)> = {
+            let m = self.metrics.lock().unwrap_or_else(|p| p.into_inner());
+            m.detections.iter().map(|(k, v)| (k.clone(), *v)).collect()
         };
 
         let _ = writeln!(
@@ -843,24 +1116,32 @@ impl ProbeDetector {
     /// Returns a JSON snapshot of probe detector state and counters.
     pub fn snapshot_json(&self) -> serde_json::Value {
         let now = Instant::now();
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let masked_subnets = st.prune_expired_masks(now);
-        self.active_masked_count
-            .store(masked_subnets, Ordering::Release);
-        let tracked_subnets = st.hosts.len();
-        let total_detections: u64 = st.detections.values().copied().sum();
-        let detections: Vec<serde_json::Value> = st
-            .detections
-            .iter()
-            .map(|(k, count)| {
-                serde_json::json!({
-                    "local_addr": k.local_addr,
-                    "sni": k.sni,
-                    "pattern": k.pattern,
-                    "count": count,
+        let mut masked_subnets = 0usize;
+        let mut tracked_subnets = 0usize;
+        for shard in &self.shards {
+            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
+            let active = st.prune_expired_masks(now);
+            st.sync_published_masks(&self.active_masked_count);
+            masked_subnets = masked_subnets.saturating_add(active);
+            tracked_subnets = tracked_subnets.saturating_add(st.hosts.len());
+        }
+        let (total_detections, detections) = {
+            let m = self.metrics.lock().unwrap_or_else(|p| p.into_inner());
+            let total: u64 = m.detections.values().copied().sum();
+            let list: Vec<serde_json::Value> = m
+                .detections
+                .iter()
+                .map(|(k, count)| {
+                    serde_json::json!({
+                        "local_addr": k.local_addr,
+                        "sni": k.sni,
+                        "pattern": k.pattern,
+                        "count": count,
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            (total, list)
+        };
         serde_json::json!({
             "enabled": self.is_enabled(),
             "tracked_subnets": tracked_subnets,
@@ -887,7 +1168,13 @@ fn truncate_label(raw: &str, max_bytes: usize) -> &str {
 }
 
 fn is_standard_alpn(proto: &[u8]) -> bool {
-    matches!(proto, b"h2" | b"http/1.1" | b"http/1.0" | b"acme-tls/1")
+    if proto.len() == 2 && proto[0] == proto[1] && (proto[0] & 0x0f) == 0x0a {
+        return true;
+    }
+    matches!(
+        proto,
+        b"h2" | b"http/1.1" | b"http/1.0" | b"http/0.9" | b"h3" | b"acme-tls/1"
+    )
 }
 
 fn path_matches_protected(path: &str, protected_paths: &[String]) -> bool {
@@ -1441,5 +1728,112 @@ mod tests {
         assert_eq!(json["masked_subnets"], 1);
         assert_eq!(json["total_detections"], 3);
         assert_eq!(json["detections"][0]["pattern"], "malformed_alpn");
+    }
+
+    #[test]
+    fn grease_h3_http09_alpns_accepted_and_masked_http_probes_do_not_self_extend() {
+        let detector = ProbeDetector::new(ProbeDetectorConfig {
+            enabled: true,
+            path_enum_threshold: 3,
+            path_enum_window_secs: 60,
+            mask_duration_secs: 300,
+            protected_paths: vec!["/xhttp".to_owned()],
+            max_subnets: 64,
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        let local = local_v4();
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
+
+        // H-10: All 16 RFC 8701 GREASE 2-byte ALPN values plus h3 and http/0.9 pass cleanly.
+        for hi in 0..=15u8 {
+            let g = (hi << 4) | 0x0a;
+            let grease = [g, g];
+            assert_eq!(
+                detector.record_tls_hello_at(
+                    ip_a,
+                    local,
+                    Some("cdn.example.com"),
+                    &[&grease, b"h3", b"h2", b"http/1.1", b"http/0.9"],
+                    false,
+                    t0,
+                ),
+                None
+            );
+        }
+        // Non-GREASE 2-byte ALPN (different bytes or low nibble != 0x0a) still triggers MalformedAlpn.
+        assert_eq!(
+            detector.record_tls_hello_at(
+                ip_b,
+                local,
+                Some("cdn.example.com"),
+                &[b"\x1a\x2a"],
+                false,
+                t0,
+            ),
+            Some(ProbePattern::MalformedAlpn)
+        );
+
+        // H-09: Once ip_a is masked at t0, synthetic decoy 404/403 responses on protected paths
+        // must return early without recording another detection or extending masked_until past t0 + 300s!
+        assert_eq!(
+            detector.record_http_probe_at(ip_a, local, None, "/xhttp/p1", 404, false, t0),
+            None
+        );
+        assert_eq!(
+            detector.record_http_probe_at(ip_a, local, None, "/xhttp/p2", 404, false, t0),
+            None
+        );
+        assert_eq!(
+            detector.record_http_probe_at(ip_a, local, None, "/xhttp/p3", 404, false, t0),
+            Some(ProbePattern::PathEnum)
+        );
+        assert!(detector.is_masked_at(ip_a, "/xhttp/any", t0 + Duration::from_secs(1)));
+
+        // Send 20 more 404s at t0 + 250s while still masked: must NOT re-trigger or extend mask!
+        for idx in 0..20 {
+            assert_eq!(
+                detector.record_http_probe_at(
+                    ip_a,
+                    local,
+                    None,
+                    &format!("/xhttp/decoy-{idx}"),
+                    404,
+                    false,
+                    t0 + Duration::from_secs(250),
+                ),
+                None
+            );
+        }
+        assert!(
+            !detector.is_masked_at(ip_a, "/xhttp/any", t0 + Duration::from_secs(300)),
+            "masked decoy 404s must not extend masked_until beyond initial t0 + 300s"
+        );
+        let snap = detector.snapshot_json();
+        // Only 1 MalformedAlpn (ip_b) + 1 PathEnum (ip_a) = 2 total detections!
+        assert_eq!(snap["total_detections"], 2);
+
+        // M-37: Sharded capacity bound across >= 16 shards (e.g. max_subnets = 32 across 16 shards).
+        detector.configure(ProbeDetectorConfig {
+            enabled: true,
+            max_subnets: 32,
+            ..Default::default()
+        });
+        for i in 0..200u16 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, (i >> 8) as u8, (i & 0xff) as u8, 1));
+            let _ = detector.record_tls_hello_at(
+                ip,
+                local,
+                Some("cdn.example.com"),
+                &[b"h2"],
+                false,
+                t0 + Duration::from_millis(u64::from(i)),
+            );
+        }
+        let tracked = detector.snapshot_json()["tracked_subnets"]
+            .as_u64()
+            .unwrap();
+        assert!(tracked <= 32, "sharded tracked_subnets={tracked} > 32");
     }
 }

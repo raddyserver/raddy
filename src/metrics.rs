@@ -634,9 +634,24 @@ impl Metrics {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let mut out = Vec::new();
+        let mut out: Vec<L4BackendMetricsSnapshot> = Vec::new();
+        let mut index_by_key: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
         for c in collectors {
-            out.extend(c());
+            for snap in c() {
+                let key = (snap.listener.clone(), snap.upstream.clone());
+                if let Some(&idx) = index_by_key.get(&key) {
+                    let existing = &mut out[idx];
+                    existing.healthy &= snap.healthy;
+                    existing.active_conns = existing.active_conns.saturating_add(snap.active_conns);
+                    existing.total_conns = existing.total_conns.saturating_add(snap.total_conns);
+                    existing.dial_errors = existing.dial_errors.saturating_add(snap.dial_errors);
+                    existing.latency_ms = existing.latency_ms.max(snap.latency_ms);
+                } else {
+                    index_by_key.insert(key, out.len());
+                    out.push(snap);
+                }
+            }
         }
         out
     }
@@ -1345,17 +1360,29 @@ impl Metrics {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if !core_states.is_empty() {
+            let mut dedup_core: Vec<(String, bool)> = Vec::with_capacity(core_states.len());
+            let mut core_idx: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(core_states.len());
+            for (upstream, flag) in &core_states {
+                let is_healthy = flag.load(Ordering::Acquire);
+                if let Some(&idx) = core_idx.get(upstream) {
+                    dedup_core[idx].1 &= is_healthy;
+                } else {
+                    core_idx.insert(upstream.clone(), dedup_core.len());
+                    dedup_core.push((upstream.clone(), is_healthy));
+                }
+            }
             let _ = writeln!(
                 out,
                 "# HELP raddy_core_healthy Core h2c upstream liveness state (1=healthy, 0=unhealthy)."
             );
             let _ = writeln!(out, "# TYPE raddy_core_healthy gauge");
-            for (upstream, flag) in &core_states {
+            for (upstream, healthy) in &dedup_core {
                 let _ = writeln!(
                     out,
                     "raddy_core_healthy{{upstream=\"{}\"}} {}",
                     escape_prom_label(upstream),
-                    u8::from(flag.load(Ordering::Acquire))
+                    u8::from(*healthy)
                 );
             }
         }
@@ -1583,10 +1610,128 @@ pub fn bind_unix_metrics_listener(
     bind_unix_listener_with_mode(path, 0o660, "metrics_addr", "metrics socket")
 }
 
+/// Non-blockingly probes an existing filesystem Unix domain socket via `AF_UNIX` `SOCK_STREAM`.
+///
+/// Returns:
+/// - `Ok(true)` if the socket is stale (`ECONNREFUSED`),
+/// - `Ok(false)` if the socket path disappeared concurrently (`ENOENT`),
+/// - `Err(...)` if an active listener owns the socket (`0`, `EINPROGRESS`, `EAGAIN`/`EWOULDBLOCK`)
+///   or another OS error prevented probing.
+#[cfg(unix)]
+fn probe_existing_unix_socket(path: &std::path::Path, label: &str) -> anyhow::Result<bool> {
+    use std::os::unix::{
+        ffi::OsStrExt,
+        io::{AsRawFd, FromRawFd, OwnedFd},
+    };
+
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if path_bytes.is_empty() || path_bytes.contains(&0) || path_bytes.len() >= addr.sun_path.len() {
+        anyhow::bail!(
+            "could not probe existing {label} {}: socket path is invalid or exceeds sun_path limit",
+            path.display()
+        );
+    }
+    // SAFETY: `c_char` and `u8` are both 1-byte types, and `path_bytes.len() < addr.sun_path.len()`
+    // leaves the trailing zero byte intact.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            path_bytes.as_ptr().cast::<libc::c_char>(),
+            addr.sun_path.as_mut_ptr(),
+            path_bytes.len(),
+        );
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    let probe_fd = {
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            anyhow::bail!("could not probe existing {label} {}: {err}", path.display());
+        }
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    };
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    let probe_fd = {
+        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            anyhow::bail!("could not probe existing {label} {}: {err}", path.display());
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        unsafe {
+            if libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                let err = std::io::Error::last_os_error();
+                anyhow::bail!("could not probe existing {label} {}: {err}", path.display());
+            }
+            let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
+            if flags < 0
+                || libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+            {
+                let err = std::io::Error::last_os_error();
+                anyhow::bail!("could not probe existing {label} {}: {err}", path.display());
+            }
+        }
+        owned
+    };
+
+    let rc = unsafe {
+        libc::connect(
+            probe_fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        drop(probe_fd);
+        anyhow::bail!(
+            "{label} {} is already in use by another process",
+            path.display()
+        );
+    }
+    let err = std::io::Error::last_os_error();
+    drop(probe_fd);
+    match err.raw_os_error() {
+        Some(code)
+            if code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK =>
+        {
+            anyhow::bail!(
+                "{label} {} is already in use by another process",
+                path.display()
+            );
+        }
+        Some(libc::ECONNREFUSED) => Ok(true),
+        Some(libc::ENOENT) => Ok(false),
+        _ => anyhow::bail!("could not probe existing {label} {}: {err}", path.display()),
+    }
+}
+
 /// Binds a Unix domain socket listener with explicit octal `mode` permissions (`0001..=0777`).
 ///
 /// - Refuses to overwrite non-socket files, symlinks, or directories.
-/// - Probes any existing socket via `connect` and refuses to hijack an active listener.
+/// - Probes any existing socket via non-blocking `connect` and refuses to hijack an active listener.
 /// - Creates the socket inside a private `0700` staging directory, sets `mode`, and
 ///   atomically `rename`s it into place so the socket never exists at `path` with looser
 ///   permissions (falling back to direct bind only if the staging path exceeds `sun_path`).
@@ -1618,31 +1763,7 @@ pub fn bind_unix_listener_with_mode(
                     path.display()
                 );
             }
-            match std::os::unix::net::UnixStream::connect(path) {
-                Ok(_) => {
-                    anyhow::bail!(
-                        "{label} {} is already in use by another process",
-                        path.display()
-                    );
-                }
-                Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
-                    had_stale_socket = true;
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
-                    ) =>
-                {
-                    anyhow::bail!(
-                        "{label} {} is already in use by another process",
-                        path.display()
-                    );
-                }
-                Err(err) => {
-                    anyhow::bail!("could not probe existing {label} {}: {err}", path.display());
-                }
-            }
+            had_stale_socket = probe_existing_unix_socket(path, label)?;
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
@@ -2492,5 +2613,188 @@ mod tests {
         assert!(prom.contains(
             "raddy_stream_route_bytes_out_total{listener=\"0.0.0.0:9443\",sni=\"app.example.com\",mode=\"tls_passthrough\"} 8192\n"
         ));
+    }
+
+    #[test]
+    fn render_prometheus_deduplicates_l4_backends_and_core_health_series() {
+        let metrics = Metrics::new();
+        metrics.set_l4_backend_collectors(vec![
+            Arc::new(|| {
+                vec![
+                    L4BackendMetricsSnapshot {
+                        listener: "0.0.0.0:443".to_owned(),
+                        upstream: "10.0.0.10:8443".to_owned(),
+                        healthy: true,
+                        active_conns: 2,
+                        total_conns: 10,
+                        dial_errors: 1,
+                        latency_ms: 1.25,
+                    },
+                    L4BackendMetricsSnapshot {
+                        listener: "0.0.0.0:443".to_owned(),
+                        upstream: "10.0.0.10:8443".to_owned(),
+                        healthy: false,
+                        active_conns: 3,
+                        total_conns: 5,
+                        dial_errors: 2,
+                        latency_ms: 2.5,
+                    },
+                ]
+            }),
+            Arc::new(|| {
+                vec![L4BackendMetricsSnapshot {
+                    listener: "0.0.0.0:443".to_owned(),
+                    upstream: "10.0.0.10:8443".to_owned(),
+                    healthy: true,
+                    active_conns: 1,
+                    total_conns: 4,
+                    dial_errors: 0,
+                    latency_ms: 0.0,
+                }]
+            }),
+        ]);
+        metrics.set_core_health_states(vec![
+            (
+                "h2c://127.0.0.1:10000".to_owned(),
+                Arc::new(AtomicBool::new(true)),
+            ),
+            (
+                "h2c://127.0.0.1:10000".to_owned(),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            (
+                "h2c://127.0.0.1:10001".to_owned(),
+                Arc::new(AtomicBool::new(true)),
+            ),
+        ]);
+
+        let prom = metrics.render_prometheus();
+        assert_eq!(
+            prom.matches(
+                "raddy_l4_backend_healthy{listener=\"0.0.0.0:443\",upstream=\"10.0.0.10:8443\"}"
+            )
+            .count(),
+            1,
+            "{prom}"
+        );
+        assert!(prom.contains(
+            "raddy_l4_backend_healthy{listener=\"0.0.0.0:443\",upstream=\"10.0.0.10:8443\"} 0\n"
+        ));
+        assert!(prom.contains(
+            "raddy_l4_backend_active_connections{listener=\"0.0.0.0:443\",upstream=\"10.0.0.10:8443\"} 6\n"
+        ));
+        assert!(prom.contains(
+            "raddy_l4_backend_connections_total{listener=\"0.0.0.0:443\",upstream=\"10.0.0.10:8443\"} 19\n"
+        ));
+        assert!(prom.contains(
+            "raddy_l4_backend_dial_errors_total{listener=\"0.0.0.0:443\",upstream=\"10.0.0.10:8443\"} 3\n"
+        ));
+        assert!(prom.contains(
+            "raddy_l4_backend_latency_ms{listener=\"0.0.0.0:443\",upstream=\"10.0.0.10:8443\"} 2.500\n"
+        ));
+        assert_eq!(
+            prom.matches("raddy_core_healthy{upstream=\"h2c://127.0.0.1:10000\"}")
+                .count(),
+            1,
+            "{prom}"
+        );
+        assert!(prom.contains("raddy_core_healthy{upstream=\"h2c://127.0.0.1:10000\"} 0\n"));
+        assert!(prom.contains("raddy_core_healthy{upstream=\"h2c://127.0.0.1:10001\"} 1\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_unix_listener_nonblocking_probe_detects_saturated_backlog_and_replaces_stale() {
+        use std::os::unix::{
+            ffi::OsStrExt,
+            io::{AsRawFd, FromRawFd, OwnedFd},
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("raddy-unix-probe-backlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("probe.sock");
+
+        // Create a raw AF_UNIX listener with backlog=1 and fill its accept queue so
+        // blocking UnixStream::connect would block indefinitely on Linux.
+        let srv_fd = unsafe {
+            let raw = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(raw >= 0);
+            OwnedFd::from_raw_fd(raw)
+        };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let path_bytes = sock_path.as_os_str().as_bytes();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                path_bytes.as_ptr().cast::<libc::c_char>(),
+                addr.sun_path.as_mut_ptr(),
+                path_bytes.len(),
+            );
+            let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
+                + path_bytes.len()
+                + 1) as libc::socklen_t;
+            assert_eq!(
+                libc::bind(
+                    srv_fd.as_raw_fd(),
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    addr_len,
+                ),
+                0
+            );
+            assert_eq!(libc::listen(srv_fd.as_raw_fd(), 1), 0);
+        }
+
+        let mut fillers = Vec::new();
+        for _ in 0..32 {
+            let cfd = unsafe {
+                let raw = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+                assert!(raw >= 0);
+                let owned = OwnedFd::from_raw_fd(raw);
+                let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
+                let _ = libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
+                    + path_bytes.len()
+                    + 1) as libc::socklen_t;
+                let rc = libc::connect(
+                    owned.as_raw_fd(),
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    addr_len,
+                );
+                if rc < 0 {
+                    owned
+                } else {
+                    fillers.push(owned);
+                    continue;
+                }
+            };
+            fillers.push(cfd);
+            break;
+        }
+
+        let err = tokio::time::timeout(Duration::from_millis(500), async {
+            bind_unix_listener_with_mode(&sock_path, 0o660, "metrics_addr", "metrics socket")
+        })
+        .await
+        .expect("non-blocking AF_UNIX probe must never stall on saturated accept queue")
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("already in use by another process"),
+            "unexpected error: {err:#}"
+        );
+
+        // Close listener & fillers without unlinking `sock_path` -> stale socket (ECONNREFUSED)
+        // must be replaced cleanly.
+        drop(fillers);
+        drop(srv_fd);
+        assert!(sock_path.exists());
+        let (rebound, sock_id) =
+            bind_unix_listener_with_mode(&sock_path, 0o660, "metrics_addr", "metrics socket")
+                .expect("stale Unix socket must be replaced cleanly");
+        drop(rebound);
+        cleanup_unix_metrics_socket(&sock_path, Some(sock_id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

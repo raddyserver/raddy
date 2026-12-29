@@ -76,6 +76,10 @@ fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// 5. `/data` when present and writable (official container image volume).
 /// 6. `$XDG_DATA_HOME/raddy` or `$HOME/.local/share/raddy` when `$HOME` is set and usable.
 /// 7. `config.data_dir` fallback (`./raddy-data`).
+fn is_default_data_dir_path(path: &Path) -> bool {
+    path == Path::new("./raddy-data") || path == Path::new("raddy-data")
+}
+
 pub fn resolve_effective_data_dir(config: &Config) -> PathBuf {
     if let Some(env_dir) = std::env::var_os("RADDY_DATA_DIR") {
         let path = PathBuf::from(env_dir);
@@ -83,7 +87,7 @@ pub fn resolve_effective_data_dir(config: &Config) -> PathBuf {
             return path;
         }
     }
-    if config.data_dir_explicit || config.data_dir != Path::new("./raddy-data") {
+    if config.data_dir_explicit || !is_default_data_dir_path(&config.data_dir) {
         return config.data_dir.clone();
     }
     if let Some(state_raw) = std::env::var_os("STATE_DIRECTORY")
@@ -337,12 +341,16 @@ impl OnDemandLru {
     }
 }
 
+type OnRenewCallback = Arc<dyn Fn() + Send + Sync>;
+
 pub struct LocalPki {
     configured_dir: PathBuf,
     persisted_dir: Option<PathBuf>,
     authority: RwLock<Arc<AuthorityState>>,
     static_leaves: RwLock<HashMap<Vec<String>, CachedLeaf>>,
     on_demand: Mutex<OnDemandLru>,
+    refresh_lock: Mutex<()>,
+    on_renew_callbacks: Mutex<Vec<(CancellationToken, OnRenewCallback)>>,
     next_tick: AtomicU64,
     intermediate_validity_secs: u64,
     leaf_validity_secs: u64,
@@ -387,6 +395,8 @@ impl LocalPki {
             authority: RwLock::new(Arc::new(auth)),
             static_leaves: RwLock::new(HashMap::new()),
             on_demand: Mutex::new(OnDemandLru::new(ON_DEMAND_CACHE_CAPACITY)),
+            refresh_lock: Mutex::new(()),
+            on_renew_callbacks: Mutex::new(Vec::new()),
             next_tick: AtomicU64::new(1),
             intermediate_validity_secs,
             leaf_validity_secs,
@@ -420,6 +430,8 @@ impl LocalPki {
                     authority: RwLock::new(Arc::new(auth)),
                     static_leaves: RwLock::new(HashMap::new()),
                     on_demand: Mutex::new(OnDemandLru::new(ON_DEMAND_CACHE_CAPACITY)),
+                    refresh_lock: Mutex::new(()),
+                    on_renew_callbacks: Mutex::new(Vec::new()),
                     next_tick: AtomicU64::new(1),
                     intermediate_validity_secs,
                     leaf_validity_secs,
@@ -532,57 +544,87 @@ impl LocalPki {
         Some(cert)
     }
 
-    /// Checks whether the Intermediate CA or any cached static leaf certificate has entered its
-    /// renewal window, rotating them in place. Returns `Ok(true)` if any certificate was rotated.
-    pub fn refresh_renewals(&self) -> Result<bool> {
-        let now = unix_now();
-        let mut rotated = false;
-
-        let mut auth = read_lock(&self.authority).clone();
-        if now >= auth.intermediate_renew_at_unix {
-            let next_gen = auth.generation + 1;
-            let next_auth = if let Some(dir) = &self.persisted_dir {
-                rotate_persisted_intermediate(
-                    dir,
-                    &auth,
-                    self.intermediate_validity_secs,
-                    next_gen,
-                )?
-            } else {
-                rotate_in_memory_intermediate(&auth, self.intermediate_validity_secs, next_gen)?
-            };
-            auth = Arc::new(next_auth);
-            *write_lock(&self.authority) = auth.clone();
-            mutex_lock(&self.on_demand).retain_generation(auth.generation, now);
-            rotated = true;
-            info!(
-                generation = auth.generation,
-                "rotated local PKI intermediate CA certificate"
-            );
+    /// Registers a callback to be invoked whenever [`Self::refresh_renewals`] rotates the
+    /// Intermediate CA or renews cached static leaf certificates, automatically pruning the
+    /// callback once `stop` is cancelled.
+    pub fn register_on_renew<F>(&self, stop: CancellationToken, on_renew: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let mut list = mutex_lock(&self.on_renew_callbacks);
+        list.retain(|(tok, _)| !tok.is_cancelled());
+        if !stop.is_cancelled() {
+            list.push((stop, Arc::new(on_renew)));
         }
+    }
 
-        let keys_to_renew: Vec<Vec<String>> = {
-            let guard = read_lock(&self.static_leaves);
-            guard
-                .iter()
-                .filter(|(_, leaf)| {
-                    leaf.intermediate_generation != auth.generation || now >= leaf.renew_at_unix
-                })
-                .map(|(k, _)| k.clone())
-                .collect()
+    /// Checks whether the Intermediate CA or any cached static leaf certificate has entered its
+    /// renewal window, rotating them in place (serialized across concurrent callers) and invoking
+    /// all active renewal callbacks whenever any certificate was rotated.
+    pub fn refresh_renewals(&self) -> Result<bool> {
+        let rotated = {
+            let _refresh_guard = mutex_lock(&self.refresh_lock);
+            let now = unix_now();
+            let mut rotated = false;
+
+            let mut auth = read_lock(&self.authority).clone();
+            if now >= auth.intermediate_renew_at_unix {
+                let next_gen = auth.generation + 1;
+                let next_auth = if let Some(dir) = &self.persisted_dir {
+                    rotate_persisted_intermediate(
+                        dir,
+                        &auth,
+                        self.intermediate_validity_secs,
+                        next_gen,
+                    )?
+                } else {
+                    rotate_in_memory_intermediate(&auth, self.intermediate_validity_secs, next_gen)?
+                };
+                auth = Arc::new(next_auth);
+                *write_lock(&self.authority) = auth.clone();
+                mutex_lock(&self.on_demand).retain_generation(auth.generation, now);
+                rotated = true;
+                info!(
+                    generation = auth.generation,
+                    "rotated local PKI intermediate CA certificate"
+                );
+            }
+
+            let keys_to_renew: Vec<Vec<String>> = {
+                let guard = read_lock(&self.static_leaves);
+                guard
+                    .iter()
+                    .filter(|(_, leaf)| {
+                        leaf.intermediate_generation != auth.generation || now >= leaf.renew_at_unix
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            };
+
+            if !keys_to_renew.is_empty() {
+                let mut minted_updates = Vec::with_capacity(keys_to_renew.len());
+                for key in keys_to_renew {
+                    let leaf = mint_leaf_certified_key(&auth, &key, self.leaf_validity_secs)?;
+                    minted_updates.push((key, leaf));
+                }
+                let mut guard = write_lock(&self.static_leaves);
+                for (key, leaf) in minted_updates {
+                    guard.insert(key, leaf);
+                }
+                rotated = true;
+            }
+            rotated
         };
 
-        if !keys_to_renew.is_empty() {
-            let mut minted_updates = Vec::with_capacity(keys_to_renew.len());
-            for key in keys_to_renew {
-                let leaf = mint_leaf_certified_key(&auth, &key, self.leaf_validity_secs)?;
-                minted_updates.push((key, leaf));
+        if rotated {
+            let callbacks: Vec<OnRenewCallback> = {
+                let mut list = mutex_lock(&self.on_renew_callbacks);
+                list.retain(|(tok, _)| !tok.is_cancelled());
+                list.iter().map(|(_, cb)| Arc::clone(cb)).collect()
+            };
+            for cb in callbacks {
+                cb();
             }
-            let mut guard = write_lock(&self.static_leaves);
-            for (key, leaf) in minted_updates {
-                guard.insert(key, leaf);
-            }
-            rotated = true;
         }
 
         Ok(rotated)
@@ -605,6 +647,7 @@ impl LocalPki {
     where
         F: Fn() + Send + Sync + 'static,
     {
+        self.register_on_renew(stop.clone(), on_renew);
         let pki = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
@@ -629,8 +672,7 @@ impl LocalPki {
                 })
                 .await;
                 match res {
-                    Ok(Ok(true)) => on_renew(),
-                    Ok(Ok(false)) => {}
+                    Ok(Ok(_)) => {}
                     Ok(Err(error)) => {
                         warn!(error = %format_args!("{error:#}"), "local PKI background renewal failed");
                     }
@@ -648,15 +690,18 @@ impl LocalPki {
 pub struct InternalStreamCertResolver {
     pki: Arc<LocalPki>,
     static_certs: Option<Arc<crate::acme::StaticCertResolver>>,
+    listen_ip: IpAddr,
     exact_routes: HashMap<String, Vec<String>>,
     wildcard_routes: HashMap<String, Vec<String>>,
     fallback_key: Vec<String>,
+    has_internal_catchall: bool,
     on_demand: bool,
 }
 
 impl std::fmt::Debug for InternalStreamCertResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InternalStreamCertResolver")
+            .field("has_internal_catchall", &self.has_internal_catchall)
             .field("on_demand", &self.on_demand)
             .finish_non_exhaustive()
     }
@@ -675,51 +720,85 @@ impl InternalStreamCertResolver {
             extra_ips.push(listen_ip);
         }
 
-        let mut exact_routes = HashMap::new();
-        let mut wildcard_routes = HashMap::new();
-        let mut concrete_hosts = Vec::new();
-        let mut has_catchall = route_snis.is_empty();
-
+        let mut saw_catchall = route_snis.is_empty() && static_certs.is_none();
+        let mut raw_concrete_hosts = Vec::new();
         for sni_opt in route_snis {
             match sni_opt.as_deref() {
                 None | Some("*") => {
-                    has_catchall = true;
+                    saw_catchall = true;
                 }
                 Some(pattern) => {
                     let normalized = pattern.trim_end_matches('.').to_ascii_lowercase();
                     if normalized == "*" {
-                        has_catchall = true;
-                        continue;
-                    }
-                    let key = canonical_san_key(std::slice::from_ref(&normalized), &[]);
-                    // Pre-mint eagerly at startup so startup validation & expiry metrics are populated.
-                    pki.leaf_for_canonical_key(&key)?;
-                    concrete_hosts.push(normalized.clone());
-                    if let Some(suffix) = normalized.strip_prefix("*.") {
-                        if !suffix.is_empty() {
-                            wildcard_routes.entry(suffix.to_owned()).or_insert(key);
-                        }
-                    } else {
-                        exact_routes.entry(normalized).or_insert(key);
+                        saw_catchall = true;
+                    } else if !normalized.is_empty() {
+                        raw_concrete_hosts.push(normalized);
                     }
                 }
             }
         }
 
-        let fallback_key = if !has_catchall && concrete_hosts.len() == 1 {
-            canonical_san_key(&concrete_hosts, &extra_ips)
+        let has_internal_catchall = saw_catchall
+            && match &static_certs {
+                None => true,
+                Some(sc) => {
+                    raw_concrete_hosts.is_empty()
+                        || sc.all_certs_match_some_concrete_host(&raw_concrete_hosts)
+                }
+            };
+
+        let mut exact_routes = HashMap::new();
+        let mut wildcard_routes = HashMap::new();
+        let mut internal_concrete_hosts = Vec::new();
+
+        for normalized in raw_concrete_hosts {
+            if let Some(suffix) = normalized.strip_prefix("*.") {
+                if suffix.is_empty() {
+                    continue;
+                }
+                if static_certs
+                    .as_ref()
+                    .is_some_and(|sc| sc.has_wildcard_san(suffix))
+                {
+                    continue;
+                }
+                let suffix_owned = suffix.to_owned();
+                let key = canonical_san_key(std::slice::from_ref(&normalized), &[]);
+                // Pre-mint eagerly at startup so startup validation & expiry metrics are populated.
+                pki.leaf_for_canonical_key(&key)?;
+                internal_concrete_hosts.push(normalized);
+                wildcard_routes.entry(suffix_owned).or_insert(key);
+            } else {
+                if static_certs
+                    .as_ref()
+                    .is_some_and(|sc| sc.has_exact_san(&normalized))
+                {
+                    continue;
+                }
+                let key = canonical_san_key(std::slice::from_ref(&normalized), &[]);
+                // Pre-mint eagerly at startup so startup validation & expiry metrics are populated.
+                pki.leaf_for_canonical_key(&key)?;
+                internal_concrete_hosts.push(normalized.clone());
+                exact_routes.entry(normalized).or_insert(key);
+            }
+        }
+
+        let fallback_key = if !has_internal_catchall && internal_concrete_hosts.len() == 1 {
+            canonical_san_key(&internal_concrete_hosts, &extra_ips)
         } else {
-            fallback_san_key(&concrete_hosts, &extra_ips)
+            fallback_san_key(&internal_concrete_hosts, &extra_ips)
         };
         pki.leaf_for_canonical_key(&fallback_key)?;
 
         Ok(Arc::new(Self {
             pki,
             static_certs,
+            listen_ip,
             exact_routes,
             wildcard_routes,
             fallback_key,
-            on_demand: explicit_on_demand || has_catchall,
+            has_internal_catchall,
+            on_demand: explicit_on_demand || has_internal_catchall,
         }))
     }
 
@@ -760,24 +839,24 @@ impl InternalStreamCertResolver {
         vec.sort_by(|a, b| a.0.cmp(&b.0));
         vec
     }
-}
 
-impl ResolvesServerCert for InternalStreamCertResolver {
-    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if let Some(raw_sni) = client_hello.server_name() {
-            let host = raw_sni.trim_end_matches('.').to_ascii_lowercase();
+    fn resolve_sni(&self, raw_sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        if let Some(raw) = raw_sni {
+            let host = raw.trim_end_matches('.').to_ascii_lowercase();
+            // 1. Exact SNI match (static exact SAN, then internal exact route)
             if let Some(static_certs) = &self.static_certs
-                && let Some(cert) = static_certs.resolve_matching_sni(&host)
+                && let Some(cert) = static_certs.resolve_exact_sni(&host)
             {
                 return Some(cert);
             }
             if let Some(key) = self.exact_routes.get(&host) {
-                if self.on_demand
-                    && let Some(cert) = self.pki.resolve_on_demand(&host)
-                {
-                    return Some(cert);
-                }
                 return self.pki.leaf_for_canonical_key(key).ok().map(|(c, _)| c);
+            }
+            // 2. Single-label wildcard match (static wildcard SAN, then internal wildcard route)
+            if let Some(static_certs) = &self.static_certs
+                && let Some(cert) = static_certs.resolve_wildcard_sni(&host)
+            {
+                return Some(cert);
             }
             if let Some((label, suffix)) = host.split_once('.')
                 && !label.is_empty()
@@ -790,22 +869,45 @@ impl ResolvesServerCert for InternalStreamCertResolver {
                 }
                 return self.pki.leaf_for_canonical_key(key).ok().map(|(c, _)| c);
             }
+            // 3. Catch-all / unmatched SNI
             if self.on_demand
                 && let Some(cert) = self.pki.resolve_on_demand(&host)
             {
                 return Some(cert);
             }
-        } else if let Some(static_certs) = &self.static_certs
-            && self.exact_routes.is_empty()
-            && self.wildcard_routes.is_empty()
-            && !self.on_demand
+            if !self.has_internal_catchall
+                && let Some(static_certs) = &self.static_certs
+            {
+                return Some(static_certs.resolve_fallback());
+            }
+            return self
+                .pki
+                .leaf_for_canonical_key(&self.fallback_key)
+                .ok()
+                .map(|(c, _)| c);
+        }
+
+        // SNI-less handshake (`server_name == None`):
+        if !self.listen_ip.is_unspecified()
+            && let Some(key) = self.exact_routes.get(&self.listen_ip.to_string())
         {
-            return static_certs.resolve(client_hello);
+            return self.pki.leaf_for_canonical_key(key).ok().map(|(c, _)| c);
+        }
+        if !self.has_internal_catchall
+            && let Some(static_certs) = &self.static_certs
+        {
+            return Some(static_certs.resolve_fallback());
         }
         self.pki
             .leaf_for_canonical_key(&self.fallback_key)
             .ok()
             .map(|(c, _)| c)
+    }
+}
+
+impl ResolvesServerCert for InternalStreamCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.resolve_sni(client_hello.server_name())
     }
 }
 
@@ -1524,5 +1626,160 @@ mod tests {
             assert!(tiny_cache.len() <= 4);
         }
         assert_eq!(tiny_cache.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn internal_stream_resolver_specificity_static_catchall_no_on_demand_and_sniless() {
+        install_provider();
+        let pki = LocalPki::ephemeral().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-local-pki-m31-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_pair =
+            |name: &str, sans: &[&str]| -> (crate::config::CertificateFilePair, Vec<u8>) {
+                let generated = rcgen::generate_simple_self_signed(
+                    sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                let crt = dir.join(format!("{name}.crt"));
+                let key = dir.join(format!("{name}.key"));
+                std::fs::write(&crt, generated.cert.pem()).unwrap();
+                std::fs::write(&key, generated.signing_key.serialize_pem()).unwrap();
+                let der = generated.cert.der().as_ref().to_vec();
+                (
+                    crate::config::CertificateFilePair {
+                        certificate_file: crt,
+                        private_key_file: key,
+                    },
+                    der,
+                )
+            };
+
+        // Case A: Static wildcard `*.example.test` + exact internal `app.example.test` + static catchall `default.other.test`.
+        // 1) `app.example.test` must resolve to the exact internal cert (NOT shadowed by static `*.example.test`).
+        // 2) `sub.example.test` must resolve to the static `*.example.test` wildcard cert.
+        // 3) Arbitrary unmatched `random.unmatched.org` must NOT mint on-demand; it resolves to static catchall!
+        // 4) SNI-less (`None`) resolves to static fallback (`default.other.test`).
+        let (catchall_pair, catchall_der) = write_pair("catchall", &["default.other.test"]);
+        let (wild_pair, wild_der) = write_pair("wild", &["*.example.test"]);
+        let static_resolver = crate::acme::load_static_cert_resolver(
+            &[catchall_pair, wild_pair],
+            &["*.example.test".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        let resolver = InternalStreamCertResolver::build(
+            pki.clone(),
+            Some(static_resolver),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &[
+                Some("*.example.test".to_owned()),
+                Some("app.example.test".to_owned()),
+                None,
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(
+            !resolver.on_demand,
+            "static catch-all must not enable arbitrary on-demand internal minting"
+        );
+
+        let app_cert = resolver.resolve_sni(Some("app.example.test")).unwrap();
+        assert_ne!(app_cert.cert[0].as_ref(), wild_der.as_slice());
+        assert_ne!(app_cert.cert[0].as_ref(), catchall_der.as_slice());
+        assert_eq!(
+            app_cert.cert.len(),
+            2,
+            "exact internal route serves 2-tier PKI chain"
+        );
+
+        let sub_cert = resolver.resolve_sni(Some("sub.example.test")).unwrap();
+        assert_eq!(sub_cert.cert[0].as_ref(), wild_der.as_slice());
+
+        let unmatched_cert = resolver.resolve_sni(Some("evil.unmatched.test")).unwrap();
+        assert_eq!(
+            unmatched_cert.cert[0].as_ref(),
+            catchall_der.as_slice(),
+            "unmatched SNI with static catch-all must return static fallback instead of minting on-demand"
+        );
+
+        let sniless_cert = resolver.resolve_sni(None).unwrap();
+        assert_eq!(sniless_cert.cert[0].as_ref(), catchall_der.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_renewals_serializes_concurrent_rotations_and_fires_registered_callbacks() {
+        install_provider();
+        let pki = LocalPki::ephemeral().unwrap();
+        let _ = pki
+            .leaf_for_hosts(&["svc.internal.test".to_owned()], &[])
+            .unwrap();
+
+        // Force intermediate_renew_at_unix into the past so refresh_renewals() rotates once.
+        {
+            let cur = read_lock(&pki.authority).clone();
+            let forced = AuthorityState {
+                root_cert_pem: cur.root_cert_pem.clone(),
+                root_cert_der: cur.root_cert_der.clone(),
+                root_key_pem: cur.root_key_pem.clone(),
+                root_not_after_unix: cur.root_not_after_unix,
+                intermediate_cert_pem: cur.intermediate_cert_pem.clone(),
+                intermediate_cert_der: cur.intermediate_cert_der.clone(),
+                intermediate_key_pem: cur.intermediate_key_pem.clone(),
+                intermediate_not_after_unix: cur.intermediate_not_after_unix,
+                intermediate_renew_at_unix: 0,
+                generation: cur.generation,
+            };
+            *write_lock(&pki.authority) = Arc::new(forced);
+        }
+
+        let callback_fires = Arc::new(AtomicU64::new(0));
+        let active_stop = CancellationToken::new();
+        let cancelled_stop = CancellationToken::new();
+        cancelled_stop.cancel();
+        {
+            let counter = Arc::clone(&callback_fires);
+            pki.register_on_renew(active_stop.clone(), move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+            });
+            let counter_dead = Arc::clone(&callback_fires);
+            pki.register_on_renew(cancelled_stop, move || {
+                counter_dead.fetch_add(100, Ordering::AcqRel);
+            });
+        }
+
+        // Run 4 concurrent refresh_renewals() threads: exactly ONE rotation occurs and callback runs ONCE.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let pki_c = Arc::clone(&pki);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                pki_c.refresh_renewals().unwrap()
+            }));
+        }
+        let rotated_count = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().then_some(()))
+            .count();
+        assert_eq!(
+            rotated_count, 1,
+            "concurrent refresh_renewals must serialize to 1 rotation"
+        );
+        assert_eq!(callback_fires.load(Ordering::Acquire), 1);
+        assert_eq!(read_lock(&pki.authority).generation, 2);
+        active_stop.cancel();
     }
 }

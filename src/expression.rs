@@ -319,30 +319,11 @@ fn validate_top_level_bool(expr: &Expr) -> Result<()> {
                         | "bytes"
                         | "size"
                         | "type"
-                        | "duration"
-                        | "timestamp"
-                        | "max"
-                        | "min"
                 )
             {
                 bail!("CEL matcher must return bool");
             }
-            if call.target.is_some()
-                && matches!(
-                    func,
-                    "size"
-                        | "getDate"
-                        | "getDayOfMonth"
-                        | "getDayOfWeek"
-                        | "getDayOfYear"
-                        | "getFullYear"
-                        | "getHours"
-                        | "getMilliseconds"
-                        | "getMinutes"
-                        | "getMonth"
-                        | "getSeconds"
-                )
-            {
+            if call.target.is_some() && func == "size" {
                 bail!("CEL matcher must return bool");
             }
             Ok(())
@@ -379,7 +360,7 @@ fn validate_ast(
                 }
                 validate_ast(&target.expr, compiled_paths, compiled_regexes, next)?;
             } else {
-                if !func.starts_with(['_', '@', '!']) && !is_supported_free_function(func) {
+                if !is_cel_operator(func) && !is_supported_free_function(func) {
                     bail!("unsupported CEL function {func:?}");
                 }
                 match func {
@@ -470,24 +451,38 @@ fn validate_ast(
     Ok(())
 }
 
+fn is_cel_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "_?_:_"
+            | "_&&_"
+            | "_||_"
+            | "!_"
+            | "_-_"
+            | "_+_"
+            | "_*_"
+            | "_/_"
+            | "_%_"
+            | "_==_"
+            | "_!=_"
+            | "_>=_"
+            | "_<=_"
+            | "_>_"
+            | "_<_"
+            | "-_"
+            | "_[_]"
+            | "_[?_]"
+            | "_?._"
+            | "@not_strictly_false"
+            | "@in"
+            | "__raddy_matches"
+    )
+}
+
 fn is_supported_method(name: &str) -> bool {
     matches!(
         name,
-        "startsWith"
-            | "endsWith"
-            | "contains"
-            | "matches"
-            | "size"
-            | "getDate"
-            | "getDayOfMonth"
-            | "getDayOfWeek"
-            | "getDayOfYear"
-            | "getFullYear"
-            | "getHours"
-            | "getMilliseconds"
-            | "getMinutes"
-            | "getMonth"
-            | "getSeconds"
+        "startsWith" | "endsWith" | "contains" | "matches" | "size"
     )
 }
 
@@ -501,19 +496,11 @@ fn is_supported_free_function(name: &str) -> bool {
             | "double"
             | "dyn"
             | "int"
-            | "list"
-            | "map"
-            | "null_type"
             | "string"
             | "type"
             | "uint"
             | "size"
-            | "has"
             | "matches"
-            | "duration"
-            | "timestamp"
-            | "max"
-            | "min"
     )
 }
 
@@ -668,8 +655,29 @@ mod tests {
             r#"{path}"#,
             r#"1 + 2"#,
             r#"{path}.size()"#,
+            r#"duration("1s") == duration("1s")"#,
+            r#"timestamp("2026-01-01T00:00:00Z") == timestamp("2026-01-01T00:00:00Z")"#,
+            r#"{path}.getFullYear() == 2026"#,
+            r#"{path}.getHours() == 0"#,
+            r#"max(1, 2) == 2"#,
+            r#"min(1, 2) == 1"#,
+            r#"list([1]) == [1]"#,
+            r#"map({"a": 1}) == {"a": 1}"#,
+            r#"null_type(null) == null"#,
+            r#"has(1, 2) == true"#,
+            r#"_unknown_fn("a") == true"#,
         ] {
             assert!(Expression::new(invalid).is_err(), "{invalid}");
+        }
+
+        // Valid type identifiers, conversions, macros, and comprehensions remain callable at runtime.
+        for valid in [
+            r#"type([1, 2]) == list && type({"a": 1}) == map && type(null) == null_type"#,
+            r#"has({"a": 1}.a) && [1, 2, 3].exists(x, x == 2) && size("abc") == 3"#,
+            r#"int("42") == 42 && uint(7) == 7u && string(123) == "123" && bool("true")"#,
+        ] {
+            let expr = Expression::new(valid).expect(valid);
+            assert!(expr.matches(|_| Value::from("")).unwrap(), "{valid}");
         }
 
         // Deeply nested delimiters and deep binary AST chains are both rejected safely.

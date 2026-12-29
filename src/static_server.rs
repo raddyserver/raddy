@@ -23,8 +23,6 @@ use crate::{
     stream::BufferedStream,
 };
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
-const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const DRAIN_LIMIT: usize = 64 * 1024;
@@ -33,6 +31,7 @@ const SHRINK_BUFFER_THRESHOLD: usize = 16 * 1024;
 const SENDFILE_CHUNK: libc::off_t = 2 * 1024 * 1024;
 const MIN_TRANSFER_RATE_BPS: u64 = 4096;
 const INLINE_SCRATCH_LIMIT: usize = 18 * 1024;
+const MAX_LEADING_EMPTY_LINES: usize = 8;
 
 // RFC 3986 origin-form URI characters allowed on the fast path:
 // unreserved / pct-encoded / sub-delims / ":" / "@" / "/" / "?"
@@ -100,27 +99,52 @@ pub async fn serve_connection_with_drain(
     let mut buffer = BytesMut::with_capacity(INITIAL_BUFFER_CAPACITY);
     let mut sync_iters: u32 = 0;
     let mut first_turn = true;
+    let mut requests_served: u64 = 0;
+    let max_header_size = server.max_header_size();
+    let max_request_line_size = server.max_request_line_size();
+    let client_header_timeout = server.client_header_timeout();
+    let keepalive_timeout = server.keepalive_timeout();
     let mut last_hit: Option<(String, String, Arc<StaticFiles>, Arc<CachedFile>)> = None;
     loop {
         if buffer.is_empty() {
             if buffer.capacity() > SHRINK_BUFFER_THRESHOLD {
                 buffer = BytesMut::with_capacity(INITIAL_BUFFER_CAPACITY);
             }
-            if connections.drain.is_cancelled() {
+            if connections.drain.is_cancelled() || connections.h2_drain.is_cancelled() {
                 return Ok(());
             }
         }
+        let wait_timeout = if requests_served == 0 {
+            client_header_timeout
+        } else {
+            keepalive_timeout
+        };
         let read = if !buffer.is_empty() {
             sync_iters += 1;
-            read_request_buffered(&mut stream, &mut buffer, server.max_header_size()).await?
+            read_request_buffered(
+                &mut stream,
+                &mut buffer,
+                max_header_size,
+                max_request_line_size,
+                client_header_timeout,
+                None,
+            )
+            .await?
         } else if first_turn {
             first_turn = false;
             match stream.try_read_buf(&mut buffer) {
                 Ok(0) => ReadRequest::Closed,
                 Ok(_) => {
                     sync_iters += 1;
-                    read_request_buffered(&mut stream, &mut buffer, server.max_header_size())
-                        .await?
+                    read_request_buffered(
+                        &mut stream,
+                        &mut buffer,
+                        max_header_size,
+                        max_request_line_size,
+                        client_header_timeout,
+                        None,
+                    )
+                    .await?
                 }
                 Err(err)
                     if matches!(
@@ -132,7 +156,16 @@ pub async fn serve_connection_with_drain(
                     tokio::select! {
                         biased;
                         _ = connections.drain.cancelled() => return Ok(()),
-                        result = read_request(&mut stream, &mut buffer, server.max_header_size()) => result?,
+                        _ = connections.h2_drain.cancelled() => return Ok(()),
+                        result = read_request(
+                            &mut stream,
+                            &mut buffer,
+                            max_header_size,
+                            max_request_line_size,
+                            wait_timeout,
+                            client_header_timeout,
+                            requests_served == 0,
+                        ) => result?,
                     }
                 }
                 Err(err) => return Err(err.into()),
@@ -142,7 +175,16 @@ pub async fn serve_connection_with_drain(
             tokio::select! {
                 biased;
                 _ = connections.drain.cancelled() => return Ok(()),
-                result = read_request(&mut stream, &mut buffer, server.max_header_size()) => result?,
+                _ = connections.h2_drain.cancelled() => return Ok(()),
+                result = read_request(
+                    &mut stream,
+                    &mut buffer,
+                    max_header_size,
+                    max_request_line_size,
+                    wait_timeout,
+                    client_header_timeout,
+                    requests_served == 0,
+                ) => result?,
             }
         };
         let request = match read {
@@ -183,7 +225,10 @@ pub async fn serve_connection_with_drain(
 
         let req_started = Instant::now();
         let req_bytes_in = request.consumed as u64;
-        let close = request.close || request.has_body || connections.drain.is_cancelled();
+        let close = request.close
+            || request.has_body
+            || connections.drain.is_cancelled()
+            || connections.h2_drain.is_cancelled();
         if request.method == StaticMethod::Other {
             let site_metrics = files.site_metrics.as_deref();
             let _site_active = site_metrics.map(crate::metrics::SiteMetrics::track_active);
@@ -211,6 +256,7 @@ pub async fn serve_connection_with_drain(
                 }
                 return Ok(());
             }
+            requests_served = requests_served.saturating_add(1);
             continue;
         }
         if request.has_body {
@@ -289,6 +335,7 @@ pub async fn serve_connection_with_drain(
             if force_close {
                 return Ok(());
             }
+            requests_served = requests_served.saturating_add(1);
             if sync_iters >= 32 {
                 sync_iters = 0;
                 tokio::task::consume_budget().await;
@@ -392,6 +439,7 @@ pub async fn serve_connection_with_drain(
         if force_close {
             return Ok(());
         }
+        requests_served = requests_served.saturating_add(1);
         if sync_iters >= 32 {
             sync_iters = 0;
             tokio::task::consume_budget().await;
@@ -464,96 +512,283 @@ enum ReadRequest {
     Parsed(RequestHead),
 }
 
+#[inline]
+fn has_bare_lf(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+}
+
+#[inline]
+fn is_static_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+#[inline]
+fn has_invalid_ctl(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+fn check_static_first_line(buf: &[u8], limit: Option<usize>) -> Option<(StatusCode, bool)> {
+    let lf_pos = buf.iter().position(|&b| b == b'\n');
+    let is_head = buf.starts_with(b"HEAD ");
+    if let Some(pos) = lf_pos {
+        if pos == 0 || buf[pos - 1] != b'\r' {
+            return Some((StatusCode::BAD_REQUEST, is_head));
+        }
+        if let Some(limit) = limit
+            && pos + 1 > limit
+        {
+            let line = &buf[..pos - 1];
+            if has_invalid_ctl(line) {
+                return Some((StatusCode::BAD_REQUEST, is_head));
+            }
+            let mut parts = line.split(|&b| b == b' ');
+            let (Some(method), Some(target), Some(version), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Some((StatusCode::BAD_REQUEST, is_head));
+            };
+            if method.is_empty()
+                || !method.iter().all(|&b| is_static_http_token_byte(b))
+                || target.is_empty()
+                || !(version == b"HTTP/1.1" || version == b"HTTP/1.0")
+            {
+                return Some((StatusCode::BAD_REQUEST, is_head));
+            }
+            return Some((StatusCode::URI_TOO_LONG, is_head));
+        }
+        None
+    } else if let Some(limit) = limit
+        && buf.len() > limit
+    {
+        if has_invalid_ctl(buf) {
+            return Some((StatusCode::BAD_REQUEST, is_head));
+        }
+        if let Some(sp) = buf.iter().position(|&b| b == b' ') {
+            let method = &buf[..sp];
+            if !method.is_empty() && method.iter().all(|&b| is_static_http_token_byte(b)) {
+                return Some((StatusCode::URI_TOO_LONG, is_head));
+            }
+        }
+        Some((StatusCode::BAD_REQUEST, is_head))
+    } else {
+        None
+    }
+}
+
+async fn reject_static_request(
+    stream: &mut TcpStream,
+    buffer: &mut BytesMut,
+    status: StatusCode,
+    message: &str,
+    head: bool,
+) -> Result<ReadRequest, BoxError> {
+    let in_bytes = buffer.len() as u64;
+    let out_bytes = write_error(stream, status, message, head, true, None).await?;
+    let g = crate::metrics::global();
+    g.total_http_bytes_in.fetch_add(in_bytes, Ordering::Relaxed);
+    g.total_http_bytes_out
+        .fetch_add(out_bytes, Ordering::Relaxed);
+    graceful_close_after_body(stream, buffer).await;
+    Ok(ReadRequest::Closed)
+}
+
 async fn read_request(
     stream: &mut TcpStream,
     buffer: &mut BytesMut,
     max_size: usize,
+    max_request_line_size: Option<usize>,
+    wait_timeout: Option<Duration>,
+    header_timeout: Option<Duration>,
+    is_first_request: bool,
 ) -> Result<ReadRequest, BoxError> {
+    let mut initial_deadline = None;
     if buffer.is_empty() {
-        match timeout(IDLE_TIMEOUT, stream.read_buf(buffer)).await {
-            Ok(Ok(0)) | Err(_) => return Ok(ReadRequest::Closed),
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Err(error.into()),
+        match wait_timeout {
+            Some(dur) => {
+                let dl = Instant::now() + dur;
+                if is_first_request {
+                    initial_deadline = Some(dl);
+                }
+                match timeout_at(dl, stream.read_buf(buffer)).await {
+                    Ok(Ok(0)) | Err(_) => return Ok(ReadRequest::Closed),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => return Err(error.into()),
+                }
+            }
+            None => match stream.read_buf(buffer).await {
+                Ok(0) => return Ok(ReadRequest::Closed),
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
+            },
         }
     }
-    read_request_buffered(stream, buffer, max_size).await
+    read_request_buffered(
+        stream,
+        buffer,
+        max_size,
+        max_request_line_size,
+        header_timeout,
+        initial_deadline,
+    )
+    .await
 }
 
 async fn read_request_buffered(
     stream: &mut TcpStream,
     buffer: &mut BytesMut,
     max_size: usize,
+    max_request_line_size: Option<usize>,
+    header_timeout: Option<Duration>,
+    initial_deadline: Option<Instant>,
 ) -> Result<ReadRequest, BoxError> {
-    let mut deadline = None;
+    let mut deadline = initial_deadline;
+    let mut skipped_empty_lines = 0usize;
     loop {
-        match parse_request(buffer) {
-            Ok(Some(request)) if request.consumed <= max_size => {
-                return Ok(ReadRequest::Parsed(request));
+        while skipped_empty_lines < MAX_LEADING_EMPTY_LINES && buffer.starts_with(b"\r\n") {
+            buffer.advance(2);
+            skipped_empty_lines += 1;
+        }
+        if skipped_empty_lines >= MAX_LEADING_EMPTY_LINES && buffer.starts_with(b"\r\n") {
+            return reject_static_request(
+                stream,
+                buffer,
+                StatusCode::BAD_REQUEST,
+                "bad request\n",
+                false,
+            )
+            .await;
+        }
+        if !buffer.is_empty() {
+            if let Some((status, is_head)) = check_static_first_line(buffer, max_request_line_size)
+            {
+                let msg = if status == StatusCode::URI_TOO_LONG {
+                    "request URI too large\n"
+                } else {
+                    "bad request\n"
+                };
+                return reject_static_request(stream, buffer, status, msg, is_head).await;
             }
-            Ok(None) if buffer.len() < max_size => {}
-            Err(_) => return Ok(ReadRequest::Delegate),
-            Ok(Some(request)) => {
-                let in_bytes = buffer.len() as u64;
-                let out_bytes = write_error(
-                    stream,
-                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                    "request headers too large\n",
-                    request.method == StaticMethod::Head,
-                    true,
-                    None,
-                )
-                .await?;
-                let g = crate::metrics::global();
-                g.total_http_bytes_in.fetch_add(in_bytes, Ordering::Relaxed);
-                g.total_http_bytes_out
-                    .fetch_add(out_bytes, Ordering::Relaxed);
-                graceful_close_after_body(stream, buffer).await;
-                return Ok(ReadRequest::Closed);
-            }
-            Ok(None) => {
-                let in_bytes = buffer.len() as u64;
-                let head = buffer.starts_with(b"HEAD ");
-                let out_bytes = write_error(
-                    stream,
-                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                    "request headers too large\n",
-                    head,
-                    true,
-                    None,
-                )
-                .await?;
-                let g = crate::metrics::global();
-                g.total_http_bytes_in.fetch_add(in_bytes, Ordering::Relaxed);
-                g.total_http_bytes_out
-                    .fetch_add(out_bytes, Ordering::Relaxed);
-                graceful_close_after_body(stream, buffer).await;
-                return Ok(ReadRequest::Closed);
+            match parse_request(buffer) {
+                Ok(Some(request)) => {
+                    if has_bare_lf(&buffer[..request.consumed]) {
+                        return reject_static_request(
+                            stream,
+                            buffer,
+                            StatusCode::BAD_REQUEST,
+                            "bad request\n",
+                            request.method == StaticMethod::Head,
+                        )
+                        .await;
+                    }
+                    if request.consumed <= max_size {
+                        return Ok(ReadRequest::Parsed(request));
+                    }
+                    return reject_static_request(
+                        stream,
+                        buffer,
+                        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        "request headers too large\n",
+                        request.method == StaticMethod::Head,
+                    )
+                    .await;
+                }
+                Ok(None) => {
+                    if has_bare_lf(buffer) {
+                        return reject_static_request(
+                            stream,
+                            buffer,
+                            StatusCode::BAD_REQUEST,
+                            "bad request\n",
+                            buffer.starts_with(b"HEAD "),
+                        )
+                        .await;
+                    }
+                    if buffer.len() >= max_size {
+                        return reject_static_request(
+                            stream,
+                            buffer,
+                            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                            "request headers too large\n",
+                            buffer.starts_with(b"HEAD "),
+                        )
+                        .await;
+                    }
+                }
+                Err(_) => {
+                    let head_scan_end = buffer
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map_or(buffer.len(), |pos| pos + 4);
+                    if has_bare_lf(&buffer[..head_scan_end]) {
+                        return reject_static_request(
+                            stream,
+                            buffer,
+                            StatusCode::BAD_REQUEST,
+                            "bad request\n",
+                            buffer.starts_with(b"HEAD "),
+                        )
+                        .await;
+                    }
+                    return Ok(ReadRequest::Delegate);
+                }
             }
         }
-        let deadline = *deadline.get_or_insert_with(|| Instant::now() + HEADER_TIMEOUT);
-        match timeout_at(deadline, stream.read_buf(buffer)).await {
-            Ok(Ok(0)) => return Ok(ReadRequest::Closed),
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Err(error.into()),
-            Err(_) => {
-                let in_bytes = buffer.len() as u64;
-                if let Ok(out_bytes) = write_error(
-                    stream,
-                    StatusCode::REQUEST_TIMEOUT,
-                    "request timeout\n",
-                    buffer.starts_with(b"HEAD "),
-                    true,
-                    None,
-                )
-                .await
-                {
-                    let g = crate::metrics::global();
-                    g.total_http_bytes_in.fetch_add(in_bytes, Ordering::Relaxed);
-                    g.total_http_bytes_out
-                        .fetch_add(out_bytes, Ordering::Relaxed);
+        match header_timeout {
+            Some(hdr_dur) => {
+                let step_deadline = *deadline.get_or_insert_with(|| Instant::now() + hdr_dur);
+                match timeout_at(step_deadline, stream.read_buf(buffer)).await {
+                    Ok(Ok(0)) => return Ok(ReadRequest::Closed),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => {
+                        if buffer.is_empty() {
+                            return Ok(ReadRequest::Closed);
+                        }
+                        let in_bytes = buffer.len() as u64;
+                        if let Ok(out_bytes) = write_error(
+                            stream,
+                            StatusCode::REQUEST_TIMEOUT,
+                            "request timeout\n",
+                            buffer.starts_with(b"HEAD "),
+                            true,
+                            None,
+                        )
+                        .await
+                        {
+                            let g = crate::metrics::global();
+                            g.total_http_bytes_in.fetch_add(in_bytes, Ordering::Relaxed);
+                            g.total_http_bytes_out
+                                .fetch_add(out_bytes, Ordering::Relaxed);
+                        }
+                        return Ok(ReadRequest::Closed);
+                    }
                 }
-                return Ok(ReadRequest::Closed);
             }
+            None => match stream.read_buf(buffer).await {
+                Ok(0) => return Ok(ReadRequest::Closed),
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
+            },
         }
     }
 }
@@ -2561,6 +2796,122 @@ mod tests {
             .unwrap();
         assert_eq!(cached.body.as_ref().map(bytes::Bytes::len), Some(64 * 1024));
         assert!(cached.file.is_none());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn enforces_max_request_line_size_rejects_bare_lf_and_drains_on_h2_drain() {
+        let root =
+            std::env::temp_dir().join(format!("raddy-static-h08-m04-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), "hello").unwrap();
+
+        let cfg = crate::config::Config {
+            max_request_line_size: Some(64),
+            client_header_timeout_secs: Some(2),
+            keepalive_timeout_secs: Some(0), // off -> no idle timeout until h2_drain cancels!
+            sites: vec![crate::config::SiteConfig {
+                hosts: vec!["h08.local".to_owned()],
+                tls: false,
+                root: Some(root.clone()),
+                ..crate::config::SiteConfig::default()
+            }],
+            ..crate::config::Config::default()
+        };
+        let server = Arc::new(Server::new(cfg).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1) Bare LF in request line or headers is rejected with 400 Bad Request (RFC 9112 §2.2).
+        for payload in [
+            b"GET /index.html HTTP/1.1\nHost: h08.local\r\n\r\n".as_slice(),
+            b"GET /index.html HTTP/1.1\r\nHost: h08.local\n\r\n".as_slice(),
+        ] {
+            let s = server.clone();
+            let (srv_conn, peer) = {
+                let c_fut = TcpStream::connect(addr);
+                let a_fut = listener.accept();
+                let (c, a) = tokio::join!(c_fut, a_fut);
+                let mut client = c.unwrap();
+                let (srv_conn, peer) = a.unwrap();
+                let srv = tokio::spawn(async move {
+                    serve_connection(srv_conn, s, peer).await.unwrap();
+                });
+                client.write_all(payload).await.unwrap();
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                srv.await.unwrap();
+                let text = String::from_utf8_lossy(&resp);
+                assert!(
+                    text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                    "expected 400 for bare LF, got: {text}"
+                );
+                (client, peer)
+            };
+            drop((srv_conn, peer));
+        }
+
+        // 2) Request line exceeding max_request_line_size (even after leading CRLF) returns 414.
+        {
+            let s = server.clone();
+            let c_fut = TcpStream::connect(addr);
+            let a_fut = listener.accept();
+            let (c, a) = tokio::join!(c_fut, a_fut);
+            let mut client = c.unwrap();
+            let (srv_conn, peer) = a.unwrap();
+            let srv = tokio::spawn(async move {
+                serve_connection(srv_conn, s, peer).await.unwrap();
+            });
+            let huge_req = format!(
+                "\r\nGET /{} HTTP/1.1\r\nHost: h08.local\r\n\r\n",
+                "a".repeat(80)
+            );
+            client.write_all(huge_req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            srv.await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 414 "),
+                "expected 414 URI Too Long, got: {text}"
+            );
+        }
+
+        // 3) M-04: idle keep-alive connection closes immediately when `connections.h2_drain` cancels.
+        {
+            let conns = crate::runtime::Connections::default();
+            let h2_drain = conns.h2_drain.clone();
+            let s = server.clone();
+            let c_fut = TcpStream::connect(addr);
+            let a_fut = listener.accept();
+            let (c, a) = tokio::join!(c_fut, a_fut);
+            let mut client = c.unwrap();
+            let (srv_conn, peer) = a.unwrap();
+            let srv = tokio::spawn(async move {
+                serve_connection_with_drain(srv_conn, s, peer, conns)
+                    .await
+                    .unwrap();
+            });
+            client
+                .write_all(b"GET /index.html HTTP/1.1\r\nHost: h08.local\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 512];
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK\r\n"));
+
+            // Now connection is idle on keep-alive (`keepalive_timeout = off`); cancelling `h2_drain`
+            // must close it promptly instead of hanging!
+            h2_drain.cancel();
+            let eof = timeout(Duration::from_secs(1), client.read(&mut buf))
+                .await
+                .expect("h2_drain must close idle static keep-alive immediately")
+                .unwrap();
+            assert_eq!(eof, 0);
+            srv.await.unwrap();
+        }
 
         std::fs::remove_dir_all(&root).unwrap();
     }

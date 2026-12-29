@@ -165,6 +165,7 @@ pub fn handle_s3_decoy(req_head: &Request<()>, config: &S3DecoyConfig) -> S3Deco
     if target.is_console {
         return handle_console_response(
             req_head,
+            config,
             is_head,
             region,
             server_header,
@@ -178,6 +179,7 @@ pub fn handle_s3_decoy(req_head: &Request<()>, config: &S3DecoyConfig) -> S3Deco
     if let Some(auth) = extract_auth(req_head) {
         return handle_signed_request(
             req_head,
+            config,
             &auth,
             is_head,
             region,
@@ -246,8 +248,46 @@ fn handle_options(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if req_method.is_some()
-        && let Some(allowed_origin) = match_cors_origin(config.cors_allow_origin.as_deref(), origin)
+    let Some(origin_val) = origin else {
+        let xml = build_bad_request_xml(
+            "Insufficient information. Origin request header needed.",
+            request_id,
+            host_id,
+        );
+        return build_decoy_response(
+            StatusCode::BAD_REQUEST,
+            "application/xml",
+            Bytes::from(xml),
+            server_header,
+            request_id,
+            host_id,
+            date_header,
+            bucket.map(|_| region),
+            None,
+        );
+    };
+
+    if req_method.is_none() {
+        let xml = build_bad_request_xml(
+            "Invalid Access-Control-Request-Method: null",
+            request_id,
+            host_id,
+        );
+        return build_decoy_response(
+            StatusCode::BAD_REQUEST,
+            "application/xml",
+            Bytes::from(xml),
+            server_header,
+            request_id,
+            host_id,
+            date_header,
+            bucket.map(|_| region),
+            None,
+        );
+    }
+
+    if let Some(allowed_origin) =
+        match_cors_origin(config.cors_allow_origin.as_deref(), Some(origin_val))
     {
         let req_headers = req_head
             .headers()
@@ -302,8 +342,10 @@ fn handle_options(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_console_response(
     req_head: &Request<()>,
+    config: &S3DecoyConfig,
     is_head: bool,
     region: &str,
     server_header: &str,
@@ -365,13 +407,14 @@ fn handle_console_response(
         host_id,
         date_header,
         Some(region),
-        None,
+        cors_origin_for_request(req_head, config),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_signed_request(
     req_head: &Request<()>,
+    config: &S3DecoyConfig,
     auth: &AuthInfo,
     is_head: bool,
     region: &str,
@@ -381,6 +424,7 @@ fn handle_signed_request(
     date_header: &str,
     bucket: Option<&str>,
 ) -> S3DecoyResponse {
+    let cors_origin = cors_origin_for_request(req_head, config);
     match auth {
         AuthInfo::SigV4 {
             access_key,
@@ -420,7 +464,7 @@ fn handle_signed_request(
                     host_id,
                     date_header,
                     Some(region),
-                    None,
+                    cors_origin,
                 );
             }
 
@@ -471,7 +515,7 @@ fn handle_signed_request(
                 host_id,
                 date_header,
                 bucket.map(|_| region),
-                None,
+                cors_origin,
             )
         }
         AuthInfo::SigV2 {
@@ -517,7 +561,7 @@ fn handle_signed_request(
                 host_id,
                 date_header,
                 bucket.map(|_| region),
-                None,
+                cors_origin,
             )
         }
     }
@@ -601,6 +645,16 @@ fn build_access_denied_xml(request_id: &str, host_id: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Error><Code>AccessDenied</Code><Message>Access Denied</Message><RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+        xml_escape(request_id),
+        xml_escape(host_id),
+    )
+}
+
+fn build_bad_request_xml(message: &str, request_id: &str, host_id: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Error><Code>BadRequest</Code><Message>{}</Message><RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+        xml_escape(message),
         xml_escape(request_id),
         xml_escape(host_id),
     )
@@ -872,11 +926,11 @@ fn cors_origin_for_request(req_head: &Request<()>, config: &S3DecoyConfig) -> Op
 }
 
 fn match_cors_origin(configured: Option<&str>, req_origin: Option<&str>) -> Option<String> {
+    let origin = req_origin.map(str::trim).filter(|s| !s.is_empty())?;
     let cfg = configured.map(str::trim).filter(|s| !s.is_empty())?;
     if cfg == "*" {
         return Some("*".to_owned());
     }
-    let origin = req_origin?;
     if cfg.eq_ignore_ascii_case(origin) {
         Some(origin.to_owned())
     } else {
@@ -1339,5 +1393,82 @@ mod tests {
             res.ordered_headers().last().map(|(_, v)| v.as_str()),
             Some("CustomS3")
         );
+    }
+
+    #[tokio::test]
+    async fn options_requires_both_origin_and_request_method_and_signed_responses_apply_cors() {
+        let cfg_wildcard = S3DecoyConfig {
+            enabled: true,
+            region: "us-east-1".to_owned(),
+            cors_allow_origin: Some("*".to_owned()),
+            ..Default::default()
+        };
+
+        // 1. OPTIONS without Origin must NOT return 200 OK even when cors_allow_origin == "*".
+        let no_origin = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/my-bucket/item")
+            .header(header::HOST, "s3.us-east-1.amazonaws.com")
+            .header("Access-Control-Request-Method", "GET")
+            .body(())
+            .unwrap();
+        let (st_no_origin, hdrs_no_origin, body_no_origin) =
+            read_body(handle_s3_decoy(&no_origin, &cfg_wildcard)).await;
+        assert_eq!(st_no_origin, StatusCode::BAD_REQUEST);
+        assert!(body_no_origin.contains("<Code>BadRequest</Code>"));
+        assert!(hdr(&hdrs_no_origin, "Access-Control-Allow-Origin").is_none());
+
+        // 2. OPTIONS with Origin but without Access-Control-Request-Method returns 400 BadRequest.
+        let no_acrm = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/my-bucket/item")
+            .header(header::HOST, "s3.us-east-1.amazonaws.com")
+            .header(header::ORIGIN, "https://app.example.com")
+            .body(())
+            .unwrap();
+        let (st_no_acrm, _, body_no_acrm) =
+            read_body(handle_s3_decoy(&no_acrm, &cfg_wildcard)).await;
+        assert_eq!(st_no_acrm, StatusCode::BAD_REQUEST);
+        assert!(body_no_acrm.contains("<Code>BadRequest</Code>"));
+
+        // 3. Signed SigV4 and presigned SigV4 requests carrying a matching Origin receive CORS headers.
+        let cfg_exact = S3DecoyConfig {
+            enabled: true,
+            region: "us-east-1".to_owned(),
+            cors_allow_origin: Some("https://app.example.com".to_owned()),
+            ..Default::default()
+        };
+        let signed_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://s3.us-east-1.amazonaws.com/my-bucket/key.txt")
+            .header(header::HOST, "s3.us-east-1.amazonaws.com")
+            .header(header::ORIGIN, "https://app.example.com")
+            .header(
+                header::AUTHORIZATION,
+                "AWS4-HMAC-SHA256 Credential=AKIA1234567890ABCDEF/20261218/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef0123456789",
+            )
+            .header("x-amz-date", "20261218T120000Z")
+            .body(())
+            .unwrap();
+        let (st_sig, hdrs_sig, body_sig) =
+            read_body(handle_s3_decoy(&signed_req, &cfg_exact)).await;
+        assert_eq!(st_sig, StatusCode::FORBIDDEN);
+        assert!(body_sig.contains("<Code>SignatureDoesNotMatch</Code>"));
+        assert_eq!(
+            hdr(&hdrs_sig, "Access-Control-Allow-Origin"),
+            Some("https://app.example.com")
+        );
+        assert_eq!(hdr(&hdrs_sig, "Vary"), Some("Origin"));
+
+        let presigned_req = Request::builder()
+            .method(Method::GET)
+            .uri("/my-bucket/key.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIATEST%2F20261218%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=1234")
+            .header(header::HOST, "s3.us-east-1.amazonaws.com")
+            .header(header::ORIGIN, "https://app.example.com")
+            .body(())
+            .unwrap();
+        let (st_pre, hdrs_pre, _) = read_body(handle_s3_decoy(&presigned_req, &cfg_wildcard)).await;
+        assert_eq!(st_pre, StatusCode::FORBIDDEN);
+        assert_eq!(hdr(&hdrs_pre, "Access-Control-Allow-Origin"), Some("*"));
     }
 }

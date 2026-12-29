@@ -351,27 +351,48 @@ fn substitute(tokens: &[Token], args: &[Token]) -> Result<Vec<Token>> {
         let mut result = token.clone();
         result.new_line = starts_line;
         if !token.structural && token.text.contains("{args[") {
-            let mut value = String::new();
-            let mut rest = token.text.as_str();
-            while let Some((prefix, after)) = rest.split_once("{args[") {
-                value.push_str(prefix);
-                let (index, next) = after
-                    .split_once("]}")
-                    .ok_or_else(|| token.error("unterminated import argument"))?;
-                let index = index
+            if !token.quoted
+                && let Some(index_str) = token
+                    .text
+                    .strip_prefix("{args[")
+                    .and_then(|text| text.strip_suffix("]}"))
+                && !index_str.contains("]}")
+                && !index_str.contains(['{', '}'])
+            {
+                let index = index_str
                     .parse::<usize>()
                     .map_err(|_| token.error("expected a positional import argument index"))?;
                 let argument = args
                     .get(index)
                     .ok_or_else(|| token.error(format!("import argument {index} is missing")))?;
-                if value.len() + argument.text.len() > MAX_BYTES {
+                if argument.text.len() > MAX_BYTES {
                     return Err(token.error("import argument exceeds size limit"));
                 }
-                value.push_str(&argument.text);
-                rest = next;
+                result.text = argument.text.clone();
+                result.quoted = argument.quoted;
+            } else {
+                let mut value = String::new();
+                let mut rest = token.text.as_str();
+                while let Some((prefix, after)) = rest.split_once("{args[") {
+                    value.push_str(prefix);
+                    let (index, next) = after
+                        .split_once("]}")
+                        .ok_or_else(|| token.error("unterminated import argument"))?;
+                    let index = index
+                        .parse::<usize>()
+                        .map_err(|_| token.error("expected a positional import argument index"))?;
+                    let argument = args.get(index).ok_or_else(|| {
+                        token.error(format!("import argument {index} is missing"))
+                    })?;
+                    if value.len() + argument.text.len() > MAX_BYTES {
+                        return Err(token.error("import argument exceeds size limit"));
+                    }
+                    value.push_str(&argument.text);
+                    rest = next;
+                }
+                value.push_str(rest);
+                result.text = value;
             }
-            value.push_str(rest);
-            result.text = value;
         }
         bytes += result.text.len();
         if bytes > MAX_BYTES {

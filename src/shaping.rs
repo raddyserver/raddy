@@ -5,7 +5,7 @@ use std::{
     net::IpAddr,
     pin::Pin,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -617,6 +617,40 @@ pub enum ShapingOutcome {
     HandshakeFail,
 }
 
+/// Connection-scoped RAII guard ensuring at most one terminal [`ShapingOutcome`] is recorded
+/// per shaped connection (recording [`ShapingOutcome::Completed`] on drop unless an earlier
+/// terminal outcome such as `Stall`, `Drop14k64k`, or `HandshakeFail` already claimed `recorded`).
+#[derive(Debug)]
+pub struct ShapingConnGuard {
+    variant: String,
+    recorded: Arc<AtomicBool>,
+}
+
+impl ShapingConnGuard {
+    pub fn new(variant: impl Into<String>) -> Self {
+        Self {
+            variant: variant.into(),
+            recorded: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn recorded_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.recorded)
+    }
+
+    pub fn disarm(&mut self) {
+        self.recorded.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ShapingConnGuard {
+    fn drop(&mut self) {
+        if !self.recorded.swap(true, Ordering::Relaxed) {
+            global_telemetry().record_outcome(&self.variant, ShapingOutcome::Completed);
+        }
+    }
+}
+
 impl ShapingOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1199,5 +1233,58 @@ mod tests {
         assert_eq!(frames[0], (0x00, 0x08, 1, vec![2, b'a', b'b', 0, 0]));
         assert_eq!(frames[1], (0x00, 0x00, 1, max_payload));
         assert_eq!(frames[2], (0x00, 0x01, 1, b"ok".to_vec()));
+    }
+
+    #[test]
+    fn shaping_conn_guard_records_single_terminal_outcome() {
+        let variant = format!("guard_test_{}", std::process::id());
+        global_telemetry().record_connection(&variant);
+        {
+            let _guard = ShapingConnGuard::new(&variant);
+        }
+        let mut prom = String::new();
+        global_telemetry().render_prometheus(&mut prom);
+        assert!(
+            prom.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant}\",outcome=\"completed\"}} 1"
+            )),
+            "{prom}"
+        );
+
+        // Disarmed guard (e.g. after HandshakeFail) must not emit Completed on drop.
+        global_telemetry().record_connection(&variant);
+        {
+            let mut guard = ShapingConnGuard::new(&variant);
+            guard.disarm();
+        }
+        // Shared recorded_flag claimed by Stall/Drop14k64k must also suppress Completed on drop.
+        global_telemetry().record_connection(&variant);
+        {
+            let guard = ShapingConnGuard::new(&variant);
+            let flag = guard.recorded_flag();
+            assert!(!flag.swap(true, Ordering::Relaxed));
+            global_telemetry().record_outcome(&variant, ShapingOutcome::Stall);
+        }
+
+        let mut prom2 = String::new();
+        global_telemetry().render_prometheus(&mut prom2);
+        assert!(
+            prom2.contains(&format!(
+                "raddy_shaping_connections_total{{variant=\"{variant}\"}} 3"
+            )),
+            "{prom2}"
+        );
+        assert!(
+            prom2.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant}\",outcome=\"completed\"}} 1"
+            )),
+            "{prom2}"
+        );
+        assert!(
+            prom2.contains(&format!(
+                "raddy_shaping_outcome_total{{variant=\"{variant}\",outcome=\"stall\"}} 1"
+            )),
+            "{prom2}"
+        );
     }
 }

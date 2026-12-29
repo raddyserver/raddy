@@ -764,11 +764,14 @@ pub(crate) fn validate_routes(routes: &[HttpRoute], depth: usize) -> Result<()> 
                 }
             }
             HttpAction::TryFiles {
+                root,
                 paths,
                 status,
                 policy,
-                ..
             } => {
+                if root.as_os_str().is_empty() {
+                    bail!("root path must not be empty");
+                }
                 if paths.is_empty()
                     || !matches!(
                         policy,
@@ -800,7 +803,7 @@ pub(crate) fn validate_routes(routes: &[HttpRoute], depth: usize) -> Result<()> 
             HttpAction::S3Decoy(cfg) => cfg.validate()?,
             HttpAction::FileServer { root, index } => {
                 if root.as_os_str().is_empty() {
-                    bail!("file_server requires a non-empty root path");
+                    bail!("root path must not be empty");
                 }
                 validate_index_files(index)?;
             }
@@ -834,45 +837,145 @@ fn is_valid_re_placeholder_body(body: &str) -> bool {
     })
 }
 
-fn validate_target(target: &str, file: bool) -> Result<()> {
-    let mut template = target
-        .replace("{path}", "/path")
-        .replace("{uri}", "/path")
-        .replace("{query}", "query")
-        .replace("{err.status_code}", "500")
-        .replace("{http.error.status_code}", "500")
-        .replace("{err.status_text}", "error")
-        .replace("{http.error.status_text}", "error")
-        .replace("{err.message}", "error")
-        .replace("{http.error.message}", "error");
-    while let Some((start, prefix_len)) = template
-        .find("{re.")
-        .map(|s| (s, 4usize))
-        .into_iter()
-        .chain(template.find("{http.regexp.").map(|s| (s, 13usize)))
-        .min_by_key(|(s, _)| *s)
-    {
-        let Some(end) = template[start..].find('}') else {
-            break;
+fn replace_target_placeholders(target: &str) -> Result<String> {
+    let mut out = String::with_capacity(target.len());
+    let mut rest = target;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            bail!("unterminated placeholder in {target:?}");
         };
-        let body = &template[start + prefix_len..start + end];
-        if !is_valid_re_placeholder_body(body) {
-            bail!("invalid regexp capture placeholder in {target:?}");
+        let name = &after[..end];
+        if name.contains('{') {
+            bail!("unterminated placeholder in {target:?}");
         }
-        template.replace_range(start..=start + end, "capture");
+        let replacement = match name {
+            "path"
+            | "http.request.uri.path"
+            | "http.request.uri.path.escaped"
+            | "uri"
+            | "http.request.uri" => "/path",
+            "query" | "http.request.uri.query" => "query",
+            "method" | "http.request.method" => "GET",
+            "host" | "http.request.host" => "example.com",
+            "scheme" | "http.request.scheme" => "https",
+            "remote_host"
+            | "http.request.remote.host"
+            | "remote_ip"
+            | "http.request.remote.ip"
+            | "client_ip"
+            | "http.vars.client_ip" => "127.0.0.1",
+            "request_id" | "http.request.uuid" => "00000000000000000000000000000000",
+            "err.status_code" | "http.error.status_code" => "500",
+            "err.status_text" | "http.error.status_text" | "err.message" | "http.error.message" => {
+                "error"
+            }
+            _ if name.starts_with("header.") || name.starts_with("http.request.header.") => {
+                let hdr = name
+                    .strip_prefix("header.")
+                    .or_else(|| name.strip_prefix("http.request.header."))
+                    .expect("header prefix");
+                if hdr.is_empty() || HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+                    bail!("invalid header placeholder {{{name}}} in {target:?}");
+                }
+                "value"
+            }
+            _ if name.starts_with("re.") || name.starts_with("http.regexp.") => {
+                let body = name
+                    .strip_prefix("re.")
+                    .or_else(|| name.strip_prefix("http.regexp."))
+                    .expect("regexp prefix");
+                if !is_valid_re_placeholder_body(body) {
+                    bail!("invalid regexp capture placeholder in {target:?}");
+                }
+                "capture"
+            }
+            _ => bail!(
+                "expected an origin path, with optional query and supported placeholders: {target:?}"
+            ),
+        };
+        out.push_str(replacement);
+        rest = &after[end + 1..];
     }
-    if target.is_empty()
-        || file && target.contains("{uri}")
-        || template.starts_with("//")
-        || template.contains(['{', '}', '#'])
-        || !(file || template.starts_with('/') || template.starts_with('?'))
-        || (if file && !template.starts_with('/') {
-            format!("/{template}")
-        } else {
-            template
-        })
-        .parse::<PathAndQuery>()
-        .is_err()
+    if rest.contains('}') {
+        bail!("unmatched '}}' in {target:?}");
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn sanitize_glob_for_uri(file_part: &str) -> String {
+    let mut sanitized = String::with_capacity(file_part.len());
+    let mut chars = file_part.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let _ = chars.next();
+                sanitized.push('x');
+            }
+            '[' => {
+                if matches!(chars.peek(), Some('!' | '^')) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&']') {
+                    chars.next();
+                }
+                for c in chars.by_ref() {
+                    if c == ']' {
+                        break;
+                    }
+                }
+                sanitized.push('x');
+            }
+            _ => sanitized.push(ch),
+        }
+    }
+    sanitized
+}
+
+fn validate_target(target: &str, file: bool) -> Result<()> {
+    if target.is_empty() || target.chars().any(char::is_control) {
+        bail!(
+            "expected an origin path, with optional query and supported placeholders: {target:?}"
+        );
+    }
+    let template = replace_target_placeholders(target)?;
+    if template.starts_with("//") || template.contains(['{', '}', '#']) {
+        bail!(
+            "expected an origin path, with optional query and supported placeholders: {target:?}"
+        );
+    }
+    if file {
+        let (file_part, query_part) = template
+            .split_once('?')
+            .map_or((template.as_str(), None), |(f, q)| (f, Some(q)));
+        if file_part.is_empty() {
+            bail!(
+                "expected an origin path, with optional query and supported placeholders: {target:?}"
+            );
+        }
+        if file_part.contains(['*', '?', '[', '\\']) {
+            compile_path_glob(file_part)
+                .with_context(|| format!("invalid glob pattern in try_files target {target:?}"))?;
+        }
+        let sanitized_file = sanitize_glob_for_uri(file_part);
+        let uri_candidate = match (sanitized_file.starts_with('/'), query_part) {
+            (true, Some(q)) => format!("{sanitized_file}?{q}"),
+            (true, None) => sanitized_file,
+            (false, Some(q)) => format!("/{sanitized_file}?{q}"),
+            (false, None) => format!("/{sanitized_file}"),
+        };
+        if uri_candidate.contains(['[', ']', '\\'])
+            || uri_candidate.parse::<PathAndQuery>().is_err()
+        {
+            bail!(
+                "expected an origin path, with optional query and supported placeholders: {target:?}"
+            );
+        }
+    } else if !(template.starts_with('/') || template.starts_with('?'))
+        || template.contains(['[', ']', '\\'])
+        || template.parse::<PathAndQuery>().is_err()
     {
         bail!(
             "expected an origin path, with optional query and supported placeholders: {target:?}"
@@ -1054,6 +1157,39 @@ mod tests {
         validate_target("/err?msg={err.status_text}", false).unwrap();
         validate_target("/items/{re.id.1}", false).unwrap();
         validate_target("/items/{http.regexp.id.slug}", false).unwrap();
+        for full_placeholder in [
+            "{http.request.uri}",
+            "/p?u={http.request.uri}",
+            "{http.request.uri.path}",
+            "{http.request.uri.path.escaped}",
+            "/p?q={http.request.uri.query}",
+            "/{http.request.method}/{method}",
+            "/{http.request.host}/{host}",
+            "/{http.request.scheme}/{scheme}",
+            "/{http.request.remote.host}/{remote_host}",
+            "/{http.vars.client_ip}/{client_ip}",
+            "/{header.X-Tenant}/{http.request.header.Accept-Language}",
+        ] {
+            validate_target(full_placeholder, false).unwrap();
+            validate_target(full_placeholder, true).unwrap();
+        }
+        // try_files allows glob character classes [...] and \ escapes, while rewrite does not.
+        for glob_candidate in [
+            "/assets/app.[0-9a-f]*.js",
+            "pages/[!_]*",
+            r"/files/literal\[1\].txt",
+            "{http.request.uri.path}/index.[hH]tml",
+        ] {
+            validate_target(glob_candidate, true).unwrap();
+            assert!(
+                validate_target(glob_candidate, false).is_err(),
+                "{glob_candidate}"
+            );
+        }
+        assert!(validate_target("/assets/[unclosed.js", true).is_err());
+        assert!(validate_target(r"/assets/trailing\", true).is_err());
+        assert!(validate_target("/bad/{header.}", false).is_err());
+        assert!(validate_target("/bad/{http.request.header.bad name}", false).is_err());
         assert!(validate_target("/{unknown}.html", false).is_err());
         assert!(validate_target("/items/{re.}", false).is_err());
         assert!(validate_target("/items/{re.bad name}", false).is_err());
@@ -1080,6 +1216,12 @@ mod tests {
             HttpAction::FileServer {
                 root: PathBuf::new(),
                 index: vec![],
+            },
+            HttpAction::TryFiles {
+                root: PathBuf::new(),
+                paths: vec!["index.html".to_owned()],
+                status: Some(404),
+                policy: TryFilesPolicy::FirstExist,
             },
             HttpAction::FileServer {
                 root: PathBuf::from("/var/www"),

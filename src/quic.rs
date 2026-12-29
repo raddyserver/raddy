@@ -229,12 +229,9 @@ impl QuicCryptoReassembler {
         let mut decrypted_any_initial = false;
 
         while cursor < datagram.len() {
-            if self.packets_seen >= MAX_QUIC_INITIAL_PACKETS {
-                break;
-            }
             let slice = &datagram[cursor..];
             let Some(parsed_hdr) = parse_initial_header(slice) else {
-                if !decrypted_any_initial {
+                if !decrypted_any_initial || is_initial_long_header_prefix(slice) {
                     self.failed = true;
                     return QuicInspectResult::NotQuicInitial;
                 }
@@ -242,12 +239,14 @@ impl QuicCryptoReassembler {
                 break;
             };
 
+            if self.packets_seen >= MAX_QUIC_INITIAL_PACKETS {
+                self.failed = true;
+                return QuicInspectResult::NotQuicInitial;
+            }
+
             let Some(plaintext) = self.decrypt_initial_packet(slice, &parsed_hdr) else {
-                if !decrypted_any_initial {
-                    self.failed = true;
-                    return QuicInspectResult::NotQuicInitial;
-                }
-                break;
+                self.failed = true;
+                return QuicInspectResult::NotQuicInitial;
             };
 
             decrypted_any_initial = true;
@@ -256,13 +255,6 @@ impl QuicCryptoReassembler {
             if !self.extract_crypto_frames(&plaintext) {
                 self.failed = true;
                 return QuicInspectResult::NotQuicInitial;
-            }
-
-            if let Some(done) = self.try_parse_assembled_hello() {
-                if matches!(done, QuicInspectResult::NotQuicInitial) {
-                    self.failed = true;
-                }
-                return done;
             }
 
             cursor = cursor.saturating_add(parsed_hdr.packet_len);
@@ -501,20 +493,45 @@ impl QuicCryptoReassembler {
             return true;
         }
         let Ok(offset) = usize::try_from(offset_u64) else {
+            self.failed = true;
             return false;
         };
         let Some(end) = offset.checked_add(data.len()) else {
+            self.failed = true;
             return false;
         };
         if end > MAX_QUIC_CRYPTO_BYTES {
+            self.failed = true;
             return false;
         }
 
-        if offset <= self.buf.len() {
-            if end > self.buf.len() {
-                self.buf.resize(end, 0);
+        // RFC 9000 §2.2: Any overlapping CRYPTO stream range must match byte-for-byte
+        // against both the already-assembled contiguous prefix and buffered out-of-order chunks.
+        let contig_len = self.buf.len();
+        if offset < contig_len {
+            let ov_end = end.min(contig_len);
+            if self.buf[offset..ov_end] != data[..ov_end - offset] {
+                self.failed = true;
+                return false;
             }
-            self.buf[offset..end].copy_from_slice(data);
+        }
+        for (c_off, c_data) in &self.ooo_chunks {
+            let c_end = *c_off + c_data.len();
+            let ov_start = offset.max(*c_off);
+            let ov_end = end.min(c_end);
+            if ov_start < ov_end
+                && data[ov_start - offset..ov_end - offset]
+                    != c_data[ov_start - *c_off..ov_end - *c_off]
+            {
+                self.failed = true;
+                return false;
+            }
+        }
+
+        if offset <= contig_len {
+            if end > contig_len {
+                self.buf.extend_from_slice(&data[contig_len - offset..]);
+            }
             // Promote any out-of-order chunks that now overlap or adjoin the contiguous prefix.
             while self
                 .ooo_chunks
@@ -525,14 +542,22 @@ impl QuicCryptoReassembler {
                 self.ooo_bytes = self.ooo_bytes.saturating_sub(c_data.len());
                 let c_end = c_off + c_data.len();
                 if c_end > self.buf.len() {
-                    self.buf.resize(c_end, 0);
+                    let cur_len = self.buf.len();
+                    self.buf.extend_from_slice(&c_data[cur_len - c_off..]);
                 }
-                self.buf[c_off..c_end].copy_from_slice(&c_data);
             }
         } else {
+            if self
+                .ooo_chunks
+                .iter()
+                .any(|(c_off, c_data)| *c_off <= offset && end <= *c_off + c_data.len())
+            {
+                return true;
+            }
             if self.ooo_chunks.len() >= 32
                 || self.ooo_bytes.saturating_add(data.len()) > MAX_QUIC_CRYPTO_BYTES
             {
+                self.failed = true;
                 return false;
             }
             let pos = self
@@ -579,6 +604,15 @@ struct ParsedInitialHeader<'a> {
     dcid: &'a [u8],
     pn_offset: usize,
     packet_len: usize,
+}
+
+fn is_initial_long_header_prefix(buf: &[u8]) -> bool {
+    if buf.len() < 5 || (buf[0] & 0xc0) != 0xc0 {
+        return false;
+    }
+    let long_type = (buf[0] & 0x30) >> 4;
+    let wire_version = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    QuicVersion::from_wire(wire_version, long_type).is_some()
 }
 
 fn parse_initial_header(buf: &[u8]) -> Option<ParsedInitialHeader<'_>> {
@@ -1114,5 +1148,171 @@ mod tests {
             let res = inspect_initial(&buf);
             assert_eq!(res, QuicInspectResult::NotQuicInitial);
         }
+    }
+
+    #[test]
+    fn conflicting_overlapping_crypto_frames_are_rejected_while_identical_overlaps_succeed() {
+        let dcid = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let hello = build_tls_client_hello(Some("internal.example.com"), 0);
+        let sni_needle = b"internal.example.com";
+        let sni_offset = hello
+            .windows(sni_needle.len())
+            .position(|w| w == sni_needle)
+            .expect("SNI present in ClientHello");
+
+        let append_crypto_frame = |out: &mut Vec<u8>, offset: usize, data: &[u8]| {
+            out.push(0x06); // CRYPTO
+            write_varint(offset as u64, out);
+            write_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        };
+
+        // 1) H-02 exploit vector: two conflicting CRYPTO frames in a single Initial packet
+        //    (frame 1 = "internal.example.com", frame 2 overwrites SNI with "public00.example.com").
+        let mut conflicting_frames = Vec::new();
+        append_crypto_frame(&mut conflicting_frames, 0, &hello);
+        append_crypto_frame(&mut conflicting_frames, sni_offset, b"public00.example.com");
+        let attack_pkt = encrypt_client_initial(
+            QUIC_V1_VERSION,
+            &dcid,
+            0,
+            &conflicting_frames,
+            MIN_CLIENT_INITIAL_DATAGRAM_BYTES,
+        );
+        assert_eq!(
+            inspect_initial(&attack_pkt),
+            QuicInspectResult::NotQuicInitial,
+            "conflicting overlapping CRYPTO frames in Initial packet must be rejected"
+        );
+
+        // 2) Out-of-order conflicting CRYPTO chunks in `ooo_chunks` must also be rejected.
+        let mut ooo_conflict = QuicCryptoReassembler::new();
+        let mut f_hi1 = Vec::new();
+        append_crypto_frame(&mut f_hi1, sni_offset, &hello[sni_offset..]);
+        let pkt_hi1 = encrypt_client_initial(QUIC_V1_VERSION, &dcid, 0, &f_hi1, 1200);
+        assert_eq!(
+            ooo_conflict.push_datagram(&pkt_hi1),
+            QuicInspectResult::Incomplete
+        );
+
+        let mut f_hi2 = Vec::new();
+        append_crypto_frame(&mut f_hi2, sni_offset, b"public00.example.com");
+        let pkt_hi2 = encrypt_client_initial(QUIC_V1_VERSION, &dcid, 1, &f_hi2, 1200);
+        assert_eq!(
+            ooo_conflict.push_datagram(&pkt_hi2),
+            QuicInspectResult::NotQuicInitial,
+            "conflicting overlap against buffered out-of-order CRYPTO chunk must be rejected"
+        );
+
+        // 3) Legitimate retransmission overlap with identical bytes (both in-order and OOO) succeeds.
+        let mut identical_frames = Vec::new();
+        append_crypto_frame(&mut identical_frames, 0, &hello[..40]);
+        append_crypto_frame(&mut identical_frames, 20, &hello[20..]);
+        append_crypto_frame(&mut identical_frames, sni_offset, sni_needle);
+        let legit_overlap_pkt = encrypt_client_initial(
+            QUIC_V1_VERSION,
+            &dcid,
+            0,
+            &identical_frames,
+            MIN_CLIENT_INITIAL_DATAGRAM_BYTES,
+        );
+        assert_eq!(
+            inspect_initial(&legit_overlap_pkt),
+            QuicInspectResult::Sni("internal.example.com".to_owned())
+        );
+
+        let mut ooo_legit = QuicCryptoReassembler::new();
+        let mut ooo_f1 = Vec::new();
+        append_crypto_frame(&mut ooo_f1, 24, &hello[24..]);
+        let mut ooo_f2 = Vec::new();
+        append_crypto_frame(&mut ooo_f2, 16, &hello[16..48]);
+        let mut ooo_f0 = Vec::new();
+        append_crypto_frame(&mut ooo_f0, 0, &hello[..32]);
+        assert_eq!(
+            ooo_legit.push_datagram(&encrypt_client_initial(
+                QUIC_V1_VERSION,
+                &dcid,
+                0,
+                &ooo_f1,
+                1200
+            )),
+            QuicInspectResult::Incomplete
+        );
+        assert_eq!(
+            ooo_legit.push_datagram(&encrypt_client_initial(
+                QUIC_V1_VERSION,
+                &dcid,
+                1,
+                &ooo_f2,
+                1200
+            )),
+            QuicInspectResult::Incomplete
+        );
+        assert_eq!(
+            ooo_legit.push_datagram(&encrypt_client_initial(
+                QUIC_V1_VERSION,
+                &dcid,
+                2,
+                &ooo_f0,
+                1200
+            )),
+            QuicInspectResult::Sni("internal.example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn coalesced_second_initial_with_different_dcid_or_bad_tag_returns_not_quic_initial() {
+        let dcid_a = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
+        let dcid_b = [0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8];
+
+        // First Initial packet: DCID=A with PING only (unpadded so a second Initial fits in 1200B+).
+        let init_a_ping = encrypt_client_initial(QUIC_V1_VERSION, &dcid_a, 0, &[0x01], 64);
+
+        // Second Initial packet: DCID=B carrying a complete ClientHello for forbidden.example.com.
+        let forbidden_hello = build_tls_client_hello(Some("forbidden.example.com"), 0);
+        let mut forbidden_frame = vec![0x06];
+        write_varint(0, &mut forbidden_frame);
+        write_varint(forbidden_hello.len() as u64, &mut forbidden_frame);
+        forbidden_frame.extend_from_slice(&forbidden_hello);
+        let init_b = encrypt_client_initial(QUIC_V1_VERSION, &dcid_b, 0, &forbidden_frame, 1200);
+
+        let mut coalesced = init_a_ping.clone();
+        coalesced.extend_from_slice(&init_b);
+        assert!(coalesced.len() >= MIN_CLIENT_INITIAL_DATAGRAM_BYTES);
+
+        let mut reassembler = QuicCryptoReassembler::new();
+        assert_eq!(
+            reassembler.push_datagram(&coalesced),
+            QuicInspectResult::NotQuicInitial,
+            "H-03 regression: coalesced [Initial(DCID=A, PING), Initial(DCID=B, ...)] must return NotQuicInitial"
+        );
+
+        // Even if Initial #1 (DCID=A) already had a complete ClientHello, a smuggled second Initial
+        // with DCID=B or a corrupt AEAD tag must also fail inspection.
+        let allowed_hello = build_tls_client_hello(Some("allowed.example.com"), 0);
+        let mut allowed_frame = vec![0x06];
+        write_varint(0, &mut allowed_frame);
+        write_varint(allowed_hello.len() as u64, &mut allowed_frame);
+        allowed_frame.extend_from_slice(&allowed_hello);
+        let init_a_full = encrypt_client_initial(QUIC_V1_VERSION, &dcid_a, 0, &allowed_frame, 300);
+
+        let mut coalesced_full = init_a_full;
+        coalesced_full.extend_from_slice(&init_b);
+        assert_eq!(
+            inspect_initial(&coalesced_full),
+            QuicInspectResult::NotQuicInitial
+        );
+
+        // Same DCID=A second Initial with corrupted ciphertext must also return NotQuicInitial.
+        let mut init_a_corrupt =
+            encrypt_client_initial(QUIC_V1_VERSION, &dcid_a, 1, &allowed_frame, 1200);
+        let last = init_a_corrupt.len() - 1;
+        init_a_corrupt[last] ^= 0xff;
+        let mut coalesced_corrupt = init_a_ping;
+        coalesced_corrupt.extend_from_slice(&init_a_corrupt);
+        assert_eq!(
+            inspect_initial(&coalesced_corrupt),
+            QuicInspectResult::NotQuicInitial
+        );
     }
 }

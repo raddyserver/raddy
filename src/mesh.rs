@@ -63,6 +63,7 @@ const MAX_TRACKED_MESH_PAIRS: usize = 4096;
 const MAX_TRACKED_MESH_STATUS_SERIES: usize = 8192;
 const TOKEN_BUCKET_MIN_BURST: u64 = 4096;
 const TOKEN_BUCKET_MAX_BURST: u64 = 65_536;
+const MAX_TRANSIT_QUEUE_WAIT_SECS: f64 = 60.0;
 const PROXY_PROTOCOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const ALPHANUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -731,7 +732,7 @@ impl TransitBandwidthLimiter {
 
     /// Reserves `bytes`, returning any sleep duration required before forwarding.
     pub fn reserve_delay(&self, bytes: u64) -> Duration {
-        if self.rate_bps == 0 || bytes == 0 {
+        if self.rate_bps == 0 || bytes == 0 || self.rate_bytes_per_sec <= 0.0 {
             return Duration::ZERO;
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -739,13 +740,16 @@ impl TransitBandwidthLimiter {
         let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
         st.last_refill = now;
         st.tokens = (st.tokens + elapsed * self.rate_bytes_per_sec).min(self.burst_bytes);
-        let floor = -(self.burst_bytes * 2.0);
-        st.tokens = (st.tokens - bytes as f64).max(floor);
-        if st.tokens >= 0.0 || self.rate_bytes_per_sec <= 0.0 {
+        let max_debt = -(self.rate_bytes_per_sec * MAX_TRANSIT_QUEUE_WAIT_SECS);
+        st.tokens = (st.tokens - bytes as f64).max(max_debt);
+        if st.tokens >= 0.0 {
             Duration::ZERO
         } else {
             let deficit = -st.tokens;
-            Duration::try_from_secs_f64(deficit / self.rate_bytes_per_sec).unwrap_or(Duration::ZERO)
+            Duration::try_from_secs_f64(
+                (deficit / self.rate_bytes_per_sec).min(MAX_TRANSIT_QUEUE_WAIT_SECS),
+            )
+            .unwrap_or(Duration::from_secs(60))
         }
     }
 
@@ -812,6 +816,7 @@ struct MeteredBody<B> {
     exit: String,
     _permit: Option<Arc<H2StreamPermit>>,
     _transit_guard: Option<Arc<TransitGuard>>,
+    pending_frame: Option<Frame<Bytes>>,
     pending_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -833,6 +838,9 @@ where
                 Poll::Ready(()) => self.pending_sleep = None,
             }
         }
+        if let Some(frame) = self.pending_frame.take() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
@@ -841,7 +849,15 @@ where
                         self.metrics.record_bytes(&self.entry, &self.exit, len);
                         let delay = self.limiter.reserve_delay(len);
                         if !delay.is_zero() {
-                            self.pending_sleep = Some(Box::pin(tokio::time::sleep(delay)));
+                            let mut sleep = Box::pin(tokio::time::sleep(delay));
+                            match sleep.as_mut().poll(cx) {
+                                Poll::Pending => {
+                                    self.pending_frame = Some(frame);
+                                    self.pending_sleep = Some(sleep);
+                                    return Poll::Pending;
+                                }
+                                Poll::Ready(()) => {}
+                            }
                         }
                     }
                 }
@@ -854,11 +870,23 @@ where
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.pending_frame.is_none() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let mut hint = self.inner.size_hint();
+        if let Some(extra) = self
+            .pending_frame
+            .as_ref()
+            .and_then(Frame::data_ref)
+            .map(|d| d.len() as u64)
+        {
+            hint.set_lower(hint.lower().saturating_add(extra));
+            if let Some(upper) = hint.upper() {
+                hint.set_upper(upper.saturating_add(extra));
+            }
+        }
+        hint
     }
 }
 
@@ -1096,50 +1124,55 @@ impl MeshRouter {
 
         let guard = Arc::new(self.try_acquire_transit(&peer.node_id)?);
 
-        // Preserve request path/query while validating and populating HTTP/2 authority safely.
+        // Preserve request path/query while always normalizing outbound h2c URI to `http://`
+        // and validated authority, and stripping `Host` so HTTP/2 carries only `:authority`.
         *req.version_mut() = Version::HTTP_2;
-        if req.uri().authority().is_none() {
-            let path_and_query = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
-            let host_auth = match req.headers().get(http::header::HOST) {
-                Some(hv) => {
-                    let raw = hv.to_str().map_err(|_| {
-                        MeshForwardError::InvalidAuthority("non-ASCII Host header".to_owned())
-                    })?;
-                    if raw.is_empty() {
-                        peer.dial_authority.as_str()
-                    } else {
-                        raw
-                    }
-                }
-                None => peer.dial_authority.as_str(),
-            };
-            if host_auth.contains(['/', '?', '#', '@', '\\'])
-                || host_auth.bytes().any(|b| b <= 0x20 || b == 0x7f)
-            {
-                return Err(MeshForwardError::InvalidAuthority(format!(
-                    "disallowed characters in authority {host_auth:?}"
-                )));
-            }
-            let authority = http::uri::Authority::from_str(host_auth).map_err(|e| {
-                MeshForwardError::InvalidAuthority(format!("invalid authority {host_auth:?}: {e}"))
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map_or("/", |pq| pq.as_str())
+            .to_owned();
+        let raw_authority = if let Some(uri_auth) = req.uri().authority()
+            && !uri_auth.as_str().is_empty()
+        {
+            uri_auth.as_str().to_owned()
+        } else if let Some(hv) = req.headers().get(http::header::HOST) {
+            let raw = hv.to_str().map_err(|_| {
+                MeshForwardError::InvalidAuthority("non-ASCII Host header".to_owned())
             })?;
-            if authority.as_str().contains('@') || authority.host().is_empty() {
-                return Err(MeshForwardError::InvalidAuthority(format!(
-                    "invalid authority {host_auth:?}"
-                )));
+            if raw.is_empty() {
+                peer.dial_authority.clone()
+            } else {
+                raw.to_owned()
             }
-            let rebuilt = Uri::builder()
-                .scheme("http")
-                .authority(authority)
-                .path_and_query(path_and_query)
-                .build()
-                .map_err(|e| {
-                    MeshForwardError::InvalidAuthority(format!("failed to build URI: {e}"))
-                })?;
-            *req.uri_mut() = rebuilt;
+        } else {
+            peer.dial_authority.clone()
+        };
+        if raw_authority.contains(['/', '?', '#', '@', '\\'])
+            || raw_authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(MeshForwardError::InvalidAuthority(format!(
+                "disallowed characters in authority {raw_authority:?}"
+            )));
         }
-        // Strip marker header, untrusted mesh client-IP headers, and HTTP/1.1 hop-by-hop headers
+        let authority = http::uri::Authority::from_str(&raw_authority).map_err(|e| {
+            MeshForwardError::InvalidAuthority(format!("invalid authority {raw_authority:?}: {e}"))
+        })?;
+        if authority.as_str().contains('@') || authority.host().is_empty() {
+            return Err(MeshForwardError::InvalidAuthority(format!(
+                "invalid authority {raw_authority:?}"
+            )));
+        }
+        let rebuilt = Uri::builder()
+            .scheme("http")
+            .authority(authority)
+            .path_and_query(path_and_query.as_str())
+            .build()
+            .map_err(|e| MeshForwardError::InvalidAuthority(format!("failed to build URI: {e}")))?;
+        *req.uri_mut() = rebuilt;
+        // Strip Host, marker header, untrusted mesh client-IP headers, and HTTP/1.1 hop-by-hop headers
         // (RFC 9113 §8.2.2) before h2c forwarding.
+        req.headers_mut().remove(http::header::HOST);
         req.headers_mut().remove(&self.marker_header);
         req.headers_mut().remove(MESH_CLIENT_IP_HEADER);
         req.headers_mut().remove(MESH_CLIENT_SIG_HEADER);
@@ -1155,6 +1188,7 @@ impl MeshRouter {
             exit: peer.node_id.clone(),
             _permit: None,
             _transit_guard: Some(Arc::clone(&guard)),
+            pending_frame: None,
             pending_sleep: None,
         }
         .boxed();
@@ -1236,6 +1270,7 @@ impl MeshRouter {
             exit: peer.node_id.clone(),
             _permit: permit,
             _transit_guard: Some(guard),
+            pending_frame: None,
             pending_sleep: None,
         }
         .boxed();
@@ -1784,15 +1819,124 @@ mod tests {
             assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
         }
 
-        // MED-12: Negative token debt is bounded at -2 * burst_bytes so extreme bursts cannot stall
-        // subsequent requests for minutes.
-        let limiter = TransitBandwidthLimiter::new(800_000); // 100 KB/s, burst 25 KB -> max deficit 50 KB -> <= 0.5s
+        // M-40: Negative token debt accumulates linearly across N concurrent streams (staggering
+        // consecutive waits at exact max_transit_bps) up to the 60s ceiling.
+        let limiter = TransitBandwidthLimiter::new(800_000); // 100 KB/s, burst 25 KB
+        assert_eq!(limiter.reserve_delay(25_000), Duration::ZERO);
+        let d1 = limiter.reserve_delay(25_000);
+        let d2 = limiter.reserve_delay(25_000);
+        let d3 = limiter.reserve_delay(25_000);
+        assert!(
+            d1 >= Duration::from_millis(240) && d1 <= Duration::from_millis(260),
+            "expected ~250ms first staggered delay, got {d1:?}"
+        );
+        assert!(
+            d2 >= Duration::from_millis(490) && d2 <= Duration::from_millis(520),
+            "expected ~500ms second staggered delay, got {d2:?}"
+        );
+        assert!(
+            d3 >= Duration::from_millis(740) && d3 <= Duration::from_millis(780),
+            "expected ~750ms third staggered delay, got {d3:?}"
+        );
         for _ in 0..500 {
             let delay = limiter.reserve_delay(65_536);
             assert!(
-                delay <= Duration::from_millis(550),
-                "bounded debt delay exceeded 550ms: {delay:?}"
+                delay <= Duration::from_secs(60),
+                "linear debt delay exceeded 60s ceiling: {delay:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn metered_body_paces_single_frame_before_yielding_and_normalizes_h2_https_uri() {
+        // 1. M-40(a): Single-frame XHTTP packet-up body exceeding burst sleeps BEFORE yielding frame,
+        //    and is_end_stream() stays false while pending_frame is buffered.
+        let limiter = Arc::new(TransitBandwidthLimiter::new(800_000)); // 100 KB/s, burst 25 KB
+        let metrics = Arc::new(MeshMetrics::new());
+        let mut body = MeteredBody {
+            inner: Full::new(Bytes::from(vec![b'x'; 45_000])),
+            metrics,
+            limiter,
+            entry: "entry-1".to_owned(),
+            exit: "exit-a".to_owned(),
+            _permit: None,
+            _transit_guard: None,
+            pending_frame: None,
+            pending_sleep: None,
+        };
+        assert!(!body.is_end_stream());
+        let start = Instant::now();
+        let collected = (&mut body).collect().await.unwrap().to_bytes();
+        let elapsed = start.elapsed();
+        assert_eq!(collected.len(), 45_000);
+        assert!(body.is_end_stream());
+        assert!(
+            elapsed >= Duration::from_millis(170),
+            "single-frame 45 KB body (20 KB over 25 KB burst at 100 KB/s) must sleep ~200ms before yielding, got {elapsed:?}"
+        );
+
+        // 2. L-14: Forwarding an HTTP/2 request with `https://` URI and `Host` header normalizes
+        //    scheme to `http` and strips `Host` so outbound h2c carries only `:authority`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = h2_server::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(socket),
+                    service_fn(|req: Request<Incoming>| async move {
+                        assert_eq!(req.uri().scheme_str(), Some("http"));
+                        assert_eq!(
+                            req.uri().authority().map(|a| a.as_str()),
+                            Some("cdn.example.com")
+                        );
+                        assert!(
+                            !req.headers().contains_key(http::header::HOST),
+                            "outbound h2c request must not carry duplicate Host header"
+                        );
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                    }),
+                )
+                .await;
+        });
+
+        let mut peers = BTreeMap::new();
+        peers.insert("exit-a".to_owned(), format!("h2c://{addr}"));
+        let router = MeshRouter::new(MeshConfig {
+            enabled: true,
+            node_id: "entry-1".to_owned(),
+            shared_secret: "h2-norm-secret".to_owned(),
+            peers,
+            ..MeshConfig::default()
+        })
+        .unwrap();
+
+        let req = Request::post("https://cdn.example.com/xhttp/packet-up?seq=1")
+            .version(Version::HTTP_2)
+            .header(http::header::HOST, "cdn.example.com")
+            .body(Body::from_bytes(Bytes::from_static(b"pkt")))
+            .unwrap();
+        let resp = router
+            .forward_request(
+                "exit-a",
+                req,
+                "198.51.100.50:12345".parse().unwrap(),
+                "203.0.113.10:443".parse().unwrap(),
+                current_unix_secs(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"ok"
+        );
+        drop(router);
+        srv.await.unwrap();
     }
 }

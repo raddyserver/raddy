@@ -76,12 +76,16 @@ def start_raddy(raddy_bin: str, cfg_text: str, tmpdir: str, name: str = "Raddyfi
     cfg_path = os.path.join(tmpdir, name)
     with open(cfg_path, "w") as f:
         f.write(cfg_text)
-    proc = subprocess.Popen(
-        [raddy_bin, "--config", cfg_path, "run"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    log_path = os.path.join(tmpdir, f"{name}.log")
+    log_f = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            [raddy_bin, "--config", cfg_path, "run"],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+    finally:
+        log_f.close()
     return proc
 
 

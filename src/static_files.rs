@@ -981,20 +981,14 @@ impl StaticFiles {
         let Some(root) = &config.root else {
             return Ok(None);
         };
-        Self::with_root_and_metrics(
-            root,
-            &config.index,
-            &config.response_headers,
-            global,
-            site_metrics,
-        )
-        .map(Some)
+        let ordered = config.ordered_response_headers();
+        Self::with_root_and_metrics(root, &config.index, &ordered, global, site_metrics).map(Some)
     }
 
     pub(crate) fn with_root(
         path: &Path,
         index: &[String],
-        headers: &std::collections::BTreeMap<String, String>,
+        headers: &[(String, String)],
         global: &Config,
     ) -> Result<Arc<Self>, StaticError> {
         Self::with_root_and_metrics(path, index, headers, global, None)
@@ -1003,21 +997,22 @@ impl StaticFiles {
     pub(crate) fn with_root_and_metrics(
         path: &Path,
         index: &[String],
-        headers: &std::collections::BTreeMap<String, String>,
+        headers: &[(String, String)],
         global: &Config,
         site_metrics: Option<Arc<crate::metrics::SiteMetrics>>,
     ) -> Result<Arc<Self>, StaticError> {
         let path = path.canonicalize()?;
         let protected = ProtectedPaths::new(&path, global)?;
         let root = open_root_canonical(&path)?;
-        let response_headers = headers
-            .iter()
-            .filter_map(|(name, value)| {
-                let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-                let value = HeaderValue::from_str(value).ok()?;
-                Some((name, value))
-            })
-            .collect();
+        let mut response_headers = HeaderMap::new();
+        for (name, value) in headers {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                response_headers.insert(name, value);
+            }
+        }
         let capacity = global.static_cache_entries;
         Ok(Arc::new(Self {
             root,
@@ -1478,12 +1473,16 @@ struct ProtectedPaths {
     files: Vec<PathBuf>,
     data_dir: Option<PathBuf>,
     data_dir_abs: Option<PathBuf>,
+    effective_data_dir: Option<PathBuf>,
+    effective_data_dir_abs: Option<PathBuf>,
     local_pki_dir: Option<PathBuf>,
     local_pki_dir_abs: Option<PathBuf>,
     #[cfg(unix)]
     identities: Vec<(u64, u64)>,
     #[cfg(unix)]
     data_dir_identity: RwLock<Option<(u64, u64)>>,
+    #[cfg(unix)]
+    effective_data_dir_identity: RwLock<Option<(u64, u64)>>,
     #[cfg(unix)]
     local_pki_dir_identity: RwLock<Option<(u64, u64)>>,
 }
@@ -1557,6 +1556,28 @@ impl ProtectedPaths {
         } else {
             protected.data_dir_abs = Some(data);
         }
+        if let Ok(eff_data) =
+            canonicalize_best_effort(&crate::local_pki::resolve_effective_data_dir(config))
+        {
+            #[cfg(unix)]
+            if let Ok(metadata) = std::fs::metadata(&eff_data) {
+                use std::os::unix::fs::MetadataExt;
+                *protected
+                    .effective_data_dir_identity
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((metadata.dev(), metadata.ino()));
+            }
+            if starts_with_fs(root, &eff_data) {
+                protected.effective_data_dir = Some(PathBuf::new());
+                protected.effective_data_dir_abs = Some(eff_data);
+            } else if let Some(relative) = strip_prefix_fs(&eff_data, root) {
+                protected.effective_data_dir = Some(relative);
+                protected.effective_data_dir_abs = Some(eff_data);
+            } else {
+                protected.effective_data_dir_abs = Some(eff_data);
+            }
+        }
         if let Ok(pki_dir) =
             canonicalize_best_effort(&crate::local_pki::resolve_local_pki_dir(config))
         {
@@ -1589,6 +1610,10 @@ impl ProtectedPaths {
                 .as_ref()
                 .is_some_and(|data| starts_with_fs(path, data))
             || self
+                .effective_data_dir
+                .as_ref()
+                .is_some_and(|eff| starts_with_fs(path, eff))
+            || self
                 .local_pki_dir
                 .as_ref()
                 .is_some_and(|pki| starts_with_fs(path, pki))
@@ -1597,6 +1622,8 @@ impl ProtectedPaths {
     fn has_dir_protection(&self) -> bool {
         self.data_dir.is_some()
             || self.data_dir_abs.is_some()
+            || self.effective_data_dir.is_some()
+            || self.effective_data_dir_abs.is_some()
             || self.local_pki_dir.is_some()
             || self.local_pki_dir_abs.is_some()
     }
@@ -1631,6 +1658,12 @@ impl ProtectedPaths {
                     false
                 };
             if check_dir_slot(&self.data_dir_identity, self.data_dir_abs.as_ref()) {
+                return true;
+            }
+            if check_dir_slot(
+                &self.effective_data_dir_identity,
+                self.effective_data_dir_abs.as_ref(),
+            ) {
                 return true;
             }
             if check_dir_slot(
@@ -1800,7 +1833,11 @@ impl FileLookup {
         let mut remaining = 50_000;
         self.walk(&patterns, &mut PathBuf::new(), &mut remaining, &mut paths);
         paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let directory = path.ends_with('/');
+        let directory = path.ends_with('/')
+            || percent_encoding::percent_decode_str(path)
+                .decode_utf8()
+                .ok()
+                .is_some_and(|decoded| decoded.ends_with('/'));
         paths
             .into_iter()
             .filter_map(|(mut path, metadata)| {
@@ -1816,7 +1853,7 @@ impl FileLookup {
     }
 
     fn metadata(&self, path: &str, strict: bool) -> Option<Metadata> {
-        let relative = safe_relative_path(path)?;
+        let (relative, trailing_slash) = safe_relative_path_with_slash(path)?;
         if self.1.contains(&relative) {
             return None;
         }
@@ -1827,7 +1864,8 @@ impl FileLookup {
         if self.1.contains_metadata(&metadata) {
             return None;
         }
-        file_kind_matches(&metadata, strict, path.ends_with('/')).then_some(metadata)
+        file_kind_matches(&metadata, strict, path.ends_with('/') || trailing_slash)
+            .then_some(metadata)
     }
 
     fn walk(
@@ -3144,6 +3182,63 @@ mod tests {
             files.resolve("/certs/l4.crt").await.is_err(),
             "stream certificate must be protected even without source_files"
         );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordered_response_headers_and_trailing_slash_file_lookup_and_effective_data_dir() {
+        let base =
+            std::env::temp_dir().join(format!("raddy-static-m17-l09-h07-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("state/acme")).unwrap();
+        std::fs::write(root.join("app.js"), "console.log(1);").unwrap();
+        std::fs::write(root.join("index.html"), "SPA").unwrap();
+        std::fs::write(root.join("state/acme/account.key"), "SECRET_ACME_KEY").unwrap();
+
+        let mut cfg = config(root.clone(), 30);
+        cfg.data_dir = root.join("state");
+        cfg.data_dir_explicit = true;
+        cfg.sites[0]
+            .response_headers
+            .insert("X-Custom".to_owned(), "from-map".to_owned());
+        cfg.sites[0].response_headers_ordered = vec![
+            ("X-Custom".to_owned(), "first".to_owned()),
+            ("x-custom".to_owned(), "override".to_owned()),
+            ("X-Ordered-Only".to_owned(), "present".to_owned()),
+        ];
+
+        let files = StaticFiles::new(&cfg.sites[0], &cfg).unwrap().unwrap();
+        let custom_vals: Vec<_> = files
+            .response_headers
+            .get_all("x-custom")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(custom_vals, vec!["override"]);
+        assert_eq!(files.response_headers["x-ordered-only"], "present");
+
+        // H-07: effective data_dir inside webroot is protected from both StaticFiles and FileLookup
+        assert!(files.resolve("/state/acme/account.key").await.is_err());
+        let lookup = FileLookup::new(&root, &cfg).unwrap();
+        assert!(
+            lookup
+                .candidates("/state/acme/account.key", true)
+                .is_empty()
+        );
+
+        // L-09: `/app.js/` and `/app.js%2F` must NOT match regular file `app.js` in FileLookup
+        assert_eq!(lookup.candidates("/app.js", true).len(), 1);
+        assert!(lookup.candidates("/app.js/", true).is_empty());
+        assert!(lookup.candidates("/app.js/", false).is_empty());
+        assert!(lookup.candidates("/app.js%2F", true).is_empty());
+        assert!(lookup.candidates("/app.js%2F", false).is_empty());
+        assert!(lookup.candidates("/*.js%2F", false).is_empty());
+        // Real directory still matches trailing slash (raw and percent-encoded)
+        assert_eq!(lookup.candidates("/sub/", false).len(), 1);
+        assert_eq!(lookup.candidates("/sub%2F", false).len(), 1);
 
         std::fs::remove_dir_all(&base).unwrap();
     }

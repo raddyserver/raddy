@@ -138,17 +138,8 @@ impl BridgeProbeConfig {
         if self.timeout_secs == 0 {
             bail!("bridge_probe.timeout_secs must be at least 1");
         }
-        if self.sni.trim().is_empty() {
-            bail!("bridge_probe.sni must not be empty when bridge_probe is enabled");
-        }
-        ServerName::try_from(self.sni.trim().to_owned())
-            .map_err(|_| anyhow::anyhow!("invalid bridge_probe.sni {:?}", self.sni))?;
-        if !self.xhttp_path.starts_with('/') {
-            bail!(
-                "bridge_probe.xhttp_path {:?} must start with '/'",
-                self.xhttp_path
-            );
-        }
+        validate_bridge_probe_sni(&self.sni)?;
+        validate_bridge_probe_xhttp_path(&self.xhttp_path)?;
         if self.transfer_bytes == 0 {
             bail!("bridge_probe.transfer_bytes must be greater than 0");
         }
@@ -176,6 +167,58 @@ impl BridgeProbeConfig {
         }
         Ok(())
     }
+}
+
+fn validate_bridge_probe_sni(sni: &str) -> Result<()> {
+    if sni.trim().is_empty() {
+        bail!("bridge_probe.sni must not be empty when bridge_probe is enabled");
+    }
+    if sni.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!(
+            "invalid bridge_probe.sni {sni:?}: must not contain whitespace or control characters"
+        );
+    }
+    if sni.contains([':', '[', ']']) {
+        bail!(
+            "invalid bridge_probe.sni {sni:?}: must be a DNS hostname or IPv4 literal without ':'"
+        );
+    }
+    if sni.starts_with('.') || sni.contains("..") {
+        bail!("invalid bridge_probe.sni {sni:?}: empty DNS label");
+    }
+    let parsed = ServerName::try_from(sni)
+        .map_err(|_| anyhow::anyhow!("invalid bridge_probe.sni {sni:?}"))?;
+    if matches!(
+        parsed,
+        ServerName::IpAddress(rustls::pki_types::IpAddr::V6(_))
+    ) {
+        bail!("invalid bridge_probe.sni {sni:?}: IPv6 literals are not valid TLS SNI");
+    }
+    Ok(())
+}
+
+fn validate_bridge_probe_xhttp_path(path: &str) -> Result<()> {
+    if !path.starts_with('/') {
+        bail!("bridge_probe.xhttp_path {path:?} must start with '/'");
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("bridge_probe.xhttp_path {path:?} must not contain whitespace or control characters");
+    }
+    if path.contains(['#', '[', ']']) {
+        bail!(
+            "invalid bridge_probe.xhttp_path {path:?}: fragments and unencoded brackets are not valid in HTTP origin-form paths"
+        );
+    }
+    let pq = path
+        .parse::<http::uri::PathAndQuery>()
+        .map_err(|e| anyhow::anyhow!("invalid bridge_probe.xhttp_path {path:?}: {e}"))?;
+    http::Uri::builder()
+        .scheme("https")
+        .authority("example.com")
+        .path_and_query(pq)
+        .build()
+        .map_err(|e| anyhow::anyhow!("invalid bridge_probe.xhttp_path {path:?}: {e}"))?;
+    Ok(())
 }
 
 /// Stage at which an active RU bridge probe failed.
@@ -682,6 +725,22 @@ impl BridgeProbeRunner {
         metrics: Arc<BridgeProbeMetrics>,
     ) -> Result<Self> {
         config.validate()?;
+        for target in &targets {
+            if crate::config::parse_unix_socket_path(&target.upstream).is_some() {
+                bail!(
+                    "bridge_probe cannot be used with Unix domain socket upstreams: {}",
+                    target.upstream
+                );
+            }
+            if config.enabled {
+                if let Some(sni) = &target.sni {
+                    validate_bridge_probe_sni(sni)?;
+                }
+                if let Some(path) = &target.xhttp_path {
+                    validate_bridge_probe_xhttp_path(path)?;
+                }
+            }
+        }
         let tls_config = Arc::new(build_ferrum_aligned_tls_config(
             config.insecure_skip_verify,
         )?);
@@ -2660,5 +2719,85 @@ mod tests {
             ..Default::default()
         };
         assert!(rel_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_malformed_sni_xhttp_path_and_unix_upstreams() {
+        let valid_dns = BridgeProbeConfig {
+            enabled: true,
+            sni: "bridge.example.test".to_owned(),
+            xhttp_path: "/xhttp/probe?stream=1".to_owned(),
+            ..Default::default()
+        };
+        assert!(valid_dns.validate().is_ok());
+
+        let valid_ipv4 = BridgeProbeConfig {
+            enabled: true,
+            sni: "198.51.100.10".to_owned(),
+            xhttp_path: "/xhttp/probe".to_owned(),
+            ..Default::default()
+        };
+        assert!(valid_ipv4.validate().is_ok());
+
+        for bad_sni in [
+            "",
+            "   ",
+            " bridge.example.test",
+            "bridge.example.test ",
+            "bad host.example.test",
+            "bridge.example.test\r\n",
+            "bridge.example.test:443",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            ".example.test",
+            "a..example.test",
+        ] {
+            let cfg = BridgeProbeConfig {
+                enabled: true,
+                sni: bad_sni.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid bridge_probe.sni {bad_sni:?} to be rejected"
+            );
+        }
+
+        for bad_path in [
+            "",
+            "xhttp/probe",
+            "/xhttp/bad path",
+            "/xhttp/probe\n",
+            "/xhttp/probe\x00",
+            "/xhttp/probe#frag",
+            "/xhttp/[bad]",
+        ] {
+            let cfg = BridgeProbeConfig {
+                enabled: true,
+                sni: "bridge.example.test".to_owned(),
+                xhttp_path: bad_path.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid bridge_probe.xhttp_path {bad_path:?} to be rejected"
+            );
+        }
+
+        let unix_err = BridgeProbeRunner::new(
+            valid_dns,
+            vec![BridgeProbeTarget::new(
+                "0.0.0.0:443",
+                "unix:///tmp/back.sock",
+            )],
+        )
+        .err()
+        .expect("Unix socket target must be rejected");
+        assert!(
+            unix_err
+                .to_string()
+                .contains("bridge_probe cannot be used with Unix domain socket upstreams"),
+            "{unix_err:#}"
+        );
     }
 }

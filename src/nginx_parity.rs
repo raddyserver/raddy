@@ -374,6 +374,27 @@ impl<I> NginxHttp1Stream<I> {
             .unwrap_or(false)
     }
 
+    fn enter_passthrough(&mut self) {
+        if !self.head_buf.is_empty() {
+            self.out_buf.extend_from_slice(&self.head_buf);
+            self.head_buf.clear();
+        }
+        self.chunk_line_buf.clear();
+        if let Ok(mut q) = self.pending_heads.lock() {
+            q.clear();
+        }
+        if let Ok(mut q) = self.pending_response_headers.lock() {
+            q.clear();
+        }
+        if let Ok(mut q) = self.pending_http10.lock() {
+            q.clear();
+        }
+        if let Ok(mut q) = self.pending_server_suppress.lock() {
+            q.clear();
+        }
+        self.state = Http1WriteState::Passthrough;
+    }
+
     fn process_input(&mut self, mut input: &[u8]) {
         while !input.is_empty() {
             match self.state {
@@ -393,9 +414,7 @@ impl<I> NginxHttp1Stream<I> {
                         self.emit_rewritten_head(&raw_head);
                         input = &input[consumed_from_input.min(input.len())..];
                     } else if self.head_buf.len() > MAX_HEAD_BUFFER {
-                        self.out_buf.extend_from_slice(&self.head_buf);
-                        self.head_buf.clear();
-                        self.state = Http1WriteState::Passthrough;
+                        self.enter_passthrough();
                         return;
                     } else {
                         return;
@@ -413,31 +432,9 @@ impl<I> NginxHttp1Stream<I> {
                     };
                 }
                 Http1WriteState::ChunkSizeLine => {
-                    if let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
-                        let slice = &input[..pos + 2];
-                        self.out_buf.extend_from_slice(slice);
-                        self.chunk_line_buf.extend_from_slice(&input[..pos]);
-                        input = &input[pos + 2..];
-                        let size_str = std::str::from_utf8(&self.chunk_line_buf)
-                            .ok()
-                            .and_then(|s| s.split(';').next())
-                            .map(str::trim);
-                        let chunk_len = size_str.and_then(|s| usize::from_str_radix(s, 16).ok());
-                        self.chunk_line_buf.clear();
-                        match chunk_len {
-                            Some(0) => {
-                                self.state = Http1WriteState::ChunkTrailers { crlf_progress: 0 };
-                            }
-                            Some(n) => {
-                                self.state = Http1WriteState::ChunkData(n);
-                            }
-                            None => {
-                                self.state = Http1WriteState::Passthrough;
-                            }
-                        }
-                    } else {
-                        // Guard against split `\r` / `\n` across writes
-                        if self.chunk_line_buf.last() == Some(&b'\r') && input[0] == b'\n' {
+                    // Stitch split `\r` + `\n` across writes BEFORE scanning `input` for `\r\n`!
+                    if self.chunk_line_buf.last() == Some(&b'\r') {
+                        if input[0] == b'\n' {
                             self.out_buf.extend_from_slice(&input[..1]);
                             self.chunk_line_buf.pop();
                             input = &input[1..];
@@ -457,18 +454,45 @@ impl<I> NginxHttp1Stream<I> {
                                     self.state = Http1WriteState::ChunkData(n);
                                 }
                                 None => {
-                                    self.state = Http1WriteState::Passthrough;
+                                    self.enter_passthrough();
                                 }
                             }
+                            continue;
                         } else {
-                            self.out_buf.extend_from_slice(input);
-                            if self.chunk_line_buf.len() + input.len() > 256 {
-                                self.state = Http1WriteState::Passthrough;
-                            } else {
-                                self.chunk_line_buf.extend_from_slice(input);
-                            }
-                            return;
+                            self.enter_passthrough();
+                            continue;
                         }
+                    }
+                    if let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
+                        let slice = &input[..pos + 2];
+                        self.out_buf.extend_from_slice(slice);
+                        self.chunk_line_buf.extend_from_slice(&input[..pos]);
+                        input = &input[pos + 2..];
+                        let size_str = std::str::from_utf8(&self.chunk_line_buf)
+                            .ok()
+                            .and_then(|s| s.split(';').next())
+                            .map(str::trim);
+                        let chunk_len = size_str.and_then(|s| usize::from_str_radix(s, 16).ok());
+                        self.chunk_line_buf.clear();
+                        match chunk_len {
+                            Some(0) => {
+                                self.state = Http1WriteState::ChunkTrailers { crlf_progress: 0 };
+                            }
+                            Some(n) => {
+                                self.state = Http1WriteState::ChunkData(n);
+                            }
+                            None => {
+                                self.enter_passthrough();
+                            }
+                        }
+                    } else {
+                        self.out_buf.extend_from_slice(input);
+                        if self.chunk_line_buf.len() + input.len() > 256 {
+                            self.enter_passthrough();
+                        } else {
+                            self.chunk_line_buf.extend_from_slice(input);
+                        }
+                        return;
                     }
                 }
                 Http1WriteState::ChunkData(mut remaining) => {
@@ -537,14 +561,14 @@ impl<I> NginxHttp1Stream<I> {
         self.saw_response = true;
         let Some(first_line_end) = raw_head.windows(2).position(|w| w == b"\r\n") else {
             self.out_buf.extend_from_slice(raw_head);
-            self.state = Http1WriteState::Passthrough;
+            self.enter_passthrough();
             return;
         };
         let status_line = &raw_head[..first_line_end];
         let status_code = parse_status_code(status_line);
         let Some(status_code) = status_code else {
             self.out_buf.extend_from_slice(raw_head);
-            self.state = Http1WriteState::Passthrough;
+            self.enter_passthrough();
             return;
         };
 
@@ -559,12 +583,8 @@ impl<I> NginxHttp1Stream<I> {
         self.first_line_checked = false;
         self.first_line_too_long = false;
         if status_code == 101 {
-            let _ = self.take_is_head();
-            let _ = self.take_response_headers();
-            let _ = self.take_is_http10();
-            let _ = self.take_suppress_server();
             self.out_buf.extend_from_slice(raw_head);
-            self.state = Http1WriteState::Passthrough;
+            self.enter_passthrough();
             return;
         }
 
@@ -867,7 +887,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for NginxHttp1Stream<I> {
                     return Pin::new(&mut self.inner).poll_write(cx, buf);
                 }
                 Http1WriteState::CloseBody => {
-                    self.state = Http1WriteState::Passthrough;
+                    self.enter_passthrough();
                     return Pin::new(&mut self.inner).poll_write(cx, buf);
                 }
                 Http1WriteState::FixedBody(remaining) if !buf.is_empty() => {
@@ -916,6 +936,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for NginxHttp1Stream<I> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.head_buf.is_empty() {
+            self.enter_passthrough();
+        }
         match self.poll_flush_out(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
             other => other,
@@ -940,7 +963,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for NginxHttp1Stream<I> {
                     return Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
                 }
                 Http1WriteState::CloseBody => {
-                    self.state = Http1WriteState::Passthrough;
+                    self.enter_passthrough();
                     return Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
                 }
                 Http1WriteState::FixedBody(remaining) => {
@@ -1151,6 +1174,7 @@ pub(crate) struct NginxH2PrefaceStream<I> {
     scan_buf: BytesMut,
     out_buf: BytesMut,
     deferred_wu_buf: BytesMut,
+    needs_inner_flush: bool,
     out_tracker: OutboundFrameTracker,
     in_preface_pos: usize,
     in_invalid: bool,
@@ -1184,6 +1208,7 @@ impl<I> NginxH2PrefaceStream<I> {
             scan_buf: BytesMut::with_capacity(64),
             out_buf: BytesMut::with_capacity(64),
             deferred_wu_buf: BytesMut::new(),
+            needs_inner_flush: false,
             out_tracker: OutboundFrameTracker::default(),
             in_preface_pos: 0,
             in_invalid: false,
@@ -1284,14 +1309,13 @@ impl<I> NginxH2PrefaceStream<I> {
             let take = (data.len() - idx).min(self.in_payload_rem);
             self.in_payload_rem -= take;
             idx += take;
-            let frame_finishes_stream = self.in_payload_rem == 0
-                && ((self.in_frame_type == H2_FRAME_DATA
-                    || self.in_frame_type == H2_FRAME_HEADERS)
-                    && (self.in_frame_flags & H2_FLAG_END_STREAM) != 0);
+            let frame_has_end_stream = (self.in_frame_type == H2_FRAME_DATA
+                || self.in_frame_type == H2_FRAME_HEADERS)
+                && (self.in_frame_flags & H2_FLAG_END_STREAM) != 0;
             if self.in_frame_type == H2_FRAME_DATA
                 && self.in_stream_id != 0
                 && take > 0
-                && !frame_finishes_stream
+                && !frame_has_end_stream
             {
                 let sid = self.in_stream_id;
                 if self.stream_wu_granted.contains_key(&sid)
@@ -1309,8 +1333,8 @@ impl<I> NginxH2PrefaceStream<I> {
                     }
                 }
             }
-            if frame_finishes_stream
-                || (self.in_payload_rem == 0 && self.in_frame_type == H2_FRAME_RST_STREAM)
+            if self.in_payload_rem == 0
+                && (frame_has_end_stream || self.in_frame_type == H2_FRAME_RST_STREAM)
             {
                 self.stream_wu_granted.remove(&self.in_stream_id);
             }
@@ -1489,6 +1513,7 @@ impl<I> NginxH2PrefaceStream<I> {
                         )));
                     }
                     Poll::Ready(Ok(n)) => {
+                        self.needs_inner_flush = true;
                         self.out_tracker
                             .track(&self.out_buf[..n], &mut self.stream_wu_granted);
                         self.out_buf.advance(n);
@@ -1507,6 +1532,15 @@ impl<I> NginxH2PrefaceStream<I> {
             }
             break;
         }
+        if self.needs_inner_flush {
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.needs_inner_flush = false;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -1518,7 +1552,9 @@ impl<I: AsyncRead + AsyncWrite + Unpin> AsyncRead for NginxH2PrefaceStream<I> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.promote_deferred_window_updates();
-        if self.state == H2PrefaceState::Passthrough && !self.out_buf.is_empty() {
+        if self.state == H2PrefaceState::Passthrough
+            && (!self.out_buf.is_empty() || self.needs_inner_flush)
+        {
             match self.poll_flush_out(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1531,7 +1567,9 @@ impl<I: AsyncRead + AsyncWrite + Unpin> AsyncRead for NginxH2PrefaceStream<I> {
             let newly_read = &buf.filled()[before..];
             if !newly_read.is_empty() {
                 self.process_inbound_for_window_updates(newly_read);
-                if self.state == H2PrefaceState::Passthrough && !self.out_buf.is_empty() {
+                if self.state == H2PrefaceState::Passthrough
+                    && (!self.out_buf.is_empty() || self.needs_inner_flush)
+                {
                     let _ = self.poll_flush_out(cx);
                 }
             }
@@ -1547,7 +1585,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for NginxH2PrefaceStream<I> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.promote_deferred_window_updates();
-        if !self.out_buf.is_empty() {
+        if !self.out_buf.is_empty() || self.needs_inner_flush {
             match self.poll_flush_out(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1563,7 +1601,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for NginxH2PrefaceStream<I> {
                 this.out_tracker
                     .track(&buf[..*n], &mut this.stream_wu_granted);
                 this.promote_deferred_window_updates();
-                if !this.out_buf.is_empty() {
+                if !this.out_buf.is_empty() || this.needs_inner_flush {
                     let _ = this.poll_flush_out(cx);
                 }
             }
@@ -1596,7 +1634,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for NginxH2PrefaceStream<I> {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         self.promote_deferred_window_updates();
-        if !self.out_buf.is_empty() {
+        if !self.out_buf.is_empty() || self.needs_inner_flush {
             match self.poll_flush_out(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1612,7 +1650,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for NginxH2PrefaceStream<I> {
                 this.out_tracker
                     .track_vectored(bufs, *n, &mut this.stream_wu_granted);
                 this.promote_deferred_window_updates();
-                if !this.out_buf.is_empty() {
+                if !this.out_buf.is_empty() || this.needs_inner_flush {
                     let _ = this.poll_flush_out(cx);
                 }
             }
@@ -1632,6 +1670,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for NginxH2PrefaceStream<I> {
     fn is_write_vectored(&self) -> bool {
         self.state == H2PrefaceState::Passthrough
             && self.out_buf.is_empty()
+            && !self.needs_inner_flush
             && self.inner.is_write_vectored()
     }
 }
@@ -2321,5 +2360,165 @@ mod tests {
             wrapper.first_line_too_long(),
             "keep-alive request #2 > max_request_line_size must set first_line_too_long"
         );
+    }
+
+    #[tokio::test]
+    async fn h2_partial_end_stream_data_skips_window_update_and_flushes_inner_on_read() {
+        struct FlushTrackingStream {
+            read_data: Vec<u8>,
+            read_pos: usize,
+            staged: Vec<u8>,
+            flushed: Vec<u8>,
+            flush_calls: usize,
+        }
+
+        impl AsyncRead for FlushTrackingStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.read_pos < self.read_data.len() {
+                    // Yield at most 12 bytes per read to force partial DATA frame reads!
+                    let take = (self.read_data.len() - self.read_pos)
+                        .min(buf.remaining())
+                        .min(12);
+                    buf.put_slice(&self.read_data[self.read_pos..self.read_pos + take]);
+                    self.read_pos += take;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for FlushTrackingStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.staged.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flush_calls += 1;
+                let bytes = std::mem::take(&mut self.staged);
+                self.flushed.extend_from_slice(&bytes);
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        // Stream 1: partial reads of DATA with END_STREAM (0x01) -> MUST NOT emit stream WINDOW_UPDATE.
+        // Stream 3: partial reads of DATA without END_STREAM (0x00) -> MUST emit stream WINDOW_UPDATE
+        //           and immediately call inner.poll_flush() during poll_read!
+        let mut client_in = Vec::new();
+        client_in.extend_from_slice(H2_CLIENT_PREFACE);
+        client_in.extend_from_slice(&[0, 0, 0, H2_FRAME_HEADERS, 0x04, 0, 0, 0, 1]);
+        client_in.extend_from_slice(&[0, 0, 16, H2_FRAME_DATA, H2_FLAG_END_STREAM, 0, 0, 0, 1]);
+        client_in.extend_from_slice(b"0123456789abcdef");
+        client_in.extend_from_slice(&[0, 0, 0, H2_FRAME_HEADERS, 0x04, 0, 0, 0, 3]);
+        client_in.extend_from_slice(&[0, 0, 16, H2_FRAME_DATA, 0x00, 0, 0, 0, 3]);
+        client_in.extend_from_slice(b"fedcba9876543210");
+
+        let inner = FlushTrackingStream {
+            read_data: client_in,
+            read_pos: 0,
+            staged: Vec::new(),
+            flushed: Vec::new(),
+            flush_calls: 0,
+        };
+        let mut wrapper =
+            NginxH2PrefaceStream::with_stream_window(inner, 2_147_483_647, 4 * 1024 * 1024);
+
+        let mut srv_preface = Vec::new();
+        srv_preface.extend_from_slice(&[0, 0, 6, H2_FRAME_SETTINGS, 0, 0, 0, 0, 0]);
+        srv_preface.extend_from_slice(&4u16.to_be_bytes());
+        srv_preface.extend_from_slice(&(4 * 1024 * 1024u32).to_be_bytes());
+        srv_preface.extend_from_slice(&[0, 0, 4, H2_FRAME_WINDOW_UPDATE, 0, 0, 0, 0, 0]);
+        srv_preface.extend_from_slice(&2_147_418_112u32.to_be_bytes());
+        wrapper.write_all(&srv_preface).await.unwrap();
+        wrapper.flush().await.unwrap();
+        wrapper.inner.flushed.clear();
+        let baseline_flushes = wrapper.inner.flush_calls;
+
+        use tokio::io::AsyncReadExt;
+        let mut sink = Vec::new();
+        wrapper.read_to_end(&mut sink).await.unwrap();
+
+        assert!(
+            wrapper.inner.staged.is_empty(),
+            "poll_read WINDOW_UPDATE must flush inner stream immediately"
+        );
+        assert!(wrapper.inner.flush_calls > baseline_flushes);
+        let frames = parse_h2_frames(&wrapper.inner.flushed);
+        assert_eq!(
+            frames.len(),
+            1,
+            "only stream 3 (without END_STREAM) may emit WINDOW_UPDATE, got {frames:?}"
+        );
+        assert_eq!(frames[0].0, H2_FRAME_WINDOW_UPDATE);
+        assert_eq!(frames[0].2, 3);
+    }
+
+    #[tokio::test]
+    async fn http1_chunked_split_crlf_preserves_keep_alive_rewriting_and_passthrough_drains_pending()
+     {
+        // L-12: Write 1 ends right after `5\r` and Write 2 begins with `\nhello\r\n0\r\n\r\n`.
+        // Must stitch `5\r` + `\n` before scanning Write 2 for `\r\n`, keeping state in ResponseHead
+        // so response #2 on the keep-alive connection still receives nginx header ordering!
+        let heads = Arc::new(Mutex::new(VecDeque::from([false, false])));
+        let mut wrapper = NginxHttp1Stream::new(Vec::<u8>::new(), "nginx".to_owned(), heads);
+
+        wrapper
+            .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r")
+            .await
+            .unwrap();
+        wrapper.write_all(b"\nhello\r\n0\r\n\r\n").await.unwrap();
+        assert_eq!(
+            wrapper.state,
+            Http1WriteState::ResponseHead,
+            "split \\r + \\n chunk size line must not fall back to Passthrough"
+        );
+
+        // Keep-alive response #2 must still have its headers rewritten to nginx order/Title-Case!
+        wrapper
+            .write_all(b"HTTP/1.1 200 OK\r\nx-after-chunk: yes\r\ncontent-length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        wrapper.flush().await.unwrap();
+        let out = String::from_utf8(wrapper.into_inner()).unwrap();
+        assert!(out.contains("5\r\nhello\r\n0\r\n\r\n"), "{out}");
+        assert!(out.contains("X-After-Chunk: yes\r\n"), "{out}");
+        assert_eq!(out.matches("Server: nginx\r\n").count(), 2, "{out}");
+
+        // Switching to Passthrough (e.g. 101 Switching Protocols or partial head on shutdown)
+        // drains pending_* queues and flushes head_buf without stranding bytes.
+        let p_heads = Arc::new(Mutex::new(VecDeque::from([false, true])));
+        let p_hdrs = Arc::new(Mutex::new(VecDeque::from([vec![(
+            "X-Test".to_owned(),
+            "1".to_owned(),
+        )]])));
+        let mut ws_wrapper = NginxHttp1Stream::with_queues(
+            Vec::<u8>::new(),
+            "nginx".to_owned(),
+            Arc::clone(&p_heads),
+            Arc::clone(&p_hdrs),
+            Default::default(),
+            Default::default(),
+            None,
+        );
+        ws_wrapper
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nraw-ws")
+            .await
+            .unwrap();
+        ws_wrapper.shutdown().await.unwrap();
+        assert!(p_heads.lock().unwrap().is_empty());
+        assert!(p_hdrs.lock().unwrap().is_empty());
+        let ws_out = String::from_utf8(ws_wrapper.into_inner()).unwrap();
+        assert!(ws_out.ends_with("raw-ws"));
     }
 }

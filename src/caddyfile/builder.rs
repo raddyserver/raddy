@@ -171,7 +171,8 @@ impl Builder {
             "http_addr" | "https_addr" => {
                 no_children(directive)?;
                 one_arg(directive)?;
-                let address = parse_listen(args[0], &directive.args[0])?;
+                let (explicit_ip, address) =
+                    parse_listen(args[0], self.default_bind, &directive.args[0])?;
                 let https = directive.name.text == "https_addr";
                 self.set_port(address.port(), https, &directive.args[0])?;
                 if https {
@@ -185,12 +186,14 @@ impl Builder {
                     &mut self.config.http_addr
                 };
                 target.set_ip(address.ip());
-                let bind = if https {
-                    &mut self.global_https_bind
-                } else {
-                    &mut self.global_http_bind
-                };
-                *bind = Some(address.ip());
+                if explicit_ip {
+                    let bind = if https {
+                        &mut self.global_https_bind
+                    } else {
+                        &mut self.global_http_bind
+                    };
+                    *bind = Some(address.ip());
+                }
             }
             "tls_cipher_preference" => {
                 no_children(directive)?;
@@ -461,7 +464,7 @@ impl Builder {
                     self.config.metrics_addr = Some(parsed);
                     self.config.metrics_addr_off = false;
                 } else {
-                    let addr = parse_listen(args[0], &directive.args[0])?;
+                    let (_, addr) = parse_listen(args[0], self.default_bind, &directive.args[0])?;
                     if addr.port() == 0 {
                         return Err(at(
                             &directive.args[0],
@@ -2779,8 +2782,16 @@ impl Builder {
                 "tls_alpn requires tls <cert_file> <key_file>, tls internal, or tls acme on a layer4 listener",
             ));
         }
-        let mut udp_fallback_stream: Option<StreamConfig> = None;
-        if stream.mode == StreamMode::QuicPassthrough {
+        let mut fallback_stream: Option<StreamConfig> = None;
+        if matches!(
+            stream.mode,
+            StreamMode::TlsPassthrough | StreamMode::QuicPassthrough
+        ) {
+            let fallback_mode = if stream.mode == StreamMode::QuicPassthrough {
+                StreamMode::Udp
+            } else {
+                StreamMode::Tcp
+            };
             let old_routes = std::mem::take(&mut stream.routes);
             let old_tokens = std::mem::take(&mut route_tokens);
             let mut fallback_routes = Vec::new();
@@ -2794,9 +2805,9 @@ impl Builder {
             }
             if !fallback_routes.is_empty() {
                 let mut fb = stream.clone();
-                fb.mode = StreamMode::Udp;
+                fb.mode = fallback_mode;
                 fb.routes = fallback_routes;
-                udp_fallback_stream = Some(fb);
+                fallback_stream = Some(fb);
             }
         }
         if matches!(
@@ -2829,7 +2840,7 @@ impl Builder {
             }
         }
         let mut streams_to_add = vec![stream];
-        if let Some(fb) = udp_fallback_stream {
+        if let Some(fb) = fallback_stream {
             streams_to_add.push(fb);
         }
         for candidate in streams_to_add {
@@ -5639,7 +5650,9 @@ fn needs_http_routes(directive: &Directive) -> bool {
             "reverse_proxy" | "file_server" | "header" | "respond" | "s3_decoy"
         ) && directive.args.first().is_some_and(|token| {
             !token.quoted
-                && (token.text.starts_with('@') || name != "respond" && token.text.starts_with('/'))
+                && (token.text.starts_with('@')
+                    || name != "respond" && token.text.starts_with('/')
+                    || matches!(name, "header" | "s3_decoy") && token.text == "*")
         })
         || name == "access_log"
             && (directive.args.len() > 1
@@ -5650,9 +5663,9 @@ fn needs_http_routes(directive: &Directive) -> bool {
 
 fn route_root(directive: &Directive, root: &mut PathBuf, used: &mut bool) -> Result<()> {
     no_children(directive)?;
-    let args = strings(&directive.args);
-    let path = match args.as_slice() {
-        [path] | ["*", path] => *path,
+    let path_tok = match directive.args.as_slice() {
+        [tok] => tok,
+        [star, tok] if star.text == "*" => tok,
         _ => {
             return Err(at(
                 &directive.name,
@@ -5660,10 +5673,11 @@ fn route_root(directive: &Directive, root: &mut PathBuf, used: &mut bool) -> Res
             ));
         }
     };
-    if *used && root.as_os_str() != std::ffi::OsStr::new(path) {
+    let resolved = resolve_root_path(path_tok);
+    if *used && *root != resolved {
         return Err(at(&directive.name, "conflicting root paths in one block"));
     }
-    *root = PathBuf::from(path);
+    *root = resolved;
     *used = true;
     Ok(())
 }
@@ -5760,15 +5774,29 @@ fn add_matcher(
             .methods
             .extend(args.map(|method| method.to_ascii_uppercase())),
         "header" if tokens.len() == 1 && tokens[0].text.starts_with('!') => {
+            let field = tokens[0].text[1..].to_ascii_lowercase();
+            if matcher.headers.get(&field).is_some_and(|v| !v.is_empty()) {
+                return Err(at(
+                    name,
+                    "cannot combine negated '!header' and positive 'header' matchers for the same field",
+                ));
+            }
+            matcher.headers.insert(field, Vec::new());
+        }
+        "header" if tokens.len() == 2 && !tokens[0].text.starts_with('!') => {
+            let field = tokens[0].text.to_ascii_lowercase();
+            if matcher.headers.get(&field).is_some_and(Vec::is_empty) {
+                return Err(at(
+                    name,
+                    "cannot combine negated '!header' and positive 'header' matchers for the same field",
+                ));
+            }
             matcher
                 .headers
-                .insert(tokens[0].text[1..].to_ascii_lowercase(), Vec::new());
+                .entry(field)
+                .or_default()
+                .push(tokens[1].text.clone());
         }
-        "header" if tokens.len() == 2 && !tokens[0].text.starts_with('!') => matcher
-            .headers
-            .entry(tokens[0].text.to_ascii_lowercase())
-            .or_default()
-            .push(tokens[1].text.clone()),
         "expression" => {
             let [expression] = tokens else {
                 return Err(at(
@@ -5906,15 +5934,12 @@ fn route_headers(directive: &Directive, args: &[Token]) -> Result<HttpAction> {
                             }
                         }
                         "header" => {
-                            let mut parsed = RequestMatcher::default();
+                            let mut parsed = RequestMatcher {
+                                headers: std::mem::take(&mut response.headers),
+                                ..RequestMatcher::default()
+                            };
                             add_matcher(&mut parsed, "", &rule.name, &rule.args)?;
-                            for (name, values) in parsed.headers {
-                                if values.is_empty() {
-                                    response.headers.insert(name, values);
-                                } else {
-                                    response.headers.entry(name).or_default().extend(values);
-                                }
-                            }
+                            response.headers = parsed.headers;
                         }
                         _ => {
                             return Err(at(
@@ -6293,7 +6318,7 @@ fn parse_layer4_listen_range(
     Ok((is_udp, explicit_ip, ip, start, end))
 }
 
-fn parse_listen(value: &str, token: &Token) -> Result<SocketAddr> {
+fn parse_listen(value: &str, default_bind: IpAddr, token: &Token) -> Result<(bool, SocketAddr)> {
     let address = value.strip_prefix("tcp/").unwrap_or(value);
     if address.contains('/') {
         return Err(at(
@@ -6301,18 +6326,23 @@ fn parse_listen(value: &str, token: &Token) -> Result<SocketAddr> {
             format!("unsupported listener network in {value:?}"),
         ));
     }
-    let address = if let Some(port) = address.strip_prefix(':') {
-        format!("0.0.0.0:{port}")
+    let (explicit_ip, address) = if let Some(port) = address.strip_prefix(':') {
+        let formatted = match default_bind {
+            IpAddr::V4(v4) => format!("{v4}:{port}"),
+            IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+        };
+        (false, formatted)
     } else {
-        address.to_owned()
+        (true, address.to_owned())
     };
-    address.parse().map_err(|_| {
+    let parsed = address.parse().map_err(|_| {
         anyhow!(
             "{}:{}: invalid TCP listener {value:?}",
             token.line,
             token.column
         )
-    })
+    })?;
+    Ok((explicit_ip, parsed))
 }
 
 fn parse_ip(value: &str, token: &Token) -> Result<IpAddr> {
@@ -6523,7 +6553,19 @@ pub(super) fn build(tokens: &[Token]) -> Result<Config> {
                 ));
             }
             for option in &directive.children {
-                builder.global(option)?;
+                if option.name.text == "default_bind" {
+                    builder.global(option)?;
+                }
+            }
+            for option in &directive.children {
+                if !matches!(option.name.text.as_str(), "default_bind" | "layer4") {
+                    builder.global(option)?;
+                }
+            }
+            for option in &directive.children {
+                if option.name.text == "layer4" {
+                    builder.global(option)?;
+                }
             }
         } else if directive.name.text.starts_with("tls://")
             || directive.name.text.starts_with("tcp://")

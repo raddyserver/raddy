@@ -242,16 +242,16 @@ unix/{sock_plain}|0600 {{
             # 4. SIGUSR2 zero-downtime binary upgrade inheriting active Unix site listener FD
             os.kill(proc.pid, signal.SIGUSR2)
             wait_for(lambda: proc.poll() is not None, timeout=15.0, desc="parent exit after SIGUSR2 drain")
-            assert sock_plain.exists(), "upgraded child must keep Unix site socket alive"
-            assert sock_plain.lstat().st_ino == plain_ino_v1, "SIGUSR2 upgrade must inherit exact Unix socket inode"
-            assert b"plain-unix-v2-reloaded" in unix_http_get(sock_plain, "unix.app.test")
-
-            # Discover replacement child PID from log (stripping ANSI codes) and shut it down cleanly
+            # Discover replacement child PID from log immediately (before any assertions) so finally: always cleans it up
             log_text = re.sub(r"\x1b\[[0-9;]*m", "", log_path.read_text(errors="replace"))
             m = re.search(r"spawned replacement process for SIGUSR2 upgrade\s+pid=(\d+)", log_text)
             if m:
                 child_pid = int(m.group(1))
             assert child_pid is not None, f"could not find replacement child pid in log:\n{log_text}"
+            assert sock_plain.exists(), "upgraded child must keep Unix site socket alive"
+            assert sock_plain.lstat().st_ino == plain_ino_v1, "SIGUSR2 upgrade must inherit exact Unix socket inode"
+            assert b"plain-unix-v2-reloaded" in unix_http_get(sock_plain, "unix.app.test")
+
             os.kill(child_pid, signal.SIGTERM)
             wait_for(lambda: not _pid_alive(child_pid) and not sock_plain.exists(), desc="child shutdown & socket unlink")
             child_pid = None

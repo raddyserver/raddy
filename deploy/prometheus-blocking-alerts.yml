@@ -58,7 +58,7 @@ groups:
 
       - alert: RaddyClientReportedEntryMultiAsnFailure
         expr: |
-          count by (entry) (increase(raddy_client_reports_total{outcome!="ok"}[5m]) >= 3) >= 3
+          count by (entry) (sum by (entry, asn) (increase(raddy_client_reports_total{outcome!="ok"}[5m])) >= 3) >= 3
           or
           raddy_client_entry_failing_asns >= 3
         for: 1m

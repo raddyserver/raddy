@@ -459,6 +459,7 @@ impl SchedulerState {
     }
 }
 
+#[derive(Debug)]
 enum PacedGrantPoll {
     Granted(usize),
     Wait(Duration),
@@ -970,7 +971,7 @@ impl DrrScheduler {
                     }
                 }
             }
-            if earliest_wait.is_some() || !rotated_for_deficit {
+            if !rotated_for_deficit {
                 break;
             }
         }
@@ -1063,6 +1064,7 @@ impl DrrScheduler {
                 };
 
             let mut earliest_wait: Option<Duration> = None;
+            let mut caller_wait: Option<Duration> = None;
             let mut result = None;
 
             'pass_loop: for _pass in 0..2 {
@@ -1265,7 +1267,20 @@ impl DrrScheduler {
                                     {
                                         to_wake.push(w);
                                     }
-                                    result = Some(PacedGrantPoll::Pending);
+                                    if let Some(wait) = caller_wait {
+                                        if let Some(u) = st.users.get_mut(user) {
+                                            u.paced_demands.retain(|d| d.stream_id != stream_id);
+                                        }
+                                        st.sync_paced_ring(user, threshold);
+                                        st.maybe_gc_user(user, now);
+                                        if !st.in_throttle_episode {
+                                            st.in_throttle_episode = true;
+                                            self.throttled_events.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        result = Some(PacedGrantPoll::Wait(wait));
+                                    } else {
+                                        result = Some(PacedGrantPoll::Pending);
+                                    }
                                     break 'pass_loop;
                                 }
                             }
@@ -1274,6 +1289,12 @@ impl DrrScheduler {
                                     Some(cur) => cur.min(wait),
                                     None => wait,
                                 });
+                                if candidate_key == *user {
+                                    caller_wait = Some(match caller_wait {
+                                        Some(cur) => cur.min(wait),
+                                        None => wait,
+                                    });
+                                }
                                 match tier {
                                     DrrTier::Interactive => {
                                         st.paced_interactive_ring.push_back(candidate_key);
@@ -1293,13 +1314,13 @@ impl DrrScheduler {
                         }
                     }
                 }
-                if result.is_some() || earliest_wait.is_some() || !rotated_for_deficit {
+                if result.is_some() || !rotated_for_deficit {
                     break;
                 }
             }
 
             result.unwrap_or_else(|| {
-                if let Some(wait) = earliest_wait {
+                if let Some(wait) = caller_wait.or(earliest_wait) {
                     if let Some(u) = st.users.get_mut(user) {
                         u.paced_demands.retain(|d| d.stream_id != stream_id);
                     }
@@ -2168,6 +2189,59 @@ mod tests {
         assert!(
             matches!(g3, PacedGrantPoll::Granted(10_000)),
             "Stream 3 must be granted without lost-waker deadlock"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_user_rate_limited_neighbor_does_not_abort_second_pass_deficit_rotation() {
+        // L-13 regression: User A is blocked on its per-user token bucket (sets earliest_wait),
+        // while User B has remaining deficit < next_chunk_len <= quantum (needs Pass 1 rotation)
+        // and still has full per-user & node quota available. User B must receive Granted
+        // immediately in Pass 1 rather than sleeping on User A's per-user wait!
+        let sched = Arc::new(DrrScheduler::new(DrrConfig {
+            enabled: true,
+            quantum_bytes: 4_096,
+            interactive_threshold_bytes: 128,
+            per_user_rate_bps: 80_000, // 10,000 B/s -> capacity_bytes = 2,500 B
+            node_rate_bps: 0,
+            max_queued_bytes_per_user: 64 * 1024,
+        }));
+        let user_a = ip_user(10);
+        let user_b = ip_user(11);
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(noop_waker);
+
+        // Drain User A's 2,500-byte per-user burst completely and keep User A registered in the ring.
+        assert!(matches!(
+            sched.poll_paced_grant(&user_a, 1, 2_500, 10_000, &mut cx),
+            PacedGrantPoll::Granted(2_500)
+        ));
+        {
+            let mut st = sched.state.lock().unwrap();
+            let ua = st.users.get_mut(&user_a).unwrap();
+            ua.paced_demands.push_back(PacedDemand {
+                stream_id: 1,
+                next_chunk_len: 2_000,
+                pending_hint: 8_000,
+                waker: Some(noop_waker.clone()),
+            });
+            st.sync_paced_ring(&user_a, sched.config.interactive_threshold_bytes);
+
+            // Put User B in mid-turn state where remaining deficit (500) < next_chunk_len (1_500) <= quantum (4_096),
+            // so Pass 0 rotates User B (`rotated_for_deficit = true`) and Pass 1 must add +quantum and grant!
+            let now = Instant::now();
+            let ub = st
+                .users
+                .entry(user_b.clone())
+                .or_insert_with(|| UserQueueState::new(80_000, 4_096, now));
+            ub.paced_turn_active = true;
+            ub.paced_deficit = 500;
+        }
+
+        let grant_b = sched.poll_paced_grant(&user_b, 2, 1_500, 6_000, &mut cx);
+        assert!(
+            matches!(grant_b, PacedGrantPoll::Granted(1_500)),
+            "ready User B must be granted in Pass 1 despite User A being per-user rate-limited, got {grant_b:?}"
         );
     }
 }

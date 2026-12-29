@@ -317,6 +317,32 @@ impl SiteCertificates {
         }
     }
 
+    fn selected_cert_for_host(&self, normalized_host: &str) -> Option<Arc<CertifiedKey>> {
+        if normalized_host == "*" {
+            return Some(self.fallback.clone());
+        }
+        if let Some(suffix) = normalized_host.strip_prefix("*.") {
+            if !suffix.is_empty()
+                && let Some(cert) = self.by_wildcard_san.get(suffix)
+            {
+                return Some(cert.clone());
+            }
+            return self
+                .by_host
+                .get(normalized_host)
+                .cloned()
+                .or_else(|| Some(self.fallback.clone()));
+        }
+        if let Ok(ip) = normalized_host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            && let Some(cert) = self.by_exact_san.get(&ip.to_string())
+        {
+            return Some(cert.clone());
+        }
+        self.resolve(Some(normalized_host), Some(normalized_host))
+    }
+
     fn cert_expiry_entries(&self) -> Vec<(String, i64)> {
         let mut expiries: BTreeMap<String, i64> = BTreeMap::new();
         let cert_validities: Vec<(&Arc<CertifiedKey>, i64)> = self
@@ -371,10 +397,19 @@ impl SiteCertificates {
     }
 }
 
+type DnsChallengeKey = (u8, String, String, String);
+
+#[derive(Default)]
+struct ActiveDnsChallengeState {
+    refcount: usize,
+    created: bool,
+}
+
 pub struct CertificateStore {
     certificates: Vec<RwLock<Option<SiteCertificates>>>,
     stream_certificates: HashMap<String, RwLock<Option<Arc<CertifiedKey>>>>,
     extra_cert_expiries: RwLock<Vec<(String, i64)>>,
+    data_dir: PathBuf,
     config: Arc<Config>,
     local_pki: OnceCell<Arc<crate::local_pki::LocalPki>>,
     cloudflare: OnceCell<Option<Arc<Cloudflare>>>,
@@ -383,6 +418,9 @@ pub struct CertificateStore {
     injected_hostup: bool,
     account: OnceCell<Account>,
     http_challenges: Arc<HttpChallenges>,
+    active_dns_challenges: std::sync::Mutex<
+        HashMap<DnsChallengeKey, Arc<tokio::sync::Mutex<ActiveDnsChallengeState>>>,
+    >,
     resolvers: OnceCell<DnsResolvers>,
 }
 
@@ -450,11 +488,13 @@ impl CertificateStore {
             Some(client) => OnceCell::new_with(Some(Some(client))),
             None => OnceCell::new(),
         };
+        let data_dir = crate::local_pki::resolve_effective_data_dir(&config);
         Arc::new(Self {
             http_challenges,
             certificates,
             stream_certificates,
             extra_cert_expiries: RwLock::new(Vec::new()),
+            data_dir,
             config,
             local_pki: local_pki_cell,
             cloudflare: cloudflare_cell,
@@ -462,8 +502,14 @@ impl CertificateStore {
             injected_cloudflare,
             injected_hostup,
             account: OnceCell::new(),
+            active_dns_challenges: std::sync::Mutex::new(HashMap::new()),
             resolvers: OnceCell::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub(crate) fn local_pki(&self) -> Option<Arc<crate::local_pki::LocalPki>> {
@@ -1056,15 +1102,11 @@ impl CertificateStore {
             }
             for host in &site.hosts {
                 let normalized = normalize_host(host);
-                let mut earliest: Option<i64> = None;
-                for &(cert, not_after) in &cert_validities {
-                    let covers = normalized == "*"
-                        || certificate_host_match_score(cert, &normalized).unwrap_or(0) > 0;
-                    if covers {
-                        earliest = Some(earliest.map_or(not_after, |e| e.min(not_after)));
-                    }
-                }
-                if let Some(not_after) = earliest {
+                if let Some(selected) = site_certs.selected_cert_for_host(&normalized)
+                    && let Some(&(_, not_after)) = cert_validities
+                        .iter()
+                        .find(|&&(c, _)| Arc::ptr_eq(c, &selected))
+                {
                     expiries
                         .entry(normalized)
                         .and_modify(|existing| *existing = (*existing).min(not_after))
@@ -1243,14 +1285,14 @@ impl CertificateStore {
         let canonical = canonical_hosts(hosts);
         let directory = self.certificate_directory(&canonical);
         let _shared = acquire_file_lock(
-            &self.config.data_dir,
-            &self.config.data_dir.join("acme.lock"),
+            &self.data_dir,
+            &self.data_dir.join("acme.lock"),
             LockMode::Shared,
             stop,
         )
         .await?;
         let _cert_lock = acquire_file_lock(
-            &self.config.data_dir,
+            &self.data_dir,
             &self.certificate_lock_path(&canonical),
             LockMode::Exclusive,
             stop,
@@ -1275,7 +1317,7 @@ impl CertificateStore {
             "issuing a certificate with ACME"
         );
         let (certificate_pem, private_key_pem) = self.issue(&canonical, dns_provider, stop).await?;
-        create_secret_dir_all(&self.config.data_dir, &directory).await?;
+        create_secret_dir_all(&self.data_dir, &directory).await?;
         let certificate =
             parse_certified_key(certificate_pem.as_bytes(), private_key_pem.as_bytes())?;
         validate_and_inspect_certificate(&certificate, &canonical)?;
@@ -1300,19 +1342,28 @@ impl CertificateStore {
         legacy_host_lists: &[Vec<String>],
     ) -> Option<(Arc<CertifiedKey>, CertificateValidity)> {
         let canonical = canonical_hosts(hosts);
-        let canonical_dir = self.certificate_directory(&canonical);
-        let mut candidates = vec![canonical_dir.clone()];
-        for raw_hosts in legacy_host_lists {
-            let unpruned = unpruned_canonical_hosts(raw_hosts);
-            if unpruned != canonical {
-                let unpruned_dir = self.certificate_directory_exact(&unpruned);
-                if unpruned_dir != canonical_dir && !candidates.contains(&unpruned_dir) {
-                    candidates.push(unpruned_dir);
-                }
+        let mut bases = vec![self.data_dir.as_path()];
+        if self.data_dir != self.config.data_dir && self.config.data_dir.exists() {
+            bases.push(self.config.data_dir.as_path());
+        }
+        let mut candidates = Vec::new();
+        for base in bases {
+            let canonical_dir = self.certificate_directory_exact_in(base, &canonical);
+            if !candidates.contains(&canonical_dir) {
+                candidates.push(canonical_dir.clone());
             }
-            let legacy_dir = self.legacy_certificate_directory(raw_hosts);
-            if legacy_dir != canonical_dir && !candidates.contains(&legacy_dir) {
-                candidates.push(legacy_dir);
+            for raw_hosts in legacy_host_lists {
+                let unpruned = unpruned_canonical_hosts(raw_hosts);
+                if unpruned != canonical {
+                    let unpruned_dir = self.certificate_directory_exact_in(base, &unpruned);
+                    if !candidates.contains(&unpruned_dir) {
+                        candidates.push(unpruned_dir);
+                    }
+                }
+                let legacy_dir = self.legacy_certificate_directory_in(base, raw_hosts);
+                if !candidates.contains(&legacy_dir) {
+                    candidates.push(legacy_dir);
+                }
             }
         }
         for directory in candidates {
@@ -1346,15 +1397,19 @@ impl CertificateStore {
         None
     }
 
+    #[cfg(test)]
     fn legacy_certificate_directory(&self, hosts: &[String]) -> PathBuf {
+        self.legacy_certificate_directory_in(&self.data_dir, hosts)
+    }
+
+    fn legacy_certificate_directory_in(&self, base_dir: &Path, hosts: &[String]) -> PathBuf {
         let name = hosts
             .first()
             .map(|host| host.replace('*', "_wildcard_"))
             .unwrap_or_else(|| "default".to_owned());
         let digest = ring::digest::digest(&ring::digest::SHA256, hosts.join("\0").as_bytes());
         let ca = ring::digest::digest(&ring::digest::SHA256, self.config.acme_ca.as_bytes());
-        self.config
-            .data_dir
+        base_dir
             .join("certificates")
             .join(hex_digest(ca.as_ref()))
             .join(format!("{}-{}", name, &hex_digest(digest.as_ref())[..16]))
@@ -1366,6 +1421,10 @@ impl CertificateStore {
     }
 
     fn certificate_directory_exact(&self, canonical: &[String]) -> PathBuf {
+        self.certificate_directory_exact_in(&self.data_dir, canonical)
+    }
+
+    fn certificate_directory_exact_in(&self, base_dir: &Path, canonical: &[String]) -> PathBuf {
         let raw_name = canonical
             .first()
             .map(|host| host.replace('*', "_wildcard_"))
@@ -1385,8 +1444,7 @@ impl CertificateStore {
         let prefix = if prefix.is_empty() { "site" } else { prefix };
         let digest = ring::digest::digest(&ring::digest::SHA256, canonical.join("\0").as_bytes());
         let ca = ring::digest::digest(&ring::digest::SHA256, self.config.acme_ca.as_bytes());
-        self.config
-            .data_dir
+        base_dir
             .join("certificates")
             .join(hex_digest(ca.as_ref()))
             .join(format!("{}-{}", prefix, &hex_digest(digest.as_ref())[..16]))
@@ -1396,7 +1454,7 @@ impl CertificateStore {
         let canonical = canonical_hosts(hosts);
         let digest = ring::digest::digest(&ring::digest::SHA256, canonical.join("\0").as_bytes());
         let ca = ring::digest::digest(&ring::digest::SHA256, self.config.acme_ca.as_bytes());
-        self.config.data_dir.join("locks").join(format!(
+        self.data_dir.join("locks").join(format!(
             "{}-{}.lock",
             &hex_digest(ca.as_ref())[..16],
             &hex_digest(digest.as_ref())[..16]
@@ -1408,16 +1466,24 @@ impl CertificateStore {
             .get_or_try_init(|| async {
                 let path = self.account_path();
                 if let Some(parent) = path.parent() {
-                    create_secret_dir_all(&self.config.data_dir, parent).await?;
+                    create_secret_dir_all(&self.data_dir, parent).await?;
                 }
                 let _lock = acquire_file_lock(
-                    &self.config.data_dir,
+                    &self.data_dir,
                     &path.with_extension("lock"),
                     LockMode::Exclusive,
                     stop,
                 )
                 .await?;
-                if let Ok(bytes) = tokio::fs::read(&path).await {
+                let mut account_bytes = tokio::fs::read(&path).await.ok();
+                if account_bytes.is_none()
+                    && self.data_dir != self.config.data_dir
+                    && self.config.data_dir.exists()
+                {
+                    let fallback_path = self.account_path_in(&self.config.data_dir);
+                    account_bytes = tokio::fs::read(&fallback_path).await.ok();
+                }
+                if let Some(bytes) = account_bytes {
                     let stored: StoredAccount =
                         serde_json::from_slice(&bytes).context("invalid stored ACME account")?;
                     if stored.directory_url == self.config.acme_ca {
@@ -1462,9 +1528,12 @@ impl CertificateStore {
     }
 
     fn account_path(&self) -> PathBuf {
+        self.account_path_in(&self.data_dir)
+    }
+
+    fn account_path_in(&self, base_dir: &Path) -> PathBuf {
         let digest = ring::digest::digest(&ring::digest::SHA256, self.config.acme_ca.as_bytes());
-        self.config
-            .data_dir
+        base_dir
             .join("accounts")
             .join(format!("{}.json", hex_digest(digest.as_ref())))
     }
@@ -1545,15 +1614,7 @@ impl CertificateStore {
                             zone: zone_name.clone(),
                             record,
                         };
-                        let path = self.remember_challenge(&pending).await?;
-                        cleanup.push((path, pending));
-                        dns_client
-                            .ensure_txt_record(
-                                &zone_name,
-                                &challenge_name,
-                                &value,
-                                DNS_CHALLENGE_TTL,
-                            )
+                        self.present_dns_challenge(dns_client, &pending, &mut cleanup)
                             .await?;
                         expected_txt.push((zone_name, challenge_name, value));
                     }
@@ -1670,6 +1731,93 @@ impl CertificateStore {
         result
     }
 
+    fn dns_challenge_key(pending: &PendingChallenge) -> DnsChallengeKey {
+        let ptag = match pending.provider {
+            DnsChallengeProvider::Cloudflare => 1,
+            DnsChallengeProvider::Hostup => 2,
+        };
+        (
+            ptag,
+            normalize_host(&pending.zone),
+            normalize_host(&pending.record.name),
+            pending.record.content.clone(),
+        )
+    }
+
+    fn dns_challenge_slot(
+        &self,
+        key: &DnsChallengeKey,
+    ) -> Arc<tokio::sync::Mutex<ActiveDnsChallengeState>> {
+        let mut map = self
+            .active_dns_challenges
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.entry(key.clone())
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(ActiveDnsChallengeState::default()))
+            })
+            .clone()
+    }
+
+    async fn present_dns_challenge(
+        &self,
+        dns_client: &Dns01Client,
+        pending: &PendingChallenge,
+        cleanup: &mut Vec<(PathBuf, PendingChallenge)>,
+    ) -> Result<()> {
+        let key = Self::dns_challenge_key(pending);
+        let slot = self.dns_challenge_slot(&key);
+        let mut state = slot.lock().await;
+        let path = self.remember_challenge(pending).await?;
+        state.refcount += 1;
+        cleanup.push((path, pending.clone()));
+        if !state.created {
+            dns_client
+                .ensure_txt_record(
+                    &pending.zone,
+                    &pending.record.name,
+                    &pending.record.content,
+                    pending.record.ttl,
+                )
+                .await?;
+            state.created = true;
+        }
+        Ok(())
+    }
+
+    async fn release_dns_challenge_ref(&self, pending: &PendingChallenge) -> bool {
+        let key = Self::dns_challenge_key(pending);
+        let maybe_slot = {
+            let map = self
+                .active_dns_challenges
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.get(&key).cloned()
+        };
+        let Some(slot) = maybe_slot else {
+            return true;
+        };
+        let mut state = slot.lock().await;
+        if state.refcount > 1 {
+            state.refcount -= 1;
+            return false;
+        }
+        state.refcount = 0;
+        state.created = false;
+        drop(state);
+        let mut map = self
+            .active_dns_challenges
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = map.get(&key)
+            && Arc::ptr_eq(existing, &slot)
+            && existing.try_lock().is_ok_and(|g| g.refcount == 0)
+        {
+            map.remove(&key);
+        }
+        true
+    }
+
     async fn cleanup_dns_challenges(&self, cleanup: Vec<(PathBuf, PendingChallenge)>) {
         if cleanup.is_empty() {
             return;
@@ -1677,6 +1825,9 @@ impl CertificateStore {
         let cleanup_all = stream::iter(cleanup).for_each_concurrent(
             CONCURRENT_CLEANUPS,
             |(path, pending)| async move {
+                if !self.release_dns_challenge_ref(&pending).await {
+                    return;
+                }
                 match self.dns_client_if_available(pending.provider).await {
                     Ok(Some(client)) => {
                         if let Err(error) = remove_challenge(&client, &path, pending).await {
@@ -1808,12 +1959,12 @@ impl CertificateStore {
     }
 
     fn cleanup_directory(&self) -> PathBuf {
-        self.config.data_dir.join("acme-cleanup")
+        self.data_dir.join("acme-cleanup")
     }
 
     async fn remember_challenge(&self, pending: &PendingChallenge) -> Result<PathBuf> {
         let directory = self.cleanup_directory();
-        create_secret_dir_all(&self.config.data_dir, &directory).await?;
+        create_secret_dir_all(&self.data_dir, &directory).await?;
         let contents = serde_json::to_vec(pending)?;
         let hash = ring::digest::digest(&ring::digest::SHA256, &contents);
         let path = directory
@@ -1855,8 +2006,8 @@ impl CertificateStore {
         }
         let result = async {
             let _issuance = acquire_file_lock(
-                &self.config.data_dir,
-                &self.config.data_dir.join("acme.lock"),
+                &self.data_dir,
+                &self.data_dir.join("acme.lock"),
                 LockMode::Exclusive,
                 stop,
             )
@@ -2015,7 +2166,7 @@ where
         .map_err(|_| anyhow!("{label} timed out after {}s", duration.as_secs()))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PendingChallenge {
     #[serde(default)]
     provider: DnsChallengeProvider,
@@ -2243,24 +2394,79 @@ impl StaticCertResolver {
     }
 
     pub fn resolve_matching_sni(&self, normalized_sni: &str) -> Option<Arc<CertifiedKey>> {
-        self.0
-            .by_exact_san
-            .get(normalized_sni)
-            .or_else(|| {
-                let (label, suffix) = normalized_sni.split_once('.')?;
-                if label.is_empty() {
-                    return None;
-                }
-                self.0.by_wildcard_san.get(suffix)
-            })
-            .cloned()
+        self.resolve_exact_sni(normalized_sni)
+            .or_else(|| self.resolve_wildcard_sni(normalized_sni))
     }
-}
 
-impl StaticCertResolver {
+    pub(crate) fn resolve_exact_sni(&self, normalized_sni: &str) -> Option<Arc<CertifiedKey>> {
+        if let Some(cert) = self.0.by_exact_san.get(normalized_sni) {
+            return Some(cert.clone());
+        }
+        if let Ok(ip) = normalized_sni
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            && let Some(cert) = self.0.by_exact_san.get(&ip.to_string())
+        {
+            return Some(cert.clone());
+        }
+        None
+    }
+
+    pub(crate) fn resolve_wildcard_sni(&self, normalized_sni: &str) -> Option<Arc<CertifiedKey>> {
+        let (label, suffix) = normalized_sni.split_once('.')?;
+        if label.is_empty() {
+            return None;
+        }
+        self.0.by_wildcard_san.get(suffix).cloned()
+    }
+
+    pub(crate) fn resolve_fallback(&self) -> Arc<CertifiedKey> {
+        self.0.fallback.clone()
+    }
+
     pub(crate) fn has_exact_host(&self, normalized_host: &str) -> bool {
-        self.0.by_host.contains_key(normalized_host)
-            || self.0.by_exact_san.contains_key(normalized_host)
+        self.0.by_host.contains_key(normalized_host) || self.has_exact_san(normalized_host)
+    }
+
+    pub(crate) fn has_exact_san(&self, normalized_host: &str) -> bool {
+        self.resolve_exact_sni(normalized_host).is_some()
+    }
+
+    pub(crate) fn has_wildcard_san(&self, suffix: &str) -> bool {
+        self.0.by_wildcard_san.contains_key(suffix)
+    }
+
+    pub fn static_cert_covers_host(&self, host: &str) -> bool {
+        let normalized = normalize_host(host);
+        if normalized.is_empty() {
+            return false;
+        }
+        if normalized == "*" {
+            return !self.0.certs.is_empty();
+        }
+        if let Ok(ip) = normalized
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+        {
+            return self.0.by_exact_san.contains_key(&ip.to_string());
+        }
+        if let Some(suffix) = normalized.strip_prefix("*.") {
+            return !suffix.is_empty() && self.0.by_wildcard_san.contains_key(suffix);
+        }
+        self.0.by_exact_san.contains_key(&normalized)
+            || self.resolve_wildcard_sni(&normalized).is_some()
+    }
+
+    pub fn covers_host(&self, host: &str) -> bool {
+        self.static_cert_covers_host(host)
+    }
+
+    pub(crate) fn all_certs_match_some_concrete_host(&self, concrete_hosts: &[String]) -> bool {
+        self.0.certs.iter().all(|cert| {
+            concrete_hosts
+                .iter()
+                .any(|h| certificate_host_match_score(cert, h).unwrap_or(0) == 2)
+        })
     }
 }
 
@@ -2469,7 +2675,7 @@ pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
                 .filter(|s| s != "*")
                 .collect()
         };
-        load_site_pem_pairs(&pairs, &hosts, &mut cache)
+        let site_certs = load_site_pem_pairs(&pairs, &hosts, &mut cache)
             .await
             .with_context(|| {
                 format!(
@@ -2477,6 +2683,33 @@ pub async fn validate_configured_certificates(config: &Config) -> Result<()> {
                     stream.listen
                 )
             })?;
+        if stream.tls_internal {
+            let has_non_acme_catchall = stream
+                .routes
+                .iter()
+                .filter(|r| !stream.route_uses_acme(r))
+                .any(|r| matches!(r.sni.as_deref(), None | Some("*")));
+            if !has_non_acme_catchall {
+                let non_acme_snis: Vec<String> = stream
+                    .routes
+                    .iter()
+                    .filter(|r| !stream.route_uses_acme(r))
+                    .filter_map(|r| r.sni.as_deref().map(normalize_host))
+                    .filter(|s| !s.is_empty() && s != "*")
+                    .collect();
+                for cert in &site_certs.certs {
+                    let matches_any = non_acme_snis
+                        .iter()
+                        .any(|sni| certificate_host_match_score(cert, sni).unwrap_or(0) > 0);
+                    if !matches_any {
+                        bail!(
+                            "invalid configured TLS certificate for stream listener {}: certificate does not match any configured stream route SNI",
+                            stream.listen
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -4859,5 +5092,273 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cert_expiry_snapshot_reports_exact_pem_expiry_over_earlier_wildcard_pem() {
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-l08-expiry-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Wildcard PEM expires SOONER (10 days), exact PEM for app.example.test expires LATER (90 days).
+        let (wild_pem, wild_key, wild_exp) = self_signed_with_days(&["*.example.test"], 10);
+        let (app_pem, app_key, app_exp) = self_signed_with_days(&["app.example.test"], 90);
+        assert!(app_exp > wild_exp);
+        let wild_crt_path = dir.join("wild.crt");
+        let wild_key_path = dir.join("wild.key");
+        let app_crt_path = dir.join("app.crt");
+        let app_key_path = dir.join("app.key");
+        std::fs::write(&wild_crt_path, &wild_pem).unwrap();
+        std::fs::write(&wild_key_path, &wild_key).unwrap();
+        std::fs::write(&app_crt_path, &app_pem).unwrap();
+        std::fs::write(&app_key_path, &app_key).unwrap();
+
+        let cfg = crate::caddyfile::parse(&format!(
+            "app.example.test, *.example.test {{\n\
+             tls {} {}\n\
+             tls {} {}\n\
+             respond ok\n\
+             }}",
+            wild_crt_path.display(),
+            wild_key_path.display(),
+            app_crt_path.display(),
+            app_key_path.display(),
+        ))
+        .unwrap();
+
+        let store = CertificateStore::new(Arc::new(cfg), None);
+        store.provision(None).await.unwrap();
+        let snap = store.cert_expiry_snapshot();
+        assert_eq!(
+            snap,
+            vec![
+                ("*.example.test".to_owned(), wild_exp),
+                ("app.example.test".to_owned(), app_exp),
+            ],
+            "app.example.test must report exact PEM expiry ({app_exp}), not wildcard expiry ({wild_exp})"
+        );
+
+        // Also verify StaticCertResolver::static_cert_covers_host (M-32).
+        let static_res = load_static_cert_resolver(
+            &[
+                CertificateFilePair {
+                    certificate_file: wild_crt_path,
+                    private_key_file: wild_key_path,
+                },
+                CertificateFilePair {
+                    certificate_file: app_crt_path,
+                    private_key_file: app_key_path,
+                },
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(static_res.static_cert_covers_host("app.example.test"));
+        assert!(static_res.static_cert_covers_host("other.example.test"));
+        assert!(static_res.static_cert_covers_host("*.example.test"));
+        assert!(!static_res.static_cert_covers_host("example.test"));
+        assert!(!static_res.static_cert_covers_host("deep.sub.example.test"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn effective_data_dir_fallback_and_concurrent_dns01_challenge_refcounting() {
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _metrics_guard = METRICS_TEST_LOCK.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!(
+            "raddy-h07-m34-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let legacy_data_dir = root.join("legacy-cwd-data");
+        let effective_dir = root.join("effective-state-dir");
+        std::fs::create_dir_all(&legacy_data_dir).unwrap();
+        std::fs::create_dir_all(&effective_dir).unwrap();
+
+        // 1. H-07: Seed a cached bundle only in `config.data_dir` (`legacy_data_dir`) while
+        //    forcing `store.data_dir` to `effective_dir`, and verify read-only fallback load works
+        //    while new locks/journals use `effective_dir`!
+        let hosts = vec!["fallback.example.test".to_owned()];
+        let seed_cfg = Arc::new(Config {
+            data_dir: legacy_data_dir.clone(),
+            sites: vec![SiteConfig {
+                hosts: hosts.clone(),
+                tls: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let seed_store = CertificateStore::new(seed_cfg.clone(), None);
+        assert_eq!(seed_store.effective_data_dir(), legacy_data_dir.as_path());
+        let legacy_cert_dir = seed_store.certificate_directory(&hosts);
+        std::fs::create_dir_all(&legacy_cert_dir).unwrap();
+        let generated = rcgen::generate_simple_self_signed(hosts.clone()).unwrap();
+        std::fs::write(
+            legacy_cert_dir.join("bundle.pem"),
+            format!(
+                "{}\n{}",
+                generated.cert.pem(),
+                generated.signing_key.serialize_pem()
+            ),
+        )
+        .unwrap();
+
+        let migrated_store = CertificateStore {
+            certificates: vec![RwLock::new(None)],
+            stream_certificates: HashMap::new(),
+            extra_cert_expiries: RwLock::new(Vec::new()),
+            data_dir: effective_dir.clone(),
+            config: seed_cfg,
+            local_pki: OnceCell::new(),
+            cloudflare: OnceCell::new(),
+            hostup: OnceCell::new(),
+            injected_cloudflare: false,
+            injected_hostup: false,
+            account: OnceCell::new(),
+            http_challenges: Arc::default(),
+            active_dns_challenges: std::sync::Mutex::new(HashMap::new()),
+            resolvers: OnceCell::new(),
+        };
+        assert_eq!(migrated_store.effective_data_dir(), effective_dir.as_path());
+        assert!(
+            migrated_store.load_existing(&hosts).await.is_some(),
+            "CertificateStore must allow read-only fallback from config.data_dir when effective_data_dir has no cached cert yet"
+        );
+
+        // 2. M-34: Concurrent DNS-01 orders sharing identical `(zone, _acme-challenge.name, digest)`
+        //    must reference-count the TXT record so the first order finishing/failing does NOT delete
+        //    the live TXT record or cleanup journal while the sibling order is still in flight!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let delete_count = Arc::new(AtomicUsize::new(0));
+        let post_bg = Arc::clone(&post_count);
+        let del_bg = Arc::clone(&delete_count);
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let post_bg = Arc::clone(&post_bg);
+                let del_bg = Arc::clone(&del_bg);
+                tokio::spawn(async move {
+                    let service = service_fn(
+                        move |request: hyper::Request<hyper::body::Incoming>| {
+                            let post_bg = Arc::clone(&post_bg);
+                            let del_bg = Arc::clone(&del_bg);
+                            async move {
+                                let (status, body) = match (
+                                    request.method().as_str(),
+                                    request.uri().path(),
+                                ) {
+                                    ("GET", "/zones") => (
+                                        hyper::StatusCode::OK,
+                                        json!({"success": true, "errors": [], "result": [{"id": "z1", "name": "example.test", "status": "active"}]}),
+                                    ),
+                                    ("POST", "/zones/z1/dns_records") => {
+                                        post_bg.fetch_add(1, Ordering::AcqRel);
+                                        (
+                                            hyper::StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": {"id": "txt-shared", "type": "TXT", "name": "_acme-challenge.example.test", "content": "\"shared-digest\"", "ttl": 60}}),
+                                        )
+                                    }
+                                    ("GET", "/zones/z1/dns_records") => (
+                                        hyper::StatusCode::OK,
+                                        json!({"success": true, "errors": [], "result": [{"id": "txt-shared", "type": "TXT", "name": "_acme-challenge.example.test", "content": "\"shared-digest\"", "ttl": 60}]}),
+                                    ),
+                                    ("DELETE", "/zones/z1/dns_records/txt-shared") => {
+                                        del_bg.fetch_add(1, Ordering::AcqRel);
+                                        (
+                                            hyper::StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": {"id": "txt-shared"}}),
+                                        )
+                                    }
+                                    _ => (
+                                        hyper::StatusCode::NOT_FOUND,
+                                        json!({"success": false, "errors": []}),
+                                    ),
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(bytes::Bytes::from(body.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let mut cf_cfg = crate::cloudflare::CloudflareConfig::new("a".repeat(40));
+        cf_cfg.api_base = format!("http://{addr}");
+        cf_cfg.retries = 0;
+        let cf = Arc::new(Cloudflare::new(cf_cfg).unwrap());
+        let dns_client = Dns01Client::Cloudflare(cf.clone());
+
+        let store = CertificateStore::new(
+            Arc::new(Config {
+                data_dir: effective_dir.clone(),
+                ..Default::default()
+            }),
+            Some(cf),
+        );
+        let shared_pending = PendingChallenge {
+            provider: DnsChallengeProvider::Cloudflare,
+            zone: "example.test".to_owned(),
+            record: DnsRecord::txt("_acme-challenge.example.test", "shared-digest"),
+        };
+
+        let mut cleanup_order_a = Vec::new();
+        let mut cleanup_order_b = Vec::new();
+        store
+            .present_dns_challenge(&dns_client, &shared_pending, &mut cleanup_order_a)
+            .await
+            .unwrap();
+        store
+            .present_dns_challenge(&dns_client, &shared_pending, &mut cleanup_order_b)
+            .await
+            .unwrap();
+        assert_eq!(post_count.load(Ordering::Acquire), 1);
+        let journal_path = cleanup_order_a[0].0.clone();
+        assert!(journal_path.starts_with(&effective_dir));
+        assert!(journal_path.exists());
+
+        // Order A finishes/fails first: TXT record & journal MUST stay alive for Order B!
+        store.cleanup_dns_challenges(cleanup_order_a).await;
+        assert_eq!(
+            delete_count.load(Ordering::Acquire),
+            0,
+            "first order finishing must not delete shared TXT record while sibling is in flight"
+        );
+        assert!(journal_path.exists());
+
+        // Order B finishes: TXT record & journal are now deleted cleanly!
+        store.cleanup_dns_challenges(cleanup_order_b).await;
+        assert_eq!(delete_count.load(Ordering::Acquire), 1);
+        assert!(!journal_path.exists());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

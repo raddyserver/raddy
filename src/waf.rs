@@ -138,45 +138,86 @@ impl PartialEq for IncludedFiles {
 
 impl Eq for IncludedFiles {}
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WafConfig {
-    #[serde(default)]
     pub mode: WafMode,
-    #[serde(default)]
     pub preset_owasp: bool,
-    #[serde(default = "default_anomaly_threshold")]
     pub anomaly_threshold: u32,
-    #[serde(default = "default_waf_status")]
     pub status: u16,
-    #[serde(default)]
     pub inspect_body: bool,
-    #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
-    #[serde(default)]
     pub body_limit_action: WafBodyLimitAction,
     /// Path exclusions. Prefer segment-bounded trailing `/*` (e.g. `/xhttp/*`) over raw prefix
     /// globs like `/api*` (which also match `/apifoo`). Mid-path `*` wildcards are rejected.
     /// Requests containing raw or percent-decoded `..` segments, `\`, or `\0` are never excluded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_rules: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_categories: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_ips: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<WafRuleConfig>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules_files: Vec<PathBuf>,
     /// Files already parsed inline by `parse_seclang_directives` via `Include`.
     /// Not deserializable from user-authored JSON so callers cannot suppress `rules_files`.
-    #[serde(skip)]
     included_files: IncludedFiles,
     /// Tracks scalar settings explicitly configured by caller (Caddyfile, JSON, or SecLang
     /// directives) so external `rules_files` never downgrade or overwrite explicit overrides.
-    #[serde(skip)]
     explicit_overrides: ExplicitOverrides,
+}
+
+impl Serialize for WafConfig {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct WafConfigSer<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mode: Option<WafMode>,
+            preset_owasp: bool,
+            anomaly_threshold: u32,
+            status: u16,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            inspect_body: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_body_bytes: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            body_limit_action: Option<WafBodyLimitAction>,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            exclude_paths: &'a [String],
+            #[serde(skip_serializing_if = "<[u32]>::is_empty")]
+            exclude_rules: &'a [u32],
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            exclude_categories: &'a [String],
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            exclude_ips: &'a [String],
+            #[serde(skip_serializing_if = "<[WafRuleConfig]>::is_empty")]
+            rules: &'a [WafRuleConfig],
+            #[serde(skip_serializing_if = "<[PathBuf]>::is_empty")]
+            rules_files: &'a [PathBuf],
+        }
+
+        let ser = WafConfigSer {
+            mode: (self.explicit_overrides.mode || self.mode != WafMode::On).then_some(self.mode),
+            preset_owasp: self.preset_owasp,
+            anomaly_threshold: self.anomaly_threshold,
+            status: self.status,
+            inspect_body: (self.explicit_overrides.inspect_body || self.inspect_body)
+                .then_some(self.inspect_body),
+            max_body_bytes: (self.explicit_overrides.max_body_bytes
+                || self.max_body_bytes != DEFAULT_MAX_BODY_BYTES)
+                .then_some(self.max_body_bytes),
+            body_limit_action: (self.explicit_overrides.body_limit_action
+                || self.body_limit_action != WafBodyLimitAction::default())
+            .then_some(self.body_limit_action),
+            exclude_paths: &self.exclude_paths,
+            exclude_rules: &self.exclude_rules,
+            exclude_categories: &self.exclude_categories,
+            exclude_ips: &self.exclude_ips,
+            rules: &self.rules,
+            rules_files: &self.rules_files,
+        };
+        ser.serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for WafConfig {
@@ -1812,6 +1853,13 @@ impl WafEngine {
         self.inspect_body
     }
 
+    /// Returns `true` when body inspection is enabled and at least one compiled Phase 2
+    /// (`WafTarget::Body`) rule has `action == WafAction::Pass`.
+    #[inline]
+    pub fn has_phase2_pass_rules(&self) -> bool {
+        self.inspect_body && self.static_matcher(&WafTarget::Body).has_pass
+    }
+
     #[inline]
     pub fn max_body_bytes(&self) -> usize {
         self.max_body_bytes
@@ -2049,11 +2097,14 @@ impl WafEngine {
         body: &[u8],
         mut prior: WafDecision,
     ) -> WafDecision {
-        if prior.blocked || prior.passed || !self.is_enabled() || !self.inspect_body {
+        if prior.passed || !self.is_enabled() || !self.inspect_body {
             return prior;
         }
         let body_matcher = self.static_matcher(&WafTarget::Body);
-        if self.is_excluded(path, client_ip) || body_matcher.is_empty() {
+        if (prior.blocked && !body_matcher.has_pass)
+            || self.is_excluded(path, client_ip)
+            || body_matcher.is_empty()
+        {
             return prior;
         }
         if body.is_empty() {
@@ -3684,6 +3735,110 @@ SecRule REQUEST_URI "@beginsWith /" "id:8002,phase:1,pass,nolog"
                 .inspect_request("GET", "/", None, &hdrs, None)
                 .blocked,
             "@pm with t:none must remain case-insensitive"
+        );
+    }
+
+    #[test]
+    fn json_round_trip_preserves_unoverridden_rules_files_scalars_and_phase2_pass_overrides_phase1()
+    {
+        // M-35: WafConfig referencing external rules_files without explicit mode/inspect_body
+        // must NOT serialize implicit defaults that would override SecRuleEngine DetectionOnly
+        // and SecRequestBodyAccess On after serde_json round-trip.
+        let dir = std::env::temp_dir().join(format!(
+            "raddy-waf-m35-m36-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rules_path = dir.join("external_body_detect.conf");
+        std::fs::write(
+            &rules_path,
+            r#"
+SecRuleEngine DetectionOnly
+SecRequestBodyAccess On
+SecRequestBodyLimit 32768
+SecRequestBodyLimitAction Reject
+SecRule REQUEST_BODY "@contains body_attack_payload" "id:9101,phase:2,deny"
+"#,
+        )
+        .unwrap();
+
+        let cfg = WafConfig {
+            rules_files: vec![rules_path.clone()],
+            ..WafConfig::default()
+        };
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            !serialized.contains("\"mode\""),
+            "unoverridden default mode must be omitted: {serialized}"
+        );
+        assert!(
+            !serialized.contains("\"inspect_body\""),
+            "unoverridden default inspect_body must be omitted: {serialized}"
+        );
+        let roundtripped: WafConfig = serde_json::from_str(&serialized).unwrap();
+        let engine = WafEngine::compile(&roundtripped).unwrap();
+        assert_eq!(engine.mode(), WafMode::DetectionOnly);
+        assert!(engine.inspect_body_enabled());
+        assert_eq!(engine.max_body_bytes(), 32768);
+        assert_eq!(engine.body_limit_action(), WafBodyLimitAction::Reject);
+        assert!(!engine.has_phase2_pass_rules());
+
+        let p1 = engine.inspect_request("POST", "/submit", None, &HeaderMap::new(), None);
+        let p2 = engine.inspect_body("/submit", None, b"test body_attack_payload here", p1);
+        assert!(
+            !p2.blocked && p2.detected,
+            "SecRuleEngine DetectionOnly + SecRequestBodyAccess On must survive JSON round-trip: {p2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // M-36 / Contract A: Phase 2 WafAction::Pass rule on REQUEST_BODY / ARGS_POST overrides Phase 1 block.
+        let mut p2_pass_cfg = WafConfig {
+            mode: WafMode::On,
+            preset_owasp: true,
+            inspect_body: true,
+            ..WafConfig::default()
+        };
+        parse_seclang_directives(
+            r#"SecRule REQUEST_BODY "@contains signed_webhook_allow=1" "id:9201,phase:2,allow""#,
+            None,
+            &mut p2_pass_cfg,
+        )
+        .unwrap();
+        let p2_engine = WafEngine::compile(&p2_pass_cfg).unwrap();
+        assert!(p2_engine.has_phase2_pass_rules());
+
+        // Phase 1 triggers OWASP SQLi block on query string (`decision.blocked == true`).
+        let phase1_blocked = p2_engine.inspect_request(
+            "POST",
+            "/webhook",
+            Some("q=1+UNION+SELECT+1"),
+            &HeaderMap::new(),
+            None,
+        );
+        assert!(phase1_blocked.blocked && !phase1_blocked.passed);
+
+        // Non-matching body keeps Phase 1 block intact.
+        let still_blocked =
+            p2_engine.inspect_body("/webhook", None, b"ordinary_body=1", phase1_blocked.clone());
+        assert!(still_blocked.blocked && !still_blocked.passed);
+
+        // Matching Phase 2 allow rule clears Phase 1 block and sets `passed == true`.
+        let allowed = p2_engine.inspect_body(
+            "/webhook",
+            None,
+            b"event=push&signed_webhook_allow=1",
+            phase1_blocked,
+        );
+        assert!(
+            allowed.passed && !allowed.blocked && !allowed.detected && allowed.total_score == 0,
+            "Phase 2 Pass rule must clear Phase 1 block: {allowed:?}"
         );
     }
 }

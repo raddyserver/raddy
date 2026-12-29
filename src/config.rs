@@ -1164,6 +1164,26 @@ pub struct UnixSiteListenerSpec {
     pub proxy_protocol: bool,
 }
 
+fn serialize_unix_listen<S>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match path {
+        Some(p)
+            if !p.is_absolute()
+                && p.to_str()
+                    .is_some_and(|s| s.starts_with("unix/") || s.starts_with("unix:")) =>
+        {
+            serializer.serialize_str(&format!("./{}", p.display()))
+        }
+        Some(p) => p.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 fn deserialize_unix_listen<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<PathBuf>, D::Error>
@@ -1232,6 +1252,7 @@ pub struct SiteConfig {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_unix_listen",
         deserialize_with = "deserialize_unix_listen"
     )]
     pub unix_listen: Option<PathBuf>,
@@ -1818,9 +1839,8 @@ impl RespondConfig {
         {
             http::HeaderName::from_bytes(name.as_bytes())
                 .with_context(|| format!("invalid respond header name {name:?}"))?;
-            if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-                bail!("invalid respond header value for {name:?}");
-            }
+            http::HeaderValue::from_str(value)
+                .with_context(|| format!("invalid respond header value for {name:?}"))?;
         }
         Ok(())
     }
@@ -1985,7 +2005,8 @@ impl Config {
                             resolve_one(ca, base_dir);
                         }
                     }
-                    crate::routes::HttpAction::FileServer { root, .. } => {
+                    crate::routes::HttpAction::FileServer { root, .. }
+                    | crate::routes::HttpAction::TryFiles { root, .. } => {
                         resolve_root_one(root, base_dir);
                     }
                     _ => {}
@@ -2544,10 +2565,9 @@ impl Config {
                             "automatic wildcard certificate for {host} requires DNS-01: configure a DNS provider (Cloudflare or HostUp) or provide a PEM certificate"
                         );
                     }
-                    if host
-                        .trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok()
+                    if parse_host_ip_literal(host)
+                        .with_context(|| format!("invalid host name {host:?} in sites[{index}]"))?
+                        .is_some()
                     {
                         let challenge = if dns_provider.is_some() {
                             "DNS-01"
@@ -2566,10 +2586,8 @@ impl Config {
                 {
                     bail!("invalid host name {host:?} in sites[{index}]");
                 }
-                let parsed_ip = host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .ok();
+                let parsed_ip = parse_host_ip_literal(host)
+                    .with_context(|| format!("invalid host name {host:?} in sites[{index}]"))?;
                 if parsed_ip.is_none() {
                     validate_sni_pattern(host)?;
                 }
@@ -2765,10 +2783,13 @@ impl Config {
                         }
                         None => {}
                     }
-                    if trimmed_sni
-                        .trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok()
+                    if parse_host_ip_literal(trimmed_sni)
+                        .with_context(|| {
+                            format!(
+                                "invalid route SNI {raw_sni:?} in streams[{index}].routes[{route_index}]"
+                            )
+                        })?
+                        .is_some()
                     {
                         let challenge = if dns_provider.is_some() {
                             "DNS-01"
@@ -3282,12 +3303,56 @@ impl Config {
                 if !has_listener {
                     bail!("proxy_protocol_accept port {port} has no listener");
                 }
-                let networks = sources
-                    .iter()
-                    .map(|source| {
-                        let network = source
+                const PROXY_CLOUDFLARE_CIDRS: &[&str] = &[
+                    "173.245.48.0/20",
+                    "103.21.244.0/22",
+                    "103.22.200.0/22",
+                    "103.31.4.0/22",
+                    "141.101.64.0/18",
+                    "108.162.192.0/18",
+                    "190.93.240.0/20",
+                    "188.114.96.0/20",
+                    "197.234.240.0/22",
+                    "198.41.128.0/17",
+                    "162.158.0.0/15",
+                    "104.16.0.0/13",
+                    "104.24.0.0/14",
+                    "172.64.0.0/13",
+                    "131.0.72.0/22",
+                    "2400:cb00::/32",
+                    "2606:4700::/32",
+                    "2803:f800::/32",
+                    "2405:b500::/32",
+                    "2405:8100::/32",
+                    "2a06:98c0::/29",
+                    "2c0f:f248::/32",
+                ];
+                const PROXY_PRIVATE_RANGE_CIDRS: &[&str] = &[
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "127.0.0.0/8",
+                    "169.254.0.0/16",
+                    "100.64.0.0/10",
+                    "::1/128",
+                    "fc00::/7",
+                    "fe80::/10",
+                ];
+                let mut networks = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let trimmed = source.trim();
+                    let single = [trimmed];
+                    let expanded: &[&str] = if trimmed.eq_ignore_ascii_case("cloudflare") {
+                        PROXY_CLOUDFLARE_CIDRS
+                    } else if trimmed.eq_ignore_ascii_case("private_ranges") {
+                        PROXY_PRIVATE_RANGE_CIDRS
+                    } else {
+                        &single
+                    };
+                    for entry in expanded {
+                        let network = entry
                             .parse::<ipnet::IpNet>()
-                            .or_else(|_| source.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                            .or_else(|_| entry.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
                             .with_context(|| {
                                 format!("invalid PROXY protocol trusted source {source:?}")
                             })?;
@@ -3307,9 +3372,9 @@ impl Config {
                         if network.prefix_len() == 0 {
                             bail!("proxy_protocol_accept cannot trust all addresses");
                         }
-                        Ok(network)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                        networks.push(network);
+                    }
+                }
                 let ip_set = crate::ip_set::IpSet::from_cidrs(sources, &[])
                     .context("invalid proxy_protocol_accept trusted sources")?;
                 if ip_set.contains_all() {
@@ -3592,10 +3657,38 @@ pub fn parse_unix_bind_spec(raw: &str) -> Option<Result<(PathBuf, Option<u32>)>>
     })())
 }
 
+pub(crate) fn parse_host_ip_literal(host: &str) -> Result<Option<std::net::IpAddr>> {
+    if host.contains('[') || host.contains(']') {
+        if !host.starts_with('[') || !host.ends_with(']') || host.len() < 2 {
+            bail!("invalid bracketed IPv6 host literal {host:?}");
+        }
+        let inner = &host[1..host.len() - 1];
+        if inner.contains('[') || inner.contains(']') {
+            bail!("invalid bracketed IPv6 host literal {host:?}");
+        }
+        let ipv6 = inner
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| anyhow!("invalid bracketed IPv6 host literal {host:?}"))?;
+        Ok(Some(std::net::IpAddr::V6(ipv6)))
+    } else {
+        Ok(host.parse::<std::net::IpAddr>().ok())
+    }
+}
+
 /// Canonicalizes a Unix domain socket path by resolving symlinks in the deepest existing
 /// ancestor directory (e.g. `/var/run/...` -> `/run/...`) and lexically normalizing any
 /// remaining non-existent directory components.
 pub fn canonicalize_unix_socket_path(path: &Path) -> PathBuf {
+    let raw_bytes = path.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty()
+        || raw_bytes.ends_with(b"/")
+        || raw_bytes == b"."
+        || raw_bytes == b".."
+        || raw_bytes.ends_with(b"/.")
+        || raw_bytes.ends_with(b"/..")
+    {
+        return path.to_path_buf();
+    }
     let Some(file_name) = path.file_name() else {
         return path.to_path_buf();
     };
@@ -3603,26 +3696,30 @@ pub fn canonicalize_unix_socket_path(path: &Path) -> PathBuf {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+    if let Ok(canon_parent) = std::fs::canonicalize(parent)
+        && canon_parent.is_dir()
+    {
         return canon_parent.join(file_name);
     }
-    let mut tail = Vec::new();
-    let mut cursor = parent;
+    let comps: Vec<std::path::Component<'_>> = parent.components().collect();
     let mut resolved_base = None;
-    while !cursor.as_os_str().is_empty() {
-        if let Ok(canon) = std::fs::canonicalize(cursor) {
+    let mut split_idx = 0;
+    for len in (1..comps.len()).rev() {
+        let mut candidate = PathBuf::new();
+        for comp in &comps[..len] {
+            candidate.push(comp.as_os_str());
+        }
+        if !candidate.as_os_str().is_empty()
+            && let Ok(canon) = std::fs::canonicalize(&candidate)
+            && canon.is_dir()
+        {
             resolved_base = Some(canon);
+            split_idx = len;
             break;
         }
-        let Some(name) = cursor.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        cursor = match cursor.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            Some(_) if !cursor.is_absolute() => Path::new("."),
-            _ => break,
-        };
+    }
+    if resolved_base.is_none() && !parent.is_absolute() {
+        resolved_base = std::fs::canonicalize(".").ok().filter(|p| p.is_dir());
     }
     let mut out = resolved_base.unwrap_or_else(|| {
         if parent.is_absolute() {
@@ -3631,46 +3728,32 @@ pub fn canonicalize_unix_socket_path(path: &Path) -> PathBuf {
             PathBuf::new()
         }
     });
-    for part in tail.into_iter().rev() {
-        if part == "." {
-            continue;
-        }
-        if part == ".." {
-            let can_pop = out
-                .components()
-                .next_back()
-                .is_some_and(|c| matches!(c, std::path::Component::Normal(_)));
-            if can_pop {
-                out.pop();
-            } else if !out.has_root() {
-                out.push(part);
-            }
-        } else {
-            out.push(part);
-        }
-    }
-    let mut normalized = PathBuf::new();
-    for comp in out.components() {
+    for comp in &comps[split_idx..] {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                let can_pop = normalized
+                let can_pop = out
                     .components()
                     .next_back()
                     .is_some_and(|c| matches!(c, std::path::Component::Normal(_)));
                 if can_pop {
-                    normalized.pop();
-                } else if !normalized.has_root() {
-                    normalized.push(comp.as_os_str());
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
                 }
             }
-            other => normalized.push(other.as_os_str()),
+            std::path::Component::Normal(name) => out.push(name),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                if out.as_os_str().is_empty() {
+                    out.push(comp.as_os_str());
+                }
+            }
         }
     }
-    if normalized.as_os_str().is_empty() {
+    if out.as_os_str().is_empty() {
         PathBuf::from(file_name)
     } else {
-        normalized.join(file_name)
+        out.join(file_name)
     }
 }
 
@@ -6030,6 +6113,69 @@ mod tests {
         let reparsed: Config = serde_json::from_str(&dumped).unwrap();
         reparsed.validate().unwrap();
 
+        // RC1-01: canonicalize_unix_socket_path preserves distinct prefixes across missing/../ segments
+        // and resolves existing_symlink/.. on disk before folding remaining missing components.
+        let canon_a =
+            canonicalize_unix_socket_path(Path::new("/srv_rc1_a/nonexistent_xyz/../app.sock"));
+        let canon_b =
+            canonicalize_unix_socket_path(Path::new("/srv_rc1_b/nonexistent_xyz/../app.sock"));
+        assert_eq!(canon_a, PathBuf::from("/srv_rc1_a/app.sock"));
+        assert_eq!(canon_b, PathBuf::from("/srv_rc1_b/app.sock"));
+        assert_ne!(canon_a, canon_b);
+        assert_eq!(
+            canonicalize_unix_socket_path(Path::new("/srv_rc1_a/..")),
+            PathBuf::from("/srv_rc1_a/..")
+        );
+        assert_eq!(
+            canonicalize_unix_socket_path(Path::new("/srv_rc1_a/.")),
+            PathBuf::from("/srv_rc1_a/.")
+        );
+
+        let tmp_sym_root = std::env::temp_dir().join(format!(
+            "raddy-rc1-01-sym-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_parent = tmp_sym_root.join("real_parent");
+        let real_nested = real_parent.join("nested");
+        let link_dir = tmp_sym_root.join("links");
+        std::fs::create_dir_all(&real_nested).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let sym = link_dir.join("sym_nested");
+        std::os::unix::fs::symlink(&real_nested, &sym).unwrap();
+        let canon_real_parent = std::fs::canonicalize(&real_parent).unwrap();
+        assert_eq!(
+            canonicalize_unix_socket_path(&sym.join("../missing_sub/app.sock")),
+            canon_real_parent.join("missing_sub/app.sock")
+        );
+        let _ = std::fs::remove_dir_all(&tmp_sym_root);
+
+        // RC1-09: relative unix_listen values starting with "unix/" or "unix:" round-trip idempotently.
+        for raw_unix in ["unix/unix/site.sock", "unix/unix:1.sock"] {
+            let rel_json = serde_json::json!({
+                "sites": [{
+                    "unix_listen": raw_unix,
+                    "hosts": ["*"],
+                    "tls": false,
+                    "responses": [{"status": 200, "body": "ok"}]
+                }]
+            });
+            let c1: Config = serde_json::from_value(rel_json).unwrap();
+            c1.validate().unwrap();
+            let s1 = serde_json::to_string(&c1).unwrap();
+            let c2: Config = serde_json::from_str(&s1).unwrap();
+            c2.validate().unwrap();
+            let s2 = serde_json::to_string(&c2).unwrap();
+            assert_eq!(s1, s2, "idempotent JSON round-trip for {raw_unix}");
+            assert_eq!(
+                canonicalize_unix_socket_path(c1.sites[0].unix_listen.as_deref().unwrap()),
+                canonicalize_unix_socket_path(c2.sites[0].unix_listen.as_deref().unwrap()),
+            );
+        }
+
         // Decimal 666 in JSON must be rejected (> 0o777 = 511) instead of silently misapplied.
         let bad_decimal_mode = r#"{"sites":[{"unix_listen":"/tmp/a.sock","unix_mode":666,"hosts":["*"],"tls":false,"responses":[{"status":200,"body":"ok"}]}]}"#;
         assert!(serde_json::from_str::<Config>(bad_decimal_mode).is_err());
@@ -6049,6 +6195,123 @@ mod tests {
                 parsed.validate().is_err(),
                 "expected validation failure for {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn config_audit_regressions_m19_l03_l04_l05() {
+        // M-19: resolve_ip_set_paths resolves relative TryFiles root against JSON config base_dir.
+        let mut cfg_try_files = Config {
+            sites: vec![SiteConfig {
+                hosts: vec!["example.test".to_owned()],
+                tls: false,
+                routes: vec![crate::routes::HttpRoute {
+                    matcher: crate::routes::RequestMatcher::default(),
+                    action: crate::routes::HttpAction::TryFiles {
+                        root: PathBuf::from("nonexistent_rel_public_m19"),
+                        paths: vec!["index.html".to_owned()],
+                        status: Some(404),
+                        policy: crate::routes::TryFilesPolicy::FirstExist,
+                    },
+                }],
+                ..SiteConfig::default()
+            }],
+            ..Config::default()
+        };
+        cfg_try_files.resolve_ip_set_paths(Path::new("/etc/raddy"));
+        match &cfg_try_files.sites[0].routes[0].action {
+            crate::routes::HttpAction::TryFiles { root, .. } => {
+                assert_eq!(
+                    root,
+                    &PathBuf::from("/etc/raddy/nonexistent_rel_public_m19")
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // L-03: proxy_protocol_networks expands "private_ranges" and "cloudflare" presets.
+        let mut pp_cfg = Config {
+            sites: vec![SiteConfig {
+                hosts: vec!["example.test".to_owned()],
+                tls: true,
+                tls_internal: true,
+                responses: vec![RespondConfig {
+                    status: 200,
+                    body: "ok".to_owned(),
+                    ..RespondConfig::default()
+                }],
+                ..SiteConfig::default()
+            }],
+            ..Config::default()
+        };
+        pp_cfg.proxy_protocol_accept.insert(
+            443,
+            ProxyAccept::FromTrusted {
+                from_trusted: vec!["private_ranges".to_owned(), "cloudflare".to_owned()],
+            },
+        );
+        pp_cfg.validate().unwrap();
+        let trust = pp_cfg.proxy_protocol_networks().unwrap();
+        let nets = &trust[&443].networks;
+        assert!(nets.contains(&"10.0.0.0/8".parse().unwrap()));
+        assert!(nets.contains(&"173.245.48.0/20".parse().unwrap()));
+        assert!(nets.contains(&"2606:4700::/32".parse().unwrap()));
+
+        // L-04: parse_host_ip_literal rejects bracketed IPv4 and unbalanced brackets.
+        assert_eq!(
+            parse_host_ip_literal("[::1]").unwrap(),
+            Some("::1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_host_ip_literal("127.0.0.1").unwrap(),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(parse_host_ip_literal("example.com").unwrap(), None);
+        for malformed_host in [
+            "[127.0.0.1]",
+            "[[::1",
+            "[::1]]",
+            "[[::1]]",
+            "[]",
+            "[example.com]",
+        ] {
+            assert!(
+                parse_host_ip_literal(malformed_host).is_err(),
+                "{malformed_host}"
+            );
+            let bad_site_cfg = Config {
+                sites: vec![SiteConfig {
+                    hosts: vec![malformed_host.to_owned()],
+                    tls: false,
+                    responses: vec![RespondConfig {
+                        status: 200,
+                        body: "ok".to_owned(),
+                        ..RespondConfig::default()
+                    }],
+                    ..SiteConfig::default()
+                }],
+                ..Config::default()
+            };
+            assert!(bad_site_cfg.validate().is_err(), "{malformed_host}");
+        }
+
+        // L-05: RespondConfig::validate rejects control chars like 0x1b (ESC) and 0x7f (DEL).
+        for bad_val in ["ok\x1bbad", "ok\x7fbad"] {
+            let mut resp = RespondConfig {
+                status: 200,
+                body: "ok".to_owned(),
+                ..RespondConfig::default()
+            };
+            resp.headers.insert("X-Test".to_owned(), bad_val.to_owned());
+            assert!(resp.validate().is_err(), "{bad_val:?}");
+
+            let resp_ord = RespondConfig {
+                status: 200,
+                body: "ok".to_owned(),
+                headers_ordered: vec![("X-Test".to_owned(), bad_val.to_owned())],
+                ..RespondConfig::default()
+            };
+            assert!(resp_ord.validate().is_err(), "{bad_val:?}");
         }
     }
 }

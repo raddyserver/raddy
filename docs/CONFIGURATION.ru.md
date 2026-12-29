@@ -45,6 +45,43 @@ two.example.com {
 
 Если только `:9443` должен слушать на loopback, вынесите его в отдельный блок. Для `tcp://` и `tls://` указывается один адрес на блок.
 
+### Сайты на Unix domain сокетах (`bind unix//...`)
+
+HTTP- и HTTPS-сайты могут слушать на Unix domain сокетах вместо TCP-портов — это удобно для локальной передачи трафика без лишних портов за Xray `fallbacks` (`"dest": "/dev/shm/raddy-fallback.sock", "xver": 2`), Layer 4 SNI-маршрутизаторами (`proxy unix//...`), HAProxy или через общие volume между контейнерами:
+
+```caddyfile
+# Catch-all HTTP-сайт на Unix-сокете с правами 0666 (по умолчанию 0660)
+# и приёмом входящего PROXY protocol v1/v2 (например, от Xray fallback с "xver": 2):
+unix//run/raddy/fallback.sock|0666 {
+    proxy_protocol v2
+    root * /srv/decoy
+    file_server
+}
+
+# Виртуальный хост HTTP на Unix-сокете параллельно с TCP :80 без конфликта bind:
+http://*.app.example.com {
+    bind unix//run/raddy/app.sock|0660
+    reverse_proxy http://127.0.0.1:9001
+}
+
+:80 {
+    respond 301 {
+        header Location https://{host}{uri}
+    }
+}
+
+# Внутреннее завершение HTTPS поверх Unix-сокета:
+https://unix//run/raddy/internal-tls.sock|0600 {
+    tls internal
+    respond "TLS over Unix socket" 200
+}
+```
+
+- **Форматы адресов и права доступа:** поддерживаются `unix//abs/path.sock`, `unix:///abs/path.sock`, `unix:/abs/path.sock` и `unix/rel/path.sock` (разрешается относительно файла конфигурации) с опциональным восьмеричным суффиксом `|<mode>`, например `|0666` или `|0600` (по умолчанию `0660`). В Docker-образе каталог `/run/raddy` предустановлен с правами `0755` (`10001:10001`), а в `deploy/raddy.service` задано `RuntimeDirectoryMode=0755`, чтобы внешние сервисы вне группы `raddy` (например, `xray.service`) могли подключаться к сокетам с `|0666`, тогда как сокеты `0660` остаются приватными для группы; в Docker Compose смонтируйте `/run/raddy:/run/raddy` (или общий volume) для обмена сокетами с хостом или соседними контейнерами. Сокет создаётся атомарно через приватный `0700` каталог перед `rename(2)`, мёртвые сокеты безопасно заменяются без перехвата живых слушателей, а при удалении из конфига или завершении процесса сокет удаляется автоматически (`SIGUSR2` бесшовно наследует открытые FD).
+- **Изоляция от TCP `:80` / `:443`:** Unix-сайты не конфликтуют с `bind` на TCP-слушателях, их маршруты строго изолированы от TCP, а если в конфиге настроены только Unix-сайты (и не требуется ACME HTTP-01), Raddy вообще не открывает TCP `:80` и `:443`.
+- **Протоколы и входящий `proxy_protocol`:** поддерживаются HTTP/1.1 (включая fast-path `reverse_proxy` и `profile nginx-1.28-openssl-3`), `h2c` prior knowledge, WebSocket Upgrade, `file_server`, WAF, `rate_limit` и TLS (`tls internal`, статические PEM, ACME). Директива сайта `proxy_protocol` (`proxy_protocol [on|off|v1|v2]`) разбирает входящий заголовок PROXY protocol v1/v2 и передаёт реальный IP клиента в `X-Forwarded-For`, `@matcher remote_ip`/`client_ip`, `rate_limit`, WAF, `max_connections_per_ip` и access-логи.
+- **Эквивалент в JSON:** поля `"unix_listen": "/run/raddy/fallback.sock"` (или `"unix//..."`), `"unix_mode": "0666"` и `"proxy_protocol": true` в объекте сайта (`"sites"`).
+
 ## Docker
 
 Готовые образы публикуются для `linux/amd64` и `linux/arm64` в Docker Hub (`raddyserver/raddy:v0.6.0`) и GHCR (`ghcr.io/raddyserver/raddy:v0.6.0`), а тег `:latest` указывает на последний стабильный релиз. Также можно собрать образ из исходников или загрузить архив из раздела Releases через `docker load`.
@@ -63,7 +100,7 @@ docker run --rm --name raddy -p 80:80 -p 443:443 \
 
 После `101 Switching Protocols` Raddy не ограничивает время простоя туннеля и использует zero-heap в простое `WsRelay`. Когда Raddy прочитает EOF от клиента или backend, обратное направление может дослать данные в течение 10 секунд. Если за это время туннель не закроется, Raddy освободит оба сокета. Настройки `stream_idle_timeout`, TCP и TLS passthrough от этого не меняются.
 
-В Linux-сборках jemalloc освобождает неиспользуемые страницы после всплесков подключений. Параметры по умолчанию — `background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0`. Их можно переопределить переменной окружения процесса или контейнера `_RJEM_MALLOC_CONF`. Значение `confirm_conf:true` выводит настройки при запуске.
+В Linux-сборках jemalloc освобождает неиспользуемые страницы после всплесков подключений. Параметры по умолчанию — `background_thread:true,narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`. Их можно переопределить переменной окружения процесса или контейнера `_RJEM_MALLOC_CONF`. Значение `confirm_conf:true` выводит настройки при запуске.
 
 ### Docker Compose (Linux, сеть хоста)
 
@@ -221,13 +258,15 @@ tls://l4.example.local:10443 {
 - `request_timeout_secs`: значение по умолчанию для ожидания заголовков upstream (`response_header_timeout`, по умолчанию `60`). Передача порций тела запроса продлевает ожидание заголовков; после завершения загрузки у upstream есть этот интервал на ответ (`504` при таймауте). После получения заголовков ответа потоковая передача тела по умолчанию **не ограничена по простою** (`stream_idle_timeout off`), если не задан явный `stream_idle_timeout`. TCP-подключение к HTTP-upstream имеет отдельный лимит 10 секунд.
 - `max_header_size`: максимум для HTTP/1 буфера заголовков, по умолчанию `65536`.
 - `max_connections`: общий лимит принятых клиентских TCP-соединений на процесс, включая HTTPS, passthrough и WebSocket после Upgrade. `0` (по умолчанию) отключает лимит. В Raddyfile — глобальная опция `max_connections 4096`. При превышении новые соединения закрываются без HTTP-ответа; reload не прерывает уже принятые потоки и не сбрасывает счётчик. Это не лимит файловых дескрипторов или HTTP/2-потоков; оставляйте запас для соединений к backend. При `EMFILE`/`ENFILE` и временных ошибках нехватки буферов приём новых соединений повторяется после паузы.
-- `static_cache_entries`: максимум записей на один файловый кэш, по умолчанию `1024`; `0` отключает кэш. На Unix запись может содержать тело файла до 16 КиБ: при настройках по умолчанию это до 16 МиБ тел на кэш, без учёта метаданных и активных ответов. Общее число закэшированных дескрипторов файлов ограничено общепроцессным бюджетом FD. Большие файлы передаются потоком.
+- `static_cache_entries`: максимум записей на один файловый кэш, по умолчанию `1024`; `0` отключает кэш. На Unix запись может содержать тело файла до 128 КиБ в пределах общепроцессного бюджета закэшированных тел до 64 МиБ (без учёта метаданных и активных ответов). Общее число закэшированных дескрипторов файлов также ограничено общепроцессным бюджетом FD. Большие файлы передаются потоком.
 - `static_cache_ttl_secs`: TTL файлового кэша, по умолчанию `30`. Для малых файлов значения ETag, метаданных и тела могут оставаться прежними до истечения TTL, даже после замены или удаления файла. При `0` Raddy открывает путь заново для каждого запроса. Для частого обновления статики используйте имена с хэшем содержимого или уменьшите TTL.
 - `h2_keepalive_interval_secs`, `h2_keepalive_timeout_secs`, `h2_max_frame_size`: глобальные параметры HTTP/2 (по умолчанию `null` / `off`, `10`, `16384`; подробнее в разделе [Настройка HTTP/2](#настройка-http2)).
 - `trusted_proxies`, `trusted_proxies_file`, `client_ip_headers`: доверенные прокси (например, `["cloudflare"]`) и заголовки реального IP клиента (по умолчанию `["X-Forwarded-For"]`; подробнее в разделе [Доверенные прокси и реальный IP клиента](#доверенные-прокси-и-реальный-ip-клиента)).
 - `metrics_addr`, `max_connections_per_ip`, `access_log`: встроенные метрики (`/metrics`, `/healthz`), лимит соединений на IP и структурированный JSON access log (подробнее в разделе [Наблюдаемость, rate limiting и защита по IP](#наблюдаемость-rate-limiting-и-защита-по-ip)).
 - `sites`: массив сайтов.
-  - `hosts`: точные имена или `*.example.com`.
+  - `listen`: индивидуальный TCP-адрес прослушивания HTTPS-сайта (`IP:порт`, по умолчанию `https_addr`; несовместим с `unix_listen`).
+  - `unix_listen`, `unix_mode`, `proxy_protocol`: путь к Unix domain сокету сайта (`"/run/raddy/site.sock"` или `"unix//..."`), восьмеричные права доступа (например, `"0660"` или `"0666"`, по умолчанию `"0660"`) и приём входящего PROXY protocol v1/v2 (`true`/`false`, только для `unix_listen`).
+  - `hosts`: точные имена, `*.example.com` или `"*"`.
   - `upstreams`: origin URL без пути (`http://`, `https://`, `h2c://`) или Unix domain socket (`unix//...`, `h2c+unix//...`).
   - `root`: каталог статики; по умолчанию ищутся `index.html`, `index.htm`.
   - `index`: собственный приоритет index-файлов.
@@ -553,9 +592,9 @@ app.example.com {
     # Опциональный профиль nginx или явная настройка окон и лимита потоков:
     # h2_profile nginx
     # h2_max_concurrent_streams 512
-    # h2_initial_stream_window_size 1MiB
+    # h2_initial_stream_window_size 4MiB
     # h2_initial_connection_window_size 16MiB
-    # h2c_initial_stream_window_size 1MiB
+    # h2c_initial_stream_window_size 4MiB
     # h2c_initial_connection_window_size 512MiB
 }
 ```
@@ -563,7 +602,7 @@ app.example.com {
 - `h2_keepalive_interval`: `off` / `0` / `0s` (по умолчанию `off`; в JSON `null` или `0`) или положительный интервал в целых секундах (например, `30s`). При отключении Raddy отправляет **ноль незапрошенных HTTP/2 `PING`-кадров**, что экономит батарею мобильных клиентов и не мешает простаивающим туннелям XHTTP/gRPC. При включении периодические PING применяются к TCP HTTP/2 соединениям (и пропускаются на локальных Unix-сокетах `h2c`).
 - `h2_keepalive_timeout`: таймаут ожидания `PING ACK` при включённом `h2_keepalive_interval` (по умолчанию `10s`).
 - `h2_max_frame_size`: RFC 9113 `SETTINGS_MAX_FRAME_SIZE` в байтах (`16384..=16777215`, по умолчанию `16384`), применяется к входящим HTTP/2-серверам и исходящим HTTP/2 / `h2c`-клиентам.
-- `h2_profile default | nginx` и настраиваемые окна/лимиты: `default` объявляет `max_concurrent_streams = 512`, `1 МиБ` на поток и `16 МиБ` на соединение к клиенту; `nginx` отдаёт точный префикс nginx 1.28 (`3=128, 4=65536, 5=16777215` без ID 6, `WINDOW_UPDATE 2147418112` перед `SETTINGS ACK`). Явные директивы `h2_max_concurrent_streams`, `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2c_initial_stream_window_size` (по умолчанию `1 МиБ`) и `h2c_initial_connection_window_size` (по умолчанию `512 МиБ`) переопределяют профиль. В сочетании с `max_streams_per_conn 1` по умолчанию на `h2c` зависшие потоки не блокируют соседние туннели ни в одном направлении.
+- `h2_profile default | nginx` и настраиваемые окна/лимиты: `default` объявляет `max_concurrent_streams = 512`, `4 МиБ` на поток и `16 МиБ` на соединение к клиенту; `nginx` отдаёт точный префикс nginx 1.28 (`3=128, 4=65536, 5=16777215` без ID 6, `WINDOW_UPDATE 2147418112` перед `SETTINGS ACK`). Явные директивы `h2_max_concurrent_streams`, `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2c_initial_stream_window_size` (по умолчанию `4 МиБ`) и `h2c_initial_connection_window_size` (по умолчанию `512 МиБ`) переопределяют профиль. В сочетании с `max_streams_per_conn 1` по умолчанию на `h2c` зависшие потоки не блокируют соседние туннели ни в одном направлении.
 
 ### Наблюдаемость, rate limiting и защита по IP
 
@@ -723,7 +762,7 @@ Caddyfile-поддержка ограничена существующим дв�
 
 Для именованного адреса без схемы, например `app.example.com:8443`, используется HTTPS, кроме настроенного HTTP-порта. Для HTTP на нестандартном порту явно укажите `http://`. Точное имя имеет приоритет перед `*.example.com` (ровно одна метка) и сайтом без имени.
 
-В `layer4` используется синтаксис caddy-l4: `@name tls [sni names...]`, `route @name { proxy ... }`, `to` (или `upstream`) и `lb_policy round_robin` (для `tls://`, `tcp://` и `layer4` внутри блока `proxy` можно перечислять несколько backend через `to addr1 addr2` или несколько строк `to`, как в `reverse_proxy`). Наличие TLS matcher включает passthrough; не указывайте обработчик `tls` внутри route — он означает TLS termination и не поддерживается. Для SNI fallback используйте отдельный `@name tls` без SNI. Для listener доступны `connect_timeout`, `idle_timeout`, `handshake_timeout`, `max_handshake_bytes`. Полный пример: `Raddyfile`.
+В `layer4` используется синтаксис caddy-l4: `@name tls [sni names...]`, `route [@name] { proxy ... }`, `to` (или `upstream`) и `lb_policy round_robin|least_conn|lowest_latency|ip_hash` (для `tls://`, `tcp://`, `udp://`, `quic://` и `layer4` внутри блока `proxy` можно перечислять несколько backend через `to addr1 addr2` или несколько строк `to`, как в `reverse_proxy`). Без директивы `tls` у listener наличие TLS matcher включает SNI passthrough; добавление `tls <cert> <key>`, `tls internal` или `tls acme` на уровне listener в `layer4` / `tls://` включает Layer 4 TLS termination (`tls_terminate`). Для SNI fallback используйте отдельный `@name tls` без SNI, а `route { proxy ... }` без матчера задаёт сырой TCP fallback. Для listener доступны `connect_timeout`, `idle_timeout`, `handshake_timeout`, `max_handshake_bytes`. Полный пример: `Raddyfile`.
 
 HTTP-маршруты позволяют разделить приложение и статику на одном домене:
 

@@ -229,7 +229,6 @@ enum RequestError {
         status: StatusCode,
         codes: Vec<i64>,
         messages: String,
-        attempt: usize,
     },
     Other(CloudflareError),
 }
@@ -372,11 +371,10 @@ impl Cloudflare {
             Ok(created) => Ok(relative_record(created.result, zone)),
             Err(RequestError::Api {
                 codes,
-                attempt,
                 status,
                 messages,
             }) => {
-                if attempt > 0 && codes.contains(&CF_ERR_RECORD_ALREADY_EXISTS) {
+                if codes.contains(&CF_ERR_RECORD_ALREADY_EXISTS) {
                     let existing = self.find_records(zone_info, &record, true).await?;
                     if let Some(found) = existing.into_iter().next() {
                         return Ok(relative_record(found, zone));
@@ -820,7 +818,6 @@ impl Cloudflare {
                             status,
                             codes,
                             messages,
-                            attempt,
                         });
                     }
                     return Ok(ApiResult {
@@ -2159,5 +2156,106 @@ mod tests {
         assert!(encode_path_segment("   ").is_err());
         assert_eq!(encode_path_segment("z/1?a").unwrap(), "z%2F1%3Fa");
         assert_eq!(encode_path_segment("abc123").unwrap(), "abc123");
+    }
+
+    #[tokio::test]
+    async fn create_record_idempotent_handles_81058_on_initial_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let task_posts = post_calls.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let post_calls = task_posts.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: hyper::Request<Incoming>| {
+                        let post_calls = post_calls.clone();
+                        async move {
+                            let path = request.uri().path().to_owned();
+                            let query = request.uri().query().unwrap_or_default().to_owned();
+                            let method = request.method().as_str().to_owned();
+                            match (method.as_str(), path.as_str()) {
+                                ("GET", "/zones") => Ok::<_, Infallible>(json_response(
+                                    StatusCode::OK,
+                                    json!({"success": true, "errors": [], "result": [{"id": "zone-init", "name": "example.com", "status": "active"}]}),
+                                )),
+                                ("POST", "/zones/zone-init/dns_records") => {
+                                    post_calls.fetch_add(1, Ordering::Relaxed);
+                                    Ok::<_, Infallible>(json_response(
+                                        StatusCode::BAD_REQUEST,
+                                        json!({"success": false, "errors": [{"code": 81058, "message": "An identical record already exists."}]}),
+                                    ))
+                                }
+                                ("GET", "/zones/zone-init/dns_records")
+                                    if query.contains("type=TXT") =>
+                                {
+                                    Ok::<_, Infallible>(json_response(
+                                        StatusCode::OK,
+                                        json!({"success": true, "errors": [], "result": [
+                                            {"id": "existing-txt-0", "type": "TXT", "name": "_acme-challenge.example.com", "content": "\"dup-tok\"", "ttl": 60}
+                                        ]}),
+                                    ))
+                                }
+                                ("GET", "/zones/zone-init/dns_records")
+                                    if query.contains("type=A") =>
+                                {
+                                    if post_calls.load(Ordering::Relaxed) < 2 {
+                                        Ok::<_, Infallible>(json_response(
+                                            StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": []}),
+                                        ))
+                                    } else {
+                                        Ok::<_, Infallible>(json_response(
+                                            StatusCode::OK,
+                                            json!({"success": true, "errors": [], "result": [
+                                                {"id": "existing-a-0", "type": "A", "name": "race.example.com", "content": "192.0.2.55", "ttl": 60}
+                                            ]}),
+                                        ))
+                                    }
+                                }
+                                _ => Ok::<_, Infallible>(json_response(
+                                    StatusCode::NOT_FOUND,
+                                    json!({"success": false, "errors": []}),
+                                )),
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let mut config = CloudflareConfig::new("abcdefghijklmnopqrstuvwxyzABCDEFGHI");
+        config.api_base = format!("http://{address}");
+        config.retries = 0;
+        let client = Cloudflare::new(config).unwrap();
+
+        // Attempt 0 returning 81058 on append_records must succeed idempotently.
+        let appended = client
+            .append_records(
+                "example.com",
+                vec![DnsRecord::txt("_acme-challenge", "dup-tok")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(appended.len(), 1);
+        assert_eq!(appended[0].id, "existing-txt-0");
+        assert_eq!(appended[0].content, "dup-tok");
+
+        // Attempt 0 returning 81058 on set_records (concurrent create race) must also succeed.
+        let set_res = client
+            .set_records(
+                "example.com",
+                vec![DnsRecord::new("A", "race", "192.0.2.55")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_res.len(), 1);
+        assert_eq!(set_res[0].id, "existing-a-0");
+        assert_eq!(post_calls.load(Ordering::Relaxed), 2);
+
+        server.abort();
     }
 }
